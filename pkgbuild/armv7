@@ -1,0 +1,85 @@
+#!/bin/bash
+# Cross-builds the package for 32-bit ARM: ARMv7 with NEON and hard floats, such
+# as the Apple A5X of the third iPad. It leaves dist/strata-blood-armv7h.pkg.tar.zst.
+#
+# Blood has no 32-bit ARM of its own. This uses the port at
+# https://github.com/alistairreay/blood, from its release for NEON. The download
+# of 140 MB is kept in the cache.
+#
+# On an x86-64 Ubuntu 24.04 or Debian 13 it needs these packages:
+#
+#   clang lld git curl zstd libarchive-tools qemu-user gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+work=${ARMV7_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/strata-armv7}
+triple=armv7-unknown-linux-gnueabihf
+mkdir -p "$work"
+cd "$work"
+
+# The compiler, by its checksum.
+archive=blood-0.0.28-armv7-neon-cross-linux-x86_64.tar.gz
+sum=6251f925ae6bb2057d868fa4941bc1cbe50ca300af85d74e1164b612f5ecf2aa
+if ! echo "$sum  $archive" | sha256sum --check --status 2>/dev/null; then
+    curl -fsSL --retry 3 -o "$archive" "https://github.com/alistairreay/blood/releases/download/v0.0.28-linux-armv7-neon/$archive"
+    echo "$sum  $archive" | sha256sum --check
+fi
+if [ "$(cat blood-0.0.28/unpacked 2>/dev/null)" != "$sum" ]; then
+    mkdir -p blood-0.0.28
+    tar -xzpf "$archive" -C blood-0.0.28 --no-same-owner
+    echo "$sum" > blood-0.0.28/unpacked
+fi
+
+# clang as a cross compiler, with the C library of the distribution. The program
+# links nothing else.
+gcc=$(dirname "$(arm-linux-gnueabihf-gcc -print-libgcc-file-name)")
+root=/usr/arm-linux-gnueabihf
+mkdir -p bin
+cat > "bin/$triple-clang" <<END
+#!/bin/sh
+exec clang --target=$triple -B$gcc -B$root/lib -L$gcc -L$root/lib -isystem $root/include "\$@"
+END
+chmod +x "bin/$triple-clang"
+
+# Built for speed and for the Cortex-A9: these processors are slow.
+export BLOOD_CACHE_DIR="$work/cache" BLOOD_TOOLCHAIN=local
+rm -rf tree
+mkdir -p tree/strata
+cp -r "$src"/{package.blood,package.lock,src,data,docs,LICENSE,THIRD_PARTY_LICENSES.md,README.md} tree/strata
+(cd tree/strata && BLOOD_CC="$work/bin/$triple-clang" ../../blood-0.0.28/blood build --target linux-armv7 --cpu cortex-a9 --opt 2 --lto full --strip-blame -o strata)
+
+# The package, laid out by the PKGBUILD.
+. "$src/pkgbuild/PKGBUILD"
+said=$(qemu-arm -cpu cortex-a9 -L "$root" tree/strata/strata --version)
+[ "$said" = "strata $pkgver" ] || { echo "it says: $said" >&2; exit 1; }
+srcdir=$work/tree
+pkgdir=$work/package
+rm -rf "$pkgdir"
+mkdir "$pkgdir"
+(package)
+date=${SOURCE_DATE_EPOCH:-$(date +%s)}
+{
+    echo "pkgname = $pkgname"
+    echo "pkgbase = $pkgname"
+    echo "xdata = pkgtype=pkg"
+    echo "pkgver = $pkgver-$pkgrel"
+    echo "pkgdesc = $pkgdesc"
+    echo "url = $url"
+    echo "builddate = $date"
+    echo "packager = Unknown Packager"
+    echo "size = $(du -sb --apparent-size "$pkgdir" | cut -f1)"
+    echo "arch = armv7h"
+    printf 'license = %s\n' "${license[@]}"
+    printf 'conflict = %s\n' "${conflicts[@]}"
+    printf 'provides = %s\n' "${provides[@]}"
+    printf 'depend = %s\n' "${depends[@]}"
+    printf 'optdepend = %s\n' "${optdepends[@]}"
+} > "$pkgdir/.PKGINFO"
+find "$pkgdir" -exec touch -h -d "@$date" {} +
+mkdir -p "$src/dist"
+cd "$pkgdir"
+LC_ALL=C bsdtar --uid 0 --gid 0 --uname root --gname root -czf .MTREE --format=mtree \
+    --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' .PKGINFO usr
+touch -d "@$date" .MTREE
+LC_ALL=C bsdtar --uid 0 --gid 0 --uname root --gname root -cf - .MTREE .PKGINFO usr |
+    zstd -q -19 -f -o "$src/dist/strata-blood-armv7h.pkg.tar.zst"
+ls -l "$src/dist/strata-blood-armv7h.pkg.tar.zst"

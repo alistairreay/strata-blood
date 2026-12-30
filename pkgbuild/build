@@ -1,0 +1,41 @@
+#!/bin/bash
+# Builds the package in an Arch Linux container, runs the tests, and leaves
+# the package in dist/. The release workflow runs it; so can you:
+#
+#   podman run --rm -v "$PWD:/src" "$(cat pkgbuild/image.$(uname -m))" /src/pkgbuild/build
+#
+# On a machine that runs Arch already, use makepkg instead (see PKGBUILD).
+set -euo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+arch=$(uname -m)
+
+# pacman confines its downloads in ways that a container does not allow; the
+# container is the confinement here.
+grep -q '^DisableSandbox' /etc/pacman.conf ||
+    sed -i '/^DownloadUser = /d; /^CheckSpace/a DisableSandboxFilesystem\nDisableSandboxSyscalls' /etc/pacman.conf
+pacman-key --init
+pacman-key --populate
+
+# What the package says it needs. The repositories move on under a pinned
+# image, so everything is brought up to date with them; mirrors can fail.
+needs=$(. "$src/pkgbuild/PKGBUILD" && echo "${depends[@]} ${makedepends[@]} ${checkdepends[@]}")
+for attempt in 1 2 3; do
+    # shellcheck disable=SC2086
+    pacman -Syu --noconfirm --needed --ignore 'linux-aarch64,linux-firmware*' base-devel $needs && break
+    [ "$attempt" -lt 3 ] || { echo 'pacman failed three times' >&2; exit 1; }
+    sleep 10
+done
+
+# makepkg does not run as root: an ordinary user builds a copy.
+id build >/dev/null 2>&1 || useradd -m build
+work=/home/build/strata-blood
+rm -rf "$work"
+mkdir "$work"
+tar -C "$src" --exclude=./.git --exclude=./out --exclude=./dist --exclude=./pkgbuild/src --exclude=./pkgbuild/pkg -cf - . | tar -C "$work" -xf -
+chown -R build:build "$work"
+su build -c "cd '$work/pkgbuild' && SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)} PKGEXT=.pkg.tar.zst makepkg --noconfirm --force"
+
+# Without the version in the name, so that a link to the latest one stays good.
+mkdir -p "$src/dist"
+cp "$work"/pkgbuild/strata-blood-*-"$arch".pkg.tar.zst "$src/dist/strata-blood-$arch.pkg.tar.zst"
+pacman -Qip "$src/dist/strata-blood-$arch.pkg.tar.zst"
