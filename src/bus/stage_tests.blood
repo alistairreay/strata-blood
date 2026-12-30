@@ -1,0 +1,68 @@
+namespace strata.bus
+
+/// A bus of its own for a test, in a new directory, with programs on it. Every program that it
+/// starts is ended by `stop`.
+pub struct Stage { pub dir: str, pub address: str, priv running: Vec<strata.sys.child.Child> = [] }
+
+/// `.None` when this machine has no dbus-daemon.
+pub fn Stage.start(dir: str) -> Option<Stage> needs { strata.sys.Sys } {
+    let s = Stage { dir: dir.clone(), address: "unix:path=$dir/bus" }
+    if !s.program(["dbus-daemon", "--session", "--nofork", "--nopidfile", "--address=${s.address}"]) { return .None }
+    for _ in 0..200 {
+        let fd = strata.sys.connect("$dir/bus")
+        if fd >= 0 { let _ = strata.sys.Sys.close(fd); return .Some(s) }
+        let _ = strata.sys.wait(-1, 20, 0)
+    }
+    s.stop()
+    .None
+}
+
+/// Starts a program that finds this bus as the session bus and as the system bus.
+pub fn Stage.program(mut s: Stage, argv: Vec<str>) -> bool needs { strata.sys.Sys } {
+    // A test that fails ends without `stop`.
+    let all: Vec<str> = ["timeout", "120", "env", "DBUS_SESSION_BUS_ADDRESS=${s.address}", "DBUS_SYSTEM_BUS_ADDRESS=${s.address}", "XDG_RUNTIME_DIR=${s.dir}", "HOME=${s.dir}"]
+    for a in argv { all.push(a.clone()) }
+    let .Some(c) = strata.sys.child.start(all, [], false) else { return false }
+    s.running.push(move c)
+    true
+}
+
+pub fn Stage.stop(mut s: Stage) needs { strata.sys.Sys } {
+    // The bus goes last, and with it whatever it started.
+    while s.running.len() > 0 {
+        let c = s.running.pop() catch { NotFound { .. } => return }
+        let _ = strata.sys.Sys.kill(c.pid, 15) catch { std.os.Errno { .. } => 0i32 }
+        let done = false
+        for _ in 0..100 {
+            if strata.sys.wait(c.fd, 50, strata.sys.POLLIN) { if c.advance() is .Some(_) { done = true; break } }
+        }
+        if !done {
+            let _ = strata.sys.Sys.kill(c.pid, 9) catch { std.os.Errno { .. } => 0i32 }
+            while c.advance() is .None {}
+        }
+    }
+}
+
+/// Sends, and takes messages until `enough` likes one or three seconds have passed.
+pub fn Bus.until(mut b: Bus, enough: Message -> bool) -> Option<Message> needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + 3000
+    while strata.sys.now_ms() < end {
+        b.flush()
+        for m in move b.receive() { if enough(m) { return .Some(m) } }
+        if b.fd < 0 { return .None }
+        let _ = strata.sys.wait(b.fd, 50, b.events())
+    }
+    .None
+}
+pub fn Bus.reply(mut b: Bus, serial: u32) -> Option<Message> needs { strata.sys.Sys } { b.until({ m => m.reply_to == serial }) }
+/// A connection that has its name.
+pub fn Stage.join(s: Stage, carries: bool = false) -> Bus needs { strata.sys.Sys } {
+    let b = Bus.connect(s.address, carries)
+    for _ in 0..100 {
+        b.flush()
+        let _ = b.receive()
+        if !b.name.is_empty() { break }
+        let _ = strata.sys.wait(b.fd, 50, b.events())
+    }
+    b
+}

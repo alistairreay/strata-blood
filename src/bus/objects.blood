@@ -1,0 +1,196 @@
+namespace strata.bus
+
+// What this program offers to others: objects with methods, signals and properties. `serve`
+// answers what is the same for every object, and refuses calls that no object has.
+
+/// Arguments are written with their names: "handle o, options a{sv}".
+pub struct Method { pub name: str, pub input: str = "", pub output: str = "" }
+pub struct Signal { pub name: str, pub arguments: str = "" }
+pub struct Property {
+    pub name: str,
+    pub signature: str,
+    /// Set by others: `serve` leaves the "Set" to the program.
+    pub writable: bool = false,
+    priv value: Vec<u8> = [],
+}
+pub fn Property.new(name: str, signature: str, value: Body) -> Property {
+    Property { name: name.clone(), signature: signature.clone(), value: value.view().to_vec() }
+}
+
+pub struct Interface {
+    pub name: str,
+    pub methods: Vec<Method> = [],
+    pub signals: Vec<Signal> = [],
+    pub properties: Vec<Property> = [],
+}
+
+pub struct Object { pub path: str, pub interfaces: Vec<Interface> }
+
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+const NO_METHOD: str = "org.freedesktop.DBus.Error.UnknownMethod"
+
+/// The types of "handle o, options a{sv}" without the names: "oa{sv}".
+pub fn types(arguments: str) -> str {
+    let out = ""
+    for one in arguments.split(", ") {
+        let at = one.find(" ") ?? one.len()
+        if at < one.len() { out.push(one[at + 1..]) }
+    }
+    out
+}
+
+/// Deals with a call that is not for the program: `Introspect`, the properties, `Ping`, and
+/// everything that these objects don't have. False when the program must answer it: the object
+/// has the method and the arguments are of the right types.
+pub fn Bus.serve(mut b: Bus, m: Message, objects: [Object]) -> bool needs { strata.sys.Sys } {
+    if m.kind != CALL { return false }
+    if m.interface == "org.freedesktop.DBus.Peer" {
+        if m.member == "Ping" { b.answer(m, "", Body.new()); return true }
+        if m.member == "GetMachineId" {
+            let id = std.bytes.Bytes.new()
+            let _ = strata.sys.read_path("/etc/machine-id", mut id)
+            let o = Body.new()
+            o.text(std.text.trim(std.text.from_utf8_lossy(id.view_of())))
+            b.answer(m, "s", o)
+            return true
+        }
+    }
+    if m.member == "Introspect" && (m.interface.is_empty() || m.interface == "org.freedesktop.DBus.Introspectable") {
+        let o = Body.new()
+        o.text(describe(m.path, objects))
+        b.answer(m, "s", o)
+        return true
+    }
+    let known = false
+    for object in objects {
+        if object.path != m.path { continue }
+        known = true
+        if m.interface == PROPERTIES { return b.property(m, object) }
+        for i in object.interfaces {
+            if !m.interface.is_empty() && m.interface != i.name { continue }
+            for one in i.methods {
+                if one.name != m.member { continue }
+                let want = types(one.input)
+                if m.signature == want { return false }
+                b.fail(m, "org.freedesktop.DBus.Error.InvalidArgs", "Type of message, “(${m.signature})”, does not match expected type “($want)”")
+                return true
+            }
+        }
+    }
+    if known { b.fail(m, NO_METHOD, "No such method “${m.member}”") }
+    else { b.fail(m, NO_METHOD, "Object does not exist at path “${m.path}”") }
+    true
+}
+
+priv fn Bus.property(mut b: Bus, m: Message, object: Object) -> bool {
+    let at: u64 = 0
+    let interface = if m.signature.starts_with("s") { text(m.body, mut at) } else { "" }
+    if m.member == "GetAll" && m.signature == "s" {
+        let o = Body.new()
+        let all = o.open(8)
+        for i in object.interfaces {
+            if i.name != interface { continue }
+            for p in i.properties { o.entry(p.name, p.signature); p.write(mut o) }
+        }
+        o.close(all)
+        b.answer(m, "a{sv}", o)
+        return true
+    }
+    if (m.member != "Get" || m.signature != "ss") && (m.member != "Set" || m.signature != "ssv") {
+        b.fail(m, NO_METHOD, "No such method “${m.member}”")
+        return true
+    }
+    let name = text(m.body, mut at)
+    for i in object.interfaces {
+        if !interface.is_empty() && i.name != interface { continue }
+        for p in i.properties {
+            if p.name != name { continue }
+            if m.member == "Set" {
+                if p.writable && signature(m.body, mut at) == p.signature { return false }
+                b.fail(m, if p.writable { "org.freedesktop.DBus.Error.InvalidArgs" } else { "org.freedesktop.DBus.Error.PropertyReadOnly" }, "Property “$name” can’t be set to this")
+                return true
+            }
+            let o = Body.new()
+            o.variant(p.signature)
+            p.write(mut o)
+            b.answer(m, "v", o)
+            return true
+        }
+    }
+    b.fail(m, "org.freedesktop.DBus.Error.InvalidArgs", "No such property “$name”")
+    true
+}
+
+priv fn Property.write(p: Property, mut o: Body) {
+    let at: u64 = 0
+    o.put(p.signature, p.value, mut at)
+}
+
+/// Gives a property another value and tells everyone.
+pub fn Bus.set_property(mut b: Bus, mut objects: [Object], path: str, interface: str, name: str, value: Body) {
+    for object in mut objects {
+        if object.path != path { continue }
+        for i in mut object.interfaces {
+            if i.name != interface { continue }
+            for p in mut i.properties {
+                if p.name != name { continue }
+                p.value = value.view().to_vec()
+                let o = Body.new()
+                o.text(interface)
+                let changed = o.open(8)
+                o.entry(name, p.signature)
+                p.write(mut o)
+                o.close(changed)
+                o.texts([])
+                b.signal(path, PROPERTIES, "PropertiesChanged", "sa{sv}as", o)
+            }
+        }
+    }
+}
+
+/// The XML that `Introspect` answers: the object at `path`, and the names below it.
+priv fn describe(path: str, objects: [Object]) -> str {
+    let out = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n"
+    let below: Vec<str> = []
+    let base = if path == "/" { "/" } else { "$path/" }
+    for object in objects {
+        if object.path == path {
+            for i in object.interfaces {
+                out.push(" <interface name=\"${i.name}\">\n")
+                for one in i.methods {
+                    out.push("  <method name=\"${one.name}\">\n")
+                    describe_arguments(mut out, one.input, " direction=\"in\"")
+                    describe_arguments(mut out, one.output, " direction=\"out\"")
+                    out.push("  </method>\n")
+                }
+                for one in i.signals {
+                    out.push("  <signal name=\"${one.name}\">\n")
+                    describe_arguments(mut out, one.arguments, "")
+                    out.push("  </signal>\n")
+                }
+                for one in i.properties {
+                    out.push("  <property name=\"${one.name}\" type=\"${one.signature}\" access=\"${if one.writable { "readwrite" } else { "read" }}\"/>\n")
+                }
+                out.push(" </interface>\n")
+            }
+            out.push(STANDARD)
+        } else if object.path.starts_with(base) {
+            let rest = object.path[base.len()..].clone()
+            let end = rest.find("/") ?? rest.len()
+            let name = rest[0..end].clone()
+            if !below.contains(name) { below.push(name) }
+        }
+    }
+    for name in below { out.push(" <node name=\"$name\"/>\n") }
+    out.push("</node>\n")
+    out
+}
+
+priv fn describe_arguments(mut out: str, arguments: str, direction: str) {
+    for one in arguments.split(", ") {
+        let at = one.find(" ") ?? one.len()
+        if at < one.len() { out.push("   <arg type=\"${one[at + 1..]}\" name=\"${one[0..at]}\"$direction/>\n") }
+    }
+}
+
+const STANDARD: str = " <interface name=\"org.freedesktop.DBus.Properties\">\n  <method name=\"Get\"><arg type=\"s\" name=\"interface\" direction=\"in\"/><arg type=\"s\" name=\"name\" direction=\"in\"/><arg type=\"v\" name=\"value\" direction=\"out\"/></method>\n  <method name=\"GetAll\"><arg type=\"s\" name=\"interface\" direction=\"in\"/><arg type=\"a{sv}\" name=\"properties\" direction=\"out\"/></method>\n  <method name=\"Set\"><arg type=\"s\" name=\"interface\" direction=\"in\"/><arg type=\"s\" name=\"name\" direction=\"in\"/><arg type=\"v\" name=\"value\" direction=\"in\"/></method>\n  <signal name=\"PropertiesChanged\"><arg type=\"s\" name=\"interface\"/><arg type=\"a{sv}\" name=\"changed\"/><arg type=\"as\" name=\"invalidated\"/></signal>\n </interface>\n <interface name=\"org.freedesktop.DBus.Introspectable\">\n  <method name=\"Introspect\"><arg type=\"s\" name=\"xml\" direction=\"out\"/></method>\n </interface>\n <interface name=\"org.freedesktop.DBus.Peer\">\n  <method name=\"Ping\"/>\n  <method name=\"GetMachineId\"><arg type=\"s\" name=\"id\" direction=\"out\"/></method>\n </interface>\n"

@@ -1,0 +1,358 @@
+namespace strata.bus
+
+test "values come back as they were written, wherever they stand" {
+    let o = Body.new()
+    o.byte(7)
+    o.small(0xffff)
+    o.int(-5)
+    o.long(0xffff_ffff_ffff_fffe)
+    o.float(2.5)
+    o.flag(true)
+    o.text("päth")
+    o.bytes([0x2fu8, 0xff], true)
+    o.variant("a{sv}")
+    let inside = o.open(8)
+    o.entry("size", "t")
+    o.long(1 << 60)
+    o.entry("deep", "(sa(iay)v)")
+    o.align(8)
+    o.text("x")
+    let list = o.open(8)
+    o.align(8)
+    o.int(3)
+    o.bytes("ab")
+    o.close(list)
+    o.variant("v")
+    o.variant("n")
+    o.small(0x8000)
+    o.close(inside)
+    o.texts(["one", "", "three"])
+    o.byte(9)
+    let sig = "ynixdbsayvasy"
+    let all = o.view().to_vec()
+
+    // What `put` copies behind another byte reads the same, though it stands elsewhere.
+    let moved = Body.new()
+    moved.byte(1)
+    let from: u64 = 0
+    let i: u64 = 0
+    let s: [u8] = sig
+    while i < s.len() { let n = type_len(s, i); moved.put(s[i..i + n], all, mut from); i += n }
+    assert from == all.len()
+
+    for (d, start) in [(all, 0u64), (moved.view().to_vec(), 1u64)] {
+        let at = start
+        assert byte(d, mut at) == 7
+        assert small(d, mut at) == 0xffff
+        assert int(d, mut at) == -5
+        assert long(d, mut at) == 0xffff_ffff_ffff_fffe
+        assert float(d, mut at) == 2.5
+        assert flag(d, mut at)
+        assert text(d, mut at) == "päth"
+        assert path_bytes(d, mut at) == [0x2fu8, 0xff]
+        let .Dict(v) = value(d, mut at) else { assert false; return }
+        assert v.len() == 4
+        assert v[0].text() == "size" && v[1].long() == 1 << 60
+        let .Struct(deep) = v[3].clone() else { assert false; return }
+        assert deep.len() == 3 && deep[0].text() == "x" && deep[2].number() == -32768.0
+        let .List(items) = deep[1].clone() else { assert false; return }
+        let .Struct(item) = items[0].clone() else { assert false; return }
+        assert item[0].number() == 3.0 && item[1].bytes() == [0x61u8, 0x62]
+        assert texts(d, mut at) == ["one", "", "three"]
+        assert byte(d, mut at) == 9
+        assert at == d.len()
+        at = start
+        skip(sig, d, mut at)
+        assert at == d.len()
+    }
+}
+
+test "a message that is cut off or lies about its lengths is read to its end" {
+    let o = Body.new()
+    o.texts(["one", "two"])
+    o.variant("a{s(uu)}")
+    let at = o.open(8)
+    o.align(8)
+    o.text("k")
+    o.align(8)
+    o.number(1)
+    o.number(2)
+    o.close(at)
+    let whole = o.view().to_vec()
+    for n in 0..whole.len() {
+        let d = whole.view_of()[0..n]
+        let at: u64 = 0
+        let _ = texts(d, mut at)
+        let _ = value(d, mut at)
+        assert at <= n
+        at = 0
+        skip("asv", d, mut at)
+        assert at <= n
+        let lying = whole.clone()
+        lying[n] = 0xff
+        at = 0
+        let _ = texts(lying, mut at)
+        let _ = value(lying, mut at)
+        assert at <= lying.len()
+    }
+}
+
+test "the parts of a signature" {
+    assert type_len("a{sa(iv)}s", 0) == 9
+    assert type_len("a{sa(iv)}s", 9) == 1
+    assert type_len("aas", 0) == 3
+    assert type_len("a(i", 0) == 3
+    assert types("handle o, app_id s, options a{sv}") == "osa{sv}"
+    assert types("") == ""
+}
+
+/// Runs `body` with a bus that has two programs. Nothing is checked where there is no dbus-daemon.
+priv fn check_with_bus(body: (mut Stage, mut Bus, mut Bus) -> ()) needs { strata.sys.Sys, std.sys.Env, std.sys.Fs } {
+    let dir = try { std.r#test.TempDir.with_prefix("strata-bus")? } catch { std.sys.IoError { .. } => { assert false; return } }
+    if Stage.start(dir.path()) is .Some(stage) {
+        let a = stage.join(true)
+        let b = stage.join(true)
+        assert a.name.starts_with(":") && b.name.starts_with(":") && a.name != b.name
+        body(mut stage, mut a, mut b)
+        a.close()
+        b.close()
+        stage.stop()
+    }
+    std.r#test.TempDir.close_quiet(move dir)
+}
+
+priv fn offered() -> Vec<Object> {
+    let four = Body.new()
+    four.number(4)
+    let names = Body.new()
+    names.texts(["a", "b"])
+    [Object { path: "/one/two", interfaces: [Interface {
+        name: "strata.Test",
+        methods: [Method { name: "Echo", input: "text s, more a{sv}", output: "text s" }],
+        signals: [Signal { name: "Moved", arguments: "to s" }],
+        properties: [Property.new("version", "u", four), Property.new("names", "as", names)],
+    }] }]
+}
+
+test "a call and its answer, errors, and an answer that does not come" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } { check_with_bus() { stage, a, b =>
+        let _ = b.own("strata.Test.Name")
+        let .Some(got) = b.until({ m => m.reply_to != 0 }) else { assert false; return }
+        assert owning(got) == .Owner
+
+        let o = Body.new()
+        o.text("hello")
+        let more = o.open(8)
+        o.close(more)
+        let serial = a.call("strata.Test.Name", "/one/two", "strata.Test", "Echo", "sa{sv}", o, 0, 3000)
+        assert a.due() < std.i64.MAX
+        a.flush()
+        let .Some(call) = b.until({ m => m.kind == CALL }) else { assert false; return }
+        assert !b.serve(call, offered())
+        assert call.sender == a.name && call.destination == "strata.Test.Name"
+        let at: u64 = 0
+        assert text(call.body, mut at) == "hello"
+        let back = Body.new()
+        back.text("world")
+        b.answer(call, "s", back)
+        b.flush()
+        let .Some(answer) = a.reply(serial) else { assert false; return }
+        at = 0
+        assert answer.kind == ANSWER && text(answer.body, mut at) == "world"
+        assert a.due() == std.i64.MAX
+
+        // Wrong arguments, methods, interfaces and places are refused.
+        for (path, member, sig, error) in [
+            ("/one/two", "Echo", "", "org.freedesktop.DBus.Error.InvalidArgs"),
+            ("/one/two", "Nothing", "", "org.freedesktop.DBus.Error.UnknownMethod"),
+            ("/one", "Echo", "", "org.freedesktop.DBus.Error.UnknownMethod"),
+        ] {
+            let serial = a.call("strata.Test.Name", path, "strata.Test", member, sig, Body.new(), 0, 3000)
+            a.flush()
+            let .Some(call) = b.until({ m => m.kind == CALL }) else { assert false; return }
+            assert b.serve(call, offered())
+            b.flush()
+            let .Some(m) = a.reply(serial) else { assert false; return }
+            assert m.kind == ERROR && m.error == error && !m.error_text().is_empty()
+        }
+
+        // Nobody has this name; the bus says so.
+        let serial = a.call("strata.Test.Nobody", "/", "strata.Test", "Echo", "", Body.new(), NO_START, 3000)
+        let .Some(m) = a.reply(serial) else { assert false; return }
+        assert m.error == "org.freedesktop.DBus.Error.NameHasNoOwner"
+
+        // The other side has it but says nothing.
+        let started = strata.sys.now_ms()
+        let serial = a.call("strata.Test.Name", "/one/two", "strata.Test", "Echo", "", Body.new(), 0, 200)
+        let .Some(m) = a.reply(serial) else { assert false; return }
+        assert m.kind == ERROR && m.error == NO_REPLY
+        assert strata.sys.now_ms() - started >= 200 && strata.sys.now_ms() - started < 1500
+        let _ = b.until({ m => m.kind == CALL })
+
+        // The bus ends while an answer is waited for.
+        let serial = a.call("strata.Test.Name", "/one/two", "strata.Test", "Echo", "", Body.new(), 0, 20_000)
+        a.flush()
+        stage.stop()
+        let _ = a.receive()
+        let more = a.call("strata.Test.Name", "/one/two", "strata.Test", "Echo", "", Body.new(), 0, 20_000)
+        assert !a.connected() && a.due() == 0
+        let left = a.receive()
+        assert left.len() == 1 && left[0].reply_to == more && left[0].error == DISCONNECTED
+        assert serial != more
+    } } }
+}
+
+/// What `b` answers to `a`.
+priv fn ask(mut a: Bus, mut b: Bus, path: str, interface: str, member: str, words: Vec<str>) -> Message needs { strata.sys.Sys } {
+    let o = Body.new()
+    for w in words { o.text(w) }
+    let none = Message { kind: 0, flags: 0, serial: 0 }
+    let serial = a.call(b.name, path, interface, member, std.text.repeat("s", words.len()), o, 0, 3000)
+    a.flush()
+    let .Some(call) = b.until({ m => m.kind == CALL }) else { return none }
+    if !b.serve(call, offered()) { return call }
+    b.flush()
+    a.reply(serial) ?? none
+}
+
+test "objects describe themselves and tell their properties" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } { check_with_bus() { stage, a, b =>
+        let at: u64 = 0
+        let m = ask(mut a, mut b, "/one/two", "org.freedesktop.DBus.Introspectable", "Introspect", [])
+        let xml = text(m.body, mut at)
+        assert xml.contains("<interface name=\"strata.Test\">")
+        assert xml.contains("<arg type=\"a{sv}\" name=\"more\" direction=\"in\"/>")
+        assert xml.contains("<property name=\"version\" type=\"u\" access=\"read\"/>")
+        at = 0
+        let m = ask(mut a, mut b, "/", "org.freedesktop.DBus.Introspectable", "Introspect", [])
+        assert text(m.body, mut at).contains("<node name=\"one\"/>")
+        at = 0
+        let m = ask(mut a, mut b, "/one/two", "org.freedesktop.DBus.Properties", "Get", ["strata.Test", "version"])
+        assert m.signature == "v" && value(m.body, mut at).number() == 4.0
+        at = 0
+        let m = ask(mut a, mut b, "/one/two", "org.freedesktop.DBus.Properties", "GetAll", ["strata.Test"])
+        let .Dict(all) = typed("a{sv}", m.body, mut at, 0) else { assert false; return }
+        assert all.len() == 4 && all[2].text() == "names"
+        let m = ask(mut a, mut b, "/one/two", "org.freedesktop.DBus.Properties", "Get", ["strata.Test", "none"])
+        assert m.kind == ERROR
+        let m = ask(mut a, mut b, "/one/two", "org.freedesktop.DBus.Peer", "Ping", [])
+        assert m.kind == ANSWER
+
+        // The bus's own tool understands it too.
+        let all = offered()
+        a.listen("interface='org.freedesktop.DBus.Properties',path='/one/two'")
+        let _ = a.has_owner("x.y", 3000)
+        let _ = a.until({ m => m.reply_to != 0 })
+        let five = Body.new()
+        five.number(5)
+        b.set_property(mut all.view_of_mut(), "/one/two", "strata.Test", "version", five)
+        b.flush()
+        let .Some(m) = a.until({ m => m.member == "PropertiesChanged" }) else { assert false; return }
+        at = 0
+        assert text(m.body, mut at) == "strata.Test"
+        let .Dict(changed) = typed("a{sv}", m.body, mut at, 0) else { assert false; return }
+        assert changed[0].text() == "version" && changed[1].number() == 5.0
+    } } }
+}
+
+test "a name is waited for in the queue, taken and given back" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } { check_with_bus() { stage, a, b =>
+        let first = a.own("strata.Test.Name", MAY_REPLACE)
+        let .Some(m) = a.reply(first) else { assert false; return }
+        assert owning(m) == .Owner
+        let second = b.own("strata.Test.Name", DONT_QUEUE)
+        let .Some(m) = b.reply(second) else { assert false; return }
+        assert owning(m) == .Taken
+        let second = b.own("strata.Test.Name")
+        let .Some(m) = b.reply(second) else { assert false; return }
+        assert owning(m) == .Queued
+        a.watch("strata.Test.Name")
+        a.disown("strata.Test.Name")
+        a.flush()
+        let .Some(m) = b.until({ m => name_moved(m) is .Some(_) }) else { assert false; return }
+        let .Some(moved) = name_moved(m) else { return }
+        assert moved.0 == "strata.Test.Name" && moved.1
+        let .Some(m) = a.until({ m => owner_changed(m) is .Some(_) }) else { assert false; return }
+        let .Some(change) = owner_changed(m) else { return }
+        assert change.old == a.name && change.new == b.name
+        // It did not allow to be replaced.
+        let third = a.own("strata.Test.Name", REPLACE | DONT_QUEUE)
+        let .Some(m) = a.reply(third) else { assert false; return }
+        assert owning(m) == .Taken
+        let again = b.own("strata.Test.Name", MAY_REPLACE)
+        let _ = b.reply(again)
+        let third = a.own("strata.Test.Name", REPLACE)
+        let .Some(m) = a.reply(third) else { assert false; return }
+        assert owning(m) == .Owner
+        let .Some(m) = b.until({ m => m.member == "NameLost" }) else { assert false; return }
+        assert name_moved(m) is .Some(_)
+    } } }
+}
+
+test "a descriptor goes to the other side, and much more than the socket takes at once" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } { check_with_bus() { stage, a, b =>
+        let path = "${stage.dir}/file"
+        assert strata.sys.replace_file(path, "what is in it")
+        for round in 0..2 {
+            // A big message before and after: each descriptor must stay with its own message.
+            let big: Vec<u8> = Vec.filled(3_000_000, 0x41)
+            let o = Body.new()
+            o.bytes(big)
+            let _ = a.call(b.name, "/x", "strata.Test", "Big", "ay", o, NO_ANSWER)
+            let o = Body.new()
+            o.text("file")
+            o.descriptor(strata.sys.open_read(strata.sys.AT_FDCWD, path, 0))
+            let _ = a.call(b.name, "/x", "strata.Test", "Take", "sh", o, NO_ANSWER)
+            let o = Body.new()
+            o.bytes(big)
+            let _ = a.call(b.name, "/x", "strata.Test", "Big", "ay", o, NO_ANSWER)
+            let started = strata.sys.now_ms()
+            a.flush()
+            assert strata.sys.now_ms() - started < 500
+            assert a.events() & strata.sys.POLLOUT != 0
+            let seen: Vec<str> = []
+            while seen.len() < 3 && strata.sys.now_ms() - started < 5000 {
+                let _ = a.receive()
+                for m in move b.receive() {
+                    if m.kind != CALL { continue }
+                    seen.push(m.member.clone())
+                    assert m.fds.len() == if m.member == "Take" { 1 } else { 0 }
+                    if m.member == "Big" { assert m.body.len() == 3_000_004 }
+                    if m.fds.len() == 0 { continue }
+                    let at: u64 = 0
+                    assert text(m.body, mut at) == "file" && number(m.body, mut at) == 0
+                    let out = std.bytes.Bytes.new()
+                    assert strata.sys.drain(m.fds[0], mut out) == 0
+                    assert std.text.from_utf8_lossy(out.view_of()) == "what is in it"
+                    let _ = strata.sys.Sys.close(m.fds[0])
+                }
+            }
+            assert seen == ["Big", "Take", "Big"]
+            assert a.events() == strata.sys.POLLIN
+        }
+    } } }
+}
+
+test "a client in another language" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } { check_with_bus() { stage, a, b =>
+        let _ = b.own("strata.Test.Name")
+        let _ = b.until({ m => m.reply_to != 0 })
+        assert stage.program(["gdbus", "call", "--session", "--dest", "strata.Test.Name", "--object-path", "/one/two", "--method", "strata.Test.Echo", "hi", "{'a': <(1, ['x'])>}"])
+        // gdbus asks for the description first, to know the types.
+        let .Some(m) = b.until({ m => m.kind == CALL }) else { return }
+        assert b.serve(m, offered()) == (m.member == "Introspect")
+        if m.member == "Introspect" {
+            let .Some(next) = b.until({ m => m.kind == CALL }) else { assert false; return }
+            m = next
+        }
+        assert !b.serve(m, offered())
+        let at: u64 = 0
+        assert m.member == "Echo" && text(m.body, mut at) == "hi"
+        b.fail(m, "strata.Error", "no")
+        b.flush()
+    } } }
+}
+
+test "an address with escapes" {
+    assert unescape("/tmp/a%20b%2fc%") == "/tmp/a b/c%"
+}

@@ -1,0 +1,298 @@
+namespace strata.bus
+
+// What messages carry. Each value stands at a multiple of its size, counted from the start of the
+// body, so writing and reading go through a position. Reading never goes past the end: what is
+// missing reads as 0 or an empty text, and the position still moves on.
+
+pub struct Body {
+    priv b: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Descriptors that go along. The connection closes them once they are sent.
+    pub fds: Vec<i32> = [],
+}
+
+pub fn Body.new() -> Body { Body {} }
+pub fn Body.len(o: Body) -> u64 { o.b.len() }
+pub fn Body.view(o: Body) -> [u8] from { o } { o.b.view_of() }
+pub fn Body.align(mut o: Body, to: u64) { while o.b.len() % to != 0 { o.b.push_byte(0) } }
+pub fn Body.byte(mut o: Body, v: u8) { o.b.push_byte(v) }
+pub fn Body.number(mut o: Body, v: u32) { o.align(4); o.b.push_u32_le(v) }
+pub fn Body.int(mut o: Body, v: i32) { o.number((v.to_i64() & 0xffff_ffff).to_u32()) }
+/// "n" and "q": give the 16 bits.
+pub fn Body.small(mut o: Body, v: u16) { o.align(2); o.b.push_u16_le(v) }
+pub fn Body.short(mut o: Body, v: u8) { o.b.push_byte(v); o.b.push_byte(0) }
+/// "t", and "x" by its bits.
+pub fn Body.long(mut o: Body, v: u64) { o.align(8); o.b.push_u64_le(v) }
+pub fn Body.flag(mut o: Body, v: bool) { o.number(if v { 1 } else { 0 }) }
+pub fn Body.float(mut o: Body, v: f64) { o.long(v.to_bits()) }
+/// "s" and "o".
+pub fn Body.text(mut o: Body, s: str) {
+    o.number(s.len().to_u32())
+    o.b.push_bytes(s)
+    o.b.push_byte(0)
+}
+/// "ay": as it is, or with the NUL that file names have in the bus's interfaces.
+pub fn Body.bytes(mut o: Body, d: [u8], nul: bool = false) {
+    o.number((d.len() + if nul { 1 } else { 0 }).to_u32())
+    o.b.push_bytes(d)
+    if nul { o.b.push_byte(0) }
+}
+/// "h": the descriptor goes along, and is closed once it is sent.
+pub fn Body.descriptor(mut o: Body, fd: i32) {
+    o.number(o.fds.len().to_u32())
+    o.fds.push(fd)
+}
+/// "g", or the type of a variant, whose value comes next.
+pub fn Body.variant(mut o: Body, signature: str) {
+    o.b.push_byte(signature.len().to_u8())
+    o.b.push_bytes(signature)
+    o.b.push_byte(0)
+}
+/// Begins an array whose items stand at multiples of `to`. Answers what `close` needs.
+pub fn Body.open(mut o: Body, to: u64) -> (u64, u64) {
+    o.number(0)
+    let at = o.b.len() - 4
+    o.align(to)
+    (at, o.b.len())
+}
+pub fn Body.close(mut o: Body, at: (u64, u64)) { o.b.put_u32_le(at.0, (o.b.len() - at.1).to_u32()) }
+/// "as" and "ao".
+pub fn Body.texts(mut o: Body, list: [str]) {
+    let at = o.open(4)
+    for s in list { o.text(s) }
+    o.close(at)
+}
+/// The key of an entry of "a{sv}" and the type of its value, which comes next.
+pub fn Body.entry(mut o: Body, key: str, signature: str) {
+    o.align(8)
+    o.text(key)
+    o.variant(signature)
+}
+
+/// Writes the value of type `sig` that stands in `d` at `at`. It can't be copied as bytes:
+/// its padding depends on where it stands.
+pub fn Body.put(mut o: Body, sig: [u8], d: [u8], mut at: u64) {
+    if sig.is_empty() { return }
+    match sig[0] {
+        'y' => o.byte(byte(d, mut at)),
+        'n' | 'q' => o.small(small(d, mut at)),
+        'x' | 't' | 'd' => o.long(long(d, mut at)),
+        's' | 'o' => { let n = span(d, mut at); o.number((n.1 - n.0).to_u32()); o.b.push_bytes(d[n.0..n.1]); o.b.push_byte(0) },
+        'g' => o.variant(signature(d, mut at)),
+        'v' => { let inner = signature(d, mut at); o.variant(inner); o.put(inner, d, mut at) },
+        'a' => {
+            if sig.len() < 2 { return }
+            let end = items(d, mut at, sig[1])
+            let mark = o.open(alignment(sig[1]))
+            while at < end { o.put(sig[1..], d, mut at) }
+            o.close(mark)
+        },
+        '(' | '{' => {
+            o.align(8)
+            pad(d, mut at, 8)
+            let i: u64 = 1
+            while i + 1 < sig.len() && sig[i] != ')' && sig[i] != '}' {
+                let n = type_len(sig, i)
+                o.put(sig[i..i + n], d, mut at)
+                i += n
+            }
+        },
+        _ => o.number(number(d, mut at)),
+    }
+}
+
+// ---- reading
+
+/// Moves `at` to the next multiple of `to`.
+pub fn pad(d: [u8], mut at: u64, to: u64) { at = std.num.min((at + to - 1) / to * to, d.len()) }
+priv fn past(d: [u8], mut at: u64, size: u64) -> bool {
+    at = (at + size - 1) / size * size + size
+    if at <= d.len() { return true }
+    at = d.len()
+    false
+}
+pub fn byte(d: [u8], mut at: u64) -> u8 { if past(d, mut at, 1) { d[at - 1] } else { 0 } }
+/// "q", and "n" by its bits.
+pub fn small(d: [u8], mut at: u64) -> u16 { if past(d, mut at, 2) { std.bytes.load_u16_le(d, at - 2) } else { 0 } }
+/// "u", "b", "h", and "i" by its bits.
+pub fn number(d: [u8], mut at: u64) -> u32 { if past(d, mut at, 4) { std.bytes.load_u32_le(d, at - 4) } else { 0 } }
+/// "t", and "x" and "d" by their bits.
+pub fn long(d: [u8], mut at: u64) -> u64 { if past(d, mut at, 8) { std.bytes.load_u64_le(d, at - 8) } else { 0 } }
+pub fn int(d: [u8], mut at: u64) -> i32 { if past(d, mut at, 4) { std.bytes.load_i32_le(d, at - 4) } else { 0 } }
+pub fn float(d: [u8], mut at: u64) -> f64 { std.f64.from_bits(long(d, mut at)) }
+pub fn flag(d: [u8], mut at: u64) -> bool { number(d, mut at) != 0 }
+
+/// Where the bytes of a text stand.
+priv fn span(d: [u8], mut at: u64) -> (u64, u64) {
+    let n = number(d, mut at).to_u64()
+    if at + n > d.len() { at = d.len(); return (at, at) }
+    let from = at
+    at = std.num.min(at + n + 1, d.len())
+    (from, from + n)
+}
+pub fn text(d: [u8], mut at: u64) -> str {
+    let s = span(d, mut at)
+    std.text.from_utf8_lossy(d[s.0..s.1])
+}
+/// "ay".
+pub fn bytes(d: [u8], mut at: u64) -> Vec<u8> {
+    let n = number(d, mut at).to_u64()
+    if at + n > d.len() { at = d.len(); return [] }
+    at += n
+    d[at - n..at].to_vec()
+}
+/// "ay" with a file name: without the NUL at its end.
+pub fn path_bytes(d: [u8], mut at: u64) -> Vec<u8> {
+    let v = bytes(d, mut at)
+    if v.len() > 0 && v[v.len() - 1] == 0 { v.truncate(v.len() - 1) }
+    v
+}
+/// "g", and the type of a variant, whose value comes next.
+pub fn signature(d: [u8], mut at: u64) -> str {
+    let n = byte(d, mut at).to_u64()
+    if at + n > d.len() { at = d.len(); return "" }
+    let from = at
+    at = std.num.min(at + n + 1, d.len())
+    std.text.from_utf8_lossy(d[from..from + n])
+}
+/// Goes to the first item of an array of the type `kind`, and answers where the array ends.
+pub fn items(d: [u8], mut at: u64, kind: u8) -> u64 {
+    let n = number(d, mut at).to_u64()
+    pad(d, mut at, alignment(kind))
+    std.num.min(at + n, d.len())
+}
+/// "as" and "ao".
+pub fn texts(d: [u8], mut at: u64) -> Vec<str> {
+    let end = items(d, mut at, 's')
+    let out: Vec<str> = []
+    while at < end { out.push(text(d, mut at)) }
+    out
+}
+
+pub fn alignment(kind: u8) -> u64 {
+    match kind { 'y' | 'g' | 'v' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' | '(' | '{' => 8, _ => 4 }
+}
+
+/// How long the type is that begins at `i` in a signature.
+pub fn type_len(sig: [u8], i: u64) -> u64 {
+    let at = i
+    while at < sig.len() && sig[at] == 'a' { at += 1 }
+    if at >= sig.len() { return sig.len() - i }
+    if sig[at] != '(' && sig[at] != '{' { return at + 1 - i }
+    let depth: u64 = 0
+    while at < sig.len() {
+        if sig[at] == '(' || sig[at] == '{' { depth += 1 }
+        if sig[at] == ')' || sig[at] == '}' { depth -= 1; if depth == 0 { return at + 1 - i } }
+        at += 1
+    }
+    sig.len() - i
+}
+
+/// Goes past the values of a signature.
+pub fn skip(sig: [u8], d: [u8], mut at: u64) {
+    let i: u64 = 0
+    while i < sig.len() {
+        let n = type_len(sig, i)
+        match sig[i] {
+            'y' => { let _ = byte(d, mut at) },
+            'n' | 'q' => { let _ = small(d, mut at) },
+            'x' | 't' | 'd' => { let _ = long(d, mut at) },
+            's' | 'o' => { let _ = span(d, mut at) },
+            'g' => { let _ = signature(d, mut at) },
+            'v' => { let inner = signature(d, mut at); skip(inner, d, mut at) },
+            'a' => at = items(d, mut at, if i + 1 < sig.len() { sig[i + 1] } else { 'y' }),
+            '(' | '{' => {
+                pad(d, mut at, 8)
+                if n > 2 { skip(sig[i + 1..i + n - 1], d, mut at) }
+            },
+            _ => { let _ = number(d, mut at) },
+        }
+        i += n
+    }
+}
+
+/// A value whose type is only known when it comes.
+pub enum Value {
+    /// "y", "b", "n", "q", "i", "u", "d", "h".
+    Number(f64),
+    /// "s", "o", "g".
+    Text(str),
+    Other,
+    /// "x" and "t", by its bits.
+    Long(u64),
+    /// "ay".
+    Bytes(Vec<u8>),
+    /// Every other array, except of entries.
+    List(Vec<Value>),
+    /// "a{..}": keys and values in turns.
+    Dict(Vec<Value>),
+    /// "(..)".
+    Struct(Vec<Value>),
+}
+
+/// A variant, or what is in it if that is another one.
+pub fn value(d: [u8], mut at: u64) -> Value {
+    let sig = signature(d, mut at)
+    while sig.eq("v") { sig = signature(d, mut at) }
+    typed(sig, d, mut at, 0)
+}
+
+/// The value of the type `sig`.
+pub fn typed(sig: [u8], d: [u8], mut at: u64, depth: u64) -> Value {
+    // The bus allows 64 levels; a message from elsewhere must not use up the stack.
+    if sig.is_empty() || depth > 64 { at = d.len(); return .Other }
+    match sig[0] {
+        'y' => .Number(byte(d, mut at).to_f64()),
+        'n' => { let v = small(d, mut at).to_i32(); .Number((if v >= 0x8000 { v - 0x1_0000 } else { v }).to_f64()) },
+        'q' => .Number(small(d, mut at).to_f64()),
+        'i' => .Number(int(d, mut at).to_f64()),
+        'u' | 'b' | 'h' => .Number(number(d, mut at).to_f64()),
+        'd' => .Number(float(d, mut at)),
+        'x' | 't' => .Long(long(d, mut at)),
+        's' | 'o' => .Text(text(d, mut at)),
+        'g' => .Text(signature(d, mut at)),
+        'v' => { let inner = signature(d, mut at); typed(inner, d, mut at, depth + 1) },
+        'a' => {
+            if sig.len() < 2 { return .Other }
+            if sig[1] == 'y' { return .Bytes(bytes(d, mut at)) }
+            let end = items(d, mut at, sig[1])
+            let out: Vec<Value> = []
+            if sig[1] == '{' && sig.len() > 4 {
+                let key = type_len(sig, 2)
+                while at < end {
+                    pad(d, mut at, 8)
+                    out.push(typed(sig[2..2 + key], d, mut at, depth + 1))
+                    out.push(typed(sig[2 + key..sig.len() - 1], d, mut at, depth + 1))
+                }
+                return .Dict(out)
+            }
+            while at < end { out.push(typed(sig[1..], d, mut at, depth + 1)) }
+            .List(out)
+        },
+        '(' if sig.len() > 2 => {
+            pad(d, mut at, 8)
+            let out: Vec<Value> = []
+            let i: u64 = 1
+            while i + 1 < sig.len() {
+                let n = type_len(sig, i)
+                out.push(typed(sig[i..i + n], d, mut at, depth + 1))
+                i += n
+            }
+            .Struct(out)
+        },
+        _ => { at = d.len(); .Other },
+    }
+}
+
+pub fn Value.text(v: Value) -> str { match v { .Text(s) => s.clone(), _ => "" } }
+pub fn Value.number(v: Value) -> f64 { match v { .Number(n) => n, .Long(n) => n.to_f64(), _ => 0.0 } }
+pub fn Value.long(v: Value) -> u64 {
+    match v { .Long(n) => n, .Number(n) => if n > 0.0 { n.to_u64() } else { 0 }, _ => 0 }
+}
+pub fn Value.is_true(v: Value) -> bool { match v { .Number(n) => n != 0.0, _ => false } }
+/// Without the NUL that file names have at their end.
+pub fn Value.bytes(v: Value) -> Vec<u8> {
+    match v {
+        .Bytes(b) => if b.len() > 0 && b[b.len() - 1] == 0 { b.view_of()[0..b.len() - 1].to_vec() } else { b.clone() },
+        _ => [],
+    }
+}

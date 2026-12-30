@@ -1,4 +1,8 @@
-/// Just enough of D-Bus: calls, answers and signals over a socket, without waiting for any of them.
+/// D-Bus: calls, answers and signals over a socket, without waiting for any of them.
+///
+/// `Bus` is a background part: the main loop polls `fd` for `events()`, and calls `receive` when
+/// something came or `due` has passed. What comes are messages: signals that were asked for with
+/// `listen`, calls to this program, and answers, which carry the number `call` gave in `reply_to`.
 namespace strata.bus
 
 pub const CALL: u8 = 1
@@ -9,6 +13,18 @@ pub const SIGNAL: u8 = 4
 /// Flags of a call.
 pub const NO_ANSWER: u8 = 1
 pub const NO_START: u8 = 2
+/// The other side may ask the person for a password, through polkit.
+pub const MAY_ASK: u8 = 4
+
+/// How long the original (and GLib) waits for an answer.
+pub const USUAL_WAIT: i64 = 25_000
+
+/// The errors that this file makes itself, for a call whose answer can't come any more.
+pub const NO_REPLY: str = "org.freedesktop.DBus.Error.NoReply"
+pub const DISCONNECTED: str = "org.freedesktop.DBus.Error.Disconnected"
+
+pub const DAEMON: str = "org.freedesktop.DBus"
+const DAEMON_PATH: str = "/org/freedesktop/DBus"
 
 pub struct Message {
     pub kind: u8,
@@ -21,7 +37,20 @@ pub struct Message {
     pub sender: str = "",
     pub signature: str = "",
     pub body: Vec<u8> = [],
+    /// The name of an error. Its text, if it has one, is the first value of the body.
+    pub error: str = "",
+    pub destination: str = "",
+    /// Descriptors that came along ("h" is a place in this list). Whoever takes the message
+    /// closes them.
+    pub fds: Vec<i32> = [],
 }
+
+/// An answer that is waited for, at most until `until`.
+@derive(Copy)
+struct Waiting { serial: u32, until: i64 }
+
+/// Descriptors that go out with the byte at `at` of the outbox.
+struct Parcel { at: u64, fds: Vec<i32> }
 
 pub struct Bus {
     pub fd: i32 = -1,
@@ -29,82 +58,18 @@ pub struct Bus {
     pub name: str = "",
     priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv outbox: std.bytes.Bytes = std.bytes.Bytes.new(),
-    /// The other side has not yet said that it knows this user.
-    priv greeting: bool = true,
+    /// Lines of the greeting that the other side still has to say.
+    priv greeting: u8 = 1,
     priv serial: u32 = 1,
-}
-
-// ---- values
-
-/// What a message carries. Values stand at multiples of their size.
-pub struct Body { priv b: std.bytes.Bytes = std.bytes.Bytes.new() }
-
-pub fn Body.new() -> Body { Body {} }
-pub fn Body.align(mut o: Body, to: u64) { while o.b.len() % to != 0 { o.b.push_byte(0) } }
-pub fn Body.number(mut o: Body, v: u32) { o.align(4); o.b.push_u32_le(v) }
-pub fn Body.int(mut o: Body, v: i32) { o.number((v.to_i64() & 0xffff_ffff).to_u32()) }
-pub fn Body.short(mut o: Body, v: u8) { o.b.push_byte(v); o.b.push_byte(0) }
-pub fn Body.flag(mut o: Body, v: bool) { o.number(if v { 1 } else { 0 }) }
-pub fn Body.float(mut o: Body, v: f64) { o.align(8); o.b.push_u64_le(v.to_bits()) }
-pub fn Body.text(mut o: Body, s: str) {
-    o.number(s.len().to_u32())
-    o.b.push_bytes(s)
-    o.b.push_byte(0)
-}
-/// The type of a variant, whose value comes next.
-pub fn Body.variant(mut o: Body, signature: str) {
-    o.b.push_byte(signature.len().to_u8())
-    o.b.push_bytes(signature)
-    o.b.push_byte(0)
-}
-/// Begins an array whose items stand at multiples of `to`. Answers what `close` needs.
-pub fn Body.open(mut o: Body, to: u64) -> (u64, u64) {
-    o.number(0)
-    let at = o.b.len() - 4
-    o.align(to)
-    (at, o.b.len())
-}
-pub fn Body.close(mut o: Body, at: (u64, u64)) { o.b.put_u32_le(at.0, (o.b.len() - at.1).to_u32()) }
-
-/// The numbers and texts of a body, one after the other. `at` moves past what was read.
-pub fn number(d: [u8], mut at: u64) -> u32 {
-    at = (at + 3) / 4 * 4 + 4
-    if at > d.len() { 0 } else { std.bytes.load_u32_le(d, at - 4) }
-}
-pub fn int(d: [u8], mut at: u64) -> i32 {
-    let v = number(d, mut at).to_i64()
-    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
-}
-pub fn text(d: [u8], mut at: u64) -> str {
-    let n = number(d, mut at).to_u64()
-    if at + n > d.len() { at = d.len(); return "" }
-    at += n + 1
-    std.text.from_utf8_lossy(d[at - n - 1..at - 1])
-}
-
-pub enum Value { Number(f64), Text(str), Other }
-
-/// A variant, or what is in it if that is another one.
-pub fn value(d: [u8], mut at: u64) -> Value {
-    while at + 2 < d.len() {
-        let n = d[at].to_u64()
-        let kind = d[at + 1]
-        at += n + 2
-        if n != 1 { return .Other }
-        if kind == 'v' { continue }
-        return match kind {
-            'u' => .Number(number(d, mut at).to_f64()),
-            'i' => .Number(int(d, mut at).to_f64()),
-            'b' => .Number(number(d, mut at).to_f64()),
-            'd' => {
-                at = (at + 7) / 8 * 8 + 8
-                if at > d.len() { .Other } else { .Number(std.f64.from_bits(std.bytes.load_u32_le(d, at - 8).to_u64() | std.bytes.load_u32_le(d, at - 4).to_u64() << 32)) }
-            },
-            's' => .Text(text(d, mut at)),
-            _ => .Other,
-        }
-    }
-    .Other
+    priv waiting: Vec<Waiting> = [],
+    /// The socket took no more; it says when it does.
+    priv full: bool = false,
+    /// Descriptors can be sent and received.
+    priv carries: bool = false,
+    priv parcels: Vec<Parcel> = [],
+    priv got: Vec<i32> = [],
+    /// Memory for the structures of sendmsg and recvmsg.
+    priv page: u64 = 0,
 }
 
 // ---- the connection
@@ -112,49 +77,178 @@ pub fn value(d: [u8], mut at: u64) -> Value {
 /// No connection.
 pub fn Bus.none() -> Bus { Bus {} }
 
+/// Where the bus of this session listens.
+pub fn session_address() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? ""
+    if !own.is_empty() { return own }
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if run.is_empty() { "" } else { "unix:path=$run/bus" }
+}
+pub fn system_address() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("DBUS_SYSTEM_BUS_ADDRESS") ?? ""
+    if own.is_empty() { "unix:path=/run/dbus/system_bus_socket;unix:path=/var/run/dbus/system_bus_socket" } else { own }
+}
+
+/// The value of an address, where every byte may be written as %XX.
+priv fn unescape(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let d: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '%' && i + 2 < d.len() && std.text.is_ascii_hexdigit(d[i + 1]) && std.text.is_ascii_hexdigit(d[i + 2]) {
+            out.push_byte(hex(d[i + 1]) * 16 + hex(d[i + 2]))
+            i += 3
+        } else { out.push_byte(d[i]); i += 1 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv fn hex(c: u8) -> u8 { if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 } }
+
 /// Connects to an address such as "unix:path=/run/user/1000/bus". Nothing is sent before `flush`.
-pub fn Bus.connect(address: str) -> Bus needs { strata.sys.Sys } {
+/// With `carries`, messages can have descriptors; whoever receives messages must then close theirs.
+pub fn Bus.connect(address: str, carries: bool = false) -> Bus needs { strata.sys.Sys } {
     let bus = Bus {}
     for one in address.split(";") {
         if !one.starts_with("unix:") { continue }
         for part in one[5..].clone().split(",") {
-            if part.starts_with("path=") { bus.fd = strata.sys.connect(part[5..].clone()) }
-            if part.starts_with("abstract=") { bus.fd = strata.sys.connect("\0${part[9..]}") }
+            if part.starts_with("path=") { bus.fd = strata.sys.connect(unescape(part[5..].clone())) }
+            if part.starts_with("abstract=") { bus.fd = strata.sys.connect("\0${unescape(part[9..].clone())}") }
         }
         if bus.fd >= 0 { break }
     }
     if bus.fd < 0 { return bus }
+    if carries { bus.page = strata.sys.map_pages(PAGE) }
+    bus.carries = bus.page != 0
+    if bus.carries { bus.greeting = 2 }
     // Who we are, as the hex of the decimal user id. The rest does not wait for the answer: that
     // is allowed, and saves two rounds.
     let uid = "${strata.sys.Sys.geteuid()}"
     let hex = ""
     for i in 0..uid.len() { hex.push("3"); hex.push(uid[i..i + 1]) }
-    bus.outbox.push_bytes("\0AUTH EXTERNAL $hex\r\nBEGIN\r\n")
-    let _ = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", Body.new())
+    bus.outbox.push_bytes("\0AUTH EXTERNAL $hex\r\n${if bus.carries { "NEGOTIATE_UNIX_FD\r\n" } else { "" }}BEGIN\r\n")
+    let _ = bus.call(DAEMON, DAEMON_PATH, DAEMON, "Hello", "", Body.new())
     bus
 }
 
+/// Ends the connection. The answers that are waited for come from the next `receive`, as errors.
 pub fn Bus.close(mut b: Bus) needs { strata.sys.Sys } {
     if b.fd >= 0 { let _ = strata.sys.Sys.close(b.fd) }
+    if b.page != 0 { let _ = strata.sys.Sys.munmap(b.page, PAGE) }
+    for fd in b.got { let _ = strata.sys.Sys.close(fd) }
+    for p in b.parcels { for fd in p.fds { let _ = strata.sys.Sys.close(fd) } }
     b.fd = -1
+    b.page = 0
+    b.got = []
+    b.parcels = []
+    b.full = false
     b.inbox = std.bytes.Bytes.new()
     b.outbox = std.bytes.Bytes.new()
 }
 
+pub fn Bus.connected(b: Bus) -> bool { b.fd >= 0 }
+
+/// What to poll `fd` for.
+pub fn Bus.events(b: Bus) -> i16 { if b.full { strata.sys.POLLIN | strata.sys.POLLOUT } else { strata.sys.POLLIN } }
+
+/// When `receive` must be called at the latest.
+pub fn Bus.due(b: Bus) -> i64 {
+    let first = std.i64.MAX
+    for w in b.waiting { first = std.num.min(first, if b.fd < 0 { 0 } else { w.until }) }
+    // For a loop that only polls for input.
+    if b.full { first = std.num.min(first, strata.sys.now_ms() + 20) }
+    first
+}
+
+/// Sends what is waiting, as much as the socket takes; `receive` goes on with the rest.
 pub fn Bus.flush(mut b: Bus) needs { strata.sys.Sys } {
     let at: u64 = 0
+    b.full = false
     while at < b.outbox.len() && b.fd >= 0 {
-        let n = strata.sys.post(b.fd, b.outbox.view_of()[at..b.outbox.len()])
-        if n > 0 { at += n.to_u64() }
-        else if n == -(strata.sys.EAGAIN.to_i64()) && strata.sys.wait(b.fd, 1000, strata.sys.POLLOUT) { continue }
+        // Descriptors travel with the first byte of their message.
+        let end = b.outbox.len()
+        let with = b.parcels.len() > 0 && b.parcels[0].at == at
+        if with { end = std.num.min(end, at + ROOM) }
+        for p in b.parcels { if p.at > at { end = std.num.min(end, p.at); break } }
+        let n = if with { b.send_with(at, end) } else { strata.sys.post(b.fd, b.outbox.view_of()[at..end]) }
+        if n > 0 {
+            if with {
+                for fd in b.parcels[0].fds { let _ = strata.sys.Sys.close(fd) }
+                b.parcels.drop_front(1)
+            }
+            at += n.to_u64()
+        }
+        else if n == -(strata.sys.EAGAIN.to_i64()) { b.full = true; break }
         else if n != -(strata.sys.EINTR.to_i64()) { b.close(); return }
     }
-    b.outbox.clear()
+    if at >= b.outbox.len() { b.outbox.clear(); return }
+    b.outbox.consume(at)
+    for p in mut b.parcels { p.at -= at }
 }
+
+// ---- descriptors
+
+const PAGE: u64 = 16384
+/// Behind the msghdr and iovec (at 0 and 64), the control message (128) and its room.
+const DATA: u64 = 2048
+const ROOM: u64 = PAGE - DATA
+/// The most descriptors that one message has room for here; the bus allows 16 by default.
+const MOST_FDS: u64 = 253
+
+priv fn Bus.head(b: Bus, control: u64, bytes: u64) needs { strata.sys.Sys } {
+    let out = std.bytes.Bytes.new()
+    for v in strata.sys.native([0, 0, b.page + 64, 1, b.page + 128, control, 0]) { out.push_u64_le(v) }
+    out.resize(64, 0)
+    for v in strata.sys.native([b.page + DATA, bytes]) { out.push_u64_le(v) }
+    let _ = strata.sys.Sys.copy_to(b.page, out.view_of(), out.len())
+}
+
+priv fn Bus.send_with(mut b: Bus, at: u64, end: u64) -> i64 needs { strata.sys.Sys } {
+    let count = std.num.min(b.parcels[0].fds.len(), MOST_FDS)
+    let word = strata.sys.WORD
+    let control = std.bytes.Bytes.new()
+    control.push_u64_le(word + 8 + count * 4) // cmsg_len, as wide as a word
+    control.truncate(word)
+    control.push_u32_le(1) // SOL_SOCKET
+    control.push_u32_le(1) // SCM_RIGHTS
+    for i in 0..count { control.push_u32_le(b.parcels[0].fds[i].to_u32()) }
+    while control.len() % word != 0 { control.push_byte(0) }
+    b.head(control.len(), end - at)
+    let _ = strata.sys.Sys.copy_to(b.page + 128, control.view_of(), control.len())
+    let _ = strata.sys.Sys.copy_to(b.page + DATA, b.outbox.view_of()[at..end], end - at)
+    strata.sys.Sys.sendmsg(b.fd, b.page, 0x4000) catch { std.os.Errno { code } => 0i64 - code.to_i64() }
+}
+
+/// Reads into the inbox, and descriptors into `got`.
+priv fn Bus.read_with(mut b: Bus) -> i64 needs { strata.sys.Sys } {
+    b.head(DATA - 128, ROOM)
+    let n = strata.sys.Sys.recvmsg(b.fd, b.page, 0x40000000) catch { std.os.Errno { code } => return 0i64 - code.to_i64() } // close-on-exec
+    if n <= 0 { return n }
+    let word = strata.sys.WORD
+    let back: Vec<u8> = Vec.filled(DATA, 0)
+    let _ = strata.sys.Sys.copy_from(mut back.view_of_mut(), b.page, DATA)
+    let have = std.num.min(strata.sys.native_at(back, word * 5), DATA - 128) + 128
+    let at: u64 = 128
+    while at + word + 8 <= have {
+        let len = strata.sys.native_at(back, at)
+        if len < word + 8 || at + len > have { break }
+        if std.bytes.load_u32_le(back, at + word) == 1 && std.bytes.load_u32_le(back, at + word + 4) == 1 {
+            for i in 0..(len - word - 8) / 4 { b.got.push(std.bytes.load_i32_le(back, at + word + 8 + i * 4)) }
+        }
+        at += (len + word - 1) / word * word
+    }
+    let from = b.inbox.len()
+    b.inbox.resize(from + n.to_u64(), 0)
+    let _ = strata.sys.Sys.copy_from(mut b.inbox.slice_mut(from, from + n.to_u64()), b.page + DATA, n.to_u64())
+    n
+}
+
+// ---- sending
 
 priv fn Bus.message(mut b: Bus, kind: u8, flags: u8, reply_to: u32, fields: Vec<(u8, str)>, signature: str, body: Body) -> u32 {
     let serial = b.serial
-    b.serial += 1
+    b.serial = if serial == 0xffff_ffff { 2 } else { serial + 1 }
+    if b.fd < 0 { return serial }
     let h = Body.new()
     h.b.push_bytes([108u8, kind, flags, 1u8]) // little endian, version 1
     h.number(body.b.len().to_u32())
@@ -169,97 +263,216 @@ priv fn Bus.message(mut b: Bus, kind: u8, flags: u8, reply_to: u32, fields: Vec<
     }
     if reply_to != 0 { h.align(8); h.b.push_byte(5); h.variant("u"); h.number(reply_to) }
     if !signature.is_empty() { h.align(8); h.b.push_byte(8); h.variant("g"); h.variant(signature) }
+    if body.fds.len() > 0 { h.align(8); h.b.push_byte(9); h.variant("u"); h.number(body.fds.len().to_u32()) }
     h.close(at)
     h.align(8)
+    if body.fds.len() > 0 && b.carries { b.parcels.push(Parcel { at: b.outbox.len(), fds: body.fds.clone() }) }
     b.outbox.push_bytes(h.b.view_of())
     b.outbox.push_bytes(body.b.view_of())
     serial
 }
 
-/// Answers the number the answer will come with.
-pub fn Bus.call(mut b: Bus, dest: str, path: str, interface: str, member: str, signature: str, body: Body, flags: u8 = 0) -> u32 {
-    b.message(CALL, flags, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone()), (6, dest.clone())], signature, body)
+/// Answers the number the answer will come with. With `wait`, an answer always comes: after so
+/// many milliseconds, or when the connection ends, it is an error (`NO_REPLY`, `DISCONNECTED`).
+pub fn Bus.call(mut b: Bus, dest: str, path: str, interface: str, member: str, signature: str, body: Body, flags: u8 = 0, wait: i64 = 0) -> u32 {
+    let serial = b.message(CALL, flags, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone()), (6, dest.clone())], signature, body)
+    if wait > 0 { b.waiting.push(Waiting { serial, until: if wait == std.i64.MAX { wait } else { strata.sys.now_ms() + wait } }) }
+    serial
 }
+
+/// The answer to this call is not wanted any more.
+pub fn Bus.forget(mut b: Bus, serial: u32) { b.waiting.retain { w => w.serial != serial } }
 
 pub fn Bus.answer(mut b: Bus, m: Message, signature: str, body: Body) {
     if m.flags & NO_ANSWER == 0 { let _ = b.message(ANSWER, NO_ANSWER, m.serial, [(6, m.sender.clone())], signature, body) }
 }
 
+/// Answers a call with an error.
+pub fn Bus.fail(mut b: Bus, m: Message, error: str, text: str) {
+    if m.flags & NO_ANSWER != 0 { return }
+    let o = Body.new()
+    o.text(text)
+    let _ = b.message(ERROR, NO_ANSWER, m.serial, [(4, error.clone()), (6, m.sender.clone())], "s", o)
+}
+
 pub fn Bus.refuse(mut b: Bus, m: Message) {
-    if m.flags & NO_ANSWER == 0 { let _ = b.message(ERROR, NO_ANSWER, m.serial, [(4, "org.freedesktop.DBus.Error.UnknownMethod"), (6, m.sender.clone())], "", Body.new()) }
+    b.fail(m, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown method ${m.member} or interface ${m.interface}.")
 }
 
-pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, signature: str, body: Body) {
-    let _ = b.message(SIGNAL, NO_ANSWER, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone())], signature, body)
+pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, signature: str, body: Body, to: str = "") {
+    let _ = b.message(SIGNAL, NO_ANSWER, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone()), (6, to.clone())], signature, body)
 }
 
-/// Asks for signals.
-pub fn Bus.listen(mut b: Bus, rule: str) {
+// ---- what the bus itself does
+
+/// Asks for signals: "path='/a',interface='a.b',member='C',arg0='d'". A rule without `type`.
+pub fn Bus.listen(mut b: Bus, rule: str) { b.rule("AddMatch", rule) }
+/// Takes `listen` back.
+pub fn Bus.unlisten(mut b: Bus, rule: str) { b.rule("RemoveMatch", rule) }
+priv fn Bus.rule(mut b: Bus, member: str, rule: str) {
     let o = Body.new()
     o.text("type='signal',$rule")
-    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", o, NO_ANSWER)
+    let _ = b.call(DAEMON, DAEMON_PATH, DAEMON, member, "s", o, NO_ANSWER)
 }
 
-/// Reads what has come. Closes the connection when the other side did.
+/// Whether this program may take a name that another one has, and give its own away.
+pub const MAY_REPLACE: u32 = 1
+pub const REPLACE: u32 = 2
+pub const DONT_QUEUE: u32 = 4
+
+/// Asks for a name. The answer comes with this number: see `owning`. Later, `name_moved` tells
+/// when this program gets the name (it was in the queue) or loses it.
+pub fn Bus.own(mut b: Bus, name: str, flags: u32 = 0, wait: i64 = USUAL_WAIT) -> u32 {
+    let o = Body.new()
+    o.text(name)
+    o.number(flags)
+    b.call(DAEMON, DAEMON_PATH, DAEMON, "RequestName", "su", o, 0, wait)
+}
+pub fn Bus.disown(mut b: Bus, name: str) {
+    let o = Body.new()
+    o.text(name)
+    let _ = b.call(DAEMON, DAEMON_PATH, DAEMON, "ReleaseName", "s", o, NO_ANSWER)
+}
+
+@derive(Copy, Eq)
+pub enum Owning { Owner, Queued, Taken }
+/// What an answer to `own` says.
+pub fn owning(m: Message) -> Owning {
+    let at: u64 = 0
+    match if m.kind == ANSWER { number(m.body, mut at) } else { 0 } { 1 | 4 => .Owner, 2 => .Queued, _ => .Taken }
+}
+
+/// The name that this program just got (true) or lost, when the message says so.
+pub fn name_moved(m: Message) -> Option<(str, bool)> {
+    if m.kind != SIGNAL || m.sender != DAEMON || (m.member != "NameAcquired" && m.member != "NameLost") { return .None }
+    let at: u64 = 0
+    let name = text(m.body, mut at)
+    // The bus also tells about the name that every connection has.
+    if name.starts_with(":") { .None } else { .Some((name, m.member == "NameAcquired")) }
+}
+
+/// Asks to hear when a name gets another owner: see `owner_changed`.
+pub fn Bus.watch(mut b: Bus, name: str) {
+    b.listen("sender='$DAEMON',interface='$DAEMON',member='NameOwnerChanged',arg0='$name'")
+}
+pub struct OwnerChange { pub name: str, pub old: str, pub new: str }
+pub fn owner_changed(m: Message) -> Option<OwnerChange> {
+    if m.kind != SIGNAL || m.sender != DAEMON || m.member != "NameOwnerChanged" { return .None }
+    let at: u64 = 0
+    .Some(OwnerChange { name: text(m.body, mut at), old: text(m.body, mut at), new: text(m.body, mut at) })
+}
+
+/// Asks whether a name has an owner; the answer is a "b". Never starts the program.
+pub fn Bus.has_owner(mut b: Bus, name: str, wait: i64) -> u32 {
+    let o = Body.new()
+    o.text(name)
+    b.call(DAEMON, DAEMON_PATH, DAEMON, "NameHasOwner", "s", o, 0, wait)
+}
+
+/// What an error says to people, or its name.
+pub fn Message.error_text(m: Message) -> str {
+    if m.kind != ERROR { return "" }
+    let at: u64 = 0
+    let said = if m.signature.starts_with("s") { text(m.body, mut at) } else { "" }
+    if said.is_empty() { m.error.clone() } else { said }
+}
+
+// ---- receiving
+
+/// Reads what has come, and sends what the socket did not take before. Never waits.
 pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { strata.sys.Sys } {
     let out: Vec<Message> = []
+    if b.full { b.flush() }
+    b.read_messages(mut out)
+    if b.waiting.len() > 0 { b.expire(mut out) }
+    out
+}
+
+/// Makes up the answers that will not come.
+priv fn Bus.expire(mut b: Bus, mut out: Vec<Message>) {
+    for m in out { if m.reply_to != 0 { b.forget(m.reply_to) } }
+    if b.waiting.is_empty() { return }
+    let now = strata.sys.now_ms()
+    let gone = b.fd < 0
+    for w in b.waiting {
+        if !gone && w.until > now { continue }
+        let o = Body.new()
+        o.text(if gone { "The connection is closed" } else { "Timeout was reached" })
+        out.push(Message {
+            kind: ERROR, flags: NO_ANSWER, serial: 0, reply_to: w.serial, sender: DAEMON, signature: "s",
+            error: if gone { DISCONNECTED } else { NO_REPLY }, body: o.view().to_vec(),
+        })
+    }
+    b.waiting.retain { w => !gone && w.until > now }
+}
+
+priv fn Bus.read_messages(mut b: Bus, mut out: Vec<Message>) needs { strata.sys.Sys } {
     let part: [u8; 4096] = [0; 4096]
+    let ended = false
     while b.fd >= 0 {
-        let n = strata.sys.get(b.fd, mut part)
+        let n = if b.carries { b.read_with() } else { strata.sys.get(b.fd, mut part) }
         if n == -(strata.sys.EAGAIN.to_i64()) { break }
         if n == -(strata.sys.EINTR.to_i64()) { continue }
-        if n <= 0 { b.close(); return out }
-        b.inbox.push_bytes(part[0..n.to_u64()])
-        if n < 4096 { break }
+        // What came before the end still counts.
+        if n <= 0 { ended = true; break }
+        if !b.carries { b.inbox.push_bytes(part[0..n.to_u64()]) }
     }
     let all = std.mem.replace(mut b.inbox, std.bytes.Bytes.new())
     let d = all.view_of()
     let at: u64 = 0
-    if b.greeting {
-        let end = std.bytes.find_byte(d, 0, d.len(), '\n')
-        if end == d.len() { b.inbox.push_bytes(d); return out }
-        if !std.bytes.eq(d[0..std.num.min(3, d.len())], "OK ") { b.close(); return out }
-        b.greeting = false
+    while b.greeting > 0 && at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        if end == d.len() { break }
+        let said = d[at..end]
+        // First "OK", then, if it was asked for, "AGREE_UNIX_FD" or "ERROR".
+        if std.bytes.starts_with(said, "AGREE_UNIX_FD") { b.greeting = 0 }
+        else if std.bytes.starts_with(said, "OK ") { b.greeting -= 1 }
+        else if std.bytes.starts_with(said, "ERROR") && b.greeting == 1 && b.carries { b.greeting = 0; b.carries = false }
+        else { b.close(); return }
         at = end + 1
     }
-    while at + 16 <= d.len() {
+    while b.greeting == 0 && at + 16 <= d.len() {
         let body = std.bytes.load_u32_le(d, at + 4).to_u64()
         let fields = std.bytes.load_u32_le(d, at + 12).to_u64()
         // Every program of this machine has the same byte order.
-        if d[at] != 'l' || body > 1 << 24 || fields > 1 << 24 { b.close(); return out }
+        if d[at] != 'l' || body > 1 << 27 || fields > 1 << 26 { b.close(); return }
         let start = at + (16 + fields + 7) / 8 * 8
         if start + body > d.len() { break }
-        let m = read(d[at..at + 16 + fields])
+        let count: u64 = 0
+        let m = read(d[at..at + 16 + fields], mut count)
         m.body = d[start..start + body].to_vec()
-        if m.reply_to == 1 && m.kind == ANSWER { let i: u64 = 0; b.name = text(m.body.view_of(), mut i) } else { out.push(m) }
+        count = std.num.min(count, b.got.len())
+        for i in 0..count { m.fds.push(b.got[i]) }
+        b.got.drop_front(count)
         at = start + body
+        if m.reply_to == 1 {
+            // To "Hello".
+            if m.kind != ANSWER { b.close(); return }
+            let i: u64 = 0
+            b.name = text(m.body.view_of(), mut i)
+        } else { out.push(m) }
     }
+    if ended { b.close(); return }
     if at < d.len() { b.inbox.push_bytes(d[at..]) }
-    out
 }
 
-priv fn read(d: [u8]) -> Message {
+priv fn read(d: [u8], mut fds: u64) -> Message {
     let m = Message { kind: d[1], flags: d[2], serial: std.bytes.load_u32_le(d, 8) }
     let at: u64 = 16
     while at + 8 <= d.len() {
-        at = (at + 7) / 8 * 8
-        if at + 5 > d.len() { break }
-        let field = d[at]
-        let kind = d[at + 2]
-        at += 4
-        match kind {
-            'u' => { let v = number(d, mut at); if field == 5 { m.reply_to = v } },
-            'g' => {
-                let n = d[at].to_u64()
-                if at + 1 + n > d.len() { break }
-                m.signature = std.text.from_utf8_lossy(d[at + 1..at + 1 + n])
-                at += n + 2
-            },
-            'o' | 's' => {
-                let v = text(d, mut at)
-                match field { 1 => m.path = v, 2 => m.interface = v, 3 => m.member = v, 7 => m.sender = v, _ => {} }
-            },
-            _ => break,
+        pad(d, mut at, 8)
+        let field = byte(d, mut at)
+        let kind = signature(d, mut at)
+        match field {
+            5 | 9 if kind == "u" => { let v = number(d, mut at); if field == 5 { m.reply_to = v } else { fds = v.to_u64() } },
+            8 if kind == "g" => m.signature = signature(d, mut at),
+            1 if kind == "o" => m.path = text(d, mut at),
+            2 if kind == "s" => m.interface = text(d, mut at),
+            3 if kind == "s" => m.member = text(d, mut at),
+            4 if kind == "s" => m.error = text(d, mut at),
+            6 if kind == "s" => m.destination = text(d, mut at),
+            7 if kind == "s" => m.sender = text(d, mut at),
+            _ => skip(kind, d, mut at),
         }
     }
     m
