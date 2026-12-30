@@ -63,7 +63,10 @@ at what it adds to the size: `ls -l out/strata` before and after.
 
 A folder is a namespace: `src/fs/*.blood` is `strata.fs`. A folder inside it may be its own
 (`src/fs/ops` is `strata.fs.ops`). Each has one owner; another agent's folder is read, not edited. If you
-need something from it, ask its owner with SendMessage, or add a small file `src/<folder>/<yours>.blood`.
+need something from it that isn't on `main`, add a line to `docs/NEEDS.md` (who needs what from which folder, with
+the signature you would like), land it, and go on with something else or with a stand-in in your folder. Look at
+`docs/NEEDS.md` for your own folder each time you land; do what it asks early, and remove the line. A mistake
+in someone's code that stops you may be fixed there, with a small commit of its own.
 
 | Folder | What | From |
 |---|---|---|
