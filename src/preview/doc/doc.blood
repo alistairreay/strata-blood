@@ -1,0 +1,333 @@
+/// What a preview shows. The sandboxed helper makes a `Doc` from a file's bytes, sends it in the
+/// form of `wire.blood`, and the panel draws it.
+///
+/// A document is flat: one buffer with all its text, and lists of small records that point into
+/// it and into each other. So a long file costs a few allocations, the panel can draw any part
+/// of it without walking a tree, and a damaged one is checked in one pass.
+namespace strata.preview.doc
+
+/// A stretch of `Doc.text`, at character boundaries.
+@derive(Copy, Eq)
+pub struct Cut { pub at: u32 = 0, pub len: u32 = 0 }
+
+/// A stretch of one of the lists.
+@derive(Copy, Eq)
+pub struct Range { pub first: u32 = 0, pub count: u32 = 0 }
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Shape {
+    /// Headings, paragraphs, lists, tables: Markdown, HTML, office text, EPUB.
+    Blocks
+    /// Cells of a workbook, or of a CSV file.
+    Sheets
+    /// Pages of a PDF, each a picture with its text above it.
+    Pages
+    /// Plain text or source code.
+    Text
+    /// One picture: a cover, an icon, a diagram.
+    Picture
+    /// A track on the ground.
+    Route
+    /// A solid seen from one of four sides.
+    Model
+}
+
+// How a run looks. A run can have several.
+pub const BOLD: u16 = 1
+pub const ITALIC: u16 = 2
+pub const STRIKE: u16 = 4
+pub const MONO: u16 = 8
+pub const UNDERLINE: u16 = 16
+/// The marker of a list item, in the accent colour.
+pub const ACCENT: u16 = 32
+/// Its text is a formula's source; `of` is its drawing. Copied as "$source$".
+pub const MATH: u16 = 64
+/// `of` is a link.
+pub const LINK: u16 = 128
+/// Part of a formula on a line of its own.
+pub const DISPLAY: u16 = 256
+
+/// What a piece of code is, for its colour.
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Tone {
+    Plain, Keyword, String, Number, Comment, Type, Function, Property, Punctuation, Inserted, Deleted,
+    Parameter, Heading, Link, Operator, Regex, Attribute, Variable, Preprocessor,
+}
+
+/// Text in one style.
+@derive(Copy)
+pub struct Run {
+    pub at: u32
+    pub len: u32
+    pub style: u16 = 0
+    pub tone: Tone = .Plain
+    /// The number of the link or of the drawing, as `style` says.
+    pub of: u32 = 0
+}
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum BlockKind {
+    /// `level` 1 to 6.
+    Heading
+    Paragraph
+    /// The first line of a list item; its first run is the marker.
+    Item
+    /// Something else within a list item: `within` says what.
+    ItemPart
+    Quote
+    /// `note` is the language.
+    Code
+    Rule
+    /// Keeps two lists, or two tables, apart.
+    Gap
+    /// `of` is the picture. When it has none, `note` is the text in its place and `target` the
+    /// file it names, relative to the document.
+    Image
+    /// One row: `runs` are cells.
+    Row
+    /// A formula on its own line: `of` is its drawing, the runs its source.
+    Formula
+}
+
+/// "There is none", where 0 would be the first.
+pub const NONE: u32 = 0xffff_ffff
+
+@derive(Copy)
+pub struct Block {
+    pub kind: BlockKind
+    pub level: u8 = 0
+    /// How many lists it is in.
+    pub depth: u8 = 0
+    /// For `ItemPart`: Paragraph, Heading, Quote, Code, Rule or Row.
+    pub within: BlockKind = .Paragraph
+    /// Runs, or cells for a row.
+    pub runs: Range = Range {}
+    pub of: u32 = 0xffff_ffff
+    pub note: Cut = Cut {}
+    pub target: Cut = Cut {}
+}
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum Side { Start, Middle, End }
+
+/// A cell of a table in a text.
+@derive(Copy)
+pub struct Cell {
+    pub runs: Range = Range {}
+    pub header: bool = false
+    pub side: Side = .Start
+    /// How many columns and rows it takes.
+    pub columns: u16 = 1
+    pub rows: u16 = 1
+}
+
+/// Where a link leads: a web address, or a page of this document.
+@derive(Copy)
+pub struct Link { pub target: Cut = Cut {}, pub page: u32 = 0xffff_ffff }
+
+/// A cell of a workbook. They are in the order of rows, then columns, and empty ones are left out.
+@derive(Copy)
+pub struct Value {
+    pub row: u32
+    pub column: u32
+    pub text: Cut
+    /// It is a number or a date, and goes to the right.
+    pub number: bool = false
+    pub style: u16 = 0
+}
+
+@derive(Copy)
+pub struct Merge { pub row: u32, pub column: u32, pub rows: u32, pub columns: u32 }
+
+@derive(Copy)
+pub struct Sheet {
+    pub name: Cut = Cut {}
+    pub rows: u32 = 0
+    pub columns: u32 = 0
+    pub values: Range = Range {}
+    pub merges: Range = Range {}
+    /// Widths of the first columns, in characters; the rest are as wide as their text.
+    pub widths: Range = Range {}
+    /// The first row names the columns.
+    pub header: bool = false
+}
+
+/// A character, or a few, of a page: where it is, in thousandths of the page's width and height.
+@derive(Copy)
+pub struct Spot { pub at: u32, pub len: u32, pub x0: u16, pub y0: u16, pub x1: u16, pub y1: u16 }
+
+@derive(Copy)
+pub struct Zone { pub link: u32, pub x0: u16, pub y0: u16, pub x1: u16, pub y1: u16 }
+
+@derive(Copy)
+pub struct Page {
+    pub number: u32 = 0
+    /// In points.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    /// The number of its picture, or NONE while it isn't drawn.
+    pub picture: u32 = 0xffff_ffff
+    pub text: Cut = Cut {}
+    pub spots: Range = Range {}
+    pub zones: Range = Range {}
+}
+
+/// An entry of the table of contents: `at` is a page of a PDF, or a block.
+@derive(Copy)
+pub struct Entry { pub title: Cut = Cut {}, pub depth: u8 = 0, pub at: u32 = 0 }
+
+/// Pixels: red, green, blue, alpha, not multiplied by alpha; or a file of its own (PNG, JPEG...)
+/// that the picture code opens.
+pub struct Picture { pub width: u32 = 0, pub height: u32 = 0, pub file: bool = false, pub bytes: Vec<u8> = [] }
+
+/// Shapes in one colour, that of the text around them: a formula.
+pub struct Drawing {
+    /// In ems. `ascent` is what lies above the line of the text.
+    pub width: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    /// A move ('M' x y), a line ('L' x y), a curve ('Q' x y x y, 'C' x y x y x y) and
+    /// an end ('Z'): each letter with its numbers as signed 16 bits, 1/256 em, y down.
+    pub path: Vec<u8> = []
+}
+
+pub struct Route {
+    pub metres: f64 = 0.0
+    /// 0 when it isn't known.
+    pub seconds: u64 = 0
+    /// The lowest and the highest place, when there is a profile.
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    pub profile: bool = false
+    pub samples: Vec<Sample> = []
+}
+
+/// A point of a route on a map of 800 by 600, and of its profile of 800 by 70.
+@derive(Copy)
+pub struct Sample { pub x: f32, pub y: f32, pub metres: f32, pub profile_y: f32 = -1.0, pub first: bool = false }
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum View { FrontLeft, FrontRight, BackRight, BackLeft }
+
+@derive(Copy)
+pub struct Model { pub view: View = .FrontLeft, pub triangles: u32 = 0, pub format: ModelFormat = .Embedded }
+
+@derive(Copy, Eq, std.arena.Ordinal)
+pub enum ModelFormat { Embedded, BinaryStl, TextStl, ThreeMf }
+
+pub struct Doc {
+    pub shape: Shape = .Blocks
+    /// UTF-8 without NUL.
+    pub text: Vec<u8> = []
+    pub runs: Vec<Run> = []
+    pub blocks: Vec<Block> = []
+    pub cells: Vec<Cell> = []
+    pub links: Vec<Link> = []
+    pub values: Vec<Value> = []
+    pub merges: Vec<Merge> = []
+    pub widths: Vec<u16> = []
+    pub sheets: Vec<Sheet> = []
+    pub pages: Vec<Page> = []
+    pub spots: Vec<Spot> = []
+    pub zones: Vec<Zone> = []
+    pub outline: Vec<Entry> = []
+    pub pictures: Vec<Picture> = []
+    pub drawings: Vec<Drawing> = []
+    /// What the panel says above the content, as keys of the catalogue.
+    pub warnings: Vec<Cut> = []
+    /// Where each line of a plain text begins, not sent but found again on arrival.
+    pub lines: Vec<u32> = []
+    /// The language of a source text, as its name in the original ("rust").
+    pub language: Cut = Cut {}
+    /// The file has more than this.
+    pub clipped: bool = false
+    /// The bytes of the file that a window of a long text covers.
+    pub from: u64 = 0
+    pub to: u64 = 0
+    /// How many pages there are in all.
+    pub total: u32 = 0
+    pub route: Route = Route {}
+    pub model: Model = Model {}
+}
+
+/// Why there is no preview: a key of the catalogue, in English.
+pub struct Refused { pub why: str }
+
+// ---- reading
+
+/// The text of a cut.
+pub fn Doc.cut(d: Doc, c: Cut) -> [u8] from { d } { d.text[c.at.to_u64()..c.at.to_u64() + c.len.to_u64()] }
+
+pub fn Doc.run_text(d: Doc, r: Run) -> [u8] from { d } { d.text[r.at.to_u64()..r.at.to_u64() + r.len.to_u64()] }
+
+/// The text of some runs together, formulas as "$source$".
+pub fn Doc.runs_text(d: Doc, r: Range) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in r.first.to_u64()..r.first.to_u64() + r.count.to_u64() {
+        let run = d.runs[i]
+        let math = run.style & MATH != 0
+        if math { out.push('$') }
+        out.push_bytes(d.run_text(run))
+        if math { out.push('$') }
+    }
+    out
+}
+
+pub fn Doc.block_text(d: Doc, b: Block) -> Vec<u8> {
+    let cells = b.kind is .Row || b.kind is .ItemPart && b.within is .Row
+    if !cells { return d.runs_text(b.runs) }
+    let out: Vec<u8> = []
+    for i in b.runs.first.to_u64()..b.runs.first.to_u64() + b.runs.count.to_u64() {
+        if i > b.runs.first.to_u64() { out.push('\t') }
+        out.push_bytes(d.runs_text(d.cells[i].runs))
+    }
+    out
+}
+
+/// Finds where the lines of the text begin.
+pub fn Doc.index_lines(mut d: Doc) {
+    d.lines.clear()
+    d.lines.push(0)
+    let n = d.text.len()
+    let at: u64 = 0
+    while at < n {
+        at = std.bytes.find_byte(d.text.view_of(), at, n, '\n') + 1
+        if at < n || at == n { d.lines.push(at.to_u32()) }
+    }
+}
+
+/// Line `i`, without its end.
+pub fn Doc.line(d: Doc, i: u64) -> Cut {
+    let at = d.lines[i].to_u64()
+    let end = if i + 1 < d.lines.len() { d.lines[i + 1].to_u64() - 1 } else { d.text.len() }
+    if end > at && d.text[end - 1] == '\r' { end -= 1 }
+    Cut { at: at.to_u32(), len: (end - at).to_u32() }
+}
+
+/// The first of the runs that ends after `at`; those of a plain text are in order.
+pub fn Doc.run_after(d: Doc, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = d.runs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.runs[mid].at + d.runs[mid].len > at { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
+// ---- making
+
+pub fn Doc.put(mut d: Doc, t: [u8]) -> Cut {
+    let at = d.text.len().to_u32()
+    d.text.push_bytes(t)
+    Cut { at, len: t.len().to_u32() }
+}
+
+/// Adds a warning once.
+pub fn Doc.warn(mut d: Doc, message: str) {
+    for w in d.warnings { if same(d.cut(w), message) { return } }
+    let c = d.put(message)
+    d.warnings.push(c)
+}
+
+priv fn same(a: [u8], b: [u8]) -> bool { a == b }
