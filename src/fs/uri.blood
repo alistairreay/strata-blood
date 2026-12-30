@@ -1,0 +1,274 @@
+/// URIs as GLib and GVfs write them. Hosts are kept as they were typed: a camera is
+/// `gphoto2://[usb:001,004]/` and a phone may be `mtp://OnePlus_%E4%B8%80`, which stricter
+/// parsers refuse.
+namespace strata.fs
+
+/// The parts of `scheme://user:password;params@host:port/path?query#fragment`. Everything but
+/// the user information is as it stands in the text.
+pub struct Uri {
+    pub scheme: str,
+    pub has_authority: bool,
+    pub user: Option<str>,
+    pub password: Option<str>,
+    pub params: Option<str>,
+    /// With its brackets, if it has any, and not decoded.
+    pub host: str,
+    pub port: str,
+    /// Percent-encoded, with the case of the digits made the same.
+    pub path: str,
+    pub query: Option<str>,
+    pub fragment: Option<str>,
+}
+
+priv const HEX: str = "0123456789ABCDEF"
+
+@inline
+priv fn hex_value(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() } else if b >= 'a' && b <= 'f' { (b - 'a').to_i32() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_i32() + 10 } else { -1 }
+}
+
+@inline
+priv fn unreserved(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+}
+
+@inline
+priv fn plain_in_path(b: u8) -> bool {
+    unreserved(b) || b == '!' || b == '$' || b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' || b == ',' || b == '=' || b == ':' || b == '@' || b == '/'
+}
+
+/// Appends `raw` with `%XX` for what may not stand in a path. A slash stays a slash.
+pub fn escape_path(mut out: std.bytes.Bytes, raw: [u8], semicolon: bool = true) {
+    let hex: [u8] = HEX
+    for b in raw {
+        if plain_in_path(b) || (semicolon && b == ';') { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 15).to_u64()])
+        }
+    }
+}
+
+/// The bytes `text` stands for, or `.None` when a `%` isn't followed by two digits.
+pub fn unescape(text: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '%' {
+            if i + 2 >= text.len() { return .None }
+            let a = hex_value(text[i + 1])
+            let b = hex_value(text[i + 2])
+            if a < 0 || b < 0 { return .None }
+            out.push((a * 16 + b).to_u8())
+            i += 3
+        } else {
+            out.push(text[i])
+            i += 1
+        }
+    }
+    .Some(out)
+}
+
+/// Decodes what needn't be encoded and writes the other digits in capitals.
+priv fn normalize(text: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let hex: [u8] = HEX
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == '%' {
+            if i + 2 >= text.len() { return .None }
+            let a = hex_value(text[i + 1])
+            let b = hex_value(text[i + 2])
+            if a < 0 || b < 0 { return .None }
+            let v = (a * 16 + b).to_u8()
+            if unreserved(v) { out.push_byte(v) } else {
+                out.push_byte('%')
+                out.push_byte(hex[a.to_u64()])
+                out.push_byte(hex[b.to_u64()])
+            }
+            i += 3
+        } else {
+            out.push_byte(text[i])
+            i += 1
+        }
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+priv fn decoded(text: [u8]) -> Option<str> {
+    let .Some(raw) = unescape(text) else { return .None }
+    let s = raw.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+priv fn find_any(d: [u8], from: u64, a: u8, b: u8, c: u8) -> u64 {
+    let i = from
+    while i < d.len() && d[i] != a && d[i] != b && d[i] != c { i += 1 }
+    i
+}
+
+/// The scheme of `text` in small letters, or an empty string.
+pub fn scheme_of(text: [u8]) -> str {
+    let i: u64 = 0
+    while i < text.len() && (std.text.is_ascii_alnum(text[i]) || text[i] == '+' || text[i] == '-' || text[i] == '.') { i += 1 }
+    if i == 0 || i >= text.len() || text[i] != ':' || !std.text.is_ascii_alpha(text[0]) { return "" }
+    std.text.ascii_lower_str(std.text.from_utf8_lossy(text[0..i]))
+}
+
+/// True for `%5Busb:001,004%5D`.
+priv fn encoded_brackets(h: [u8]) -> bool {
+    let n = h.len()
+    n >= 6 && h[0] == '%' && h[1] == '5' && (h[2] | 32) == 'b' && h[n - 3] == '%' && h[n - 2] == '5' && (h[n - 1] | 32) == 'd'
+}
+
+pub fn Uri.parse(text: str) -> Option<Uri> {
+    let d: [u8] = text
+    let scheme = scheme_of(d)
+    if scheme.is_empty() { return .None }
+    for b in d { if b <= ' ' || b == 0x7f { return .None } }
+    let u = Uri { scheme, has_authority: false, user: .None, password: .None, params: .None, host: "", port: "", path: "", query: .None, fragment: .None }
+    let at = u.scheme.len() + 1
+    if at + 1 < d.len() && d[at] == '/' && d[at + 1] == '/' {
+        at += 2
+        u.has_authority = true
+        let end = find_any(d, at, '/', '?', '#')
+        let sign = std.bytes.find_byte(d, at, end, '@')
+        if sign < end {
+            let params = std.bytes.find_byte(d, at, sign, ';')
+            let colon = std.bytes.find_byte(d, at, params, ':')
+            let .Some(user) = decoded(d[at..colon]) else { return .None }
+            u.user = .Some(user)
+            if colon < params {
+                let .Some(word) = decoded(d[colon + 1..params]) else { return .None }
+                u.password = .Some(word)
+            }
+            if params < sign {
+                let .Some(rest) = decoded(d[params + 1..sign]) else { return .None }
+                u.params = .Some(rest)
+            }
+            at = sign + 1
+        }
+        let stop = end
+        if at < end && d[at] == '[' {
+            stop = std.bytes.find_byte(d, at, end, ']') + 1
+            if stop > end || (stop < end && d[stop] != ':') { return .None }
+        } else if encoded_brackets(d[at..end]) {
+            stop = end // the brackets of a device, encoded; what is in them may have a colon
+        } else { stop = std.bytes.find_byte(d, at, end, ':') }
+        if decoded(d[at..stop]) is .None { return .None }
+        u.host = text[at..stop].clone()
+        if stop < end {
+            for b in d[stop + 1..end] { if b < '0' || b > '9' { return .None } }
+            u.port = text[stop + 1..end].clone()
+        }
+        at = end
+    }
+    let end = find_any(d, at, '?', '#', '#')
+    let .Some(path) = normalize(d[at..end]) else { return .None }
+    u.path = path
+    at = end
+    if at < d.len() && d[at] == '?' {
+        let end = std.bytes.find_byte(d, at, d.len(), '#')
+        u.query = .Some(text[at + 1..end].clone())
+        at = end
+    }
+    if at < d.len() { u.fragment = .Some(text[at + 1..d.len()].clone()) }
+    .Some(u)
+}
+
+/// True for a part of GVfs's `smb://DOMAIN;user@host` that holds nothing secret.
+priv fn plain_part(s: str) -> bool { !s.is_empty() && !s.contains(":") && !s.contains(";") && !s.contains("=") }
+
+/// The user of `smb://DOMAIN;user@host/share` comes after the domain, where other schemes have parameters.
+pub fn Uri.names_smb_domain(u: Uri) -> bool {
+    if u.scheme != "smb" || u.password.is_some() { return false }
+    if u.user is .Some(domain) { if u.params is .Some(user) { return plain_part(domain) && plain_part(user) } }
+    false
+}
+
+pub fn Uri.has_credentials(u: Uri) -> bool {
+    if u.password.is_some() { return true }
+    if u.user is .Some(user) { if user.contains(":") || user.contains(";") { return true } }
+    u.params.is_some() && !u.names_smb_domain()
+}
+
+priv fn escape_user(mut out: std.bytes.Bytes, s: str) {
+    for b in std.bytes.of_str(s) {
+        if b >= 0x80 || (plain_in_path(b) && b != '/' && b != ':' && b != '@') { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// `scheme://user@host:port`, without a password.
+pub fn Uri.root(u: Uri, with_user: bool = true) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(u.scheme)
+    out.push_byte(':')
+    if u.has_authority {
+        out.push_str("//")
+        if with_user && u.user is .Some(user) {
+            escape_user(mut out, user)
+            if u.params is .Some(p) { out.push_byte(';'); escape_user(mut out, p) }
+            out.push_byte('@')
+        }
+        out.push_str(u.host)
+        if !u.port.is_empty() { out.push_byte(':'); out.push_str(u.port) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn has_escaped_slash(d: [u8]) -> bool {
+    for i in 0..d.len() { if d[i] == '%' && i + 2 < d.len() && d[i + 1] == '2' && (d[i + 2] == 'F' || d[i + 2] == 'f') { return true } }
+    false
+}
+
+/// `path` with letters outside ASCII written out, if it is UTF-8 throughout and that says the same.
+priv fn readable(path: str) -> str {
+    if has_escaped_slash(path) { return path.clone() }
+    let .Some(raw) = decoded(path) else { return path.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let d: [u8] = raw
+    for i in 0..d.len() { if d[i] >= 0x80 { out.push_byte(d[i]) } else { escape_path(mut out, d[i..i + 1]) } }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The text of a URI for people, without a password. `log` leaves out the user, the query and
+/// the fragment as well.
+pub fn readable_uri(text: str, log: bool = false) -> str {
+    let .Some(u) = Uri.parse(text) else { return "<invalid-uri>" }
+    u.path = readable(u.path)
+    if !u.host.starts_with("[") && !encoded_brackets(u.host) { if decoded(u.host) is .Some(h) { u.host = h } }
+    let out = u.root(!log && !u.has_credentials())
+    out.push(u.path)
+    if !log {
+        if u.query is .Some(q) { out.push("?"); out.push(q) }
+        if u.fragment is .Some(f) { out.push("#"); out.push(f) }
+    }
+    out
+}
+
+/// The `file://` URI of a path, exactly as GLib writes it: thumbnails are found by its hash.
+pub fn file_uri(path: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 7)
+    out.push_str("file://")
+    escape_path(mut out, path, false)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The path a `file://` URI of this machine stands for.
+pub fn path_of_uri(text: str) -> Option<Vec<u8>> {
+    if scheme_of(text) != "file" { return .None }
+    let d: [u8] = text
+    let at: u64 = 5
+    if d.len() >= 7 && d[5] == '/' && d[6] == '/' {
+        at = std.bytes.find_byte(d, 7, d.len(), '/')
+        let host = std.text.from_utf8_lossy(d[7..at])
+        if !host.is_empty() && !std.text.eq_ignore_ascii_case(host, "localhost") { return .None }
+    }
+    let end = find_any(d, at, '?', '#', '#')
+    let .Some(raw) = unescape(d[at..end]) else { return .None }
+    if raw.is_empty() || raw[0] != '/' || std.bytes.find_byte(raw, 0, raw.len(), 0) < raw.len() { return .None }
+    .Some(raw)
+}

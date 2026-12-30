@@ -1,0 +1,218 @@
+/// The orders a list can have. Names compare as in the original: letters without regard to case,
+/// runs of digits by their value, and ties by the bytes.
+namespace strata.fs
+
+@derive(Copy, Eq, Show)
+pub enum SortKey {
+    /// As a camera sent them; never stored.
+    Device
+    /// By last use, in Recent; never stored.
+    Used
+    Name
+    Type
+    Size
+    Modified
+    Extension
+    Created
+    Duration
+    Dimensions
+    Unsorted
+}
+
+/// How lists are sorted, as the settings store it.
+@derive(Copy, Eq, Show)
+pub struct Order {
+    pub key: SortKey = .Name,
+    pub descending: bool = false,
+    pub natural: bool = true,
+    pub case_sensitive: bool = false,
+    pub folders_first: bool = true,
+}
+
+/// Those one can choose, in the order of the menu.
+pub const STORED: [SortKey; 9] = [.Name, .Size, .Modified, .Type, .Extension, .Created, .Duration, .Dimensions, .Unsorted]
+
+pub fn SortKey.from_text(s: str) -> Option<SortKey> {
+    for k in STORED { if s == k.text() { return .Some(k) } }
+    .None
+}
+/// The name in the settings; empty for those that aren't stored.
+pub fn SortKey.text(k: SortKey) -> str {
+    match k {
+        .Device | .Used => "",
+        .Name => "name", .Size => "size", .Modified => "modified", .Type => "type", .Extension => "extension",
+        .Created => "created", .Duration => "duration", .Dimensions => "dimensions", .Unsorted => "unsorted",
+    }
+}
+/// The direction someone expects who picks this order: largest, newest and longest first.
+pub fn SortKey.starts_descending(k: SortKey) -> bool { k is .Used | .Size | .Modified | .Created | .Duration | .Dimensions }
+/// These need `stat`.
+pub fn SortKey.needs_stat(k: SortKey) -> bool { k is .Size | .Modified | .Created }
+/// These need a look into the file.
+pub fn SortKey.needs_media(k: SortKey) -> bool { k is .Duration | .Dimensions }
+
+/// What Unicode folds into more than one letter, as far as it is in use.
+priv const LONG_FOLDS: [(u32, str); 14] = [
+    (0xdf, "ss"), (0x1e9e, "ss"), (0x130, "i\u{307}"), (0x149, "\u{2bc}n"), (0x1f0, "j\u{30c}"), (0x587, "\u{565}\u{582}"),
+    (0xfb00, "ff"), (0xfb01, "fi"), (0xfb02, "fl"), (0xfb03, "ffi"), (0xfb04, "ffl"), (0xfb05, "st"), (0xfb06, "st"), (0x1e96, "h\u{331}"),
+]
+
+/// Appends `name` with its letters made comparable. What isn't UTF-8 counts as U+FFFD, as it is shown.
+priv fn fold_into(mut out: std.bytes.Bytes, name: [u8]) {
+    let s = std.text.from_utf8_lossy(name)
+    for c in s.chars() {
+        let v: u32 = c
+        if v < 0x80 { out.push_byte(std.text.ascii_lower(v.to_u8())); continue }
+        let long = false
+        if v == 0xdf || v == 0x130 || v == 0x149 || v == 0x1f0 || v == 0x587 || v >= 0x1e96 {
+            for (from, to) in LONG_FOLDS { if v == from { out.push_str(to); long = true } }
+        }
+        if !long { let _ = out.push_scalar(std.text.fold_char(c)) }
+    }
+}
+
+@inline
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+@inline
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+@inline
+priv fn same(a: u64, b: u64) -> Ordering { a.cmp(b) }
+
+/// Compares runs of digits by value, then by their zeros, and the rest byte by byte.
+priv fn natural(a: [u8], b: [u8], fold: bool) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let x = a[i]
+        let y = b[j]
+        if digit(x) && digit(y) {
+            let ae = i
+            while ae < a.len() && digit(a[ae]) { ae += 1 }
+            let be = j
+            while be < b.len() && digit(b[be]) { be += 1 }
+            let az = i
+            while az < ae && a[az] == '0' { az += 1 }
+            let bz = j
+            while bz < be && b[bz] == '0' { bz += 1 }
+            if ae - az != be - bz { return (ae - az).cmp(be - bz) }
+            let c = std.bytes.cmp(a[az..ae], b[bz..be])
+            if !(c is .Equal) { return c }
+            let c = std.bytes.cmp(a[i..ae], b[j..be])
+            if !(c is .Equal) { return c }
+            i = ae
+            j = be
+            continue
+        }
+        let x = if fold { lower(x) } else { x }
+        let y = if fold { lower(y) } else { y }
+        if x != y { return x.cmp(y) }
+        i += 1
+        j += 1
+    }
+    a.len().cmp(b.len())
+}
+
+/// Compares two names in the way `order` says; its key and direction don't matter here.
+pub fn compare_names(a: [u8], b: [u8], order: Order = Order {}) -> Ordering {
+    let c: Ordering = .Equal
+    if order.case_sensitive {
+        c = if order.natural { natural(a, b, false) } else { std.bytes.cmp(a, b) }
+    } else if a.is_ascii() && b.is_ascii() {
+        c = folded(a, b, order.natural)
+    } else {
+        let x = std.bytes.Bytes.with_capacity(a.len() + 8)
+        let y = std.bytes.Bytes.with_capacity(b.len() + 8)
+        fold_into(mut x, a)
+        fold_into(mut y, b)
+        c = folded(x.view_of(), y.view_of(), order.natural)
+    }
+    if c is .Equal { std.bytes.cmp(a, b) } else { c }
+}
+
+priv fn folded(a: [u8], b: [u8], by_value: bool) -> Ordering {
+    if by_value { return natural(a, b, true) }
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if lower(a[i]) != lower(b[i]) { return lower(a[i]).cmp(lower(b[i])) } }
+    a.len().cmp(b.len())
+}
+
+/// The part after the last dot; a dot at the start doesn't count.
+pub fn extension(name: [u8]) -> [u8] from { name } {
+    let i = name.len()
+    while i > 1 { if name[i - 1] == '.' { return name[i..name.len()] }; i -= 1 }
+    name[name.len()..name.len()]
+}
+
+/// What decides first for keys that are numbers, so that smaller comes first.
+priv fn number(l: Listing, e: Entry, order: Order) -> u64 {
+    let (v, k) = match order.key {
+        .Size => (e.size, e.has_size()),
+        .Modified => ((std.num.clamp(e.modified, -(1i64 << 60), 1i64 << 60) + (1i64 << 60)).to_u64(), e.has_modified()),
+        .Created => ((std.num.clamp(e.created, -(1i64 << 60), 1i64 << 60) + (1i64 << 60)).to_u64(), e.has_created()),
+        .Used | .Duration | .Dimensions => {
+            let out: (u64, Known) = (0, .No)
+            if e.extra != 0 {
+                let x: view Extra = l.extras[e.extra.to_u64() - 1]
+                if order.key is .Used {
+                    if x.used is .Some(t) { out = ((std.num.max(t, -(1i64 << 60)) + (1i64 << 60)).to_u64(), .Yes) }
+                } else if order.key is .Duration {
+                    if x.seconds != std.u64.MAX { out = (x.seconds, .Yes) }
+                } else if x.width != 0 { out = (x.width.to_u64() * x.height.to_u64(), .Yes) }
+            }
+            out
+        },
+        _ => return 0,
+    }
+    let top: u64 = 1 << 62
+    let v = std.num.min(v, top - 1)
+    if order.key is .Created | .Duration | .Dimensions {
+        // Those without one come last in either direction.
+        if !(k is .Yes) { return std.u64.MAX }
+        return if order.descending { top - v } else { v }
+    }
+    let v = if k is .Yes { v } else if k is .No { top } else { top + 1 }
+    if order.descending { ~v } else { v }
+}
+
+/// Compares two entries, of the same list or of two. Never `.Equal` for different files, except
+/// in lists that aren't sorted.
+pub fn compare(la: Listing, a: Entry, lb: Listing, b: Entry, order: Order, types: Types) -> Ordering {
+    if order.key is .Device { return .Equal }
+    if order.folders_first && a.is_folder() != b.is_folder() { return if a.is_folder() { .Less } else { .Greater } }
+    if order.key is .Unsorted { return .Equal }
+    let x = la.name_of(a)
+    let y = lb.name_of(b)
+    let c: Ordering = .Equal
+    match order.key {
+        .Name => { c = compare_names(x, y, order) },
+        .Extension => { c = compare_names(extension(x), extension(y), order) },
+        .Type => { c = compare_types(types.label(a.kind, x), types.label(b.kind, y)) },
+        _ => {
+            let c = number(la, a, order).cmp(number(lb, b, order))
+            if !(c is .Equal) { return c }
+        },
+    }
+    if !(c is .Equal) { return if order.descending { c.reverse() } else { c } }
+    if !(order.key is .Name) {
+        let c = compare_names(x, y, order)
+        if !(c is .Equal) { return c }
+    }
+    compare_places(la, a, lb, b)
+}
+
+priv fn compare_places(la: Listing, a: Entry, lb: Listing, b: Entry) -> Ordering {
+    if a.extra == 0 || b.extra == 0 { return .Equal }
+    let x: view Extra = la.extras[a.extra.to_u64() - 1]
+    let y: view Extra = lb.extras[b.extra.to_u64() - 1]
+    if x.place is .Some(p) { if y.place is .Some(q) { return p.cmp(q) } }
+    std.bytes.cmp(x.source, y.source)
+}
+
+/// Labels of kinds by name, with "Other" last.
+priv fn compare_types(a: str, b: str) -> Ordering {
+    let x = a == OTHER_LABEL
+    let y = b == OTHER_LABEL
+    if x || y { return if x && y { .Equal } else if x { .Greater } else { .Less } }
+    compare_names(a, b)
+}

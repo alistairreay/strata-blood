@@ -1,0 +1,316 @@
+/// Files and folders in a list: small records that point into one buffer of names.
+namespace strata.fs
+
+@derive(Copy, Eq, Ord, Show, Hash)
+@repr(u8)
+pub enum Kind {
+    Folder
+    /// A symbolic link to a folder.
+    FolderLink
+    File
+    FileLink
+    /// A symbolic link to nothing.
+    BrokenLink
+    /// A device, a socket, a pipe.
+    Other
+}
+
+pub fn Kind.is_folder(k: Kind) -> bool { k is .Folder | .FolderLink }
+pub fn Kind.is_file(k: Kind) -> bool { k is .File | .FileLink }
+pub fn Kind.is_link(k: Kind) -> bool { k is .FolderLink | .FileLink | .BrokenLink }
+
+/// What is known of a size, a time or a mode.
+@derive(Copy, Eq, Show)
+pub enum Known {
+    /// Nobody asked yet.
+    No
+    Yes
+    /// Asked, but there is none: a file system without creation times.
+    Never
+}
+
+/// 40 bytes. A list of 100,000 files is 4 MB and its names.
+@derive(Copy)
+pub struct Entry {
+    /// Where the name is in `Listing.names`.
+    pub at: u32,
+    pub len: u16,
+    pub kind: Kind,
+    /// Two bits each for size, modified and created, then hidden and locked. Use the functions.
+    pub flags: u8 = 0,
+    pub size: u64 = 0,
+    /// Seconds since 1970.
+    pub modified: i64 = 0,
+    pub created: i64 = 0,
+    /// `st_mode`, 0 when not known.
+    pub mode: u16 = 0,
+    /// What few have, by its number in `Listing.extras`, counted from 1; 0 for nothing.
+    pub extra: u32 = 0,
+}
+
+priv const HIDDEN: u8 = 64
+priv const LOCKED: u8 = 128
+
+priv fn known(flags: u8, at: u8) -> Known {
+    let v = (flags >> at) & 3
+    if v == 0 { .No } else if v == 1 { .Yes } else { .Never }
+}
+priv fn mark(flags: u8, at: u8, k: Known) -> u8 {
+    let v: u8 = if k is .No { 0 } else if k is .Yes { 1 } else { 2 }
+    (flags & ~(3u8 << at)) | (v << at)
+}
+
+/// Folders have no size of their own.
+pub fn Entry.has_size(e: Entry) -> Known { known(e.flags, 0) }
+pub fn Entry.has_modified(e: Entry) -> Known { known(e.flags, 2) }
+pub fn Entry.has_created(e: Entry) -> Known { known(e.flags, 4) }
+pub fn Entry.set_size(mut e: Entry, v: u64, k: Known = .Yes) { e.size = v; e.flags = mark(e.flags, 0, k) }
+pub fn Entry.set_modified(mut e: Entry, v: i64, k: Known = .Yes) { e.modified = v; e.flags = mark(e.flags, 2, k) }
+pub fn Entry.set_created(mut e: Entry, v: i64, k: Known = .Yes) { e.created = v; e.flags = mark(e.flags, 4, k) }
+/// A dot file, or one the folder's `.hidden` names.
+pub fn Entry.hidden(e: Entry) -> bool { e.flags & HIDDEN != 0 }
+pub fn Entry.set_hidden(mut e: Entry, yes: bool) { e.flags = if yes { e.flags | HIDDEN } else { e.flags & ~HIDDEN } }
+/// A folder the user may not read or enter; only `admin://` opens it.
+pub fn Entry.locked(e: Entry) -> bool { e.flags & LOCKED != 0 }
+pub fn Entry.set_locked(mut e: Entry, yes: bool) { e.flags = if yes { e.flags | LOCKED } else { e.flags & ~LOCKED } }
+/// True once size, times and mode were asked for.
+pub fn Entry.filled(e: Entry) -> bool { !(e.has_modified() is .No) }
+pub fn Entry.is_folder(e: Entry) -> bool { e.kind.is_folder() }
+pub fn Entry.is_file(e: Entry) -> bool { e.kind.is_file() }
+/// A file someone may run.
+pub fn Entry.executable(e: Entry) -> bool { e.kind.is_file() && e.mode & 0o111 != 0 }
+
+/// What only some entries have. Numbers that aren't known are `std.u64.MAX`.
+pub struct Extra {
+    /// Where the item is, when that isn't its name in the listed folder: a file in Recent, a
+    /// search result, a server in Network.
+    pub place: Option<Location> = .None,
+    /// The file itself on a disk, for an item in the trash.
+    pub source: Vec<u8> = [],
+    /// The name of an item of Recent in its registry.
+    pub uri: str = "",
+    /// When it was last used, in Recent; when it was thrown away, in the trash.
+    pub used: Option<i64> = .None,
+    /// Where an item of the trash came from.
+    pub origin: Vec<u8> = [],
+    /// Of a picture or a film.
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    /// Of sound or a film.
+    pub seconds: u64 = std.u64.MAX,
+    /// The number of items in a folder.
+    pub children: u64 = std.u64.MAX,
+}
+
+/// One entry on its own.
+pub struct Item {
+    pub name: Vec<u8>,
+    pub entry: Entry,
+    pub extra: Option<Extra> = .None,
+}
+
+/// The entries of a folder, in the order they are shown.
+pub struct Listing {
+    /// Entries without a `place` of their own are in here.
+    pub folder: Location,
+    pub names: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub entries: Vec<Entry> = [],
+    pub extras: Vec<Extra> = [],
+    /// How `entries` is sorted.
+    pub order: Order = Order {},
+    /// Bytes of `names` that nothing points to any more.
+    priv waste: u64 = 0,
+}
+
+pub fn Listing.new(move folder: Location, order: Order = Order {}) -> Listing { Listing { folder, order } }
+
+@inline
+pub fn Listing.len(l: Listing) -> u64 { l.entries.len() }
+
+@inline
+pub fn Listing.name_of(l: Listing, e: Entry) -> [u8] from { l } { l.names.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64()) }
+/// The bytes of the name of entry `i`.
+@inline
+pub fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { l.name_of(l.entries[i]) }
+/// The name for people.
+pub fn Listing.text(l: Listing, i: u64) -> str { std.text.from_utf8_lossy(l.name(i)) }
+pub fn Listing.extra(l: Listing, i: u64) -> Option<view Extra> from { l } {
+    let n = l.entries[i].extra
+    if n == 0 { .None } else { l.extras.get_view(n.to_u64() - 1) }
+}
+/// Where to write them: `l.extras[l.extra_slot(i)].children = 3`.
+pub fn Listing.extra_slot(mut l: Listing, i: u64) -> u64 {
+    if l.entries[i].extra == 0 {
+        l.extras.push(Extra {})
+        l.entries[i].extra = l.extras.len().to_u32()
+    }
+    l.entries[i].extra.to_u64() - 1
+}
+
+pub fn Listing.location(l: Listing, i: u64) -> Location {
+    if l.extra(i) is .Some(x) { if x.place is .Some(p) { return p.clone() } }
+    l.folder.child(l.name(i)) ?? l.folder.clone()
+}
+/// The file on a disk of this machine, if there is one: also of an item in the trash.
+pub fn Listing.path(l: Listing, i: u64) -> Option<Vec<u8>> {
+    if l.extra(i) is .Some(x) {
+        if !x.source.is_empty() { return .Some(x.source.clone()) }
+        if x.place is .Some(p) { return if p.remote { .None } else { .Some(p.text.clone()) } }
+    }
+    if l.folder.remote { .None } else { .Some(join_path(l.folder.text, l.name(i))) }
+}
+
+/// Appends without sorting.
+pub fn Listing.push(mut l: Listing, name: [u8], e: Entry, move extra: Option<Extra> = .None) {
+    let rec = e
+    rec.at = l.names.len().to_u32()
+    rec.len = std.num.min(name.len(), 65535).to_u16()
+    rec.extra = 0
+    l.names.push_bytes(name[0..rec.len.to_u64()])
+    match move extra {
+        .Some(x) => { l.extras.push(x); rec.extra = l.extras.len().to_u32() },
+        .None => {},
+    }
+    l.entries.push(rec)
+}
+
+pub fn Listing.item(l: Listing, i: u64) -> Item {
+    let extra: Option<Extra> = .None
+    if l.extra(i) is .Some(x) { extra = .Some(x.to_owned()) }
+    Item { name: l.name(i).to_vec(), entry: l.entries[i], extra }
+}
+
+/// The first entry with this name. Entries with a place of their own may share a name: use
+/// `find_location` for those.
+pub fn Listing.find(l: Listing, name: [u8]) -> Option<u64> {
+    let n = name.len()
+    if n == 0 { return .None }
+    let d = l.names.view_of()
+    let first = name[0]
+    let last = name[n - 1]
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        if e.len.to_u64() != n { continue }
+        let at = e.at.to_u64()
+        if d[at] == first && d[at + n - 1] == last && d[at..at + n].eq(name) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Listing.find_location(l: Listing, at: Location) -> Option<u64> {
+    if l.extras.len() > 0 {
+        for i in 0..l.entries.len() {
+            if l.entries[i].extra == 0 { continue }
+            if l.extras[l.entries[i].extra.to_u64() - 1].place is .Some(p) { if p == at { return .Some(i) } }
+        }
+    }
+    let .Some(up) = at.parent() else { return .None }
+    if up != l.folder { return .None }
+    let .Some(name) = at.name() else { return .None }
+    let .Some(i) = l.find(name) else { return .None }
+    if l.extra(i) is .Some(x) { if x.place.is_some() { return .None } }
+    .Some(i)
+}
+
+pub fn Listing.remove(mut l: Listing, i: u64) {
+    l.waste += l.entries[i].len.to_u64()
+    l.entries.copy_within(i, i + 1, l.entries.len() - i - 1)
+    l.entries.truncate(l.entries.len() - 1)
+    if l.entries.is_empty() { l.names.clear(); l.extras.clear(); l.waste = 0 }
+    if l.waste > 65536 && l.waste * 2 > l.names.len() { l.compact() }
+}
+
+/// Drops the names of entries that are gone.
+priv fn Listing.compact(mut l: Listing) {
+    let names = std.bytes.Bytes.with_capacity(l.names.len() - l.waste)
+    for i in 0..l.entries.len() {
+        let at = names.len().to_u32()
+        names.push_bytes(l.name(i))
+        l.entries[i].at = at
+    }
+    l.names = names
+    l.waste = 0
+}
+
+/// Puts an item where it belongs in the order. Answers its place.
+pub fn Listing.insert(mut l: Listing, move item: Item, types: Types) -> u64 {
+    let Item { name, entry, extra } = move item
+    let last = l.len()
+    l.push(name, entry, move extra)
+    let e = l.entries[last]
+    // In a list as it came, the new one is the last of its kind; elsewhere the first of its equals.
+    let after = l.order.key is .Unsorted | .Device
+    let lo: u64 = 0
+    let hi = last
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = compare(l, l.entries[mid], l, e, l.order, types)
+        if c is .Less || (after && c is .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < last {
+        l.entries.copy_within(lo + 1, lo, last - lo)
+        l.entries[lo] = e
+    }
+    lo
+}
+
+/// Where a run of new entries went, in the list as it is afterwards.
+@derive(Copy, Eq, Show)
+pub struct Run { pub at: u64, pub count: u64 }
+
+/// Adds a list that is sorted in the same order. Answers where its entries are now, first to last.
+pub fn Listing.merge(mut l: Listing, move more: Listing, types: Types) -> Vec<Run> {
+    let count = more.len()
+    if count == 0 { return [] }
+    let old = l.len()
+    if old == 0 {
+        let folder = std.mem.replace(mut l.folder, Location.local(""))
+        l = more
+        l.folder = folder
+        return [Run { at: 0, count }]
+    }
+    let base = l.names.len().to_u32()
+    let extras = l.extras.len().to_u32()
+    l.names.push_bytes(more.names.view_of())
+    l.waste += more.waste
+    l.extras.append_move(std.mem.take(mut more.extras))
+    let fresh = std.mem.take(mut more.entries)
+    for e in mut fresh {
+        e.at += base
+        if e.extra != 0 { e.extra += extras }
+    }
+    if l.order.key is .Device {
+        l.entries.append_copy(fresh)
+        return [Run { at: old, count }]
+    }
+    let runs: Vec<Run> = []
+    let after = l.order.key is .Unsorted
+    let out: Vec<Entry> = Vec.with_capacity(old + count)
+    let was = std.mem.take(mut l.entries)
+    let i: u64 = 0
+    let sparse = count * 32 <= old
+    for e in fresh {
+        let from = i
+        let hi = old
+        if sparse {
+            while i < hi {
+                let mid = i + (hi - i) / 2
+                let c = compare(l, was[mid], l, e, l.order, types)
+                if c is .Less || (after && c is .Equal) { i = mid + 1 } else { hi = mid }
+            }
+        } else {
+            while i < hi {
+                let c = compare(l, was[i], l, e, l.order, types)
+                if c is .Less || (after && c is .Equal) { i += 1 } else { break }
+            }
+        }
+        for k in from..i { out.push(was[k]) }
+        let at = out.len()
+        out.push(e)
+        let n = runs.len()
+        if n > 0 && runs[n - 1].at + runs[n - 1].count == at { runs[n - 1].count += 1 } else { runs.push(Run { at, count: 1 }) }
+    }
+    for k in i..old { out.push(was[k]) }
+    l.entries = out
+    runs
+}

@@ -1,0 +1,366 @@
+/// Where a file or folder is: the bytes of a path of this machine, or a URI.
+namespace strata.fs
+
+/// Paths come before URIs, and then in the order of their bytes.
+@derive(Eq, Ord, Hash)
+pub struct Location {
+    /// True for a URI, false for a path.
+    pub remote: bool,
+    /// Never has a NUL. A path is as it was given, so names needn't be UTF-8.
+    pub text: Vec<u8>,
+}
+
+pub const TRASH: str = "trash:///"
+pub const RECENT: str = "recent:///"
+pub const NETWORK: str = "network:///"
+
+/// Network shares: these can go away without the kernel's list of mounts changing.
+pub const SHARE_SCHEMES: [str; 8] = ["smb", "sftp", "ftp", "ftps", "dav", "davs", "afp", "nfs"]
+
+pub fn Location.local(path: [u8]) -> Location { Location { remote: false, text: path.to_vec() } }
+pub fn Location.uri(text: [u8]) -> Location { Location { remote: true, text: text.to_vec() } }
+
+/// What someone stored or sent: a `file://` URI becomes a path, any other URI stays one, and
+/// the rest is a path.
+pub fn Location.from_text(text: [u8]) -> Location {
+    if scheme_of(text).is_empty() { return Location.local(text) }
+    let s = std.text.from_utf8_lossy(text)
+    if path_of_uri(s) is .Some(p) { return Location { remote: false, text: move p } }
+    Location.uri(text)
+}
+
+/// The path, or `.None` for a URI.
+pub fn Location.path(l: Location) -> Option<[u8]> from { l } { if l.remote { .None } else { .Some(l.text.view_of()) } }
+/// The URI as text; empty for a path.
+pub fn Location.uri_text(l: Location) -> str { if l.remote { std.text.from_utf8_lossy(l.text) } else { "" } }
+/// A URI for either kind.
+pub fn Location.to_uri(l: Location) -> str { if l.remote { std.text.from_utf8_lossy(l.text) } else { file_uri(l.text) } }
+
+/// In small letters; empty for a path.
+pub fn Location.scheme(l: Location) -> str { if l.remote { scheme_of(l.text) } else { "" } }
+priv fn Location.has_scheme(l: Location, name: str) -> bool {
+    if !l.remote || l.text.len() <= name.len() || l.text[name.len()] != ':' { return false }
+    std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(l.text.view_of()[0..name.len()]), name)
+}
+
+/// True for a URI that has nothing but slashes after its scheme.
+priv fn Location.is_bare(l: Location) -> bool {
+    let at = std.bytes.find_byte(l.text, 0, l.text.len(), ':') + 1
+    while at < l.text.len() && l.text[at] == '/' { at += 1 }
+    at >= l.text.len()
+}
+
+pub fn Location.is_trash(l: Location) -> bool { l.has_scheme("trash") }
+pub fn Location.is_trash_root(l: Location) -> bool { l.has_scheme("trash") && l.is_bare() }
+pub fn Location.is_recent(l: Location) -> bool { l.has_scheme("recent") }
+pub fn Location.is_recent_root(l: Location) -> bool { l.has_scheme("recent") && l.is_bare() }
+pub fn Location.is_network_root(l: Location) -> bool { l.has_scheme("network") && l.is_bare() }
+/// Reached as root, through GVfs's `admin://`.
+pub fn Location.is_administrator(l: Location) -> bool { l.has_scheme("admin") }
+pub fn Location.is_camera_root(l: Location) -> bool { l.has_scheme("gphoto2") && l.parent() is .None }
+pub fn Location.is_share(l: Location) -> bool {
+    if !l.remote { return false }
+    let s = l.scheme()
+    for known in SHARE_SCHEMES { if s == known { return true } }
+    false
+}
+
+/// The same folder of this machine through `admin://`.
+pub fn Location.as_administrator(l: Location) -> Option<Location> {
+    if l.remote || l.text.is_empty() || l.text[0] != '/' { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("admin://")
+    escape_path(mut out, l.text, false)
+    .Some(Location { remote: true, text: std.bytes.Bytes.into_vec(move out) })
+}
+
+/// Without slashes at the end, but never shorter than "/".
+priv fn trimmed(d: [u8]) -> [u8] from { d } {
+    let n = d.len()
+    while n > 1 && d[n - 1] == '/' { n -= 1 }
+    d[0..n]
+}
+
+/// The last name of a path, empty for "/". Like Rust's `Path::file_name`, "a/.." has none.
+pub fn base_name(path: [u8]) -> [u8] from { path } {
+    let d = trimmed(path)
+    let at = d.len()
+    while at > 0 && d[at - 1] != '/' { at -= 1 }
+    let name = d[at..d.len()]
+    if name.len() == 2 && name[0] == '.' && name[1] == '.' { return d[d.len()..d.len()] }
+    name
+}
+
+/// The path without its last name, or `.None` for "/" and for a single name.
+pub fn parent_path(path: [u8]) -> Option<[u8]> from { path } {
+    let d = trimmed(path)
+    if d.len() <= 1 { return .None }
+    let at = d.len()
+    while at > 0 && d[at - 1] != '/' { at -= 1 }
+    if at == 0 { return .None }
+    .Some(trimmed(d[0..at]))
+}
+
+pub fn join_path(folder: [u8], name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(folder.len() + name.len() + 1)
+    out.push_bytes(folder)
+    if folder.len() == 0 || folder[folder.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+/// `path` without ".", ".." and doubled slashes, by its text alone.
+pub fn normal_path(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len())
+    if path.len() > 0 && path[0] == '/' { out.push('/') }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        at = end + 1
+        if part.len() == 0 || (part.len() == 1 && part[0] == '.') { continue }
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' {
+            while out.len() > 0 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > 1 { out.truncate(out.len() - 1) }
+            continue
+        }
+        if out.len() > 0 && out[out.len() - 1] != '/' { out.push('/') }
+        out.push_bytes(part)
+    }
+    out
+}
+
+/// True when `path` is `folder` or lies below it.
+pub fn path_within(path: [u8], folder: [u8]) -> bool {
+    let p = trimmed(path)
+    let f = trimmed(folder)
+    if !p.starts_with(f) { return false }
+    p.len() == f.len() || p[f.len()] == '/' || (f.len() == 1 && f[0] == '/')
+}
+
+/// Where the text after `scheme://host` of a URI starts, and where the path ends.
+priv fn path_span(d: [u8]) -> (u64, u64) {
+    let at = std.bytes.find(d, 0, d.len(), "://")
+    if at >= d.len() { return (d.len(), d.len()) }
+    let from = find_any(d, at + 3, '/', '?', '#')
+    (from, find_any(d, from, '?', '#', '#'))
+}
+
+pub fn Location.parent(l: Location) -> Option<Location> {
+    if !l.remote {
+        if parent_path(l.text) is .Some(p) { return .Some(Location.local(p)) }
+        return .None
+    }
+    let .Some(u) = Uri.parse(l.uri_text()) else { return .None }
+    let d: [u8] = u.path
+    let end = d.len()
+    while end > 0 && d[end - 1] == '/' { end -= 1 }
+    if end == 0 { return .None }
+    while end > 0 && d[end - 1] != '/' { end -= 1 }
+    if end == 0 { return .None }
+    let out = u.root(!u.has_credentials())
+    let n = end
+    while n > 0 && d[n - 1] == '/' { n -= 1 }
+    if n == 0 {
+        // The top of a scheme without a host is written `trash:///`.
+        if u.host.is_empty() { out.push("/") }
+    } else { out.push(u.path[0..n]) }
+    let p = Location.uri(out)
+    if p == l { .None } else { .Some(p) }
+}
+
+/// The item called `name` in this folder. `.None` for a name that would lead elsewhere.
+pub fn Location.child(l: Location, name: [u8]) -> Option<Location> {
+    if name.len() == 0 || (name[0] == '.' && (name.len() == 1 || (name.len() == 2 && name[1] == '.'))) { return .None }
+    for b in name { if b == '/' || b == 0 { return .None } }
+    if !l.remote { return .Some(Location { remote: false, text: join_path(l.text, name) }) }
+    let (_, end) = path_span(l.text)
+    let out = std.bytes.Bytes.with_capacity(end + name.len() + 1)
+    out.push_bytes(l.text.view_of()[0..end])
+    if end == 0 || l.text[end - 1] != '/' { out.push_byte('/') }
+    escape_path(mut out, name)
+    .Some(Location { remote: true, text: std.bytes.Bytes.into_vec(move out) })
+}
+
+/// The name of an item in the trash as it was before it was thrown away. GVfs writes names from
+/// the trash folders of other disks as the whole path with backslashes for slashes.
+pub fn trash_leaf(name: [u8]) -> Option<Vec<u8>> {
+    if name.len() >= 2 && name[0] == '`' && (name[1] == '\\' || name[1] == '`') { return .Some(name[1..name.len()].to_vec()) }
+    if name.len() == 0 || name[0] != '\\' { return .Some(name.to_vec()) }
+    let leaf: Vec<u8> = []
+    let escaped = false
+    for b in name {
+        if escaped { leaf.push(b); escaped = false } else if b == '`' { escaped = true } else if b == '\\' { leaf.clear() } else { leaf.push(b) }
+    }
+    if escaped { return .None }
+    let .Some(raw) = unescape(leaf) else { return .None }
+    // An escaped slash or NUL can't be in a name.
+    for b in raw { if b == '/' || b == 0 { return .None } }
+    if raw.is_empty() || (raw[0] == '.' && (raw.len() == 1 || (raw.len() == 2 && raw[1] == '.'))) { return .None }
+    .Some(raw)
+}
+
+/// The last name, decoded. `.None` for a root.
+pub fn Location.name(l: Location) -> Option<Vec<u8>> {
+    if !l.remote {
+        let b = base_name(l.text)
+        return if b.len() == 0 { .None } else { .Some(b.to_vec()) }
+    }
+    let (from, end) = path_span(l.text)
+    let d = l.text.view_of()
+    while end > from && d[end - 1] == '/' { end -= 1 }
+    let at = end
+    while at > from && d[at - 1] != '/' { at -= 1 }
+    if at >= end { return .None }
+    let .Some(raw) = unescape(d[at..end]) else { return .None }
+    if l.is_trash() {
+        // Only the items at the top carry such names.
+        let top = true
+        for i in from + 1..at { if d[i] != '/' { top = false } }
+        if top { return trash_leaf(raw) }
+    }
+    .Some(raw)
+}
+
+/// Where this item would be after a copy into `folder` under its own name.
+pub fn Location.moved_into(l: Location, folder: Location) -> Option<Location> {
+    let .Some(name) = l.name() else { return .None }
+    folder.child(name)
+}
+
+priv fn same_text(a: Option<str>, b: Option<str>) -> bool { (a ?? "") == (b ?? "") }
+
+priv fn same_host(a: Uri, b: Uri) -> bool {
+    if a.scheme != b.scheme || a.port != b.port { return false }
+    if !(same_text(a.user, b.user) && same_text(a.params, b.params)) { return false }
+    let x = decoded(a.host) ?? a.host.clone()
+    let y = decoded(b.host) ?? b.host.clone()
+    std.text.eq_ignore_ascii_case(x, y)
+}
+
+/// The names of the path of a URI, decoded; `.None` when it can't be.
+priv fn segments(u: Uri) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    let d: [u8] = u.path
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '/')
+        if end > at {
+            let .Some(raw) = unescape(d[at..end]) else { return .None }
+            out.push(raw)
+        }
+        at = end + 1
+    }
+    .Some(out)
+}
+
+/// The names that lead from `folder` to this item; empty for `folder` itself, and `.None` when it
+/// isn't in there.
+pub fn Location.below(l: Location, folder: Location) -> Option<Vec<Vec<u8>>> {
+    if l.remote != folder.remote { return .None }
+    let out: Vec<Vec<u8>> = []
+    if !l.remote {
+        if !path_within(l.text, folder.text) { return .None }
+        let at = trimmed(folder.text).len()
+        let d = l.text.view_of()
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), '/')
+            if end > at { out.push(d[at..end].to_vec()) }
+            at = end + 1
+        }
+        return .Some(out)
+    }
+    let .Some(a) = Uri.parse(l.uri_text()) else { return .None }
+    let .Some(b) = Uri.parse(folder.uri_text()) else { return .None }
+    if !same_host(a, b) { return .None }
+    let .Some(names) = segments(a) else { return .None }
+    let .Some(top) = segments(b) else { return .None }
+    if names.len() < top.len() { return .None }
+    for i in 0..top.len() { if names[i] != top[i] { return .None } }
+    for i in top.len()..names.len() { out.push(names[i].clone()) }
+    .Some(out)
+}
+
+pub fn Location.within(l: Location, folder: Location) -> bool {
+    if !l.remote && !folder.remote { return path_within(l.text, folder.text) }
+    l.below(folder).is_some()
+}
+
+/// Where this item is after `from`, which it is or lies in, became `to`. They may be of
+/// different kinds, as in a move from a share to a disk.
+pub fn Location.rebase(l: Location, from: Location, to: Location) -> Option<Location> {
+    let .Some(names) = l.below(from) else { return .None }
+    let out = to.clone()
+    for n in names {
+        let .Some(next) = out.child(n) else { return .None }
+        out = next
+    }
+    .Some(out)
+}
+
+/// The name for people of a location, which for the roots is what they are.
+pub fn Location.display_name(l: Location) -> str {
+    if !l.remote {
+        let b = base_name(l.text)
+        return std.text.from_utf8_lossy(if b.len() == 0 { l.text.view_of() } else { b })
+    }
+    if l.is_recent_root() { return "Recent" }
+    if l.is_trash_root() { return "Trash" }
+    if l.is_network_root() { return "Network" }
+    let top = l.parent() is .None
+    if top && l.has_scheme("gphoto2") { return "Photos" }
+    if top && l.is_administrator() { return "Administrator" }
+    if l.name() is .Some(n) { return std.text.from_utf8_lossy(n) }
+    if Uri.parse(l.uri_text()) is .Some(u) {
+        let (from, end) = path_span(l.text)
+        while end > from && l.text[end - 1] == '/' { end -= 1 }
+        if end > from {
+            // A name whose escapes are broken is shown as it is.
+            let at = end
+            while at > from && l.text[at - 1] != '/' { at -= 1 }
+            return std.text.from_utf8_lossy(l.text.view_of()[at..end])
+        }
+        let host = decoded(u.host) ?? u.host.clone()
+        // An address of version 6, unlike a device, is shown without its brackets.
+        if host.starts_with("[") && !host.contains(",") && l.is_share() { host = host[1..host.len() - 1].clone() }
+        return if host.is_empty() { "/" } else { host }
+    }
+    let d = trimmed(l.text)
+    let at = d.len()
+    while at > 0 && d[at - 1] != '/' { at -= 1 }
+    std.text.from_utf8_lossy(d[at..d.len()])
+}
+
+/// The whole location for people. Never has a password in it.
+pub fn Location.display(l: Location) -> str {
+    if l.remote { readable_uri(l.uri_text()) } else { std.text.from_utf8_lossy(l.text) }
+}
+/// For messages that end up in a log: also without the user's name.
+pub fn Location.for_log(l: Location) -> str {
+    if l.remote { readable_uri(l.uri_text(), true) } else { std.text.from_utf8_lossy(l.text) }
+}
+
+/// From the root to this location.
+pub fn Location.trail(l: Location) -> Vec<Location> {
+    let out: Vec<Location> = [l.clone()]
+    let at = l.clone()
+    while at.parent() is .Some(p) {
+        if p == at { break }
+        at = p.clone()
+        out.push(p)
+    }
+    out.reverse()
+    out
+}
+
+/// What is mounted for a share: one share or volume for SMB and AFP, the whole server for others.
+pub fn Location.mount_root(l: Location) -> Option<Location> {
+    if !l.is_share() { return .None }
+    let .Some(u) = Uri.parse(l.uri_text()) else { return .None }
+    let out = u.root()
+    out.push("/")
+    if u.scheme == "smb" || u.scheme == "afp" {
+        for part in u.path.split("/") { if !part.is_empty() { out.push(part); out.push("/"); break } }
+    }
+    .Some(Location.uri(out))
+}
