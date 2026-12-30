@@ -1,0 +1,284 @@
+/// What is selected in one listing, where the keyboard is in it, and where a range starts.
+///
+/// Entries are known by their number in the listing, which doesn't change when rows are sorted,
+/// filtered or removed. Everything that goes by position takes `rows`: the numbers of the
+/// entries shown, in the order they are shown.
+namespace strata.fs.browser
+
+/// How a range from the anchor combines with what is selected.
+@derive(Copy, Eq)
+pub enum Extend {
+    /// It replaces it: Shift+click and Shift+arrows.
+    Replace,
+    /// It is added to what was selected when this run of extending began: `v`.
+    Add,
+    /// It is taken out of it: `V`.
+    Remove,
+}
+
+/// How a rubber band combines with what was selected when the button went down.
+@derive(Copy, Eq)
+pub enum BandMode { Replace, Toggle, Add }
+
+/// What the next call may continue.
+@derive(Copy, Eq)
+priv enum Run { Nothing, Extend(Extend), Band(BandMode) }
+
+pub struct Selection {
+    /// The entry the keyboard is on.
+    pub cursor: u32 = NONE,
+    /// The entry a Shift range starts from.
+    pub anchor: u32 = NONE,
+    /// The selection is the entry that loading a folder put the cursor on. It is shown as
+    /// selected, but nobody chose it: a paste doesn't go into it, and Space adds it.
+    pub automatic: bool = false,
+    /// Goes up with every change.
+    pub revision: u64 = 0,
+    /// A band put the cursor where it is.
+    pub banded: bool = false,
+    priv picked: Bits,
+    /// `picked` when the run or the band began.
+    priv base: Bits,
+    /// Entries flipped with Space while a run goes on. They stay flipped wherever it goes.
+    priv flips: Vec<u32>,
+    priv run: Run = .Nothing,
+}
+
+pub fn Selection.new() -> Selection { Selection { picked: Bits.new(), base: Bits.new(), flips: [] } }
+
+/// Where `id` is in `rows`.
+pub fn row_of(rows: [u32], id: u32) -> Option<u64> {
+    if id == NONE { return .None }
+    for i in 0..rows.len() { if rows[i] == id { return .Some(i) } }
+    .None
+}
+
+@inline
+pub fn Selection.has(s: Selection, id: u32) -> bool { s.picked.has(id) }
+pub fn Selection.count(s: Selection) -> u64 { s.picked.len() }
+pub fn Selection.in_band(s: Selection) -> bool { s.run is .Band(_) }
+
+/// The selected entries in the order they are shown.
+pub fn Selection.listed(s: Selection, rows: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.picked.len())
+    if s.picked.len() == 0 { return out }
+    for id in rows { if s.picked.has(id) { out.push(id) } }
+    out
+}
+
+/// What a command acts on that takes the cursor's entry when nothing is selected.
+pub fn Selection.targets(s: Selection, rows: [u32]) -> Vec<u32> {
+    if !s.automatic {
+        let chosen = s.listed(rows)
+        if !chosen.is_empty() { return chosen }
+    }
+    if row_of(rows, s.cursor).is_some() { [s.cursor] } else { [] }
+}
+
+priv fn Selection.touch(mut s: Selection) {
+    s.revision += 1
+    s.banded = false
+}
+
+priv fn Selection.place(mut s: Selection, cursor: u32, anchor: u32) {
+    if s.cursor == cursor && s.anchor == anchor { return }
+    s.cursor = cursor
+    s.anchor = anchor
+    s.touch()
+}
+
+priv fn Selection.settle(mut s: Selection) {
+    s.run = .Nothing
+    s.banded = false
+    s.flips.clear()
+}
+
+priv fn Selection.set_automatic(mut s: Selection, on: bool) {
+    if s.automatic == on { return }
+    s.automatic = on
+    s.touch()
+}
+
+priv fn Selection.take(mut s: Selection, move picked: Bits) {
+    if s.picked.same(picked) { return }
+    s.picked = picked
+    s.touch()
+}
+
+priv fn Selection.pick(mut s: Selection, id: u32, automatic: bool, anchor: u32) {
+    s.settle()
+    let one = Bits.new()
+    let _ = one.put(id, true)
+    s.take(move one)
+    s.set_automatic(automatic)
+    s.place(id, anchor)
+}
+
+/// Selects `id` and nothing else, with the cursor and the anchor on it.
+pub fn Selection.only(mut s: Selection, id: u32) { s.pick(id, false, id) }
+
+/// The same for what loading a folder puts the cursor on.
+pub fn Selection.rest_on(mut s: Selection, id: u32) { s.pick(id, true, id) }
+
+/// The same for the right button, which leaves the anchor where it is.
+pub fn Selection.only_under(mut s: Selection, id: u32) { s.pick(id, false, s.anchor) }
+
+/// Moves the cursor, with the anchor or without, and keeps the selection unless loading made it.
+pub fn Selection.move_cursor(mut s: Selection, id: u32, anchor: bool) {
+    if id == NONE { return }
+    s.settle()
+    if s.automatic && s.cursor != id {
+        s.set_automatic(false)
+        s.take(Bits.new())
+    }
+    s.place(id, if anchor { id } else { s.anchor })
+}
+
+/// A selected entry was clicked: it takes the cursor, and all of them stay selected.
+pub fn Selection.focus(mut s: Selection, id: u32) {
+    s.settle()
+    s.set_automatic(false)
+    s.place(id, s.anchor)
+}
+
+/// Puts an entry in or takes it out, and the cursor and the anchor on it.
+pub fn Selection.toggle(mut s: Selection, id: u32) {
+    s.settle()
+    s.automatic = false
+    s.picked.flip(id)
+    s.touch()
+    s.place(id, id)
+}
+
+/// The same inside a `v` or `V` range, which goes on.
+pub fn Selection.toggle_in_run(mut s: Selection, id: u32) {
+    let ranging = s.run is .Extend(how) && how != Extend.Replace
+    if !ranging { s.toggle(id); return }
+    let at: u64 = 0
+    while at < s.flips.len() && s.flips[at] != id { at += 1 }
+    if at < s.flips.len() { s.flips.retain { f => f != id } } else { s.flips.push(id) }
+    s.picked.flip(id)
+    s.touch()
+}
+
+/// Selects from the anchor to the row `to`, and moves the cursor there.
+pub fn Selection.extend_to(mut s: Selection, rows: [u32], to: u64, how: Extend) {
+    if to >= rows.len() { return }
+    let start = row_of(rows, s.anchor)
+    let from = start ?? to
+    if s.run != Run.Extend(how) {
+        s.base = if how == Extend.Replace { Bits.new() } else { s.picked.clone() }
+        s.flips.clear()
+    }
+    s.run = .Extend(how)
+    let next = s.base.clone()
+    for i in std.num.min(from, to)..std.num.max(from, to) + 1 { let _ = next.put(rows[i], how != Extend.Remove) }
+    for id in s.flips { next.flip(id) }
+    s.take(move next)
+    s.set_automatic(false)
+    s.place(rows[to], if start.is_some() { s.anchor } else { rows[to] })
+    s.banded = false
+}
+
+/// Selects every row. The cursor stays, or goes to the first.
+pub fn Selection.all(mut s: Selection, rows: [u32]) {
+    if rows.len() == 0 { return }
+    s.settle()
+    let every = Bits.new()
+    for id in rows { let _ = every.put(id, true) }
+    s.take(move every)
+    s.set_automatic(false)
+    let cursor = if s.cursor == NONE { rows[0] } else { s.cursor }
+    s.place(cursor, if s.anchor == NONE { cursor } else { s.anchor })
+}
+
+/// Selects the rows that weren't.
+pub fn Selection.invert(mut s: Selection, rows: [u32]) {
+    s.settle()
+    let others = Bits.new()
+    for id in rows { if s.automatic || !s.picked.has(id) { let _ = others.put(id, true) } }
+    s.take(move others)
+    s.set_automatic(false)
+}
+
+/// Selects nothing; the cursor stays.
+pub fn Selection.clear(mut s: Selection) {
+    let banded = s.banded
+    s.run = .Nothing
+    s.flips.clear()
+    s.automatic = false
+    if s.picked.len() == 0 { return }
+    s.picked.clear()
+    s.touch()
+    s.banded = banded
+}
+
+/// A selection that loading made stops being one, so that Space adds the entry.
+pub fn Selection.drop_automatic(mut s: Selection) {
+    if s.automatic { s.clear() }
+}
+
+/// Selects these, as something that isn't a key or a click asked for.
+pub fn Selection.set(mut s: Selection, ids: [u32], cursor: u32, anchor: u32, automatic: bool) {
+    s.settle()
+    let next = Bits.new()
+    for id in ids { let _ = next.put(id, true) }
+    s.take(move next)
+    s.set_automatic(automatic)
+    s.place(cursor, anchor)
+}
+
+pub fn Selection.begin_band(mut s: Selection, mode: BandMode) {
+    s.settle()
+    s.set_automatic(false)
+    if mode == BandMode.Replace { s.take(Bits.new()) }
+    s.base = s.picked.clone()
+    s.run = .Band(mode)
+}
+
+/// The band covers these rows now.
+pub fn Selection.band(mut s: Selection, rows: [u32], over: Crossed) {
+    let .Band(mode) = s.run else { return }
+    let next = s.base.clone()
+    for line in over.line0..over.line1 {
+        for i in over.from(line)..std.num.min(over.to(line), rows.len()) {
+            if mode == BandMode.Toggle { next.flip(rows[i]) } else { let _ = next.put(rows[i], true) }
+        }
+    }
+    s.take(move next)
+}
+
+/// The button came up. The cursor goes to the end of the band where the pointer is.
+pub fn Selection.end_band(mut s: Selection, rows: [u32], over: Crossed, backward: bool) {
+    if !s.in_band() { return }
+    s.run = .Nothing
+    if over.ends(rows.len()) is .Some((first, last)) {
+        if backward { s.place(rows[first], rows[last]) } else { s.place(rows[last], rows[first]) }
+    }
+    s.banded = true
+}
+
+/// Escape: back to what was selected before the band.
+pub fn Selection.cancel_band(mut s: Selection) {
+    if !s.in_band() { return }
+    s.run = .Nothing
+    s.take(s.base.clone())
+    s.banded = true
+}
+
+/// An entry is no longer listed. Its cursor and anchor are the caller's to move.
+pub fn Selection.forget(mut s: Selection, id: u32) {
+    let _ = s.base.put(id, false)
+    s.flips.retain { f => f != id }
+    if s.picked.put(id, false) { s.revision += 1 }
+}
+
+/// Only what is shown stays selected.
+pub fn Selection.prune(mut s: Selection, rows: [u32]) {
+    if s.picked.len() == 0 { return }
+    let shown = Bits.new()
+    for id in rows { if s.picked.has(id) { let _ = shown.put(id, true) } }
+    if shown.len() == s.picked.len() { return }
+    s.settle()
+    s.take(move shown)
+}

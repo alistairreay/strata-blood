@@ -1,0 +1,447 @@
+/// What a key does to the cursor and the selection of a listing, in all three views and in the
+/// file chooser: arrows, pages, ranges, and typing the beginning of a name.
+namespace strata.fs.browser
+
+@derive(Copy, Eq)
+pub enum Target {
+    Step(Direction),
+    PageUp, PageDown,
+    HalfUp, HalfDown,
+    First, Last,
+}
+
+@derive(Copy, Eq)
+pub enum Command {
+    /// Goes there and selects only that.
+    Select(Target),
+    /// Selects from the anchor to there.
+    Extend(Target),
+    /// Goes there and leaves the selection, or takes a `v` range along.
+    Cursor(Target),
+    /// The same for a step, which nothing answers at the edge.
+    Nudge(Direction),
+    Toggle,
+    /// Toggles and goes to the next: Space in the 10xer keys.
+    ToggleAdvance,
+    SelectAll,
+    Invert,
+    /// Begins or ends a range that the cursor takes along: `v` adds to the selection, `V` removes.
+    Range(Extend),
+    Clear,
+    Activate,
+    /// Does nothing, and keeps the key from doing something else.
+    Swallow,
+}
+
+/// What a view does about it.
+@derive(Copy, Eq)
+pub enum KeyEffect {
+    /// Scroll until this row is seen.
+    Show(u64),
+    /// Open the entry.
+    Open(u32),
+    /// There is nothing more that way: another column, or the sidebar.
+    Edge(Direction),
+    /// The keyboard was used: draw the focus.
+    Focus,
+    /// Say that there is nothing to select.
+    Nothing,
+    /// The entry was selected already: its preview or child comes at once, not after the pause.
+    Rested,
+}
+
+/// What letters do that aren't bound.
+@derive(Copy, Eq)
+pub enum Letters {
+    Pass,
+    /// `h j k l` are arrows.
+    Arrows,
+    /// They find a name.
+    Find,
+}
+
+@derive(Copy)
+pub struct KeyRules {
+    pub letters: Letters = .Pass,
+    /// Left and Right go on to the line before and after: the icons.
+    pub wrap: bool = false,
+    /// The columns: a step that can't go on selects the entry again, Ctrl+A puts the cursor on the
+    /// last entry, and Left without a cursor leaves.
+    pub columns: bool = false,
+    /// Only one entry can be selected: a chooser for one file.
+    pub single: bool = false,
+}
+
+/// The rules of the views as the original has them.
+pub const LIST_RULES: KeyRules = KeyRules {}
+pub const ICON_RULES: KeyRules = KeyRules { wrap: true }
+pub const COLUMN_RULES: KeyRules = KeyRules { columns: true }
+
+/// How long a prefix can go on.
+priv const FIND_MS: i64 = 1000
+
+pub struct Keys {
+    /// The range `v` or `V` began.
+    pub range: Option<Extend> = .None,
+    /// The selection as this range left it. Anything else that changes it ends the range.
+    priv revision: u64 = 0,
+    /// The edge the last command met, so that a held key says it once.
+    priv edge: Option<Direction> = .None,
+    priv edge_at: u32 = NONE,
+    pub find: Finder = Finder { typed: [] },
+}
+
+pub fn Keys.new() -> Keys { Keys {} }
+
+/// Another folder is shown.
+pub fn Keys.reset(mut k: Keys) { k = Keys {} }
+
+priv enum Landing { At(u64), Edge(Direction), Nowhere }
+
+priv fn step(row: u64, way: Direction, len: u64, l: Layout, rules: KeyRules) -> Landing {
+    if l.next_to(row, way) is .Some(to) { return .At(to) }
+    if rules.wrap && way == Direction.Left && row > 0 { return .At(row - 1) }
+    if rules.wrap && way == Direction.Right && row + 1 < len { return .At(row + 1) }
+    .Edge(way)
+}
+
+priv fn land(target: Target, cursor: Option<u64>, len: u64, l: Layout, rules: KeyRules) -> Landing {
+    if len == 0 { return if target is .Step(way) { .Edge(way) } else { .Nowhere } }
+    let last = len - 1
+    let page = std.num.max(l.page_rows(), 1)
+    let half = std.num.max(page / 2, 1)
+    match target {
+        .First => .At(0),
+        .Last => .At(last),
+        .PageUp | .HalfUp => {
+            let by = if target is .PageUp { page } else { half }
+            if cursor is .Some(row) { .At(if row > by { row - by } else { 0 }) } else { .At(last) }
+        },
+        .PageDown | .HalfDown => {
+            let by = if target is .PageDown { page } else { half }
+            if cursor is .Some(row) { .At(std.num.min(row + by, last)) } else { .At(0) }
+        },
+        .Step(way) => {
+            if cursor is .Some(row) { return step(row, way, len, l, rules) }
+            if way == Direction.Left && rules.columns { return .Edge(way) }
+            .At(if way is .Down | .Right { 0 } else { last })
+        },
+    }
+}
+
+/// Carries out a command. `rows` are the entries in the order they are shown and `l` where they
+/// are; `repeat` tells that the key is held. False when the key isn't for the listing after all.
+pub fn Keys.run(mut k: Keys, command: Command, mut s: Selection, rows: [u32], l: Layout, rules: KeyRules, repeat: bool, mut out: Vec<KeyEffect>) -> bool {
+    if s.revision != k.revision { k.range = .None }
+    let goes_on = command is .Cursor(_) | .ToggleAdvance | .Range(_) | .Activate | .Swallow | .Nudge(_)
+    if !goes_on { k.range = .None }
+    k.find.reset()
+    let edge = k.edge
+    let edge_at = k.edge_at
+    k.edge = .None
+    let taken = k.route(command, mut s, rows, l, rules, mut out)
+    if k.edge is .Some(way) {
+        k.edge_at = s.cursor
+        if !(repeat && edge == .Some(way) && edge_at == s.cursor) { out.push(.Edge(way)) }
+    }
+    k.revision = s.revision
+    taken
+}
+
+priv fn Keys.route(mut k: Keys, command: Command, mut s: Selection, rows: [u32], l: Layout, rules: KeyRules, mut out: Vec<KeyEffect>) -> bool {
+    let len = rows.len()
+    let cursor = row_of(rows, s.cursor)
+    if rules.single {
+        if command is .Extend(target) { return k.route(.Select(target), mut s, rows, l, rules, mut out) }
+        if command is .Toggle | .ToggleAdvance | .SelectAll | .Invert | .Range(_) { return false }
+    }
+    match command {
+        .Select(target) => {
+            match land(target, cursor, len, l, rules) {
+                .At(to) => {
+                    s.only(rows[to])
+                    out.push(.Show(to))
+                    if rules.columns && cursor == .Some(to) { out.push(.Rested) }
+                },
+                .Edge(way) => {
+                    if rules.columns && way is .Up | .Down {
+                        if cursor is .Some(row) { s.only(rows[row]); out.push(.Rested) }
+                    }
+                    k.edge = .Some(way)
+                },
+                .Nowhere => {},
+            }
+            true
+        },
+        .Extend(target) => extend(target, cursor, mut s, rows, l, rules, mut out),
+        .Cursor(target) => {
+            match land(target, cursor, len, l, rules) {
+                .At(to) => { k.go(to, mut s, rows, mut out) },
+                .Edge(way) => { k.edge = .Some(way) },
+                .Nowhere => {},
+            }
+            true
+        },
+        .Nudge(way) => {
+            let .At(to) = land(.Step(way), cursor, len, l, rules) else { return false }
+            k.go(to, mut s, rows, mut out)
+            true
+        },
+        .Toggle => {
+            if len == 0 { return true }
+            let row = cursor ?? 0
+            s.toggle(rows[row])
+            out.push(.Show(row))
+            true
+        },
+        .ToggleAdvance => {
+            if len == 0 { out.push(.Nothing); return true }
+            let row = cursor ?? 0
+            if k.range.is_some() {
+                s.toggle_in_run(rows[row])
+                out.push(.Show(row))
+                return true
+            }
+            s.drop_automatic()
+            s.toggle(rows[row])
+            if row + 1 < len { s.move_cursor(rows[row + 1], false) }
+            out.push(.Show(std.num.min(row + 1, len - 1)))
+            true
+        },
+        .SelectAll => {
+            if len == 0 { out.push(.Nothing); return true }
+            let had_cursor = cursor.is_some()
+            let anchored = s.anchor != NONE
+            s.all(rows)
+            if rules.columns { s.move_cursor(rows[len - 1], !anchored) } else if !had_cursor { out.push(.Show(0)) }
+            out.push(.Focus)
+            true
+        },
+        .Invert => {
+            if len == 0 { out.push(.Nothing) } else { s.invert(rows) }
+            true
+        },
+        .Range(kind) => {
+            if k.range == .Some(kind) { k.range = .None; return true }
+            k.range = .None
+            let .Some(row) = cursor else { out.push(.Nothing); return true }
+            s.drop_automatic()
+            s.move_cursor(rows[row], true)
+            s.extend_to(rows, row, kind)
+            k.range = .Some(kind)
+            out.push(.Show(row))
+            true
+        },
+        .Clear => {
+            if s.count() == 0 { return false }
+            s.clear()
+            out.push(.Focus)
+            true
+        },
+        .Activate => {
+            if len == 0 { return false }
+            if cursor.is_none() { s.only(rows[0]); out.push(.Show(0)) }
+            out.push(.Open(rows[cursor ?? 0]))
+            true
+        },
+        .Swallow => true,
+    }
+}
+
+priv fn Keys.go(k: Keys, to: u64, mut s: Selection, rows: [u32], mut out: Vec<KeyEffect>) {
+    if k.range is .Some(kind) { s.extend_to(rows, to, kind) } else { s.move_cursor(rows[to], false) }
+    out.push(.Show(to))
+}
+
+/// Shift with a movement. Where nothing is selected, a step selects the cursor's entry first.
+priv fn extend(target: Target, cursor: Option<u64>, mut s: Selection, rows: [u32], l: Layout, rules: KeyRules, mut out: Vec<KeyEffect>) -> bool {
+    let len = rows.len()
+    let sideways = target is .Step(way) && way is .Left | .Right
+    if len == 0 { return !sideways }
+    let stepping = target is .Step(_)
+    let origin: u64 = 0
+    let alone = false
+    if cursor is .Some(row) {
+        origin = row
+    } else if !stepping {
+        if land(target, cursor, len, l, rules) is .At(row) { origin = row; alone = true }
+    } else if target is .Step(way) && way is .Up | .Left {
+        origin = len - 1
+    }
+    if sideways {
+        let .Step(way) = target else { return false }
+        let .At(_) = step(origin, way, len, l, rules) else { return false }
+    }
+    let empty = s.count() == 0
+    if empty || row_of(rows, s.anchor).is_none() || cursor.is_none() { s.move_cursor(rows[origin], true) }
+    let to = origin
+    if !(alone || (empty && stepping)) {
+        if land(target, .Some(origin), len, l, rules) is .At(row) { to = row }
+    }
+    s.extend_to(rows, to, .Replace)
+    out.push(.Show(to))
+    true
+}
+
+/// Finding an entry by the beginning of its name.
+pub struct Finder {
+    /// What was typed, as `search_letter` makes it.
+    priv typed: Vec<u32>,
+    priv at: i64 = 0,
+}
+
+/// A letter as searches compare it: lower case, with the Turkish `İ` and `ı` as `i`.
+pub fn search_letter(c: u32) -> u32 {
+    if c < 0x80 { return if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+    if c == 0x130 || c == 0x131 { return 'i' }
+    let .Some(letter) = std.text.Char.check(c) else { return 0xfffd }
+    std.text.lower_char(letter)
+}
+
+/// `text` as searches compare it.
+pub fn search_letters(text: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(text.len)
+    for c in text.chars() { out.push(search_letter(c)) }
+    out
+}
+
+/// Whether a name begins with these letters.
+pub fn begins_with(name: [u8], letters: [u32]) -> bool {
+    // Most names are refused by their first byte.
+    if letters.len() == 0 { return true }
+    if name.len() == 0 { return false }
+    if name[0] < 0x80 && search_letter(name[0].to_u32()) != letters[0] { return false }
+    let shown = std.text.from_utf8_lossy(name)
+    let i: u64 = 0
+    for c in shown.chars() {
+        if i == letters.len() { return true }
+        if search_letter(c) != letters[i] { return false }
+        i += 1
+    }
+    i == letters.len()
+}
+
+pub fn Finder.reset(mut f: Finder) { f.typed.clear() }
+pub fn Finder.open(f: Finder, now: i64) -> bool { !f.typed.is_empty() && now - f.at <= FIND_MS }
+
+/// What to look for, and the row to begin at.
+pub struct Search { pub letters: Vec<u32>, pub from: u64 }
+
+/// A character was typed with the cursor on this row. The same letter again goes on to the next name
+/// that begins with it; other letters stay on a name that still fits.
+pub fn Finder.type(mut f: Finder, c: u32, now: i64, cursor: Option<u64>) -> Search {
+    if !f.open(now) { f.typed.clear() }
+    f.at = now
+    f.typed.push(search_letter(c))
+    let .Some(row) = cursor else { return Search { letters: f.typed.clone(), from: 0 } }
+    let one = true
+    for i in 1..f.typed.len() { if f.typed[i] != f.typed[0] { one = false } }
+    if one { Search { letters: [f.typed[0]], from: row + 1 } } else { Search { letters: f.typed.clone(), from: row } }
+}
+
+/// The first of `len` rows, from where the search begins and around, whose name `begins` with the letters.
+pub fn Search.find(s: Search, len: u64, begins: (u64, [u32]) -> bool) -> Option<u64> {
+    for k in 0..len {
+        let row = (s.from + k) % len
+        if begins(row, s.letters) { return .Some(row) }
+    }
+    .None
+}
+
+/// A key as the listing looks at it. `sym` is an XKB keysym, `text` the character it types or 0.
+@derive(Copy)
+pub struct Stroke { pub sym: u32, pub text: u32 = 0, pub shift: bool = false, pub ctrl: bool = false, pub alt: bool = false, pub logo: bool = false }
+
+/// The arrow a keysym is, also on the number pad.
+priv fn arrow(sym: u32) -> Option<Direction> {
+    match sym {
+        0xff51 | 0xff96 => .Some(.Left),
+        0xff52 | 0xff97 => .Some(.Up),
+        0xff53 | 0xff98 => .Some(.Right),
+        0xff54 | 0xff99 => .Some(.Down),
+        _ => .None,
+    }
+}
+
+priv fn vim(letter: u32) -> Option<Direction> {
+    match letter { 'h' => .Some(.Left), 'j' => .Some(.Down), 'k' => .Some(.Up), 'l' => .Some(.Right), _ => .None }
+}
+
+/// What a key does in the usual keys. `h j k l` count as arrows when `letters` says so.
+pub fn command_of(key: Stroke, letters: Letters) -> Option<Command> {
+    let bare = !(key.ctrl || key.alt || key.logo)
+    if arrow(key.sym) is .Some(way) {
+        let up_down = way is .Up | .Down
+        if key.shift && (up_down || bare) { return .Some(.Extend(.Step(way))) }
+        if bare { return .Some(.Select(.Step(way))) }
+        if key.ctrl && !key.shift && !key.alt && !key.logo {
+            return .Some(if up_down { .Select(if way is .Up { .First } else { .Last }) } else { .Nudge(way) })
+        }
+        return .None
+    }
+    let plain = !(key.ctrl || key.alt)
+    let to: Option<Target> = match key.sym {
+        0xff50 | 0xff95 => if bare { .Some(.First) } else { .None },
+        0xff57 | 0xff9c => if bare { .Some(.Last) } else { .None },
+        // The page keys don't look at the logo key.
+        0xff55 | 0xff9a => if plain { .Some(.PageUp) } else { .None },
+        0xff56 | 0xff9b => if plain { .Some(.PageDown) } else { .None },
+        _ => .None,
+    }
+    if to is .Some(target) { return .Some(if key.shift { .Extend(target) } else { .Select(target) }) }
+    if key.sym == 0xff1b && bare { return .Some(.Clear) }
+    if (key.sym == 0xff0d || key.sym == 0xff8d) && bare && !key.shift { return .Some(.Activate) }
+    if key.ctrl && !key.shift && !key.alt && !key.logo {
+        if key.sym == ' ' { return .Some(.Toggle) }
+        if key.sym == 'a' { return .Some(.SelectAll) }
+    }
+    if letters == Letters.Arrows && bare && !key.shift { if vim(key.sym) is .Some(way) { return .Some(.Select(.Step(way))) } }
+    .None
+}
+
+/// The same in the 10xer keys, where the cursor moves on its own and Space selects.
+pub fn tenxer_command_of(key: Stroke) -> Option<Command> {
+    let bare = !(key.ctrl || key.alt || key.logo)
+    let ctrl = key.ctrl && !(key.shift || key.alt || key.logo)
+    if arrow(key.sym) is .Some(way) {
+        if bare { return .Some(if key.shift { .Swallow } else { .Cursor(.Step(way)) }) }
+        if ctrl && way is .Up | .Down { return .Some(.Cursor(if way is .Up { .First } else { .Last })) }
+        return .None
+    }
+    // A capital has Shift, and its keysym is the capital's.
+    if bare && key.shift {
+        if key.sym == 'G' || key.sym == 'g' { return .Some(.Cursor(.Last)) }
+        if key.sym == 'V' || key.sym == 'v' { return .Some(.Range(.Remove)) }
+        return .None
+    }
+    if bare {
+        if vim(key.sym) is .Some(way) { return .Some(.Cursor(.Step(way))) }
+        return match key.sym {
+            0xff50 | 0xff95 => .Some(.Cursor(.First)),
+            0xff57 | 0xff9c => .Some(.Cursor(.Last)),
+            0xff55 | 0xff9a => .Some(.Cursor(.PageUp)),
+            0xff56 | 0xff9b => .Some(.Cursor(.PageDown)),
+            ' ' => .Some(.ToggleAdvance),
+            'v' => .Some(.Range(.Add)),
+            0xff0d | 0xff8d | 'o' => .Some(.Activate),
+            _ => .None,
+        }
+    }
+    if !ctrl { return .None }
+    match key.sym {
+        0xff55 | 0xff9a | 'b' => .Some(.Cursor(.PageUp)),
+        0xff56 | 0xff9b | 'f' => .Some(.Cursor(.PageDown)),
+        'u' => .Some(.Cursor(.HalfUp)),
+        'd' => .Some(.Cursor(.HalfDown)),
+        ' ' => .Some(.Toggle),
+        'a' => .Some(.SelectAll),
+        'r' => .Some(.Invert),
+        _ => .None,
+    }
+}
+
+/// The character a key adds to a name that is looked for. A space only goes on with one.
+pub fn finds(key: Stroke, finder: Finder, now: i64) -> bool {
+    if key.ctrl || key.alt || key.logo || key.text < 32 || key.text == 127 { return false }
+    key.text != ' ' || finder.open(now)
+}

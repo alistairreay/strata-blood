@@ -1,0 +1,267 @@
+/// What the mouse does in a listing: which press selects, which begins a drag, a rubber band or
+/// a rename, and which click opens.
+namespace strata.fs.browser
+
+@derive(Copy, Eq)
+pub enum Button { Primary, Middle, Secondary }
+
+/// The part of an entry that was hit.
+@derive(Copy, Eq)
+pub enum Spot {
+    Name,
+    /// The icon and the other columns' text.
+    Content,
+    /// Blank space in its row. A drag from there is a rubber band.
+    Gutter,
+}
+
+@derive(Copy)
+pub struct Press {
+    pub button: Button,
+    /// The entry under the pointer, or `NONE`.
+    pub id: u32,
+    pub folder: bool,
+    pub spot: Spot,
+    pub x: f64,
+    pub y: f64,
+    pub ctrl: bool = false,
+    pub shift: bool = false,
+    pub alt: bool = false,
+    pub logo: bool = false,
+    /// In milliseconds.
+    pub now: i64,
+}
+
+@derive(Copy)
+pub struct PointerRules {
+    /// One click opens files, or folders.
+    pub one_click_files: bool = false,
+    pub one_click_folders: bool = false,
+    /// The folder whose column is open next to this one: a click doesn't close it, two do.
+    pub already_open: u32 = NONE,
+    /// A slow second click on the name renames.
+    pub renames: bool = true,
+    pub drags: bool = true,
+    /// Only one entry can be selected.
+    pub single: bool = false,
+    /// What Ctrl+Shift+click does.
+    pub ctrl_shift: Extend = .Replace,
+    /// Where nothing was the anchor yet, Shift+click doesn't make one: List and Icons.
+    pub anchor_stays_missing: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum PointerEffect {
+    Open(u32),
+    /// Selected with one click: show its preview or its column after the usual pause.
+    Clicked(u32),
+    /// The only selected entry was clicked again.
+    Reclicked(u32),
+    /// A press beside all entries.
+    Blank,
+    OpenInTab(u32),
+    OpenInWindow(u32),
+    /// Show it in the preview: the middle button on a file.
+    Preview(u32),
+    /// Drag the selected entries.
+    Drag,
+    /// Begin a rubber band where the button went down.
+    Band(BandMode),
+    Rename(u32),
+    /// Open the menu of the selection, or with `NONE` of the folder.
+    Menu(u32),
+}
+
+pub const DOUBLE_CLICK_MS: i64 = 400
+/// Clicks this far apart still belong together.
+pub const DOUBLE_CLICK_DISTANCE: f64 = 5.0
+/// The pointer may shake this much on either axis before a press is a drag.
+pub const DRAG_DISTANCE: f64 = 8.0
+
+@derive(Copy, Eq)
+priv enum Plan { Drag, Band, Nothing }
+@derive(Copy, Eq)
+priv enum Later { Nothing, Toggle, Extend(Extend) }
+
+@derive(Copy)
+priv struct Held {
+    press: Press,
+    count: u32,
+    plan: Plan = .Nothing,
+    /// What a press on something selected leaves for when the button comes up without a drag.
+    later: Later = .Nothing,
+    /// The press left several entries selected, which a drag takes along and a click doesn't.
+    group: bool = false,
+    /// It was the only selected one already.
+    sole: bool = false,
+    moved: bool = false,
+}
+
+pub struct Pointer {
+    priv held: Option<Held> = .None,
+    /// The press before, which another continues to a double click.
+    priv last: Option<Held> = .None,
+    /// The entry a slow click will rename, when, and the selection it needs.
+    priv rename: u32 = NONE,
+    priv rename_at: i64 = 0,
+    priv rename_revision: u64 = 0,
+}
+
+pub fn Pointer.new() -> Pointer { Pointer {} }
+/// Another folder is shown, or a dialog covers it.
+pub fn Pointer.reset(mut p: Pointer) { p = Pointer {} }
+/// A key was pressed or the wheel turned: no rename.
+pub fn Pointer.interrupt(mut p: Pointer) { p.rename = NONE }
+pub fn Pointer.pressed(p: Pointer) -> bool { p.held.is_some() }
+
+priv fn Pointer.count(mut p: Pointer, at: Press) -> u32 {
+    if p.last is .Some(l) {
+        let b = l.press
+        let near = (at.x - b.x).abs() <= DOUBLE_CLICK_DISTANCE && (at.y - b.y).abs() <= DOUBLE_CLICK_DISTANCE
+        if near && b.button == at.button && b.ctrl == at.ctrl && b.shift == at.shift && b.id == at.id && at.now - b.now < DOUBLE_CLICK_MS {
+            return std.num.min(l.count, 1000) + 1
+        }
+    }
+    1
+}
+
+/// A button went down.
+pub fn Pointer.press(mut p: Pointer, at: Press, mut s: Selection, rows: [u32], rules: PointerRules, mut out: Vec<PointerEffect>) {
+    p.rename = NONE
+    p.held = .None
+    if at.button == Button.Secondary {
+        p.last = .None
+        if at.id != NONE {
+            if s.has(at.id) {
+                s.focus(at.id)
+            } else if s.anchor == NONE && !rules.anchor_stays_missing {
+                s.only(at.id)
+            } else {
+                s.only_under(at.id)
+            }
+        }
+        out.push(.Menu(at.id))
+        return
+    }
+    let h = Held { press: at, count: p.count(at) }
+    p.last = .Some(h)
+    if at.button == Button.Middle {
+        if at.id != NONE { p.held = .Some(h) }
+        return
+    }
+    let modified = at.ctrl || at.shift
+    if at.id == NONE {
+        h.plan = if rules.single { .Nothing } else { .Band }
+        if !modified { s.clear(); out.push(.Blank) }
+        p.held = .Some(h)
+        return
+    }
+    let selected = s.has(at.id)
+    let several = s.count() > 1
+    h.sole = selected && !several
+    // Blank space in the row of a selected entry drags the selection.
+    let on_entry = at.spot != Spot.Gutter || (rules.drags && selected)
+    h.plan = if at.alt || !on_entry { .Band } else if rules.drags { .Drag } else { .Nothing }
+    if rules.single {
+        s.only(at.id)
+        if h.plan == Plan.Band { h.plan = .Nothing }
+    } else if modified {
+        let at_once = on_entry && !at.alt
+        let how: Extend = if at.ctrl { rules.ctrl_shift } else { .Replace }
+        if at.shift {
+            if at_once { extend_click(mut s, rows, at.id, how, rules) } else { h.later = .Extend(how) }
+        } else if at_once && !selected {
+            s.toggle(at.id)
+        } else {
+            h.later = .Toggle
+        }
+    } else if on_entry && selected && several {
+        h.group = true
+        if !s.automatic { s.move_cursor(at.id, true) }
+    } else {
+        s.only(at.id)
+    }
+    p.held = .Some(h)
+}
+
+priv fn extend_click(mut s: Selection, rows: [u32], id: u32, how: Extend, rules: PointerRules) {
+    let missing = rules.anchor_stays_missing && s.anchor == NONE
+    s.extend_to(rows, row_of(rows, id) ?? rows.len(), how)
+    if missing { s.anchor = NONE }
+}
+
+priv fn far(dx: f64, dy: f64) -> bool { dx.abs() > DRAG_DISTANCE || dy.abs() > DRAG_DISTANCE }
+
+/// The pointer is this far from where the button went down.
+pub fn Pointer.moved(mut p: Pointer, dx: f64, dy: f64, mut s: Selection, mut out: Vec<PointerEffect>) {
+    let .Some(h) = p.held else { return }
+    if h.moved || !far(dx, dy) { return }
+    h.moved = true
+    p.last = .None
+    if h.press.button == Button.Primary {
+        // What is dragged with Ctrl stays selected.
+        if h.plan != Plan.Nothing { h.later = .Nothing }
+        if h.plan == Plan.Drag && s.count() > 0 { out.push(.Drag) }
+        if h.plan == Plan.Band { out.push(.Band(band_mode(h.press.ctrl, h.press.shift))) }
+    }
+    p.held = .Some(h)
+}
+
+pub fn band_mode(ctrl: bool, shift: bool) -> BandMode { if ctrl { .Toggle } else if shift { .Add } else { .Replace } }
+
+/// The button came up that far from where it went down. `ctrl` and `shift` are what is held now.
+pub fn Pointer.release(mut p: Pointer, dx: f64, dy: f64, ctrl: bool, shift: bool, now: i64, mut s: Selection, rows: [u32], rules: PointerRules, mut out: Vec<PointerEffect>) {
+    let .Some(h) = p.held else { return }
+    p.held = .None
+    if h.moved || far(dx, dy) { p.last = .None; return }
+    let id = h.press.id
+    if id == NONE { return }
+    if h.press.button == Button.Middle {
+        if h.count != 1 { return }
+        if h.press.folder {
+            out.push(if ctrl || shift { .OpenInWindow(id) } else { .OpenInTab(id) })
+        } else {
+            s.only(id)
+            out.push(.Preview(id))
+        }
+        return
+    }
+    match h.later {
+        .Nothing => {},
+        .Toggle => { s.toggle(id) },
+        .Extend(how) => { extend_click(mut s, rows, id, how, rules) },
+    }
+    if h.press.ctrl || h.press.shift {
+        // A double click that ended up selecting it, not one that took it out.
+        if h.count == 2 && s.has(id) { out.push(.Open(id)) }
+        return
+    }
+    if h.group { s.only(id) }
+    let one = if h.press.folder { rules.one_click_folders } else { rules.one_click_files }
+    let is_open = rules.already_open == id
+    let opens = if one { h.count == 1 || (h.count == 2 && is_open) } else { h.count == 2 }
+    if h.count == 1 && h.sole && !opens { out.push(.Reclicked(id)) }
+    let slow = h.count == 1 && h.sole && rules.renames && h.press.spot == Spot.Name && !h.press.alt && !h.press.logo
+    if slow && (!opens || is_open) {
+        p.rename = id
+        p.rename_at = now + DOUBLE_CLICK_MS
+        p.rename_revision = s.revision
+        return
+    }
+    if opens { out.push(.Open(id)) } else if h.count == 1 { out.push(.Clicked(id)) }
+}
+
+/// The press ends without having been a click: the pointer was taken away, or the entry under it went.
+pub fn Pointer.cancel(mut p: Pointer) { p.held = .None; p.last = .None }
+
+/// When `tick` has something to do.
+pub fn Pointer.due(p: Pointer) -> i64 { if p.rename == NONE { std.i64.MAX } else { p.rename_at } }
+
+pub fn Pointer.tick(mut p: Pointer, now: i64, s: Selection, mut out: Vec<PointerEffect>) {
+    if p.rename == NONE { return }
+    let id = p.rename
+    if s.revision != p.rename_revision { p.rename = NONE; return }
+    if now < p.rename_at { return }
+    p.rename = NONE
+    if s.count() == 1 && s.cursor == id && s.has(id) { out.push(.Rename(id)) }
+}
