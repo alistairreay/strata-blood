@@ -1,0 +1,307 @@
+/// HarfBuzz and FreeType, for text and fonts that one TrueType glyph per character can't do:
+/// joined and stacked scripts, ligatures, emoji, and fonts with other outlines. Both are opened
+/// the first time something needs them, so a window of plain text never pays for them.
+namespace strata.ui.shaping
+
+pub extern service Native {
+    fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, @ptr name: [u8]) -> u64 = "dlsym"
+    /// Any function that takes integers and pointers; one that returns less leaves the rest unset.
+    @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize) -> std.ffi.CSize
+    @indirect priv fn with_text_c(fp: u64, buffer: std.ffi.CSize, @ptr text: [u8], n: i32, from: u32, len: i32) -> std.ffi.CSize
+    @indirect priv fn with_words_c(fp: u64, a: std.ffi.CSize, n: u32, @ptr words: [u64]) -> std.ffi.CSize
+    @indirect priv fn with_floats_c(fp: u64, a: std.ffi.CSize, @ptr floats: [f32], n: u32) -> std.ffi.CSize
+    @indirect priv fn with_count_c(fp: u64, a: std.ffi.CSize, mut n: u32) -> std.ffi.CSize
+    @indirect priv fn open_c(fp: u64, @ptr path: [u8]) -> std.ffi.CSize
+    // These hand back a pointer: it fills the low half of the word on 32 bits.
+    @indirect priv fn new_library_c(fp: u64, @ptr mut out: [u64]) -> i32
+    @indirect priv fn new_face_c(fp: u64, lib: std.ffi.CSize, @ptr path: [u8], index: std.ffi.CLong, @ptr mut out: [u64]) -> i32
+}
+
+priv fn size(v: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(v) }
+pub fn Native.call(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> u64 needs { Native } { Native.call_c(fp, size(a), size(b), size(c), size(d), size(e)).to_u64() }
+priv fn Native.with_text(fp: u64, buffer: u64, text: [u8], n: u64, from: u64, len: u64) -> u64 needs { Native } { Native.with_text_c(fp, size(buffer), text, n.to_i32(), from.to_u32(), len.to_i32()).to_u64() }
+/// `words` are `long`s.
+priv fn Native.with_words(fp: u64, a: u64, words: [u64]) -> u64 needs { Native } { Native.with_words_c(fp, size(a), words.len().to_u32(), strata.sys.native(words)).to_u64() }
+priv fn Native.with_floats(fp: u64, a: u64, floats: [f32], n: u64) -> u64 needs { Native } { Native.with_floats_c(fp, size(a), floats, n.to_u32()).to_u64() }
+priv fn Native.with_count(fp: u64, a: u64, mut n: u32) -> u64 needs { Native } { Native.with_count_c(fp, size(a), mut n).to_u64() }
+priv fn Native.open(fp: u64, path: [u8]) -> u64 needs { Native } { Native.open_c(fp, path).to_u64() }
+priv fn Native.new_face(fp: u64, lib: u64, path: [u8], index: i64, mut out: u64) -> i32 needs { Native } {
+    let word: [u64; 1] = [0]
+    let r = Native.new_face_c(fp, size(lib), path, std.ffi.CLong.from_i64(index), mut word)
+    out = word[0]
+    r
+}
+priv fn Native.new_library(fp: u64, mut out: u64) -> i32 needs { Native } {
+    let word: [u64; 1] = [0]
+    let r = Native.new_library_c(fp, mut word)
+    out = word[0]
+    r
+}
+
+/// The functions used, in this order.
+priv const HB_NAMES: [str; 18] = [
+    "hb_blob_create_from_file", "hb_face_create", "hb_font_create", "hb_font_set_var_coords_design",
+    "hb_buffer_create", "hb_buffer_clear_contents", "hb_buffer_add_utf8", "hb_buffer_set_direction",
+    "hb_buffer_set_script", "hb_buffer_set_language", "hb_shape", "hb_buffer_get_glyph_infos",
+    "hb_buffer_get_glyph_positions", "hb_unicode_funcs_get_default", "hb_unicode_script", "hb_face_get_upem",
+    "hb_language_get_default", "hb_font_set_scale",
+]
+priv const FT_NAMES: [str; 11] = [
+    "FT_Init_FreeType", "FT_New_Face", "FT_Set_Char_Size", "FT_Select_Size", "FT_Load_Glyph", "FT_Outline_Translate",
+    "FT_Render_Glyph", "FT_Get_Char_Index", "FT_Set_Var_Design_Coordinates", "FT_Done_Face", "FT_Outline_Embolden",
+]
+
+/// Where one shaped glyph goes, in the font's units.
+@derive(Copy)
+pub struct Shaped { pub gid: u32, pub cluster: u32, pub advance: i32, pub dx: i32, pub dy: i32 }
+
+/// A face opened by FreeType.
+@derive(Copy)
+pub struct Face {
+    pub at: u64 = 0,
+    pub upem: f64 = 1000.0,
+    pub ascent: f64 = 1.0,
+    pub descent: f64 = 0.25,
+    /// Pictures of a fixed size, in pixels per em; 0 for outlines.
+    pub strike: f64 = 0.0,
+}
+
+/// One drawn glyph: coverage, or colours (blue, green, red, alpha; premultiplied).
+@derive(Copy)
+pub struct Drawn { pub w: i32, pub h: i32, pub left: i32, pub top: i32, pub color: bool }
+
+pub struct Engine {
+    priv hb: Vec<u64> = [],
+    priv ft: Vec<u64> = [],
+    priv hb_tried: bool = false,
+    priv ft_tried: bool = false,
+    priv library: u64 = 0,
+    priv buffer: u64 = 0,
+    priv funcs: u64 = 0,
+    priv scratch: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv positions: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub fn Engine.new() -> Engine { Engine {} }
+
+priv fn word(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+priv fn signed(v: u32) -> i32 { if v < 0x8000_0000 { v.to_i32() } else { (v.to_i64() - 0x1_0000_0000).to_i32() } }
+/// An offset in one of FreeType's structs, with 64-bit words and with 32-bit ones.
+priv fn at(wide: u64, narrow: u64) -> u64 { if strata.sys.narrow() { narrow } else { wide } }
+priv fn long(d: [u8], at: u64) -> u64 { strata.sys.native_at(d, at) }
+
+/// All of `names` from a library, or an empty list. Never closed: the program uses it until it ends.
+priv fn functions(lib: str, names: [str]) -> Vec<u64> needs { Native } {
+    let out: Vec<u64> = []
+    // RTLD_LAZY
+    let h = Native.dlopen("$lib\0", 1)
+    if h == 0 { return out }
+    for n in names {
+        let f = Native.dlsym(h, "$n\0")
+        if f == 0 { return [] }
+        out.push(f)
+    }
+    out
+}
+
+pub fn Engine.can_shape(mut e: Engine) -> bool needs { Native } {
+    if !e.hb_tried {
+        e.hb_tried = true
+        e.hb = functions("libharfbuzz.so.0", HB_NAMES)
+        if e.hb.len() > 0 {
+            e.buffer = Native.call(e.hb[4], 0, 0, 0, 0, 0)
+            e.funcs = Native.call(e.hb[13], 0, 0, 0, 0, 0)
+        }
+    }
+    e.buffer != 0
+}
+
+pub fn Engine.can_draw(mut e: Engine) -> bool needs { Native } {
+    if !e.ft_tried {
+        e.ft_tried = true
+        e.ft = functions("libfreetype.so.6", FT_NAMES)
+        let lib: u64 = 0
+        if e.ft.len() > 0 && Native.new_library(e.ft[0], mut lib) == 0 { e.library = lib }
+    }
+    e.library != 0
+}
+
+// ---- HarfBuzz
+
+/// A font for `shape`, or 0. `axes` are a variable font's settings.
+pub fn Engine.shaper(mut e: Engine, path: str, index: u32, axes: Vec<f64>) -> u64 needs { Native } {
+    if !e.can_shape() { return 0 }
+    let blob = Native.open(e.hb[0], "$path\0")
+    let face = Native.call(e.hb[1], blob, (index & 0xffff).to_u64(), 0, 0, 0)
+    let font = Native.call(e.hb[2], face, 0, 0, 0, 0)
+    if axes.len() > 0 {
+        let v: Vec<f32> = []
+        for a in axes { v.push(a.to_f32()) }
+        let _ = Native.with_floats(e.hb[3], font, v.view_of(), v.len())
+    }
+    // Sixteenths of a unit do not get lost in a font of 1000 units to the em.
+    let _ = Native.call(e.hb[17], font, UNITS.to_u64(), UNITS.to_u64(), 0, 0)
+    font
+}
+
+/// What `shape` measures in: this many to the em.
+pub const UNITS: u32 = 16384
+
+/// The script of a character, as HarfBuzz numbers them.
+pub fn Engine.script(e: Engine, cp: u32) -> u32 needs { Native } { (Native.call(e.hb[14], e.funcs, cp.to_u64(), 0, 0, 0) & 0xffff_ffff).to_u32() }
+pub const COMMON: u32 = 0x5a797979
+pub const INHERITED: u32 = 0x5a696e68
+
+/// Shapes the bytes `from..to` of a text; the rest of it is context. Glyphs come from left to
+/// right, each with the place in the text it stands for.
+pub fn Engine.shape(mut e: Engine, font: u64, text: [u8], from: u64, to: u64, rtl: bool, script: u32, mut out: Vec<Shaped>) needs { Native, strata.sys.Sys } {
+    out.clear()
+    let b = e.buffer
+    let _ = Native.call(e.hb[5], b, 0, 0, 0, 0)
+    let _ = Native.with_text(e.hb[6], b, text, text.len(), from, to - from)
+    let _ = Native.call(e.hb[7], b, if rtl { 5 } else { 4 }, 0, 0, 0)
+    let _ = Native.call(e.hb[8], b, script.to_u64(), 0, 0, 0)
+    let _ = Native.call(e.hb[9], b, Native.call(e.hb[16], 0, 0, 0, 0, 0), 0, 0, 0)
+    let _ = Native.call(e.hb[10], font, b, 0, 0, 0)
+    let n: u32 = 0
+    let infos = Native.with_count(e.hb[11], b, mut n)
+    let places = Native.with_count(e.hb[12], b, mut n)
+    let size = n.to_u64() * 20
+    if size == 0 { return }
+    e.scratch.resize(size, 0)
+    e.positions.resize(size, 0)
+    let _ = strata.sys.Sys.copy_from(mut e.scratch.slice_mut(0, size), infos, size)
+    let _ = strata.sys.Sys.copy_from(mut e.positions.slice_mut(0, size), places, size)
+    let i = e.scratch.view_of()
+    let p = e.positions.view_of()
+    for k in 0..n.to_u64() {
+        let at = k * 20
+        out.push(Shaped { gid: word(i, at), cluster: word(i, at + 8), advance: signed(word(p, at)), dx: signed(word(p, at + 8)), dy: signed(word(p, at + 12)) })
+    }
+}
+
+// ---- FreeType. The offsets are those of its public structs.
+
+priv fn Engine.bytes_at(mut e: Engine, at: u64, n: u64) needs { strata.sys.Sys } {
+    e.scratch.resize(n, 0)
+    let _ = strata.sys.Sys.copy_from(mut e.scratch.slice_mut(0, n), at, n)
+}
+
+priv fn half(d: [u8], at: u64) -> f64 {
+    let v = d[at].to_i32() | d[at + 1].to_i32() << 8
+    (if v >= 32768 { v - 65536 } else { v }).to_f64()
+}
+
+/// Opens a font file; `at` is 0 when it can't be. `axes` are a variable font's settings.
+pub fn Engine.face(mut e: Engine, path: str, index: u32, axes: Vec<f64>) -> Face needs { Native, strata.sys.Sys } {
+    if !e.can_draw() { return Face {} }
+    let face: u64 = 0
+    if Native.new_face(e.ft[1], e.library, "$path\0", (index & 0xffff).to_i64(), mut face) != 0 || face == 0 { return Face {} }
+    if axes.len() > 0 {
+        let v: Vec<u64> = []
+        for a in axes { v.push((a * 65536.0).to_i64().to_u64()) }
+        let _ = Native.with_words(e.ft[8], face, v)
+    }
+    e.bytes_at(face, at(160, 88))
+    let d = e.scratch.view_of()
+    let f = Face { at: face }
+    let scalable = word(d, at(16, 8)) & 1 != 0
+    let sizes = word(d, at(56, 28))
+    let table = long(d, at(64, 32))
+    if scalable {
+        f.upem = half(d, at(136, 68))
+        f.ascent = half(d, at(138, 70)) / f.upem
+        f.descent = (half(d, at(140, 72)) / f.upem).abs()
+        return f
+    }
+    if sizes == 0 { return Face {} }
+    // Pictures: the largest is the one to scale down from.
+    let best: u64 = 0
+    let each = at(32, 16)
+    e.bytes_at(table, sizes.to_u64() * each)
+    let d = e.scratch.view_of()
+    for i in 0..sizes.to_u64() {
+        let ppem = long(d, i * each + at(24, 12)).to_f64() / 64.0
+        if ppem > f.strike { f.strike = ppem; best = i }
+    }
+    if f.strike <= 0.0 || Native.call(e.ft[3], face, best, 0, 0, 0) & 0xffff_ffff != 0 { return Face {} }
+    f
+}
+
+pub fn Engine.glyph_of(e: Engine, f: Face, cp: u32) -> u32 needs { Native } { (Native.call(e.ft[7], f.at, cp.to_u64(), 0, 0, 0) & 0xffff_ffff).to_u32() }
+
+priv const NO_SCALE: u64 = 1
+priv const NO_HINTING: u64 = 2
+priv const NO_BITMAP: u64 = 8
+priv const COLOR: u64 = 0x100000
+
+/// A glyph's advance in ems.
+pub fn Engine.advance(mut e: Engine, f: Face, gid: u32) -> f64 needs { Native, strata.sys.Sys } {
+    let flags = if f.strike > 0.0 { COLOR } else { NO_SCALE }
+    if Native.call(e.ft[4], f.at, gid.to_u64(), flags, 0, 0) & 0xffff_ffff != 0 { return 0.6 }
+    e.bytes_at(f.at + at(152, 84), 8)
+    let slot = long(e.scratch.view_of(), 0)
+    e.bytes_at(slot + at(128, 64), 8)
+    let v = long(e.scratch.view_of(), 0).to_f64()
+    if f.strike > 0.0 { v / 64.0 / f.strike } else { v / f.upem }
+}
+
+/// Draws a glyph `px` pixels to the em, moved right by `shift` of a pixel, and appends it to `out`.
+pub fn Engine.draw(mut e: Engine, f: Face, gid: u32, px: f64, shift: f64, mut out: std.bytes.Bytes) -> Option<Drawn> needs { Native, strata.sys.Sys } {
+    if f.strike <= 0.0 && Native.call(e.ft[2], f.at, 0, (px * 64.0 + 0.5).to_u64(), 72, 72) & 0xffff_ffff != 0 { return .None }
+    let flags = COLOR | NO_HINTING | (if f.strike > 0.0 { 0u64 } else { NO_BITMAP })
+    if Native.call(e.ft[4], f.at, gid.to_u64(), flags, 0, 0) & 0xffff_ffff != 0 { return .None }
+    e.bytes_at(f.at + at(152, 84), 8)
+    let slot = long(e.scratch.view_of(), 0)
+    if f.strike <= 0.0 { let _ = Native.call(e.ft[5], slot + at(200, 108), (shift * 64.0).to_u64(), 0, 0, 0) }
+    if Native.call(e.ft[6], slot, 0, 0, 0, 0) & 0xffff_ffff != 0 { return .None }
+    e.bytes_at(slot + at(152, 76), at(48, 32))
+    let d = e.scratch.view_of()
+    let h = word(d, 0).to_i32()
+    let w = word(d, 4).to_i32()
+    let pitch = signed(word(d, 8))
+    let pixels = long(d, at(16, 12))
+    let mode = d[at(26, 18)]
+    let left = signed(word(d, at(40, 24)))
+    let top = signed(word(d, at(44, 28)))
+    let each: i32 = if mode == 7 { 4 } else { 1 }
+    if w <= 0 || h <= 0 || w > 2048 || h > 2048 || pitch < w * each || pixels == 0 || mode != 2 && mode != 7 { return .None }
+    let size = (pitch * h).to_u64()
+    e.bytes_at(pixels, size)
+    if f.strike > 0.0 { return .Some(shrink(e.scratch.view_of(), w, h, pitch, each, left, top, px / f.strike, mut out)) }
+    let src = e.scratch.view_of()
+    for y in 0..h.to_u64() {
+        let from = y * pitch.to_u64()
+        out.push_bytes(src[from..from + (w * each).to_u64()])
+    }
+    .Some(Drawn { w, h, left, top: 0 - top, color: each == 4 })
+}
+
+/// Scales a picture by averaging what falls into each pixel.
+priv fn shrink(src: [u8], w: i32, h: i32, pitch: i32, each: i32, left: i32, top: i32, k: f64, mut out: std.bytes.Bytes) -> Drawn {
+    let x0 = (left.to_f64() * k).floor()
+    let y0 = (0.0 - top.to_f64() * k).floor()
+    let wide = ((left + w).to_f64() * k).ceil() - x0
+    let high = ((h - top).to_f64() * k).ceil() - y0
+    let n = each.to_u64()
+    for y in 0..high.to_i32() {
+        let a = (y0 + y.to_f64()) / k + top.to_f64()
+        let b = a + 1.0 / k
+        for x in 0..wide.to_i32() {
+            let c = (x0 + x.to_f64()) / k - left.to_f64()
+            let d = c + 1.0 / k
+            let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+            for sy in std.num.max(a.floor().to_i32(), 0)..std.num.min(b.ceil().to_i32(), h) {
+                let high_part = std.num.min(b, sy.to_f64() + 1.0) - std.num.max(a, sy.to_f64())
+                for sx in std.num.max(c.floor().to_i32(), 0)..std.num.min(d.ceil().to_i32(), w) {
+                    let part = high_part * (std.num.min(d, sx.to_f64() + 1.0) - std.num.max(c, sx.to_f64()))
+                    let at = (sy * pitch + sx * each).to_u64()
+                    for i in 0..n { sum[i] += src[at + i].to_f64() * part }
+                }
+            }
+            for i in 0..n { out.push_byte(std.num.clamp(sum[i] * k * k + 0.5, 0.0, 255.0).to_u8()) }
+        }
+    }
+    Drawn { w: wide.to_i32(), h: high.to_i32(), left: x0.to_i32(), top: y0.to_i32(), color: each == 4 }
+}

@@ -1,0 +1,752 @@
+/// The canvas's text. Plain text is one TrueType glyph per character, placed by its advance and
+/// drawn by this program. Anything else (ligatures, joined or stacked scripts, right to left,
+/// emoji) is laid out by HarfBuzz once and remembered.
+namespace strata.ui.canvas
+
+@derive(Copy)
+struct Char { gid: u32, font: u32, advance: f64 }
+
+struct Font {
+    path: str,
+    index: u32,
+    ascent: f64 = 1.0,
+    descent: f64 = 0.25,
+    /// A variable font's settings, when they are not its defaults.
+    axes: Vec<f64> = [],
+    /// TrueType outlines, which this program draws itself; FreeType draws everything else.
+    own: bool = true,
+    color: bool = false,
+    face: strata.ui.shaping.Face = strata.ui.shaping.Face {},
+    shaper: u64 = 0,
+    pairs: strata.ui.ligatures.Pairs = strata.ui.ligatures.Pairs.new(),
+}
+
+/// A glyph of a laid out text, left to right, in ems.
+@derive(Copy)
+struct Placed { gid: u32, font: u32, x: f32, y: f32, before: u32 }
+
+/// What one press of an arrow key passes over, in the order of the text; in ems.
+@derive(Copy)
+struct Stop { at: u32, x0: f32, x1: f32, rtl: bool }
+
+struct Layout { glyphs: Vec<Placed>, stops: Vec<Stop>, width: f64, rtl: bool }
+
+/// The end of a character in the text, and its width.
+@derive(Copy)
+struct Step { from: u64, end: u64, w: f64 }
+
+/// The files for normal and bold text: "path|index|variations" as fc-match answers.
+pub fn Canvas.set_fonts(mut c: Canvas, normal: str, bold: str) needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    c.fonts.clear()
+    c.chars.clear()
+    c.layouts.clear()
+    c.known.clear()
+    c.known_bold.clear()
+    c.homes.clear()
+    let _ = c.add_font(normal, true)
+    let _ = c.add_font(if bold.is_empty() { normal } else { bold }, true)
+    c.ascii = Vec.filled(256, .None)
+}
+
+priv fn Canvas.add_font(mut c: Canvas, name: str, always: bool) -> bool needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let parts = name.trim().split("|")
+    let f = Font { path: parts[0].clone(), index: if parts.len() > 1 { strata.sys.parse.to_u64(parts[1]).to_u32() } else { 0 } }
+    let map = std.os.mmap_ro(f.path) catch { std.os.Errno { .. } => std.ReadMap.empty() }
+    let known = read_font(map.view_of(), if parts.len() > 2 { parts[2].clone() } else { "" }, always, mut f)
+    map.close() catch { std.os.Errno { .. } => {} }
+    let ok = known && f.own
+    if !ok {
+        f.face = c.engine.face(f.path, f.index, f.axes)
+        ok = f.face.at != 0
+        if ok && !known {
+            f.ascent = f.face.ascent
+            f.descent = f.face.descent
+        }
+        f.own = !ok
+    }
+    if ok || always { c.fonts.push(move f) }
+    ok
+}
+
+/// What a font file says about itself. False when it can't be read.
+priv fn read_font(bytes: [u8], settings: str, main: bool, mut f: Font) -> bool {
+    let face = text.font.Face.from_bytes(bytes, f.index & 0xffff) catch { text.font.Error => return false }
+    let m = face.line_metrics(1.0) catch { text.font.Error => return false }
+    f.ascent = m.ascent.to_f64()
+    f.descent = m.descent.to_f64().abs()
+    f.color = has_table(face, "CBDT") || has_table(face, "sbix") || has_table(face, "COLR")
+    if table(face, "fvar") is .Some(d) { f.axes = axes_of(d, f.index >> 16, settings) }
+    f.own = face.outline_format() is .TrueType && !f.color && f.axes.len() == 0
+    if main {
+        if table(face, "GSUB") is .Some(d) {
+            let glyphs: Vec<u32> = Vec.filled(128, 0)
+            for cp in 32u32..127u32 { if face.glyph_id(cp) is .Some(g) { glyphs[cp.to_u64()] = g.to_u32() } }
+            f.pairs = strata.ui.ligatures.read(d, glyphs)
+        }
+    }
+    true
+}
+
+priv fn table(face: text.font.Face, tag: str) -> Option<[u8]> from { face } {
+    let d: [u8] = tag
+    face.table_bytes(text.font.Tag.from_bytes([d[0], d[1], d[2], d[3]]))
+}
+priv fn has_table(face: text.font.Face, tag: str) -> bool { table(face, tag).is_some() }
+
+priv fn be16(d: [u8], at: u64) -> u64 { if at + 1 < d.len() { d[at].to_u64() << 8 | d[at + 1].to_u64() } else { 0 } }
+priv fn fixed(d: [u8], at: u64) -> f64 {
+    let v = (be16(d, at) << 16 | be16(d, at + 2)).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_f64() / 65536.0
+}
+
+/// A number such as "612.5".
+priv fn decimal(d: [u8]) -> f64 {
+    let v: f64 = 0.0
+    let unit: f64 = 0.0
+    for b in d {
+        if b == '.' { unit = 1.0; continue }
+        if b < '0' || b > '9' { continue }
+        v = v * 10.0 + (b - '0').to_f64()
+        unit *= 10.0
+    }
+    let v = if unit > 1.0 { v / unit } else { v }
+    if d.len() > 0 && d[0] == '-' { 0.0 - v } else { v }
+}
+
+/// A variable font's settings: those of its named instance number `instance` (from 1), or those
+/// of `settings` ("wght=600,wdth=100"). Empty when they are the defaults, which the outlines
+/// are drawn in.
+priv fn axes_of(d: [u8], instance: u32, settings: str) -> Vec<f64> {
+    let from = be16(d, 4)
+    let n = be16(d, 8)
+    let size = be16(d, 10)
+    let out: Vec<f64> = []
+    let plain = true
+    for i in 0..n {
+        let at = from + i * size
+        let v = fixed(d, at + 8)
+        if instance >= 1 && instance.to_u64() <= be16(d, 12) { v = fixed(d, from + n * size + (instance.to_u64() - 1) * be16(d, 14) + 4 + i * 4) }
+        for one in settings.split(",") {
+            let k: [u8] = one
+            if k.len() > 5 && k[4] == '=' && at + 4 <= d.len() && k[0..4] == d[at..at + 4] {
+                v = std.num.clamp(decimal(k[5..k.len()]), fixed(d, at + 4), fixed(d, at + 12))
+            }
+        }
+        if v != fixed(d, at + 8) { plain = false }
+        out.push(v)
+    }
+    if plain { [] } else { out }
+}
+
+/// The next character of a UTF-8 text.
+pub fn next_char(d: [u8], mut at: u64) -> u32 {
+    let b = d[at].to_u32()
+    at += 1
+    let more: u64 = if b < 0xc0 { 0 } else if b < 0xe0 { 1 } else if b < 0xf0 { 2 } else { 3 }
+    let v = match more { 0 => b, 1 => b & 0x1f, 2 => b & 0x0f, _ => b & 7 }
+    for _ in 0..more {
+        if at >= d.len() { return 0xfffd }
+        v = v << 6 | d[at].to_u32() & 0x3f
+        at += 1
+    }
+    v
+}
+
+// ---- which font has a character
+
+priv fn lookup(bytes: [u8], index: u32, font: u32, cp: u32) -> Option<Char> {
+    let face = text.font.Face.from_bytes(bytes, index & 0xffff) catch { text.font.Error => return .None }
+    let .Some(g) = face.glyph_id(cp) else { return .None }
+    let gid = g.to_u32()
+    if gid == 0 { return .None }
+    .Some(Char { gid, font, advance: face.advance_width(g).to_f64() / face.metrics().units_per_em.to_f64() })
+}
+
+priv fn Canvas.lookup_in(mut c: Canvas, font: u64, cp: u32) -> Option<Char> needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if font >= c.fonts.len() { return .None }
+    if !c.fonts[font].own {
+        let face = c.fonts[font].face
+        let gid = c.engine.glyph_of(face, cp)
+        return if gid == 0 { .None } else { .Some(Char { gid, font: font.to_u32(), advance: c.engine.advance(face, gid) }) }
+    }
+    let map = std.os.mmap_ro(c.fonts[font].path) catch { std.os.Errno { .. } => return .None }
+    let found = lookup(map.view_of(), c.fonts[font].index, font.to_u32(), cp)
+    map.close() catch { std.os.Errno { .. } => {} }
+    found
+}
+
+/// Characters that are pictures unless something says otherwise.
+priv fn emoji(cp: u32) -> bool {
+    if cp < 0x231a { return false }
+    if cp >= 0x1f000 { return cp <= 0x1faff }
+    let ranges: [(u32, u32); 33] = [
+        (0x231a, 0x231b), (0x23e9, 0x23ec), (0x23f0, 0x23f0), (0x23f3, 0x23f3), (0x25fd, 0x25fe), (0x2614, 0x2615), (0x2648, 0x2653), (0x267f, 0x267f),
+        (0x2693, 0x2693), (0x26a1, 0x26a1), (0x26aa, 0x26ab), (0x26bd, 0x26be), (0x26c4, 0x26c5), (0x26ce, 0x26ce), (0x26d4, 0x26d4), (0x26ea, 0x26ea),
+        (0x26f2, 0x26f3), (0x26f5, 0x26f5), (0x26fa, 0x26fa), (0x26fd, 0x26fd), (0x2705, 0x2705), (0x270a, 0x270b), (0x2728, 0x2728), (0x274c, 0x274c),
+        (0x274e, 0x274e), (0x2753, 0x2755), (0x2757, 0x2757), (0x2795, 0x2797), (0x27b0, 0x27b0), (0x27bf, 0x27bf), (0x2b1b, 0x2b1c), (0x2b50, 0x2b50), (0x2b55, 0x2b55),
+    ]
+    for r in ranges { if cp >= r.0 && cp <= r.1 { return true } }
+    false
+}
+
+/// Characters that belong together get their fallback font together: a block of 256, or all of
+/// Chinese, Japanese and Korean; pictures apart.
+priv fn block(cp: u32, picture: bool) -> u64 {
+    if picture { return 1 }
+    if cp >= 0x2e80 && cp < 0xe000 || cp >= 0x20000 && cp < 0x40000 { 2 } else { (cp >> 8).to_u64() + 16 }
+}
+
+/// Finds a font for a character: the main one, or the one fontconfig names for its kind.
+priv fn Canvas.find(mut c: Canvas, cp: u32, bold: bool, picture: bool) -> Char needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if !picture { if c.lookup_in(if bold { 1 } else { 0 }, cp) is .Some(k) { return k } }
+    let kind = block(cp, picture)
+    if c.homes.lookup(kind) is .Some(f) { if c.lookup_in(f.to_u64(), cp) is .Some(k) { return k } }
+    let hex = ""
+    for i in 0u32..6u32 {
+        let n = (cp >> (20 - i * 4) & 15).to_u64()
+        hex.push("0123456789abcdef"[n..n + 1])
+    }
+    // Each answer costs a program's start; a text of nonsense must not ask for ever.
+    if cp >= 128 && c.asked < 64 {
+        c.asked += 1
+        let answer = strata.sys.child.run(["fc-match", "-f", "%{file}|%{index}|%{fontvariations}", if picture { "emoji:charset=$hex" } else { "monospace:charset=$hex" }])
+        let parts = answer.split("|")
+        let at = c.fonts.len()
+        for i in 2..c.fonts.len() { if c.fonts[i].path == parts[0] && parts.len() > 1 && c.fonts[i].index == strata.sys.parse.to_u64(parts[1]).to_u32() { at = i } }
+        if at < c.fonts.len() || !answer.is_empty() && at < 32 && c.add_font(answer, false) {
+            if c.lookup_in(at, cp) is .Some(k) {
+                let _ = c.homes.insert(kind, at.to_u32())
+                return k
+            }
+        }
+    }
+    if picture { return c.find(cp, bold, false) }
+    for i in 2..c.fonts.len() { if c.lookup_in(i, cp) is .Some(k) { return k } }
+    Char { gid: 0, font: 0, advance: 0.6 } // the font's own "missing" box
+}
+
+priv fn Canvas.char_of(mut c: Canvas, cp: u32, bold: bool) -> Char needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if cp < 128 {
+        let quick = cp.to_u64() + (if bold { 128u64 } else { 0u64 })
+        if quick < c.ascii.len() { if c.ascii[quick] is .Some(k) { return k } }
+        let k = c.find(cp, bold, false)
+        if quick < c.ascii.len() { c.ascii[quick] = .Some(k) }
+        return k
+    }
+    let key = cp.to_u64() | (if bold { 1u64 << 24 } else { 0u64 })
+    if c.chars.lookup(key) is .Some(k) { return k }
+    let k = c.find(cp, bold, emoji(cp))
+    let _ = c.chars.insert(key, k)
+    k
+}
+
+// ---- laying out
+
+/// Characters whose look depends on their neighbours, or that are not drawn left to right.
+priv fn entangled(cp: u32) -> bool {
+    if cp < 0x300 { return false }
+    if cp < 0x1100 { return cp < 0x370 || cp >= 0x483 && cp <= 0x489 || cp >= 0x590 }
+    if cp < 0x2000 { return cp < 0x1e00 }
+    if cp < 0x3000 { return cp >= 0x200b && cp <= 0x200f || cp >= 0x202a && cp <= 0x202e || cp >= 0x2060 && cp <= 0x206f || cp >= 0x20d0 && cp <= 0x20ff }
+    if cp < 0xa4d0 { return cp >= 0x302a && cp <= 0x302f || cp == 0x3099 || cp == 0x309a }
+    if cp < 0xe000 { return cp < 0xac00 || cp > 0xd7a3 }
+    if cp < 0x10000 { return cp >= 0xfb07 && cp <= 0xfe0f || cp >= 0xfe20 && cp <= 0xfe2f || cp >= 0xfe70 && cp <= 0xfeff }
+    if cp < 0x1f000 { return true }
+    if cp <= 0x1faff { return cp >= 0x1f1e6 && cp <= 0x1f1ff || cp >= 0x1f3fb && cp <= 0x1f3ff }
+    cp >= 0xe0000 && cp < 0xf0000
+}
+
+/// Whether HarfBuzz has to lay a text out.
+priv fn Canvas.needs_layout(mut c: Canvas, s: str, bold: bool) -> bool needs { strata.ui.shaping.Native } {
+    let d: [u8] = s
+    let n = if bold { 1u64 } else { 0u64 }
+    if n >= c.fonts.len() { return false }
+    let at: u64 = 0
+    let last: u8 = 0
+    while at < d.len() {
+        let b = d[at]
+        if b < 128 {
+            if c.fonts[n].pairs.has(last, b) { return c.engine.can_shape() }
+            last = b
+            at += 1
+        } else {
+            if entangled(next_char(d, mut at)) { return c.engine.can_shape() }
+            last = 0
+        }
+    }
+    false
+}
+
+/// A piece that is drawn as one: usually one character, with its marks.
+@derive(Copy)
+struct Piece { at: u64, font: u32, script: u32 }
+
+priv fn Canvas.shaper_of(mut c: Canvas, font: u64) -> u64 needs { strata.ui.shaping.Native } {
+    if c.fonts[font].shaper == 0 { c.fonts[font].shaper = c.engine.shaper(c.fonts[font].path, c.fonts[font].index, c.fonts[font].axes) }
+    c.fonts[font].shaper
+}
+
+/// The number of a text's layout. Part of a longer text, a line say, reads in the direction of
+/// the whole: `way` is "<" from right to left, ">" from left to right, "" as the text begins.
+priv fn Canvas.layout(mut c: Canvas, s: str, bold: bool, way: str = "") -> u64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let name = if way.is_empty() { s.clone() } else { "$way$s" }
+    let had = if bold { c.known_bold.lookup(name) } else { c.known.lookup(name) }
+    if had is .Some(n) { return n.to_u64() }
+    let d: [u8] = s
+    let pieces: Vec<Piece> = []
+    let levels: Vec<u8> = []
+    let base: Option<bool> = if way.is_empty() { .None } else { .Some(way == "<") }
+    let script = strata.ui.shaping.COMMON
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let end = std.text.next_grapheme(s, at)
+        let class = ui.tokens.BidiCluster.new()
+        let first = next_char(d, mut at)
+        class.push(first)
+        let picture = emoji(first)
+        if at < end {
+            while at < end {
+                let cp = next_char(d, mut at)
+                class.push(cp)
+                // A sign for pictures, a skin tone, or a joiner between two pictures.
+                if cp == 0xfe0f || cp >= 0x1f3fb && cp <= 0x1f3ff || cp == 0x20e3 { picture = true }
+                if cp == 0xfe0e { picture = false }
+            }
+        }
+        at = end
+        let font = if picture { c.find(first, bold, true).font } else { c.char_of(first, bold).font }
+        let own = c.engine.script(first)
+        if own != strata.ui.shaping.COMMON && own != strata.ui.shaping.INHERITED {
+            // What came before the first letters belongs with them.
+            if script == strata.ui.shaping.COMMON { for i in 0..pieces.len() { pieces[i].script = own } }
+            script = own
+        }
+        pieces.push(Piece { at: from, font, script })
+        let packed = class.finish()
+        let kind = packed & 0x7f
+        if base.is_none() {
+            if kind == ui.tokens.BIDI_L { base = .Some(false) }
+            if kind == ui.tokens.BIDI_R || kind == ui.tokens.BIDI_AL { base = .Some(true) }
+        }
+        levels.push(packed)
+    }
+    let rtl = base ?? false
+    ui.tokens.bidi_resolve_implicit_in_place(mut levels, rtl)
+    let runs: Vec<ui.tokens.BidiRun> = []
+    ui.tokens.bidi_coalesce_and_reorder(levels.view_of(), mut runs)
+
+    let out = Layout { glyphs: [], stops: Vec.filled(pieces.len(), Stop { at: 0, x0: 0.0, x1: 0.0, rtl: false }), width: 0.0, rtl }
+    let shaped: Vec<strata.ui.shaping.Shaped> = []
+    let x: f64 = 0.0
+    let count: u32 = 0
+    for run in runs {
+        let back = run.is_rtl()
+        // Parts of one font and script; in a run from right to left the last part comes first.
+        let parts: Vec<(u64, u64)> = []
+        let from = run.start
+        for i in run.start + 1..run.start + run.len + 1 {
+            if i == run.start + run.len || pieces[i].font != pieces[from].font || pieces[i].script != pieces[from].script {
+                parts.push((from, i))
+                from = i
+            }
+        }
+        for k in 0..parts.len() {
+            let part = parts[if back { parts.len() - 1 - k } else { k }]
+            let one = pieces[part.0]
+            let to = if part.1 < pieces.len() { pieces[part.1].at } else { d.len() }
+            let shaper = c.shaper_of(one.font.to_u64())
+            c.engine.shape(shaper, d, one.at, to, back, one.script, mut shaped)
+            let i: u64 = 0
+            // The pieces still to be given a place, from the end that comes first.
+            let low = part.0
+            let high = part.1
+            while i < shaped.len() {
+                // The glyphs that stand for the same piece of text.
+                let cluster = shaped[i].cluster
+                let start = x
+                while i < shaped.len() && shaped[i].cluster == cluster {
+                    let g = shaped[i]
+                    let k = strata.ui.shaping.UNITS.to_f64()
+                    out.glyphs.push(Placed { gid: g.gid, font: one.font, x: (x + g.dx.to_f64() / k).to_f32(), y: (g.dy.to_f64() / k).to_f32(), before: count })
+                    x += g.advance.to_f64() / k
+                    i += 1
+                }
+                let a = low
+                let b = high
+                if back {
+                    while a < b && pieces[a].at < cluster.to_u64() { a += 1 }
+                    high = a
+                } else {
+                    let next = if i < shaped.len() { shaped[i].cluster.to_u64() } else { ~0u64 }
+                    b = a
+                    while b < high && pieces[b].at < next { b += 1 }
+                    low = b
+                }
+                // A ligature's characters share its width.
+                let each = if b > a { (x - start) / (b - a).to_f64() } else { 0.0 }
+                for p in a..b {
+                    let n = (if back { b - 1 - p } else { p - a }).to_f64()
+                    out.stops[p] = Stop { at: pieces[p].at.to_u32(), x0: (start + each * n).to_f32(), x1: (start + each * (n + 1.0)).to_f32(), rtl: back }
+                }
+                count += 1
+            }
+        }
+    }
+    out.width = x
+    let n = c.layouts.len()
+    c.layouts.push(move out)
+    let _ = if bold { c.known_bold.insert(name, n.to_u32()) } else { c.known.insert(name, n.to_u32()) }
+    n
+}
+
+/// Lists a text's characters and their widths, in the order of the text.
+priv fn Canvas.measure(mut c: Canvas, s: str, st: Style, mut out: Vec<Step>) needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    out.clear()
+    let d: [u8] = s
+    if c.needs_layout(s, st.bold) {
+        let n = c.layout(s, st.bold)
+        let stops = c.layouts[n].stops.len()
+        for i in 0..stops {
+            let p = c.layouts[n].stops[i]
+            let end = if i + 1 < stops { c.layouts[n].stops[i + 1].at.to_u64() } else { d.len() }
+            out.push(Step { from: p.at.to_u64(), end, w: (p.x1 - p.x0).to_f64() * st.size + st.spacing })
+        }
+        return
+    }
+    let at: u64 = 0
+    while at < d.len() {
+        let from = at
+        let cp = next_char(d, mut at)
+        out.push(Step { from, end: at, w: c.char_of(cp, st.bold).advance * st.size + st.spacing })
+    }
+}
+
+priv fn Canvas.way(mut c: Canvas, s: str, bold: bool) -> str needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if !c.needs_layout(s, bold) { "" } else if c.from_right(s, bold) { "<" } else { ">" }
+}
+
+/// Whether a text reads from right to left.
+pub fn Canvas.from_right(mut c: Canvas, s: str, bold: bool = false) -> bool needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if !c.needs_layout(s, bold) { return false }
+    let n = c.layout(s, bold)
+    c.layouts[n].rtl
+}
+
+// ---- drawing
+
+/// The mask of a glyph at a size and a quarter-pixel offset.
+priv fn Canvas.glyph_mask(mut c: Canvas, gid: u32, font: u32, px: f64, quarter: u32) -> u32 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let key = mask_key(gid, font, px, quarter)
+    if c.index.lookup(key) is .Some(m) { return m }
+    let mask = strata.ui.raster.Mask { start: c.atlas.len().to_u32(), w: 0, h: 0, left: 0, top: 0 }
+    let f = font.to_u64()
+    if f < c.fonts.len() && !c.fonts[f].own {
+        if c.engine.draw(c.fonts[f].face, gid, px, quarter.to_f64() / 4.0, mut c.atlas) is .Some(g) {
+            mask = strata.ui.raster.Mask { start: mask.start, w: g.w, h: g.h, left: g.left, top: g.top, color: g.color }
+        }
+    } else if f < c.fonts.len() {
+        c.draw_glyphs([Missing { gid, quarter }], font, px)
+        return c.index.lookup(key) ?? 0
+    }
+    let n = c.masks.len().to_u32()
+    c.masks.push(mask)
+    let _ = c.index.insert(key, n)
+    n
+}
+
+/// A glyph to draw, and how many quarters of a pixel it is moved to the right.
+@derive(Copy)
+struct Missing { gid: u32, quarter: u32 }
+
+/// Draws glyphs of a font that this program reads itself. Opening a font takes far longer than
+/// drawing a glyph of it, so those of a text go together.
+priv fn Canvas.draw_glyphs(mut c: Canvas, all: [Missing], font: u32, px: f64) needs { strata.sys.Sys, std.os.Libc } {
+    let f = font.to_u64()
+    let map = std.os.mmap_ro(c.fonts[f].path) catch { std.os.Errno { .. } => std.ReadMap.empty() }
+    let masks: Vec<strata.ui.raster.Mask> = []
+    let start = c.atlas.len().to_u32()
+    for _ in 0..all.len() { masks.push(strata.ui.raster.Mask { start, w: 0, h: 0, left: 0, top: 0 }) }
+    draw_from(map.view_of(), c.fonts[f].index, all, px, mut c.outline, mut c.scratch, mut c.atlas, mut masks)
+    map.close() catch { std.os.Errno { .. } => {} }
+    for k in 0..all.len() {
+        let _ = c.index.insert(mask_key(all[k].gid, font, px, all[k].quarter), c.masks.len().to_u32())
+        c.masks.push(masks[k])
+    }
+}
+
+@inline
+priv fn mask_key(gid: u32, font: u32, px: f64, quarter: u32) -> u64 {
+    gid.to_u64() << 32 | font.to_u64() << 24 | (px * 64.0 + 0.5).to_u64() << 2 | quarter.to_u64()
+}
+
+/// Draws what a text has from `at` on and was not drawn before.
+priv fn Canvas.fetch(mut c: Canvas, d: [u8], from: u64, st: Style, own: u32, start: f64, right: f64) needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let at = from
+    let pen = start
+    let px = st.size * c.scale
+    let some: Vec<Missing> = []
+    while at < d.len() && pen < right {
+        let cp = next_char(d, mut at)
+        let k = c.char_of(cp, st.bold)
+        if cp != ' ' && k.font == own {
+            let other = c.fonts[own.to_u64()].pairs.between(d, at)
+            let gid = if other != 0 { other } else { k.gid }
+            let quarter = quarter_of(pen)
+            let there = c.index.lookup(mask_key(gid, own, px, quarter)) is .Some(_)
+            for m in some { if m.gid == gid && m.quarter == quarter { there = true } }
+            if !there { some.push(Missing { gid, quarter }) }
+        }
+        pen += k.advance * px + st.spacing * c.scale
+    }
+    if !some.is_empty() { c.draw_glyphs(some.view_of(), own, px) }
+}
+
+@inline
+priv fn quarter_of(pen: f64) -> u32 { ((pen + 0.125 - (pen + 0.125).floor()) * 4.0).to_u32() }
+
+priv fn draw_from(bytes: [u8], index: u32, all: [Missing], px: f64, mut o: strata.ui.raster.Outline, mut scratch: text.font.Scratch, mut atlas: std.bytes.Bytes, mut masks: Vec<strata.ui.raster.Mask>) {
+    let face = text.font.Face.from_bytes(bytes, index & 0xffff) catch { text.font.Error => return }
+    let k = px / face.metrics().units_per_em.to_f64()
+    for n in 0..all.len() {
+        let shift = all[n].quarter.to_f64() / 4.0
+        masks[n].start = atlas.len().to_u32()
+        let .Some(g) = text.font.GlyphId.from_u32(all[n].gid) else { continue }
+        let bounds = face.glyph_bounds(g) catch { text.font.Error => continue }
+        let .Some(b) = bounds else { continue }
+        let left = (b.x_min.to_f64() * k + shift).floor()
+        let top = (b.y_max.to_f64() * k).ceil()
+        let w = ((b.x_max.to_f64() * k + shift).ceil() - left).to_i32()
+        let h = (top - (b.y_min.to_f64() * k).floor()).to_i32()
+        if w <= 0 || h <= 0 || w > 2048 || h > 512 { continue }
+        o.begin(w, h, k.to_f32(), (shift - left).to_f32(), top.to_f32())
+        face.outline_into(g, mut scratch, mut o) catch { text.font.Error => continue }
+        masks[n].w = w
+        masks[n].h = h
+        masks[n].left = left.to_i32()
+        masks[n].top = 0 - top.to_i32()
+        o.finish(mut atlas)
+    }
+}
+
+/// The height of one line of text.
+pub fn Canvas.line_height(c: Canvas, size: f64) -> f64 { ((c.fonts[0].ascent + c.fonts[0].descent) * size - 0.01).ceil() }
+
+pub fn Canvas.width(mut c: Canvas, s: str, st: Style) -> f64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let d: [u8] = s
+    if c.needs_layout(s, st.bold) {
+        let n = c.layout(s, st.bold)
+        return c.layouts[n].width * st.size + st.spacing * c.layouts[n].stops.len().to_f64()
+    }
+    let at: u64 = 0
+    let w = 0.0
+    while at < d.len() {
+        let cp = next_char(d, mut at)
+        w += c.char_of(cp, st.bold).advance * st.size + st.spacing
+    }
+    w
+}
+
+/// Adds one glyph with its origin at `pen`, `up` pixels above the line, to what is being listed.
+priv fn Canvas.put(mut c: Canvas, mask: u32, pen: f64, y: i32, mut area: Area, h: u32) -> u32 {
+    let whole = (pen + 0.125).floor()
+    let m = c.masks[mask.to_u64()]
+    if m.w <= 0 { return h }
+    let g = Glyph { mask, x: whole.to_i32() + m.left, y: y + m.top }
+    area.x0 = std.num.min(area.x0, g.x)
+    area.y0 = std.num.min(area.y0, g.y)
+    area.x1 = std.num.max(area.x1, g.x + m.w)
+    area.y1 = std.num.max(area.y1, g.y + m.h)
+    c.glyphs.push(g)
+    stir(stir(stir(h, mask), bits(g.x)), bits(g.y))
+}
+
+/// Draws one line with its top left corner at (x, y). Answers where it ends.
+pub fn Canvas.text(mut c: Canvas, x: f64, y: f64, s: str, st: Style, way: str = "") -> f64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let d: [u8] = s
+    let pen = x * c.scale
+    let from = c.glyphs.len()
+    let base = c.px(y + c.fonts[0].ascent * st.size)
+    let px = st.size * c.scale
+    let area = Area { x0: 1 << 30, y0: 1 << 30, x1: -1, y1: -1 }
+    let h: u32 = c.generation
+    let right = c.clip.x1.to_f64()
+    if c.needs_layout(s, st.bold) {
+        let n = c.layout(s, st.bold, way)
+        for i in 0..c.layouts[n].glyphs.len() {
+            let g = c.layouts[n].glyphs[i]
+            let at = pen + g.x.to_f64() * px + st.spacing * g.before.to_f64() * c.scale
+            if at < right { h = c.put(c.glyph_mask(g.gid, g.font, px, quarter_of(at)), at, base - (g.y.to_f64() * px + 0.5).floor().to_i32(), mut area, h) }
+        }
+        pen += c.width(s, st) * c.scale
+    } else {
+        let at: u64 = 0
+        let own = if st.bold && c.fonts.len() > 1 { 1u32 } else { 0u32 }
+        while at < d.len() {
+            let before = at
+            let cp = next_char(d, mut at)
+            let k = c.char_of(cp, st.bold)
+            if cp != ' ' && pen < right {
+                let other = if k.font == own { c.fonts[own.to_u64()].pairs.between(d, at) } else { 0 }
+                let gid = if other != 0 { other } else { k.gid }
+                let quarter = quarter_of(pen)
+                let known = c.index.lookup(mask_key(gid, k.font, px, quarter))
+                if known.is_none() && k.font == own && c.fonts[own.to_u64()].own { c.fetch(d, before, st, own, pen, right) }
+                h = c.put(known ?? c.glyph_mask(gid, k.font, px, quarter), pen, base, mut area, h)
+            }
+            pen += k.advance * px + st.spacing * c.scale
+        }
+    }
+    let i = item(.Glyphs, area, st.color)
+    i.from = from.to_u32()
+    i.to = c.glyphs.len().to_u32()
+    i.hash = h
+    c.add(i)
+    pen / c.scale
+}
+
+/// A text cut to a width, with an ellipsis at the end or in the middle.
+pub fn Canvas.fit(mut c: Canvas, s: str, st: Style, w: f64, middle: bool = false) -> str needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if c.width(s, st) <= w + 0.01 { return s.clone() }
+    let steps = std.mem.take(mut c.steps)
+    c.measure(s, st, mut steps)
+    let sum = 0.0
+    for p in steps { sum += p.w }
+    let room = w - c.char_of(0x2026, st.bold).advance * st.size - st.spacing
+    let out = ""
+    if room >= 0.0 {
+        let n = steps.len()
+        let head: u64 = 0
+        let before = 0.0
+        let head_room = if middle { room / 2.0 } else { room }
+        while head < n && before + steps[head].w <= head_room { before += steps[head].w; head += 1 }
+        let tail = n
+        let after = 0.0
+        if middle { while tail > head && after + steps[tail - 1].w <= room - before { tail -= 1; after += steps[tail].w } }
+        while true {
+            let left = if head > 0 { steps[head - 1].end } else { 0 }
+            out = "${s[0..left]}…${s[(if middle && tail < n { steps[tail].from } else { s.len() })..s.len()]}"
+            // Joined letters can be wider where they were cut.
+            if head == 0 || c.width(out, st) <= w + 0.01 { break }
+            head -= 1
+        }
+    }
+    c.steps = move steps
+    out
+}
+
+/// One line in a box, vertically centred, cut when it doesn't fit. Answers its width.
+pub fn Canvas.label(mut c: Canvas, b: Box, s: str, st: Style, align: Align = .Start, middle: bool = false) -> f64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    if s.is_empty() || b.w <= 0.0 { return 0.0 }
+    let shown = c.fit(s, st, b.w, middle)
+    let w = c.width(shown, st)
+    let x = match align {
+        .Left => b.x,
+        .Center => b.x + (b.w - w) / 2.0,
+        .Right => b.x + b.w - w,
+        .Start => if c.from_right(s, st.bold) { b.x + b.w - w } else { b.x },
+    }
+    let _ = c.text(x, b.y + ((b.h - c.line_height(st.size)) / 2.0).floor(), shown, st, c.way(s, st.bold))
+    w
+}
+
+/// Where the lines of a text begin and end when it is wrapped at a width: between words, or
+/// anywhere.
+pub fn Canvas.wrap(mut c: Canvas, s: str, st: Style, w: f64, anywhere: bool = false) -> Vec<(u64, u64)> needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let d: [u8] = s
+    let steps = std.mem.take(mut c.steps)
+    c.measure(s, st, mut steps)
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let gap: u64 = 0 // after the last space of this line
+    let after: u64 = 0 // the step there
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < steps.len() {
+        let p = steps[i]
+        let b = d[p.from]
+        if b == '\n' {
+            out.push((from, p.from))
+            from = p.end
+            gap = p.end
+            after = i + 1
+            sum = 0.0
+            i += 1
+            continue
+        }
+        if sum + p.w > w + 0.01 && p.from > from && b != ' ' {
+            let here = anywhere || gap <= from
+            let cut = if here { p.from } else { gap }
+            out.push((from, cut))
+            from = cut
+            gap = cut
+            sum = 0.0
+            if !here { i = after }
+            continue
+        }
+        sum += p.w
+        i += 1
+        if b == ' ' { gap = p.end; after = i }
+    }
+    out.push((from, d.len()))
+    c.steps = move steps
+    out
+}
+
+/// A wrapped text. Answers its height. At most `max` lines; the last one then ends in "…".
+pub fn Canvas.paragraph(mut c: Canvas, x: f64, y: f64, w: f64, s: str, st: Style, anywhere: bool = false, max: u64 = 1000, spacing: f64 = 1.0) -> f64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let step = c.line_height(st.size) * spacing
+    let lines = c.wrap(s, st, w, anywhere)
+    let n = std.num.min(lines.len(), max)
+    let way = c.way(s, st.bold)
+    let back = way == "<"
+    for i in 0..n {
+        let top = y + step * i.to_f64()
+        let line = if i + 1 == n && lines.len() > n { c.fit(s[lines[i].0..s.len()].clone(), st, w) } else { s[lines[i].0..lines[i].1].clone() }
+        let left = if back { x + w - c.width(line, st) } else { x }
+        let _ = c.text(left, top, line, st, way)
+    }
+    (step * n.to_f64()).ceil()
+}
+
+pub fn Canvas.paragraph_height(mut c: Canvas, w: f64, s: str, st: Style, anywhere: bool = false, max: u64 = 1000, spacing: f64 = 1.0) -> f64 needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    (c.line_height(st.size) * spacing * std.num.min(c.wrap(s, st, w, anywhere).len(), max).to_f64()).ceil()
+}
+
+// ---- text that is edited
+
+/// A place between two characters: its offset in the text, and how far from the left it is.
+@derive(Copy)
+pub struct Edge { pub at: u64, pub x: f64 }
+
+/// Where a cursor can stand, in the order of the text.
+pub fn Canvas.edges(mut c: Canvas, s: str, st: Style) -> Vec<Edge> needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let out: Vec<Edge> = []
+    if c.needs_layout(s, st.bold) {
+        let n = c.layout(s, st.bold)
+        for p in c.layouts[n].stops { out.push(Edge { at: p.at.to_u64(), x: (if p.rtl { p.x1 } else { p.x0 }).to_f64() * st.size }) }
+        out.push(Edge { at: s.len(), x: if c.layouts[n].rtl { 0.0 } else { c.layouts[n].width * st.size } })
+        return out
+    }
+    let steps = std.mem.take(mut c.steps)
+    c.measure(s, st, mut steps)
+    let x = 0.0
+    out.push(Edge { at: 0, x })
+    for p in steps { x += p.w; out.push(Edge { at: p.end, x }) }
+    c.steps = move steps
+    out
+}
+
+/// The stretches, from and to, that the bytes `from..to` of a text cover.
+pub fn Canvas.marked(mut c: Canvas, s: str, st: Style, from: u64, to: u64) -> Vec<(f64, f64)> needs { strata.sys.Sys, std.os.Libc, strata.ui.shaping.Native } {
+    let out: Vec<(f64, f64)> = []
+    if c.needs_layout(s, st.bold) {
+        let n = c.layout(s, st.bold)
+        for p in c.layouts[n].stops {
+            if p.at.to_u64() >= from && p.at.to_u64() < to { out.push((p.x0.to_f64() * st.size, p.x1.to_f64() * st.size)) }
+        }
+        return out
+    }
+    out.push((c.width(s[0..from].clone(), st), c.width(s[0..to].clone(), st)))
+    out
+}

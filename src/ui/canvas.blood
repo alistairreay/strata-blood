@@ -1,0 +1,501 @@
+/// What a frame looks like, as a list of things to paint, and the painting of only those parts
+/// that differ from what a buffer already shows.
+///
+/// The interface lists the whole window every time. Each item is hashed into the tiles it
+/// touches; a tile whose hash is the one the buffer was painted with is left alone. So a number
+/// that changes costs the few tiles under it, however the list came about.
+namespace strata.ui.canvas
+
+pub const TILE_W: i32 = 64
+pub const TILE_H: i32 = 24
+/// More changed areas than this are given as one.
+priv const MANY: u64 = 8
+
+/// A rectangle in the interface's own pixels.
+@derive(Copy)
+pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+pub fn box(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
+pub fn Box.right(b: Box) -> f64 { b.x + b.w }
+pub fn Box.bottom(b: Box) -> f64 { b.y + b.h }
+pub fn Box.inset(b: Box, by: f64) -> Box { Box { x: b.x + by, y: b.y + by, w: b.w - 2.0 * by, h: b.h - 2.0 * by } }
+pub fn Box.has(b: Box, x: f64, y: f64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
+
+/// A rectangle in device pixels; x1 and y1 are outside.
+@derive(Copy)
+pub struct Area { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32 }
+
+pub fn Area.and(a: Area, b: Area) -> Area {
+    Area { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
+}
+pub fn Area.empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+@derive(Copy, Eq)
+pub enum Kind { Fill, Frame, Glyphs, Lines }
+
+@derive(Copy)
+pub struct Item {
+    kind: Kind,
+    area: Area,
+    /// `area` inside its clip.
+    seen: Area,
+    color: u32,
+    /// Corner radius; for lines, half their width in 1/256 pixels.
+    radius: i32,
+    /// Line width of a frame.
+    line: i32,
+    from: u32,
+    to: u32,
+    hash: u32,
+}
+
+@derive(Copy)
+struct Glyph { mask: u32, x: i32, y: i32 }
+
+@derive(Copy)
+pub struct Style { pub size: f64, pub color: u32, pub bold: bool = false, pub spacing: f64 = 0.0 }
+
+@derive(Copy, Eq)
+/// `Start` is the side the text begins on: the right one for Arabic.
+pub enum Align { Start, Left, Center, Right }
+
+pub struct Canvas {
+    /// Size in device pixels.
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    /// Device pixels per interface pixel.
+    pub scale: f64 = 1.0,
+    /// Fades whatever is added.
+    pub alpha: f64 = 1.0,
+    pub clip: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 },
+    items: Vec<Item> = [],
+    glyphs: Vec<Glyph> = [],
+    points: Vec<f64> = [],
+    hashes: Vec<u32> = [],
+    /// What was last given to the compositor.
+    shown: Vec<u32> = [],
+    band: Vec<u32> = [],
+    cover: std.bytes.Bytes = std.bytes.Bytes.new(),
+    // Text.
+    fonts: Vec<Font> = [],
+    ascii: Vec<Option<Char>> = [],
+    chars: Map<u64, Char> = Map.new(),
+    index: Map<u64, u32> = Map.new(),
+    masks: Vec<strata.ui.raster.Mask> = [],
+    atlas: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Texts that were shaped, by what they say, for normal and for bold.
+    layouts: Vec<Layout> = [],
+    known: Map<str, u32> = Map.new(),
+    known_bold: Map<str, u32> = Map.new(),
+    engine: strata.ui.shaping.Engine = strata.ui.shaping.Engine.new(),
+    steps: Vec<Step> = [],
+    /// The fallback font of each block of characters.
+    homes: Map<u64, u32> = Map.new(),
+    /// How often fontconfig was asked for a font.
+    asked: u32 = 0,
+    outline: strata.ui.raster.Outline = strata.ui.raster.Outline.new(),
+    scratch: text.font.Scratch = text.font.Scratch.new(),
+    /// Counts the times the atlas was emptied: masks have other numbers after that.
+    generation: u32 = 1,
+}
+
+/// Bytes of drawn glyphs that are kept, for a window that is not enlarged.
+priv const ATLAS_MAX: f64 = 393216.0
+
+@inline
+@overflow(wrap)
+fn stir(h: u32, v: u32) -> u32 {
+    let x = (h ^ v) * 0x9e3779b1
+    x ^ (x >> 15)
+}
+
+pub fn Canvas.new() -> Canvas { Canvas {} }
+
+/// Starts a new frame.
+pub fn Canvas.begin(mut c: Canvas, w: i32, h: i32, scale: f64) {
+    if c.atlas.len().to_f64() > ATLAS_MAX * std.num.max(scale * scale, 1.0) {
+        c.atlas.clear()
+        c.masks.clear()
+        c.index.clear()
+        c.generation += 1
+    }
+    if c.layouts.len() > 600 {
+        c.layouts.clear()
+        c.known.clear()
+        c.known_bold.clear()
+    }
+    c.w = w
+    c.h = h
+    c.scale = scale
+    c.alpha = 1.0
+    c.clip = Area { x0: 0, y0: 0, x1: w, y1: h }
+    c.items.clear()
+    c.glyphs.clear()
+    c.points.clear()
+}
+
+@inline
+fn Canvas.px(c: Canvas, v: f64) -> i32 { (v * c.scale + 0.5).floor().to_i32() }
+
+priv fn Canvas.area(c: Canvas, b: Box) -> Area {
+    Area { x0: c.px(b.x), y0: c.px(b.y), x1: c.px(b.x + b.w), y1: c.px(b.y + b.h) }
+}
+
+/// Narrows the clip and answers the one before, to put back.
+pub fn Canvas.clip_to(mut c: Canvas, b: Box) -> Area {
+    let old = c.clip
+    c.clip = c.area(b).and(old)
+    old
+}
+
+/// What a box shows inside the clip, in interface pixels.
+pub fn Canvas.visible(c: Canvas, b: Box) -> Box {
+    let a = c.area(b).and(c.clip)
+    Box { x: a.x0.to_f64() / c.scale, y: a.y0.to_f64() / c.scale, w: std.num.max(a.x1 - a.x0, 0).to_f64() / c.scale, h: std.num.max(a.y1 - a.y0, 0).to_f64() / c.scale }
+}
+
+fn Canvas.add(mut c: Canvas, i: Item) {
+    let alpha = c.alpha
+    let color = if alpha < 1.0 { strata.ui.theme.with_alpha(i.color, (i.color >> 24).to_f64() / 255.0 * alpha) } else { i.color }
+    let seen = i.area.and(c.clip)
+    if color >> 24 == 0 || seen.empty() { return }
+    let h = stir(i.hash ^ (match i.kind { .Fill => 1u32, .Frame => 2u32, .Glyphs => 3u32, .Lines => 4u32 }), color)
+    for v in [i.area.x0, i.area.y0, i.area.x1, i.area.y1, seen.x0, seen.y0, seen.x1, seen.y1, i.radius, i.line] { h = stir(h, bits(v)) }
+    let item = i
+    item.color = color
+    item.seen = seen
+    item.hash = h
+    c.items.push(item)
+}
+
+@inline
+fn bits(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+
+fn item(kind: Kind, area: Area, color: u32) -> Item {
+    Item { kind, area, seen: area, color, radius: 0, line: 0, from: 0, to: 0, hash: 0 }
+}
+
+pub fn Canvas.fill(mut c: Canvas, b: Box, color: u32, radius: f64 = 0.0) {
+    let i = item(.Fill, c.area(b), color)
+    i.radius = c.px(radius)
+    c.add(i)
+}
+
+/// An outline inside the box's edges.
+pub fn Canvas.frame(mut c: Canvas, b: Box, color: u32, radius: f64 = 0.0, line: f64 = 1.0) {
+    let i = item(.Frame, c.area(b), color)
+    i.radius = c.px(radius)
+    i.line = std.num.max(c.px(line), 1)
+    c.add(i)
+}
+
+/// A line through points (x, y, x, y, ...) in interface pixels.
+pub fn Canvas.lines(mut c: Canvas, b: Box, points: Vec<f64>, color: u32, width: f64) {
+    let i = item(.Lines, c.area(b), color)
+    i.from = c.points.len().to_u32()
+    let h: u32 = 0
+    for p in points {
+        let v = p * c.scale
+        h = stir(h, bits((v * 64.0).to_i32()))
+        c.points.push(v)
+    }
+    i.to = c.points.len().to_u32()
+    i.radius = (width * c.scale * 128.0).to_i32()
+    i.hash = h
+    c.add(i)
+}
+
+/// A line icon in a square at (x, y).
+pub fn Canvas.icon(mut c: Canvas, x: f64, y: f64, size: f64, icon: strata.ui.icons.Icon, color: u32) {
+    let d = icon.path()
+    if d.is_empty() { return }
+    let px = std.num.max(c.px(size), 1)
+    let key = 1u64 << 63 | icon.number().to_u64() << 32 | px.to_u64()
+    let mask: u32 = 0
+    if c.index.lookup(key) is .Some(m) {
+        mask = m
+    } else {
+        let start = c.atlas.len().to_u32()
+        strata.ui.raster.stroke_icon(d, px, 2.0, mut c.atlas)
+        mask = c.masks.len().to_u32()
+        c.masks.push(strata.ui.raster.Mask { start, w: px, h: px, left: 0, top: 0 })
+        let _ = c.index.insert(key, mask)
+    }
+    let g = Glyph { mask, x: c.px(x), y: c.px(y) }
+    let i = item(.Glyphs, Area { x0: g.x, y0: g.y, x1: g.x + px, y1: g.y + px }, color)
+    i.from = c.glyphs.len().to_u32()
+    i.to = i.from + 1
+    i.hash = stir(c.generation, mask)
+    c.glyphs.push(g)
+    c.add(i)
+}
+
+/// A line icon in the middle of a box.
+pub fn Canvas.icon_in(mut c: Canvas, b: Box, size: f64, icon: strata.ui.icons.Icon, color: u32) {
+    c.icon(b.x + ((b.w - size) / 2.0).round(), b.y + ((b.h - size) / 2.0).round(), size, icon, color)
+}
+
+// ---- painting
+
+priv fn cols(w: i32) -> i32 { (w + TILE_W - 1) / TILE_W }
+
+priv fn Canvas.hash_tiles(mut c: Canvas) {
+    let across = cols(c.w)
+    let down = (c.h + TILE_H - 1) / TILE_H
+    let n = (across * down).to_u64()
+    if c.hashes.len() != n { c.hashes = Vec.filled(n, 0) }
+    std.slice.fill(mut c.hashes.view_of_mut(), 0x55aa)
+    for i in c.items {
+        for ty in i.seen.y0 / TILE_H..(i.seen.y1 - 1) / TILE_H + 1 {
+            for tx in i.seen.x0 / TILE_W..(i.seen.x1 - 1) / TILE_W + 1 {
+                let at = (ty * across + tx).to_u64()
+                c.hashes[at] = stir(c.hashes[at], i.hash)
+            }
+        }
+    }
+}
+
+/// Forgets what was shown, so that `render` gives everything.
+pub fn Canvas.repaint(mut c: Canvas) { c.shown.clear() }
+
+/// The parts of the window whose hash is not the one in `old`, a tile high each.
+priv fn Canvas.differing(c: Canvas, old: Vec<u32>) -> Vec<Area> {
+    let out: Vec<Area> = []
+    let across = cols(c.w)
+    let all = old.len() != c.hashes.len()
+    for ty in 0..c.hashes.len().to_i32() / across {
+        let row = (ty * across).to_u64()
+        let tx: i32 = 0
+        while tx < across {
+            if !all && old[row + tx.to_u64()] == c.hashes[row + tx.to_u64()] { tx += 1; continue }
+            let end = tx + 1
+            while end < across && (all || old[row + end.to_u64()] != c.hashes[row + end.to_u64()]) { end += 1 }
+            out.push(Area { x0: tx * TILE_W, y0: ty * TILE_H, x1: std.num.min(end * TILE_W, c.w), y1: std.num.min((ty + 1) * TILE_H, c.h) })
+            tx = end
+        }
+    }
+    out
+}
+
+/// What changed since the last call, for the compositor, when all is painted anew: a tall list is
+/// one area, because the compositor draws each by itself.
+pub fn Canvas.changes(mut c: Canvas) -> Vec<Area> {
+    c.hash_tiles()
+    let damage = c.differing(c.shown)
+    if damage.is_empty() { return damage }
+    c.shown = c.hashes.clone()
+    let whole = damage[0]
+    for a in damage { whole = Area { x0: std.num.min(whole.x0, a.x0), y0: std.num.min(whole.y0, a.y0), x1: std.num.max(whole.x1, a.x1), y1: std.num.max(whole.y1, a.y1) } }
+    if damage.len() > MANY { [whole] } else { damage }
+}
+
+/// What to paint in a buffer that shows what `seen` says, and what changed since the last call,
+/// for the compositor. Nothing changed: two empty lists.
+priv fn Canvas.plan(mut c: Canvas, mut seen: Vec<u32>) -> (Vec<Area>, Vec<Area>) {
+    c.hash_tiles()
+    let damage = c.differing(c.shown)
+    if damage.is_empty() { return ([], []) }
+    let stale = c.differing(seen)
+    seen = c.hashes.clone()
+    c.shown = c.hashes.clone()
+    (stale, damage)
+}
+
+/// Paints what `seen`, the hashes of a buffer at `base`, does not have yet, and answers what
+/// changed since the last call.
+pub fn Canvas.render(mut c: Canvas, mut seen: Vec<u32>, base: u64) -> Vec<Area> needs { strata.sys.Sys } {
+    let (stale, damage) = c.plan(mut seen)
+    let stride = c.w.to_u64()
+    if c.band.len() != stride * TILE_H.to_u64() { c.band = Vec.filled(stride * TILE_H.to_u64(), 0) }
+    for a in stale {
+        c.paint(a)
+        let n = (a.x1 - a.x0).to_u64()
+        let rows = (a.y1 - a.y0).to_u64()
+        let to = base + (a.y0.to_u64() * stride + a.x0.to_u64()) * 4
+        if n == stride {
+            let _ = strata.sys.Sys.copy_words_to(to, c.band.view_of(), n * rows * 4)
+        } else {
+            for y in 0..rows {
+                let from = y * stride + a.x0.to_u64()
+                let _ = strata.sys.Sys.copy_words_to(to + y * stride * 4, c.band.view_of()[from..from + n], n * 4)
+            }
+        }
+    }
+    damage
+}
+
+/// Whether an item covers an area with one colour.
+pub fn Item.hides(i: Item, a: Area) -> bool {
+    i.kind == .Fill && i.radius == 0 && i.color >> 24 == 255 && i.seen.x0 <= a.x0 && i.seen.y0 <= a.y0 && i.seen.x1 >= a.x1 && i.seen.y1 >= a.y1
+}
+
+/// The first item that shows in an area: whatever lies under the last opaque cover does not.
+pub fn Canvas.first_seen(c: Canvas, a: Area) -> u64 {
+    let first = c.items.len()
+    while first > 0 {
+        first -= 1
+        let i = c.items[first]
+        if i.hides(a) { break }
+    }
+    first
+}
+
+/// Paints one part of a band of tiles into `band`, whose first row is `a.y0`.
+priv fn Canvas.paint(mut c: Canvas, a: Area) {
+    for n in c.first_seen(a)..c.items.len() {
+        let i = c.items[n]
+        let r = i.seen.and(a)
+        if r.empty() { continue }
+        match i.kind {
+            .Fill => if i.radius == 0 { fill(mut c.band, c.w, a.y0, r, i.color) } else { round(mut c.band, c.w, a.y0, r, i, false) },
+            .Frame => round(mut c.band, c.w, a.y0, r, i, true),
+            .Glyphs => {
+                for g in i.from.to_u64()..i.to.to_u64() {
+                    let k = c.glyphs[g]
+                    let m = c.masks[k.mask.to_u64()]
+                    let s = Area { x0: k.x, y0: k.y, x1: k.x + m.w, y1: k.y + m.h }.and(r)
+                    if s.empty() { continue }
+                    let start = m.start.to_u64()
+                    if m.color { picture(mut c.band, c.w, a.y0, s, c.atlas.view_of()[start..start + (m.w * m.h * 4).to_u64()], m.w, k.x, k.y, i.color >> 24); continue }
+                    stamp(mut c.band, c.w, a.y0, s, c.atlas.view_of()[start..start + (m.w * m.h).to_u64()], m.w, k.x, k.y, i.color)
+                }
+            },
+            .Lines => c.paint_lines(a.y0, r, i),
+        }
+    }
+}
+
+/// `p` with a colour over it; a is 0 to 256.
+@inline
+priv fn over(p: u32, rb: u32, g: u32, a: u32) -> u32 {
+    let k = 256 - a
+    let x = ((p & 0xff00ff) * k + rb * a + 0x800080) >> 8 & 0xff00ff
+    let y = ((p & 0x00ff00) >> 8) * k + g * a + 0x80 & 0xff00
+    0xff000000 | x | y
+}
+
+@inline
+priv fn weight(alpha: u32) -> u32 { alpha + (alpha >> 7) }
+
+priv fn fill(mut band: Vec<u32>, stride: i32, top: i32, r: Area, color: u32) {
+    let a = weight(color >> 24)
+    let rb = color & 0xff00ff
+    let g = color >> 8 & 0xff
+    for y in r.y0..r.y1 {
+        let from = ((y - top) * stride + r.x0).to_u64()
+        let row = band.slice_mut(from, from + (r.x1 - r.x0).to_u64())
+        if a == 256 {
+            std.slice.fill(mut row, color)
+        } else {
+            for i in 0..row.len() { row[i] = over(row[i], rb, g, a) }
+        }
+    }
+}
+
+/// How much of the pixel at distance (x, y) from a box's nearest corner lies inside the corner.
+priv fn corner(x: i32, y: i32, radius: i32) -> f64 {
+    if x >= radius || y >= radius { return 1.0 }
+    let dx = (radius - x).to_f64() - 0.5
+    let dy = (radius - y).to_f64() - 0.5
+    std.num.clamp(radius.to_f64() + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0)
+}
+
+/// A box with round corners, or only its outline.
+priv fn round(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item, hollow: bool) {
+    let b = i.area
+    let rb = i.color & 0xff00ff
+    let g = i.color >> 8 & 0xff
+    let radius = std.num.min(i.radius, std.num.min(b.x1 - b.x0, b.y1 - b.y0) / 2)
+    let edge = std.num.max(radius, i.line)
+    let full = (i.color >> 24).to_f64()
+    for y in r.y0..r.y1 {
+        let dy = std.num.min(y - b.y0, b.y1 - 1 - y)
+        let flat = dy >= edge
+        let x = r.x0
+        while x < r.x1 {
+            let dx = std.num.min(x - b.x0, b.x1 - 1 - x)
+            if dx >= edge && (flat || dy >= i.line && !hollow || dy >= radius || hollow && dy < i.line || hollow && dy >= i.line && dy >= radius) {
+                // The straight part between the corners, in one go.
+                let end = std.num.min(r.x1, b.x1 - edge)
+                let inside = !hollow || dy < i.line
+                if inside { fill(mut band, stride, top, Area { x0: x, y0: y, x1: end, y1: y + 1 }, i.color) }
+                x = std.num.max(end, x + 1)
+                continue
+            }
+            let c = corner(dx, dy, radius)
+            if hollow && dx >= i.line && dy >= i.line { c -= corner(dx - i.line, dy - i.line, std.num.max(radius - i.line, 0)) }
+            if c > 0.0 {
+                let at = ((y - top) * stride + x).to_u64()
+                band[at] = over(band[at], rb, g, weight((c * full + 0.5).to_u32()))
+            }
+            x += 1
+        }
+    }
+}
+
+/// A colour through a coverage mask whose corner is at (mx, my).
+priv fn stamp(mut band: Vec<u32>, stride: i32, top: i32, r: Area, mask: [u8], mw: i32, mx: i32, my: i32, color: u32) {
+    let full = weight(color >> 24)
+    let rb = color & 0xff00ff
+    let g = color >> 8 & 0xff
+    let n = (r.x1 - r.x0).to_u64()
+    for y in r.y0..r.y1 {
+        let from = ((y - my) * mw + r.x0 - mx).to_u64()
+        let src = mask[from..from + n]
+        let to = ((y - top) * stride + r.x0).to_u64()
+        let row = band.slice_mut(to, to + n)
+        for i in 0..n {
+            let m = src[i].to_u32()
+            if m != 0 { row[i] = over(row[i], rb, g, weight(m) * full >> 8) }
+        }
+    }
+}
+
+/// A picture whose corner is at (mx, my): blue, green, red and alpha, premultiplied.
+priv fn picture(mut band: Vec<u32>, stride: i32, top: i32, r: Area, src: [u8], mw: i32, mx: i32, my: i32, alpha: u32) {
+    let full = weight(alpha)
+    for y in r.y0..r.y1 {
+        for x in r.x0..r.x1 {
+            let from = (((y - my) * mw + x - mx) * 4).to_u64()
+            let a = weight(src[from + 3].to_u32()) * full >> 8
+            if a == 0 { continue }
+            let at = ((y - top) * stride + x).to_u64()
+            let p = band[at]
+            let out: u32 = 0xff000000
+            for i in 0u32..3u32 {
+                let v = (src[from + i.to_u64()].to_u32() * full + (p >> (i * 8) & 255) * (256 - a) + 128) >> 8
+                out |= std.num.min(v, 255) << (i * 8)
+            }
+            band[at] = out
+        }
+    }
+}
+
+priv fn Canvas.paint_lines(mut c: Canvas, top: i32, r: Area, i: Item) {
+    let w = (r.x1 - r.x0).to_u64()
+    c.cover.clear()
+    c.cover.resize(w * (r.y1 - r.y0).to_u64(), 0)
+    let half = i.radius.to_f64() / 256.0
+    let reach = half + 1.0
+    let n = i.from.to_u64()
+    while n + 3 < i.to.to_u64() {
+        let ax = c.points[n]
+        let ay = c.points[n + 1]
+        let bx = c.points[n + 2]
+        let by = c.points[n + 3]
+        n += 2
+        let x0 = std.num.max(r.x0, (std.num.min(ax, bx) - reach).floor().to_i32())
+        let x1 = std.num.min(r.x1, (std.num.max(ax, bx) + reach).ceil().to_i32())
+        let y0 = std.num.max(r.y0, (std.num.min(ay, by) - reach).floor().to_i32())
+        let y1 = std.num.min(r.y1, (std.num.max(ay, by) + reach).ceil().to_i32())
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let d = strata.ui.raster.distance2(x.to_f64() + 0.5, y.to_f64() + 0.5, ax, ay, bx, by).sqrt()
+                let v = (std.num.clamp(half + 0.5 - d, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+                let at = (y - r.y0).to_u64() * w + (x - r.x0).to_u64()
+                if v > c.cover.byte(at) { c.cover.set(at, v) }
+            }
+        }
+    }
+    stamp(mut c.band, c.w, top, r, c.cover.view_of(), w.to_i32(), r.x0, r.y0, i.color)
+}

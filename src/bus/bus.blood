@@ -1,0 +1,266 @@
+/// Just enough of D-Bus: calls, answers and signals over a socket, without waiting for any of them.
+namespace strata.bus
+
+pub const CALL: u8 = 1
+pub const ANSWER: u8 = 2
+pub const ERROR: u8 = 3
+pub const SIGNAL: u8 = 4
+
+/// Flags of a call.
+pub const NO_ANSWER: u8 = 1
+pub const NO_START: u8 = 2
+
+pub struct Message {
+    pub kind: u8,
+    pub flags: u8,
+    pub serial: u32,
+    pub reply_to: u32 = 0,
+    pub path: str = "",
+    pub interface: str = "",
+    pub member: str = "",
+    pub sender: str = "",
+    pub signature: str = "",
+    pub body: Vec<u8> = [],
+}
+
+pub struct Bus {
+    pub fd: i32 = -1,
+    /// The name others know this connection by, once it has one.
+    pub name: str = "",
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv outbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The other side has not yet said that it knows this user.
+    priv greeting: bool = true,
+    priv serial: u32 = 1,
+}
+
+// ---- values
+
+/// What a message carries. Values stand at multiples of their size.
+pub struct Body { priv b: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Body.new() -> Body { Body {} }
+pub fn Body.align(mut o: Body, to: u64) { while o.b.len() % to != 0 { o.b.push_byte(0) } }
+pub fn Body.number(mut o: Body, v: u32) { o.align(4); o.b.push_u32_le(v) }
+pub fn Body.int(mut o: Body, v: i32) { o.number((v.to_i64() & 0xffff_ffff).to_u32()) }
+pub fn Body.short(mut o: Body, v: u8) { o.b.push_byte(v); o.b.push_byte(0) }
+pub fn Body.flag(mut o: Body, v: bool) { o.number(if v { 1 } else { 0 }) }
+pub fn Body.float(mut o: Body, v: f64) { o.align(8); o.b.push_u64_le(v.to_bits()) }
+pub fn Body.text(mut o: Body, s: str) {
+    o.number(s.len().to_u32())
+    o.b.push_bytes(s)
+    o.b.push_byte(0)
+}
+/// The type of a variant, whose value comes next.
+pub fn Body.variant(mut o: Body, signature: str) {
+    o.b.push_byte(signature.len().to_u8())
+    o.b.push_bytes(signature)
+    o.b.push_byte(0)
+}
+/// Begins an array whose items stand at multiples of `to`. Answers what `close` needs.
+pub fn Body.open(mut o: Body, to: u64) -> (u64, u64) {
+    o.number(0)
+    let at = o.b.len() - 4
+    o.align(to)
+    (at, o.b.len())
+}
+pub fn Body.close(mut o: Body, at: (u64, u64)) { o.b.put_u32_le(at.0, (o.b.len() - at.1).to_u32()) }
+
+/// The numbers and texts of a body, one after the other. `at` moves past what was read.
+pub fn number(d: [u8], mut at: u64) -> u32 {
+    at = (at + 3) / 4 * 4 + 4
+    if at > d.len() { 0 } else { std.bytes.load_u32_le(d, at - 4) }
+}
+pub fn int(d: [u8], mut at: u64) -> i32 {
+    let v = number(d, mut at).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+pub fn text(d: [u8], mut at: u64) -> str {
+    let n = number(d, mut at).to_u64()
+    if at + n > d.len() { at = d.len(); return "" }
+    at += n + 1
+    std.text.from_utf8_lossy(d[at - n - 1..at - 1])
+}
+
+pub enum Value { Number(f64), Text(str), Other }
+
+/// A variant, or what is in it if that is another one.
+pub fn value(d: [u8], mut at: u64) -> Value {
+    while at + 2 < d.len() {
+        let n = d[at].to_u64()
+        let kind = d[at + 1]
+        at += n + 2
+        if n != 1 { return .Other }
+        if kind == 'v' { continue }
+        return match kind {
+            'u' => .Number(number(d, mut at).to_f64()),
+            'i' => .Number(int(d, mut at).to_f64()),
+            'b' => .Number(number(d, mut at).to_f64()),
+            'd' => {
+                at = (at + 7) / 8 * 8 + 8
+                if at > d.len() { .Other } else { .Number(std.f64.from_bits(std.bytes.load_u32_le(d, at - 8).to_u64() | std.bytes.load_u32_le(d, at - 4).to_u64() << 32)) }
+            },
+            's' => .Text(text(d, mut at)),
+            _ => .Other,
+        }
+    }
+    .Other
+}
+
+// ---- the connection
+
+/// No connection.
+pub fn Bus.none() -> Bus { Bus {} }
+
+/// Connects to an address such as "unix:path=/run/user/1000/bus". Nothing is sent before `flush`.
+pub fn Bus.connect(address: str) -> Bus needs { strata.sys.Sys } {
+    let bus = Bus {}
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        for part in one[5..].clone().split(",") {
+            if part.starts_with("path=") { bus.fd = strata.sys.connect(part[5..].clone()) }
+            if part.starts_with("abstract=") { bus.fd = strata.sys.connect("\0${part[9..]}") }
+        }
+        if bus.fd >= 0 { break }
+    }
+    if bus.fd < 0 { return bus }
+    // Who we are, as the hex of the decimal user id. The rest does not wait for the answer: that
+    // is allowed, and saves two rounds.
+    let uid = "${strata.sys.Sys.geteuid()}"
+    let hex = ""
+    for i in 0..uid.len() { hex.push("3"); hex.push(uid[i..i + 1]) }
+    bus.outbox.push_bytes("\0AUTH EXTERNAL $hex\r\nBEGIN\r\n")
+    let _ = bus.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", "", Body.new())
+    bus
+}
+
+pub fn Bus.close(mut b: Bus) needs { strata.sys.Sys } {
+    if b.fd >= 0 { let _ = strata.sys.Sys.close(b.fd) }
+    b.fd = -1
+    b.inbox = std.bytes.Bytes.new()
+    b.outbox = std.bytes.Bytes.new()
+}
+
+pub fn Bus.flush(mut b: Bus) needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < b.outbox.len() && b.fd >= 0 {
+        let n = strata.sys.post(b.fd, b.outbox.view_of()[at..b.outbox.len()])
+        if n > 0 { at += n.to_u64() }
+        else if n == -(strata.sys.EAGAIN.to_i64()) && strata.sys.wait(b.fd, 1000, strata.sys.POLLOUT) { continue }
+        else if n != -(strata.sys.EINTR.to_i64()) { b.close(); return }
+    }
+    b.outbox.clear()
+}
+
+priv fn Bus.message(mut b: Bus, kind: u8, flags: u8, reply_to: u32, fields: Vec<(u8, str)>, signature: str, body: Body) -> u32 {
+    let serial = b.serial
+    b.serial += 1
+    let h = Body.new()
+    h.b.push_bytes([108u8, kind, flags, 1u8]) // little endian, version 1
+    h.number(body.b.len().to_u32())
+    h.number(serial)
+    let at = h.open(8)
+    for (field, v) in fields {
+        if v.is_empty() { continue }
+        h.align(8)
+        h.b.push_byte(field)
+        h.variant(if field == 1 { "o" } else { "s" })
+        h.text(v)
+    }
+    if reply_to != 0 { h.align(8); h.b.push_byte(5); h.variant("u"); h.number(reply_to) }
+    if !signature.is_empty() { h.align(8); h.b.push_byte(8); h.variant("g"); h.variant(signature) }
+    h.close(at)
+    h.align(8)
+    b.outbox.push_bytes(h.b.view_of())
+    b.outbox.push_bytes(body.b.view_of())
+    serial
+}
+
+/// Answers the number the answer will come with.
+pub fn Bus.call(mut b: Bus, dest: str, path: str, interface: str, member: str, signature: str, body: Body, flags: u8 = 0) -> u32 {
+    b.message(CALL, flags, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone()), (6, dest.clone())], signature, body)
+}
+
+pub fn Bus.answer(mut b: Bus, m: Message, signature: str, body: Body) {
+    if m.flags & NO_ANSWER == 0 { let _ = b.message(ANSWER, NO_ANSWER, m.serial, [(6, m.sender.clone())], signature, body) }
+}
+
+pub fn Bus.refuse(mut b: Bus, m: Message) {
+    if m.flags & NO_ANSWER == 0 { let _ = b.message(ERROR, NO_ANSWER, m.serial, [(4, "org.freedesktop.DBus.Error.UnknownMethod"), (6, m.sender.clone())], "", Body.new()) }
+}
+
+pub fn Bus.signal(mut b: Bus, path: str, interface: str, member: str, signature: str, body: Body) {
+    let _ = b.message(SIGNAL, NO_ANSWER, 0, [(1, path.clone()), (2, interface.clone()), (3, member.clone())], signature, body)
+}
+
+/// Asks for signals.
+pub fn Bus.listen(mut b: Bus, rule: str) {
+    let o = Body.new()
+    o.text("type='signal',$rule")
+    let _ = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", o, NO_ANSWER)
+}
+
+/// Reads what has come. Closes the connection when the other side did.
+pub fn Bus.receive(mut b: Bus) -> Vec<Message> needs { strata.sys.Sys } {
+    let out: Vec<Message> = []
+    let part: [u8; 4096] = [0; 4096]
+    while b.fd >= 0 {
+        let n = strata.sys.get(b.fd, mut part)
+        if n == -(strata.sys.EAGAIN.to_i64()) { break }
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n <= 0 { b.close(); return out }
+        b.inbox.push_bytes(part[0..n.to_u64()])
+        if n < 4096 { break }
+    }
+    let all = std.mem.replace(mut b.inbox, std.bytes.Bytes.new())
+    let d = all.view_of()
+    let at: u64 = 0
+    if b.greeting {
+        let end = std.bytes.find_byte(d, 0, d.len(), '\n')
+        if end == d.len() { b.inbox.push_bytes(d); return out }
+        if !std.bytes.eq(d[0..std.num.min(3, d.len())], "OK ") { b.close(); return out }
+        b.greeting = false
+        at = end + 1
+    }
+    while at + 16 <= d.len() {
+        let body = std.bytes.load_u32_le(d, at + 4).to_u64()
+        let fields = std.bytes.load_u32_le(d, at + 12).to_u64()
+        // Every program of this machine has the same byte order.
+        if d[at] != 'l' || body > 1 << 24 || fields > 1 << 24 { b.close(); return out }
+        let start = at + (16 + fields + 7) / 8 * 8
+        if start + body > d.len() { break }
+        let m = read(d[at..at + 16 + fields])
+        m.body = d[start..start + body].to_vec()
+        if m.reply_to == 1 && m.kind == ANSWER { let i: u64 = 0; b.name = text(m.body.view_of(), mut i) } else { out.push(m) }
+        at = start + body
+    }
+    if at < d.len() { b.inbox.push_bytes(d[at..]) }
+    out
+}
+
+priv fn read(d: [u8]) -> Message {
+    let m = Message { kind: d[1], flags: d[2], serial: std.bytes.load_u32_le(d, 8) }
+    let at: u64 = 16
+    while at + 8 <= d.len() {
+        at = (at + 7) / 8 * 8
+        if at + 5 > d.len() { break }
+        let field = d[at]
+        let kind = d[at + 2]
+        at += 4
+        match kind {
+            'u' => { let v = number(d, mut at); if field == 5 { m.reply_to = v } },
+            'g' => {
+                let n = d[at].to_u64()
+                if at + 1 + n > d.len() { break }
+                m.signature = std.text.from_utf8_lossy(d[at + 1..at + 1 + n])
+                at += n + 2
+            },
+            'o' | 's' => {
+                let v = text(d, mut at)
+                match field { 1 => m.path = v, 2 => m.interface = v, 3 => m.member = v, 7 => m.sender = v, _ => {} }
+            },
+            _ => break,
+        }
+    }
+    m
+}

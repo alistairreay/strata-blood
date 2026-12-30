@@ -1,0 +1,83 @@
+/// A picture of the window as a PNG file, for --grab.
+namespace strata.ui.png
+
+struct Bits { out: std.bytes.Bytes, acc: u64, n: u32 }
+
+/// Huffman codes go in from their highest bit.
+priv fn Bits.code(mut b: Bits, v: u32, len: u32) {
+    let i = len
+    while i > 0 {
+        i -= 1
+        b.acc |= (v >> i & 1).to_u64() << b.n.to_u64()
+        b.n += 1
+        if b.n == 8 { b.out.push_byte((b.acc & 255).to_u8()); b.acc = 0; b.n = 0 }
+    }
+}
+priv fn Bits.literal(mut b: Bits, v: u8) {
+    if v < 144 { b.code(0x30 + v.to_u32(), 8) } else { b.code(0x190 + v.to_u32() - 144, 9) }
+}
+
+/// zlib data with only one kind of match: a run of the byte before. With each row stored as its
+/// difference from the one above, that is most of a window.
+priv fn squeeze(d: [u8]) -> std.bytes.Bytes {
+    let b = Bits { out: std.bytes.Bytes.new(), acc: 0, n: 0 }
+    b.out.push_bytes([0x78u8, 1u8])
+    b.code(1, 1) // last block
+    b.code(2, 2) // fixed codes: 01, lowest bit first
+    let s1: u32 = 1
+    let s2: u32 = 0
+    for v in d { s1 = (s1 + v.to_u32()) % 65521; s2 = (s2 + s1) % 65521 }
+    let i: u64 = 0
+    while i < d.len() {
+        b.literal(d[i])
+        let run: u64 = 0
+        while i + 1 + run < d.len() && d[i + 1 + run] == d[i] { run += 1 }
+        i += 1 + run
+        while run >= 3 {
+            // Length codes 285 (258 bytes) and 257 to 264 (3 to 10); distance 1 is code 0.
+            let n = if run >= 258 { 258u64 } else { std.num.min(run, 10) }
+            if n == 258 { b.code(0xc5, 8) } else { b.code(n.to_u32() - 2, 7) }
+            b.code(0, 5)
+            run -= n
+        }
+        for _ in 0..run { b.literal(d[i - 1]) }
+    }
+    b.code(0, 7)
+    while b.n != 0 { b.code(0, 1) }
+    let out = b.out
+    out.push_u32_be(s2 << 16 | s1)
+    out
+}
+
+priv fn chunk(mut out: std.bytes.Bytes, kind: str, d: [u8]) {
+    out.push_u32_be(d.len().to_u32())
+    let from = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(d)
+    out.push_u32_be(std.hash.crc32(out.view_of()[from..out.len()]))
+}
+
+/// `pixels` as 0xffRRGGBB in memory order B, G, R, A.
+pub fn encode(pixels: [u8], w: u64, h: u64) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.with_capacity(h * (w * 3 + 1))
+    for y in 0..h {
+        raw.push_byte(2) // the difference from the row above
+        for x in 0..w {
+            for k in [2u64, 1u64, 0u64] {
+                let at = (y * w + x) * 4 + k
+                let up = if y > 0 { pixels[at - w * 4].to_u32() } else { 0 }
+                raw.push_byte(((pixels[at].to_u32() + 256 - up) & 255).to_u8())
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 13u8, 10u8, 26u8, 10u8])
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(w.to_u32())
+    head.push_u32_be(h.to_u32())
+    head.push_bytes([8u8, 2u8, 0u8, 0u8, 0u8])
+    chunk(mut out, "IHDR", head.view_of())
+    chunk(mut out, "IDAT", squeeze(raw.view_of()).view_of())
+    chunk(mut out, "IEND", [])
+    out
+}

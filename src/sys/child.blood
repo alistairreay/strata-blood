@@ -1,0 +1,129 @@
+/// Programs this one starts (sudo, systemctl, hyprctl, fc-match). Their output arrives on a
+/// descriptor that the event loop polls, so nothing here ever waits.
+namespace strata.sys.child
+
+priv const MSG_NOSIGNAL: i32 = 0x4000
+priv const SOCK_CLOEXEC: i32 = 0o2000000
+priv const WNOHANG: i32 = 1
+
+pub struct Child {
+    pub pid: i32,
+    /// Its stdout and stderr; readable until both are closed.
+    pub fd: i32,
+    pub output: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// This process's environment, plus `LC_ALL=C` when the replies are matched as text.
+priv fn environment(plain: bool) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    let data = std.bytes.Bytes.new()
+    if strata.sys.read_path("/proc/self/environ", mut data) {
+        let d = data.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), 0)
+            let v = std.text.from_utf8_lossy(d[at..end])
+            if !v.is_empty() && !(plain && v.starts_with("LC_ALL=")) { out.push(v) }
+            at = end + 1
+        }
+    }
+    if plain { out.push("LC_ALL=C") }
+    out
+}
+
+/// Adds the strings to `text`, each with its NUL. Answers where each starts, and a closing 0.
+priv fn pack(list: Vec<str>, mut text: std.bytes.Bytes) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(list.len() + 1)
+    for s in list {
+        out.push(text.len())
+        text.push_bytes(s)
+        text.push_byte(0)
+    }
+    out.push(0)
+    out
+}
+
+/// Starts `argv`, with `input` as all it can read. `.None` when the program is not there. What
+/// it prints is kept; of a `plain` one, whose messages are in English, what it complains about.
+pub fn start(argv: Vec<str>, input: [u8], plain: bool) -> Option<Child> needs { strata.sys.Sys } {
+    // Sockets, not pipes: a child that is gone then fails the write instead of raising SIGPIPE.
+    let feed = strata.sys.FdPair { first: -1, second: -1 }
+    let reply = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.socketpair(1, 1 | SOCK_CLOEXEC, 0, mut feed) catch { std.os.Errno { .. } => return .None }
+    let _ = strata.sys.Sys.socketpair(1, 1 | SOCK_CLOEXEC, 0, mut reply) catch { std.os.Errno { .. } => {
+        let _ = strata.sys.Sys.close(feed.first)
+        let _ = strata.sys.Sys.close(feed.second)
+        return .None
+    } }
+    let actions = std.sys.SpawnActions { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = strata.sys.Sys.actions_init(mut actions)
+    let _ = strata.sys.Sys.actions_dup(mut actions, feed.second, 0)
+    let _ = strata.sys.Sys.actions_dup(mut actions, reply.second, if plain { 2 } else { 1 })
+    let nowhere: i32 = -1
+    if plain {
+        nowhere = strata.sys.Sys.openat(strata.sys.AT_FDCWD, "/dev/null\0", strata.sys.O_WRONLY | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => -1i32 }
+        if nowhere >= 0 { let _ = strata.sys.Sys.actions_dup(mut actions, nowhere, 1) }
+    }
+    let pid = std.sys.SpawnPid { value: -1 }
+    let program = std.bytes.Bytes.new()
+    strata.sys.cpath(mut program, argv[0])
+    // The strings go into pages of their own, whose address is known.
+    let text = std.bytes.Bytes.new()
+    let args = pack(argv, mut text)
+    let vars = pack(environment(plain), mut text)
+    let base = strata.sys.map_pages(text.len())
+    let rc: i32 = -1
+    if base != 0 {
+        let _ = strata.sys.Sys.copy_to(base, text.view_of(), text.len())
+        for i in 0..args.len() - 1 { args[i] += base }
+        for i in 0..vars.len() - 1 { vars[i] += base }
+        rc = strata.sys.Sys.spawnp(mut pid, program.view_of(), .Some(actions), .None, strata.sys.native(args), strata.sys.native(vars))
+        let _ = strata.sys.Sys.munmap(base, text.len())
+    }
+    let _ = strata.sys.Sys.actions_destroy(mut actions)
+    let _ = strata.sys.Sys.close(feed.second)
+    let _ = strata.sys.Sys.close(reply.second)
+    if nowhere >= 0 { let _ = strata.sys.Sys.close(nowhere) }
+    if rc == 0 && input.len() > 0 {
+        let _ = strata.sys.Sys.send(feed.first, input, MSG_NOSIGNAL) catch { std.os.Errno { .. } => 0i64 }
+    }
+    let _ = strata.sys.Sys.close(feed.first)
+    if rc != 0 {
+        let _ = strata.sys.Sys.close(reply.first)
+        return .None
+    }
+    .Some(Child { pid: pid.value, fd: reply.first })
+}
+
+/// Call when `fd` is readable. Answers the exit code once the child is done; 255 when a signal
+/// ended it.
+pub fn Child.advance(mut c: Child) -> Option<i32> needs { strata.sys.Sys } {
+    let at = c.output.len()
+    c.output.resize(at + 1024, 0)
+    let n = strata.sys.Sys.read(c.fd, mut c.output.slice_mut(at, at + 1024)) catch { std.os.Errno { code } => -(code.to_i64()) }
+    c.output.resize(at + std.num.max(n, 0).to_u64(), 0)
+    if n > 0 || n == -(strata.sys.EINTR.to_i64()) { return .None }
+    let _ = strata.sys.Sys.close(c.fd)
+    c.fd = -1
+    let status = std.sys.SpawnStatus { value: 0 }
+    // Both ends are closed, so it has exited or is about to.
+    if strata.sys.Sys.waitpid(c.pid, mut status, 0) != c.pid { return .Some(255) }
+    .Some(if status.value & 0x7f == 0 { (status.value >> 8) & 0xff } else { 255 })
+}
+
+/// Runs a program to its end and answers what it printed; empty when it failed.
+pub fn run(argv: Vec<str>) -> str needs { strata.sys.Sys } {
+    let .Some(c) = start(argv, [], false) else { return "" }
+    while true {
+        if c.advance() is .Some(code) { return if code == 0 { std.text.from_utf8_lossy(c.output.view_of()) } else { "" } }
+    }
+    ""
+}
+
+/// Collects children nobody waits for (systemctl).
+pub fn reap(mut pids: Vec<i32>) needs { strata.sys.Sys } {
+    pids.retain { pid =>
+        let status = std.sys.SpawnStatus { value: 0 }
+        strata.sys.Sys.waitpid(pid, mut status, WNOHANG) == 0
+    }
+}

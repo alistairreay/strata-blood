@@ -1,0 +1,325 @@
+/// Which neighbouring ASCII characters a font draws differently when they stand together. Read
+/// from the font's own substitution rules, so that only a text with such a pair goes to HarfBuzz.
+/// A pair listed for nothing costs time, never a wrong picture; so a rule about more than two
+/// characters is taken by its rarest pair.
+namespace strata.ui.ligatures
+
+/// Sets of ASCII characters.
+@derive(Copy, Eq)
+struct Set { low: u64, high: u64 }
+
+priv const NONE: Set = Set { low: 0, high: 0 }
+fn Set.add(mut s: Set, c: u32) { if c < 64 { s.low = s.low | 1u64 << c } else { s.high = s.high | 1u64 << (c - 64) } }
+priv fn Set.has(s: Set, c: u32) -> bool { (if c < 64 { s.low >> c } else { s.high >> (c - 64) }) & 1 != 0 }
+priv fn Set.empty(s: Set) -> bool { s.low == 0 && s.high == 0 }
+priv fn Set.count(s: Set) -> u32 {
+    let n: u32 = 0
+    for c in 0u32..128u32 { if s.has(c) { n += 1 } }
+    n
+}
+
+/// A character that is drawn as another glyph between two of certain others: the colon of a time.
+/// Fonts for code often have this one rule, and times are everywhere, so it is followed here.
+@derive(Copy)
+priv struct Between { before: Set = NONE, char: u8 = 0, after: Set = NONE, glyph: u32 = 0 }
+
+pub struct Pairs { priv bits: Vec<u64> = [], priv between: Between = Between {} }
+
+/// The glyph for the character that ends before `at`, when it is not the usual one; else 0.
+@inline
+pub fn Pairs.between(p: Pairs, d: [u8], at: u64) -> u32 {
+    if at < 2 || at >= d.len() || d[at - 1] != p.between.char || d[at - 2] >= 128 || d[at] >= 128 { return 0 }
+    if p.between.before.has(d[at - 2].to_u32()) && p.between.after.has(d[at].to_u32()) { p.between.glyph } else { 0 }
+}
+
+pub fn Pairs.new() -> Pairs { Pairs {} }
+
+@inline
+pub fn Pairs.has(p: Pairs, a: u8, b: u8) -> bool {
+    let at = a.to_u64() * 2 + (b >> 6).to_u64()
+    at < p.bits.len() && p.bits[at] >> (b & 63).to_u64() & 1 != 0
+}
+
+struct Reader {
+    /// ASCII characters by glyph; 0 for none.
+    of: Vec<u8>,
+    glyph: Vec<u32>,
+    sets: Map<u64, Set> = Map.new(),
+    bits: Vec<u64>,
+    between: Between = Between {},
+    /// Where the list of lookups starts.
+    lookups: u64 = 0,
+}
+
+priv fn u16_at(d: [u8], at: u64) -> u64 { if at + 1 < d.len() { d[at].to_u64() << 8 | d[at + 1].to_u64() } else { 0 } }
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) << 16 | u16_at(d, at + 2) }
+
+priv fn Reader.char_of(r: Reader, gid: u64) -> u32 { if gid < r.of.len() { r.of[gid].to_u32() } else { 0 } }
+
+priv fn Reader.coverage(mut r: Reader, d: [u8], at: u64) -> Set {
+    if r.sets.lookup(at) is .Some(s) { return s }
+    let s = NONE
+    let n = u16_at(d, at + 2)
+    if u16_at(d, at) == 1 {
+        for i in 0..n {
+            let c = r.char_of(u16_at(d, at + 4 + i * 2))
+            if c != 0 { s.add(c) }
+        }
+    } else {
+        for i in 0..n {
+            let from = u16_at(d, at + 4 + i * 6)
+            let to = u16_at(d, at + 6 + i * 6)
+            for c in 32u32..127u32 {
+                let g = r.glyph[c.to_u64()].to_u64()
+                if g != 0 && g >= from && g <= to { s.add(c) }
+            }
+        }
+    }
+    let _ = r.sets.insert(at, s)
+    s
+}
+
+/// The characters of one class of a class table.
+priv fn Reader.class(r: Reader, d: [u8], at: u64, want: u64) -> Set {
+    let s = NONE
+    for c in 32u32..127u32 {
+        let g = r.glyph[c.to_u64()].to_u64()
+        if g == 0 { continue }
+        let class: u64 = 0
+        if u16_at(d, at) == 1 {
+            let first = u16_at(d, at + 2)
+            if g >= first && g < first + u16_at(d, at + 4) { class = u16_at(d, at + 6 + (g - first) * 2) }
+        } else {
+            for i in 0..u16_at(d, at + 2) {
+                let e = at + 4 + i * 6
+                if g >= u16_at(d, e) && g <= u16_at(d, e + 2) { class = u16_at(d, e + 4); break }
+            }
+        }
+        if class == want { s.add(c) }
+    }
+    s
+}
+
+priv fn Reader.pair(mut r: Reader, a: Set, b: Set) {
+    for c in 32u32..127u32 {
+        if a.has(c) {
+            r.bits[c.to_u64() * 2] |= b.low
+            r.bits[c.to_u64() * 2 + 1] |= b.high
+        }
+    }
+}
+
+/// A rule that needs these to stand in a row.
+fn Reader.rule(mut r: Reader, row: Vec<Set>) {
+    for s in row { if s.empty() { return } }
+    if row.len() == 1 {
+        // Whatever stands around it.
+        let any = Set { low: ~0u64, high: ~0u64 }
+        r.pair(row[0], any)
+        r.pair(any, row[0])
+    }
+    if row.len() < 2 { return }
+    let best: u64 = 0
+    let least: u32 = ~0u32
+    for i in 0..row.len() - 1 {
+        let n = row[i].count() * row[i + 1].count()
+        if n < least { least = n; best = i }
+    }
+    r.pair(row[best], row[best + 1])
+}
+
+priv fn only(c: u32) -> Set {
+    let s = NONE
+    if c != 0 { s.add(c) }
+    s
+}
+
+/// How a rule's numbers name characters: glyphs, or classes of three tables.
+priv struct Names { glyphs: bool, back: u64, input: u64, ahead: u64 }
+
+priv fn Reader.named(r: Reader, d: [u8], n: Names, table: u64, v: u64) -> Set { if n.glyphs { only(r.char_of(v)) } else { r.class(d, table, v) } }
+
+/// The rules of one set; `first` is what the set is for.
+priv fn Reader.rules(mut r: Reader, d: [u8], at: u64, chained: bool, n: Names, first: Set) {
+    for i in 0..u16_at(d, at) {
+        let p = at + u16_at(d, at + 2 + i * 2)
+        let row: Vec<Set> = []
+        if chained {
+            let back = u16_at(d, p)
+            p += 2
+            for k in 0..back { row.push(r.named(d, n, n.back, u16_at(d, p + (back - 1 - k) * 2))) }
+            p += back * 2
+        }
+        let count = u16_at(d, p)
+        p += 2
+        let acts: u64 = 1
+        if !chained { acts = u16_at(d, p); p += 2 }
+        row.push(first)
+        for k in 1..count { row.push(r.named(d, n, n.input, u16_at(d, p + (k - 1) * 2))) }
+        p += (std.num.max(count, 1) - 1) * 2
+        if chained {
+            let ahead = u16_at(d, p)
+            p += 2
+            for k in 0..ahead { row.push(r.named(d, n, n.ahead, u16_at(d, p + k * 2))) }
+            acts = u16_at(d, p + ahead * 2)
+        }
+        // Rules that do nothing are exceptions to later ones.
+        if acts > 0 { r.rule(row) }
+    }
+}
+
+fn Reader.subtable(mut r: Reader, d: [u8], ty: u64, at: u64) {
+    let format = u16_at(d, at)
+    if ty == 7 {
+        let inner = u16_at(d, at + 2)
+        if inner != 7 { r.subtable(d, inner, at + u32_at(d, at + 4)) }
+    } else if ty >= 1 && ty <= 3 {
+        let s = r.coverage(d, at + u16_at(d, at + 2))
+        r.rule([s])
+    } else if ty == 4 {
+        // Ligatures, by their first glyph.
+        let cover = at + u16_at(d, at + 2)
+        if r.coverage(d, cover).empty() { return }
+        for i in 0..u16_at(d, at + 4) {
+            let first = only(r.char_of(covered(d, cover, i)))
+            if first.empty() { continue }
+            let set = at + u16_at(d, at + 6 + i * 2)
+            for k in 0..u16_at(d, set) {
+                let lig = set + u16_at(d, set + 2 + k * 2)
+                let row: Vec<Set> = [first]
+                for m in 1..u16_at(d, lig + 2) { row.push(only(r.char_of(u16_at(d, lig + 2 + m * 2)))) }
+                r.rule(row)
+            }
+        }
+    } else if (ty == 5 || ty == 6) && format == 3 {
+        let row: Vec<Set> = []
+        let p = at + 2
+        let acts: u64 = 0
+        if ty == 5 {
+            let n = u16_at(d, p)
+            acts = u16_at(d, p + 2)
+            for i in 0..n { row.push(r.coverage(d, at + u16_at(d, p + 4 + i * 2))) }
+        } else {
+            let n = u16_at(d, p)
+            for i in 0..n { row.push(r.coverage(d, at + u16_at(d, p + 2 + (n - 1 - i) * 2))) }
+            p += 2 + n * 2
+            for _ in 0..2 {
+                let n = u16_at(d, p)
+                for i in 0..n { row.push(r.coverage(d, at + u16_at(d, p + 2 + i * 2))) }
+                p += 2 + n * 2
+            }
+            acts = u16_at(d, p)
+            if acts == 1 && row.len() == 3 && u16_at(d, at + 2) == 1 && u16_at(d, p + 2) == 0 && r.follow(d, row, u16_at(d, p + 4)) { return }
+        }
+        if acts > 0 { r.rule(row) }
+    } else if ty == 5 || ty == 6 {
+        let cover = at + u16_at(d, at + 2)
+        let some = r.coverage(d, cover)
+        if some.empty() { return }
+        if format == 1 {
+            let n = Names { glyphs: true, back: 0, input: 0, ahead: 0 }
+            for i in 0..u16_at(d, at + 4) {
+                let first = only(r.char_of(covered(d, cover, i)))
+                let to = u16_at(d, at + 6 + i * 2)
+                if to != 0 && !first.empty() { r.rules(d, at + to, ty == 6, n, first) }
+            }
+        } else if format == 2 {
+            let n = if ty == 5 {
+                Names { glyphs: false, back: 0, input: at + u16_at(d, at + 4), ahead: 0 }
+            } else {
+                Names { glyphs: false, back: at + u16_at(d, at + 4), input: at + u16_at(d, at + 6), ahead: at + u16_at(d, at + 8) }
+            }
+            let p = at + (if ty == 5 { 6u64 } else { 10u64 })
+            for i in 0..u16_at(d, p) {
+                let to = u16_at(d, p + 2 + i * 2)
+                if to == 0 { continue }
+                let class = r.class(d, n.input, i)
+                r.rules(d, at + to, ty == 6, n, Set { low: class.low & some.low, high: class.high & some.high })
+            }
+        }
+    } else if ty == 8 {
+        let row: Vec<Set> = []
+        let here = r.coverage(d, at + u16_at(d, at + 2))
+        let p = at + 4
+        let n = u16_at(d, p)
+        for i in 0..n { row.push(r.coverage(d, at + u16_at(d, p + 2 + (n - 1 - i) * 2))) }
+        row.push(here)
+        p += 2 + n * 2
+        for i in 0..u16_at(d, p) { row.push(r.coverage(d, at + u16_at(d, p + 2 + i * 2))) }
+        r.rule(row)
+    }
+}
+
+/// Takes a rule that swaps the one glyph in the middle; `lookup` says for which. False when it is
+/// about more than that, or there is one already.
+priv fn Reader.follow(mut r: Reader, d: [u8], row: Vec<Set>, lookup: u64) -> bool {
+    if r.between.glyph != 0 || row[1].count() != 1 { return false }
+    let char: u32 = 0
+    for c in 32u32..127u32 { if row[1].has(c) { char = c } }
+    let list = r.lookups + u16_at(d, r.lookups + 2 + lookup * 2)
+    let at = list + u16_at(d, list + 6)
+    let ty = u16_at(d, list)
+    if ty == 7 { ty = u16_at(d, at + 2); at += u32_at(d, at + 4) }
+    if ty != 1 || u16_at(d, list + 4) != 1 { return false }
+    let from = r.glyph[char.to_u64()].to_u64()
+    let to: u64 = 0
+    if u16_at(d, at) == 1 {
+        if r.coverage(d, at + u16_at(d, at + 2)).has(char) { to = (from + u16_at(d, at + 4)) & 0xffff }
+    } else {
+        for i in 0..u16_at(d, at + 4) { if covered(d, at + u16_at(d, at + 2), i) == from { to = u16_at(d, at + 6 + i * 2) } }
+    }
+    if to == 0 { return false }
+    r.between = Between { before: row[0], char: char.to_u8(), after: row[2], glyph: to.to_u32() }
+    true
+}
+
+/// The glyph with this number in a coverage table.
+priv fn covered(d: [u8], at: u64, n: u64) -> u64 {
+    if u16_at(d, at) == 1 { return u16_at(d, at + 4 + n * 2) }
+    for i in 0..u16_at(d, at + 2) {
+        let e = at + 4 + i * 6
+        let first = u16_at(d, e + 4)
+        if n >= first && n <= first + u16_at(d, e + 2) - u16_at(d, e) { return u16_at(d, e) + n - first }
+    }
+    0
+}
+
+/// `d` is a font's GSUB table; `glyph` has the glyph of each ASCII character, 0 for none.
+pub fn read(d: [u8], glyph: Vec<u32>) -> Pairs {
+    if d.len() < 10 || glyph.len() < 128 { return Pairs {} }
+    let top: u32 = 0
+    for g in glyph { top = std.num.max(top, g) }
+    let r = Reader { of: Vec.filled(top.to_u64() + 1, 0), glyph: glyph.clone(), bits: Vec.filled(256, 0), lookups: u16_at(d, 8) }
+    for c in 32u64..127u64 { if glyph[c] != 0 { r.of[glyph[c].to_u64()] = c.to_u8() } }
+    // The features that are on without being asked for, of the Latin script or the default one.
+    let scripts = u16_at(d, 4)
+    let features = u16_at(d, 6)
+    let lookups = u16_at(d, 8)
+    let script: u64 = 0
+    for i in 0..u16_at(d, scripts) {
+        let e = scripts + 2 + i * 6
+        let tag = u32_at(d, e)
+        if tag == 0x6c61746e || script == 0 && tag == 0x44464c54 { script = scripts + u16_at(d, e + 4) }
+    }
+    if script == 0 { return Pairs {} }
+    let language = script + u16_at(d, script)
+    if language == script { return Pairs {} }
+    let seen: Vec<bool> = Vec.filled(u16_at(d, lookups), false)
+    for i in 0..u16_at(d, language + 4) {
+        let f = features + 2 + u16_at(d, language + 6 + i * 2) * 6
+        let on = false
+        // calt, liga, clig, rlig, ccmp, locl
+        for t in [0x63616c74u64, 0x6c696761u64, 0x636c6967u64, 0x726c6967u64, 0x63636d70u64, 0x6c6f636cu64] { if u32_at(d, f) == t { on = true } }
+        if !on { continue }
+        let list = features + u16_at(d, f + 4)
+        for k in 0..u16_at(d, list + 2) {
+            let n = u16_at(d, list + 4 + k * 2)
+            if n >= seen.len() || seen[n] { continue }
+            seen[n] = true
+            let at = lookups + u16_at(d, lookups + 2 + n * 2)
+            for s in 0..u16_at(d, at + 4) { r.subtable(d, u16_at(d, at), at + u16_at(d, at + 6 + s * 2)) }
+        }
+    }
+    let between = r.between
+    Pairs { bits: move r.bits, between }
+}

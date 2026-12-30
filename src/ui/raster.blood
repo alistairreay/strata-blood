@@ -1,0 +1,268 @@
+/// Coverage masks for glyphs and icons, drawn once per size and kept.
+namespace strata.ui.raster
+
+/// One mask in the atlas: coverage bytes, row by row.
+@derive(Copy)
+pub struct Mask {
+    pub start: u32,
+    pub w: i32,
+    pub h: i32,
+    /// From the pen position on the baseline (glyphs) or the box's corner (icons) to the mask.
+    pub left: i32,
+    pub top: i32,
+    /// Four bytes for each pixel, not one: a picture with colours of its own.
+    pub color: bool = false,
+}
+
+/// Collects an outline as signed area per pixel (the method of font-rs): each edge adds its
+/// share to the pixels it crosses, and a running sum along the row then gives the coverage.
+pub struct Outline {
+    priv cells: Vec<f32> = [],
+    priv w: i32 = 0,
+    priv h: i32 = 0,
+    priv scale: f32 = 0.0,
+    priv dx: f32 = 0.0,
+    priv dy: f32 = 0.0,
+    priv x: f32 = 0.0,
+    priv y: f32 = 0.0,
+    priv start_x: f32 = 0.0,
+    priv start_y: f32 = 0.0,
+}
+
+pub fn Outline.new() -> Outline { Outline {} }
+
+/// Prepares for a mask of w by h pixels. A point (x, y) in font units, y up, lands on
+/// (dx + x * scale, dy - y * scale).
+pub fn Outline.begin(mut o: Outline, w: i32, h: i32, scale: f32, dx: f32, dy: f32) {
+    o.cells.clear()
+    for _ in 0..(w + 2) * (h + 1) { o.cells.push(0.0) }
+    o.w = w + 2
+    o.h = h
+    o.scale = scale
+    o.dx = dx
+    o.dy = dy
+}
+
+priv fn Outline.add(mut o: Outline, x: i32, y: i32, v: f32) {
+    if x < 0 || x >= o.w { return }
+    o.cells[(y * o.w + x).to_u64()] += v
+}
+
+priv fn Outline.edge(mut o: Outline, ax: f32, ay: f32, bx: f32, by: f32) {
+    if ay == by { return }
+    let dir: f32 = 1.0
+    let x0 = ax
+    let y0 = ay
+    let x1 = bx
+    let y1 = by
+    if ay > by { dir = -1.0; x0 = bx; y0 = by; x1 = ax; y1 = ay }
+    let slope = (x1 - x0) / (y1 - y0)
+    let x = x0
+    if y0 < 0.0 { x -= y0 * slope }
+    let first = std.num.max(0.0, y0).to_i32()
+    let last = std.num.min(o.h.to_f32(), y1.ceil()).to_i32()
+    for row in first..last {
+        let dy = std.num.min((row + 1).to_f32(), y1) - std.num.max(row.to_f32(), y0)
+        let next = x + slope * dy
+        let d = dy * dir
+        let l = std.num.min(x, next)
+        let r = std.num.max(x, next)
+        let lf = l.floor()
+        let rc = r.ceil()
+        let li = lf.to_i32()
+        let ri = rc.to_i32()
+        if ri <= li + 1 {
+            let m = 0.5 * (x + next) - lf
+            o.add(li, row, d - d * m)
+            o.add(li + 1, row, d * m)
+        } else {
+            let s = 1.0 / (r - l)
+            let f = l - lf
+            let a0 = 0.5 * s * (1.0 - f) * (1.0 - f)
+            let e = r - rc + 1.0
+            let am = 0.5 * s * e * e
+            o.add(li, row, d * a0)
+            if ri == li + 2 {
+                o.add(li + 1, row, d * (1.0 - a0 - am))
+            } else {
+                let a1 = s * (1.5 - f)
+                o.add(li + 1, row, d * (a1 - a0))
+                for xi in li + 2..ri - 1 { o.add(xi, row, d * s) }
+                let a2 = a1 + (ri - li - 3).to_f32() * s
+                o.add(ri - 1, row, d * (1.0 - a2 - am))
+            }
+            o.add(ri, row, d * am)
+        }
+        x = next
+    }
+}
+
+/// Appends the finished mask, one byte a pixel.
+pub fn Outline.finish(mut o: Outline, mut out: std.bytes.Bytes) {
+    for row in 0..o.h {
+        let sum: f32 = 0.0
+        let at = (row * o.w).to_u64()
+        for x in 0..(o.w - 2).to_u64() {
+            sum += o.cells[at + x]
+            let v = if sum < 0.0 { 0.0 - sum } else { sum }
+            out.push_byte((std.num.min(v, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+}
+
+impl text.font.OutlineSink for Outline {
+    fn move_to(mut o: Self, x: f32, y: f32) {
+        o.x = o.dx + x * o.scale
+        o.y = o.dy - y * o.scale
+        o.start_x = o.x
+        o.start_y = o.y
+    }
+    fn line_to(mut o: Self, x: f32, y: f32) {
+        let nx = o.dx + x * o.scale
+        let ny = o.dy - y * o.scale
+        o.edge(o.x, o.y, nx, ny)
+        o.x = nx
+        o.y = ny
+    }
+    fn quad_to(mut o: Self, cx: f32, cy: f32, x: f32, y: f32) {
+        let ax = o.x
+        let ay = o.y
+        let bx = o.dx + cx * o.scale
+        let by = o.dy - cy * o.scale
+        let ex = o.dx + x * o.scale
+        let ey = o.dy - y * o.scale
+        // As many pieces as keep the flat ones within a tenth of a pixel of the curve.
+        let bend = std.num.max((ax - 2.0 * bx + ex).abs(), (ay - 2.0 * by + ey).abs())
+        let n = 1 + (bend * 2.5).sqrt().to_i32()
+        for i in 1..n + 1 {
+            let t = i.to_f32() / n.to_f32()
+            let u = 1.0 - t
+            let nx = u * u * ax + 2.0 * u * t * bx + t * t * ex
+            let ny = u * u * ay + 2.0 * u * t * by + t * t * ey
+            o.edge(o.x, o.y, nx, ny)
+            o.x = nx
+            o.y = ny
+        }
+    }
+    fn cubic_to(mut o: Self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
+        o.line_to(x, y) // TrueType outlines have none
+    }
+    fn close(mut o: Self) {
+        o.edge(o.x, o.y, o.start_x, o.start_y)
+        o.x = o.start_x
+        o.y = o.start_y
+    }
+}
+
+/// A line path flattened to segments, each four numbers.
+priv struct Path { segs: Vec<f64>, x: f64, y: f64, sx: f64, sy: f64 }
+
+priv fn Path.to(mut p: Path, x: f64, y: f64) {
+    p.segs.push(p.x)
+    p.segs.push(p.y)
+    p.segs.push(x)
+    p.segs.push(y)
+    p.x = x
+    p.y = y
+}
+
+/// The part of SVG paths the icons use: M L H V C a Z.
+pub fn parse_path(d: [u8]) -> Vec<f64> {
+    let p = Path { segs: [], x: 0.0, y: 0.0, sx: 0.0, sy: 0.0 }
+    let at: u64 = 0
+    let cmd: u8 = 0
+    let v: [f64; 7] = [0.0; 7]
+    while true {
+        while at < d.len() && (d[at] == ' ' || d[at] == ',') { at += 1 }
+        if at >= d.len() { break }
+        if d[at] >= 'A' { cmd = d[at]; at += 1 }
+        let want: u64 = match cmd { 'M' | 'L' => 2, 'H' | 'V' => 1, 'C' => 6, 'a' => 7, _ => 0 }
+        for i in 0..want {
+            while at < d.len() && d[at] == ' ' { at += 1 }
+            let from = at
+            while at < d.len() && (d[at] == '-' || d[at] == '.' || d[at] >= '0' && d[at] <= '9') { at += 1 }
+            if at == from { return p.segs }
+            v[i] = strata.sys.parse.to_f64(d[from..at])
+        }
+        match cmd {
+            'M' => {
+                p.x = v[0]
+                p.y = v[1]
+                p.sx = p.x
+                p.sy = p.y
+                cmd = 'L' // further pairs are lines
+            },
+            'L' => p.to(v[0], v[1]),
+            'H' => p.to(v[0], p.y),
+            'V' => p.to(p.x, v[0]),
+            'C' => {
+                let ax = p.x
+                let ay = p.y
+                for i in 1..13 {
+                    let t = i.to_f64() / 12.0
+                    let u = 1.0 - t
+                    p.to(u * u * u * ax + 3.0 * u * u * t * v[0] + 3.0 * u * t * t * v[2] + t * t * t * v[4],
+                        u * u * u * ay + 3.0 * u * u * t * v[1] + 3.0 * u * t * t * v[3] + t * t * t * v[5])
+                }
+            },
+            'a' => p.arc(v[0], v[3] != 0.0, v[4] != 0.0, p.x + v[5], p.y + v[6]),
+            'Z' => { p.to(p.sx, p.sy); cmd = 0 },
+            _ => return p.segs, // not part of the subset
+        }
+    }
+    p.segs
+}
+
+/// A circular arc. Endpoint to centre form: SVG implementation notes, F.6.5.
+priv fn Path.arc(mut p: Path, radius: f64, large: bool, sweep: bool, x: f64, y: f64) {
+    let hx = (p.x - x) / 2.0
+    let hy = (p.y - y) / 2.0
+    let h = (hx * hx + hy * hy).sqrt()
+    if h < 1e-9 { return }
+    let r = std.num.max(radius, h)
+    let k = std.num.max(0.0, r * r - h * h).sqrt() / h * (if large != sweep { 1.0 } else { -1.0 })
+    let cx = (p.x + x) / 2.0 + k * hy
+    let cy = (p.y + y) / 2.0 - k * hx
+    let from = std.f64.atan2(p.y - cy, p.x - cx)
+    let turn = std.f64.atan2(y - cy, x - cx) - from
+    if sweep && turn < 0.0 { turn += 6.283185307179586 }
+    if !sweep && turn > 0.0 { turn -= 6.283185307179586 }
+    let n = 1 + (turn.abs() * 6.0).to_i32()
+    for i in 1..n {
+        let a = from + turn * i.to_f64() / n.to_f64()
+        p.to(cx + r * std.f64.cos(a), cy + r * std.f64.sin(a))
+    }
+    p.to(x, y)
+}
+
+/// Squared distance from a point to a segment.
+@inline
+pub fn distance2(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = dx * dx + dy * dy
+    let t = if len > 0.0 { std.num.clamp(((px - ax) * dx + (py - ay) * dy) / len, 0.0, 1.0) } else { 0.0 }
+    let ex = px - ax - t * dx
+    let ey = py - ay - t * dy
+    ex * ex + ey * ey
+}
+
+/// Appends the mask of a line icon on the 24 grid at `size` pixels: a stroke with round caps and
+/// joins is everything within half its width of the path.
+pub fn stroke_icon(d: str, size: i32, stroke: f64, mut out: std.bytes.Bytes) {
+    let segs = parse_path(d)
+    let k = size.to_f64() / 24.0
+    // At least one pixel wide, however small the icon.
+    let half = std.num.max(stroke * k, 1.0) / 2.0
+    for y in 0..size {
+        for x in 0..size {
+            let best = 1e9
+            let i: u64 = 0
+            while i < segs.len() {
+                best = std.num.min(best, distance2(x.to_f64() + 0.5, y.to_f64() + 0.5, segs[i] * k, segs[i + 1] * k, segs[i + 2] * k, segs[i + 3] * k))
+                i += 4
+            }
+            out.push_byte((std.num.clamp(half + 0.5 - best.sqrt(), 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+}
