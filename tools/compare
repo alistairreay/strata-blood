@@ -1,0 +1,94 @@
+#!/bin/bash
+# Measures a file manager under a headless Sway of its own: memory, processor time, time to the window.
+#
+#   tools/compare PROGRAM [NAME]
+#
+# PROGRAM may be this port or the original; both get the same home folder, theme and window. It
+# makes the folders it needs in $COMPARE_DIR (default: /tmp/strata-compare). Prints one line per number.
+# Needs sway, grim, wtype, dbus-run-session. Takes about 40 seconds.
+set -euo pipefail
+program=$(realpath "$1"); name=${2:-$(basename "$1")}
+dir=${COMPARE_DIR:-/tmp/strata-compare}
+home=$dir/home; many=$dir/many; run=$dir/run-$name; out=$dir/out-$name
+mkdir -p "$home"/{Documents,Pictures,Music,Downloads} "$out"
+rm -rf "$run"; mkdir -m 700 -p "$run"
+if [ ! -e "$many/.made" ]; then
+    mkdir -p "$many"
+    python3 - "$many" <<'END'
+import os, sys, random
+random.seed(1)
+words = "report photo invoice draft notes music track backup final old new copy summer trip house plan".split()
+ext = "txt jpg png pdf md rs py mp3 mp4 zip docx json".split()
+for i in range(100000):
+    open(os.path.join(sys.argv[1], f"{random.choice(words)}-{random.choice(words)}-{i}.{random.choice(ext)}"), "w").close()
+open(os.path.join(sys.argv[1], ".made"), "w").close()
+END
+fi
+ticks=$(getconf CLK_TCK)
+
+session() { # folder script: runs the program on the folder, then the script with $pid set
+    cat > "$out/sway.conf" <<END
+output HEADLESS-1 resolution 1280x800
+default_border none
+exec sh -c 'date +%s%N > $out/start; exec $program "$1" > $out/log 2>&1'
+END
+    rm -f "$out/start" "$run"/wayland-* "$run"/sway-ipc.*
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$home" XDG_RUNTIME_DIR="$run" XDG_CONFIG_HOME="$home/.config-$name" XDG_DATA_HOME="$home/.data-$name" \
+        XDG_CACHE_HOME="$home/.cache-$name" XDG_STATE_HOME="$home/.state-$name" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+        LIBGL_ALWAYS_SOFTWARE=1 dbus-run-session -- sway -c "$out/sway.conf" > "$out/sway.log" 2>&1 &
+    local sway=$!
+    export XDG_RUNTIME_DIR=$run
+    until [ -s "$out/start" ]; do sleep 0.01; done
+    until sock=$(ls "$run"/sway-ipc.*.sock 2>/dev/null); do sleep 0.01; done
+    export SWAYSOCK=$sock
+    # The window is there when Sway has it in its tree.
+    window=0
+    for _ in $(seq 1000); do
+        if swaymsg -t get_tree 2>/dev/null | grep -q '"pid": [0-9]*,' && swaymsg -t get_tree | grep -q '"app_id": "io'; then
+            window=$(( ($(date +%s%N) - $(cat "$out/start")) / 1000000 )); break
+        fi
+        sleep 0.005
+    done
+    pid=$(swaymsg -t get_tree | sed -n 's/.*"pid": \([0-9]*\).*/\1/p' | tail -1)
+    WAYLAND_DISPLAY=$(ls "$run" | grep -m1 '^wayland-[0-9]*$'); export WAYLAND_DISPLAY
+    "$2"
+    kill $sway 2>/dev/null || true
+    wait $sway 2>/dev/null || true
+}
+family() { local p=$1 c; echo "$p"; for c in $(pgrep -P "$p" 2>/dev/null); do family "$c"; done; }
+pss() { local s=0 p; for p in $(family "$pid"); do s=$((s + $(awk '/^Pss:/{print $2}' "/proc/$p/smaps_rollup" 2>/dev/null || echo 0))); done; echo $((s)); }
+cpu() { local s=0 p; for p in $(family "$pid"); do s=$((s + $(awk '{print $14 + $15}' "/proc/$p/stat" 2>/dev/null || echo 0))); done; echo $s; }
+mb() { awk "BEGIN{printf \"%.1f\", $1 / 1024}"; }
+say() { printf '%-46s %10s %s\n' "$1" "$2" "$3"; }
+
+small() {
+    say 'Start to window' "$window" ms
+    sleep 3
+    say 'Processor time to start' $(( $(cpu) * 1000 / ticks )) ms
+    grim "$out/home.png"
+    say 'Memory, home folder (PSS, all processes)' "$(mb "$(pss)")" MB
+    local a; a=$(cpu); sleep 6
+    say 'Processor, idle for 6 s' $(( ($(cpu) - a) * 1000 / ticks )) ms
+}
+large() {
+    sleep 4
+    say 'Processor time to start, 100,000 files' $(( $(cpu) * 1000 / ticks )) ms
+    say 'Memory, 100,000 files (PSS)' "$(mb "$(pss)")" MB
+    grim "$out/many.png"
+    local a; a=$(cpu)
+    for _ in $(seq 150); do wtype -k Down; done
+    sleep 0.5
+    say 'Processor, 150 rows down by key' $(( ($(cpu) - a) * 1000 / ticks )) ms
+    a=$(cpu)
+    for _ in $(seq 40); do wtype -k Next; done
+    sleep 0.5
+    say 'Processor, 40 pages down' $(( ($(cpu) - a) * 1000 / ticks )) ms
+    grim "$out/scrolled.png"
+    say 'Memory after that (PSS)' "$(mb "$(pss)")" MB
+}
+echo "== $name"
+say 'Program' "$(mb $(( $(stat -c %s "$program") / 1024 )))" MB
+libs=$(ldd "$program" | awk '/=> \//{print $3}' | xargs -r stat -Lc %s | paste -sd+ | bc)
+say 'Libraries it is linked with' "$(mb $((${libs:-0} / 1024)))" MB
+session "$home" small
+session "$many" large
