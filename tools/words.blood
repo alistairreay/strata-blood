@@ -1,0 +1,162 @@
+/// Makes src/words/catalog.blood from data/locales. Run it in the root of the repository after a
+/// change there, with `xz` installed:
+///
+///     blood run tools/words.blood
+///
+/// A test in src/words says when the two don't agree.
+namespace words_tool
+
+struct Failed { why: str }
+
+const LANGUAGES: [str; 20] = ["en", "fr", "de", "hu", "es", "it", "pl", "cs", "nl", "sv", "tr", "vi", "ja", "ko", "pt-BR", "pt-PT", "zh-CN", "zh-TW", "ru", "uk"]
+/// These follow a language that they are much like, and are packed together with it.
+const FOLLOWERS: [str; 3] = ["pt-PT", "zh-TW", "uk"]
+
+fn follows(l: str) -> bool { for f in FOLLOWERS { if f == l { return true } }; false }
+
+fn read(path: str) -> std.json.Value needs { std.sys.Fs } fails { Failed } {
+    let text = std.sys.Fs.read_text("data/locales/$path") catch { _ => fail Failed { why: "can't read data/locales/$path" } }
+    std.json.Value.parse(text) catch { _ => fail Failed { why: "data/locales/$path isn't JSON" } }
+}
+
+/// Adds the texts of a file by language, or of a multilingual one, for `language`.
+fn gather(path: str, language: str, mut into: std.OrderedMap<str, str>) needs { std.sys.Fs } fails { Failed } {
+    let v = read(path)?
+    let .Object { keys, values } = v else { fail Failed { why: "$path isn't an object" } }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        if key == "_version" { continue }
+        let text = match values.get(i) {
+            .Str(s) => s.clone(),
+            other => {
+                let .Some(own) = other.get_view(language) else { fail Failed { why: "$path: $key has no $language" } }
+                own.as_str() ?? ""
+            },
+        }
+        into.insert(key, text)
+    }
+}
+
+fn catalog(language: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } fails { Failed } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    // The files come in the order of their names, and the last one that has a key wins.
+    if language < "messages" { gather("$language.json", language, mut out)? }
+    gather("messages/$language.json", language, mut out)?
+    if language > "messages" { gather("$language.json", language, mut out)? }
+    gather("counts.json", language, mut out)?
+    gather("dates.json", language, mut out)?
+    out
+}
+
+/// The forms of a counted message that a language never uses aren't kept.
+fn unused(language: str, key: str) -> bool {
+    if !key.starts_with("counts.") { return false }
+    let forms: str = match language {
+        "ja" | "ko" | "vi" | "zh-CN" | "zh-TW" => "other",
+        "ru" | "uk" | "pl" => "one few many",
+        "cs" => "one few other",
+        _ => "one other",
+    }
+    let form = (std.text.rsplit_once(key, ".") catch { _ => return false }).after
+    !forms.contains(form)
+}
+
+@overflow(wrap)
+fn hash(key: str) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    let d: [u8] = key
+    for c in d { h = (h ^ c.to_u32()) * 0x0100_0193 }
+    h
+}
+
+/// The smallest that `xz` can make of it as raw LZMA, and the byte that says how.
+fn pack(raw: [u8]) -> (Vec<u8>, u8) needs { std.sys.Process, std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write("out/words.raw", raw.to_vec()) catch { _ => fail Failed { why: "can't write out/words.raw" } }
+    let best: Vec<u8> = []
+    let props: u8 = 0
+    for lc in 0u64..5 { for lp in 0u64..3 { for pb in 0u64..2 {
+        if lc + lp > 4 { continue }
+        let c = std.sys.command("xz")
+        for a in ["--format=raw", "--lzma1=preset=9e,lc=$lc,lp=$lp,pb=$pb,nice=273,mf=bt4,depth=1000", "-c", "out/words.raw"] { std.sys.arg(mut c, a) }
+        let o = std.sys.run_bytes(c, 1 << 24) catch { _ => fail Failed { why: "xz didn't work" } }
+        if best.is_empty() || o.stdout.len() < best.len() {
+            best = o.stdout.clone()
+            props = ((pb * 5 + lp) * 9 + lc).to_u8()
+        }
+    } } }
+    (best, props)
+}
+
+fn bytes_text(d: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len() * 3)
+    for c in d {
+        if c >= 32 && c < 127 && c != '"' && c != 92 { out.push_byte(c) } else { out.push_str(r"\x"); out.push_str(std.text.fmt_hex_u64(c.to_u64(), 2)) }
+    }
+    out.to_str() ?? ""
+}
+
+fn work() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failed } {
+    let english = catalog("en")?
+    let keys: Vec<str> = []
+    english.for_each { k, _ => keys.push(k.clone()) }
+    let seen: std.Set<u32> = std.Set.new()
+    for k in keys { if !seen.insert(hash(k)) { fail Failed { why: "two keys have the same hash: $k" } } }
+
+    let out: str = "// Made by tools/words.blood from data/locales. Don't edit.\nnamespace strata.words\n\n/// The hash of every key, in the order of the texts.\npriv const HASHES: [u32; ${keys.len()}] = ["
+    for i in 0..keys.len() { out.push(if i % 12 == 0 { "\n    " } else { " " }); out.push("0x${std.text.fmt_hex_u64(hash(keys[i]).to_u64(), 8)},") }
+    out.push("\n]\n\n")
+
+    // English: only what isn't its own key.
+    let own: Vec<(u32, str)> = []
+    english.for_each { k, v => if k != v && !unused("en", k) { own.push((hash(k), v.clone())) } }
+    own.sort_by { a, b => a.0.cmp(b.0) }
+    let text: str = ""
+    let ends: str = ""
+    let hashes: str = ""
+    for i in 0..own.len() {
+        text.push(own[i].1)
+        let lead: str = if i % 12 == 0 { "\n    " } else { " " }
+        hashes.push("${lead}0x${std.text.fmt_hex_u64(own[i].0.to_u64(), 8)},")
+        ends.push("${lead}${text.len()},")
+    }
+    out.push("/// What English calls the keys that aren't English, by the keys' hashes, and where each text ends.\n")
+    out.push("priv const ENGLISH_KEYS: [u32; ${own.len()}] = [$hashes\n]\npriv const ENGLISH_ENDS: [u16; ${own.len()}] = [$ends\n]\n")
+    out.push("priv const ENGLISH: str = ${std.text.fmt_quoted(text)}\n\n")
+
+    let data = std.bytes.Bytes.new()
+    let parts: str = ""
+    let i: u64 = 1
+    while i < LANGUAGES.len() {
+        let raw = std.bytes.Bytes.new()
+        let members: Vec<(str, u64, u64)> = []
+        while true {
+            let from = raw.len()
+            let c = catalog(LANGUAGES[i])?
+            for k in keys {
+                let v = c.get_view(k) ?? fail Failed { why: "${LANGUAGES[i]} has no text for $k" }
+                if v != k && !unused(LANGUAGES[i], k) { raw.push_str(v) }
+                raw.push_byte(0)
+            }
+            members.push((LANGUAGES[i].clone(), from, raw.len()))
+            i += 1
+            if i == LANGUAGES.len() || !follows(LANGUAGES[i]) { break }
+        }
+        let (packed, props) = pack(raw.view_of())?
+        let from = data.len()
+        data.push_bytes(packed)
+        for m in members {
+            parts.push("    (\"${m.0}\", $from, ${data.len()}, $props, ${m.1}, ${m.2}),\n")
+            std.sys.Stdio.eprintln("${m.0}: ${m.2 - m.1} bytes, ${packed.len()} packed")
+        }
+    }
+    out.push("/// The languages: where the packed data begins and ends, its kind, and where the texts begin and end\n/// in what comes out.\n")
+    out.push("priv const PARTS: [(str, u64, u64, u8, u64, u64); ${LANGUAGES.len() - 1}] = [\n$parts]\n\n")
+    out.push("priv const DATA: [u8; ${data.len()}] = b\"${bytes_text(data.view_of())}\"\n")
+    std.sys.write_text("src/words/catalog.blood", out) catch { _ => fail Failed { why: "can't write src/words/catalog.blood" } }
+    std.sys.Stdio.eprintln("${keys.len()} keys, ${data.len()} bytes")
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    work() catch { Failed { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    0
+}

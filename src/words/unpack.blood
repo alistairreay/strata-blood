@@ -1,0 +1,164 @@
+/// LZMA, as little of it as raw data of a known length needs.
+namespace strata.words
+
+priv struct Reader { at: u64, range: u32, code: u32 }
+
+/// One bit, with the chance of a 0 kept in `odds[i]`.
+@inline
+@overflow(wrap)
+priv fn Reader.bit(mut r: Reader, d: [u8], mut odds: [u16], i: u64) -> u32 {
+    let p = odds[i].to_u32()
+    let bound = (r.range >> 11) * p
+    let one: u32 = 0
+    if r.code < bound {
+        r.range = bound
+        odds[i] = (p + ((2048 - p) >> 5)).to_u16()
+    } else {
+        r.range -= bound
+        r.code -= bound
+        odds[i] = (p - (p >> 5)).to_u16()
+        one = 1
+    }
+    r.fill(d)
+    one
+}
+
+@inline
+@overflow(wrap)
+priv fn Reader.fill(mut r: Reader, d: [u8]) {
+    if r.range < 0x100_0000 {
+        r.range <<= 8
+        r.code = r.code << 8 | (if r.at < d.len() { d[r.at] } else { 0 }).to_u32()
+        r.at += 1
+    }
+}
+
+/// `bits` bits, the highest first, from a tree of chances at `base`.
+priv fn Reader.tree(mut r: Reader, d: [u8], mut odds: [u16], base: u64, bits: u64) -> u32 {
+    let m: u32 = 1
+    for _ in 0..bits { m = m << 1 | r.bit(d, mut odds, base + m.to_u64()) }
+    m - (1u32 << bits.to_u32())
+}
+/// The same with the lowest first.
+priv fn Reader.tree_back(mut r: Reader, d: [u8], mut odds: [u16], base: u64, bits: u64) -> u32 {
+    let m: u32 = 1
+    let v: u32 = 0
+    for i in 0..bits {
+        let b = r.bit(d, mut odds, base + m.to_u64())
+        m = m << 1 | b
+        v |= b << i.to_u32()
+    }
+    v
+}
+/// A length less 2: 0 to 271.
+priv fn Reader.length(mut r: Reader, d: [u8], mut odds: [u16], base: u64, place: u64) -> u64 {
+    if r.bit(d, mut odds, base) == 0 { return r.tree(d, mut odds, base + 2 + place * 8, 3).to_u64() }
+    if r.bit(d, mut odds, base + 1) == 0 { return r.tree(d, mut odds, base + 130 + place * 8, 3).to_u64() + 8 }
+    r.tree(d, mut odds, base + 258, 8).to_u64() + 16
+}
+
+// Where each kind of chance begins in one array.
+priv const MATCH: u64 = 0
+priv const REP: u64 = 192
+priv const REP0: u64 = 204
+priv const REP1: u64 = 216
+priv const REP2: u64 = 228
+priv const REP0_LONG: u64 = 240
+priv const SLOTS: u64 = 432
+priv const NEAR: u64 = 688
+priv const ALIGN: u64 = 816
+priv const LENGTH: u64 = 832
+priv const REP_LENGTH: u64 = 1346
+priv const LITERAL: u64 = 1860
+
+/// Unpacks `size` bytes. `props` is the byte that LZMA files begin with. Data that is broken
+/// gives wrong text, never a crash.
+@overflow(wrap)
+priv fn unpack(d: [u8], props: u8, size: u64) -> Vec<u8> {
+    let lc = (props % 9).to_u64()
+    let lp = (props / 9 % 5).to_u64()
+    let pb = (props / 45).to_u64()
+    let owned: Vec<u16> = Vec.filled(LITERAL + (0x300u64 << (lc + lp)), 1024)
+    let odds = owned.view_of_mut()
+    let out: Vec<u8> = Vec.filled(size, 0)
+    let o = out.view_of_mut()
+    let r = Reader { at: 1, range: 0xffff_ffff, code: 0 }
+    for _ in 0..4 {
+        r.code = r.code << 8 | (if r.at < d.len() { d[r.at] } else { 0 }).to_u32()
+        r.at += 1
+    }
+    let n: u64 = 0
+    let state: u64 = 0
+    let rep: [u64; 4] = [0, 0, 0, 0]
+    while n < size {
+        let place = n & ((1u64 << pb) - 1)
+        if r.bit(d, mut odds, MATCH + state * 16 + place) == 0 {
+            let before: u64 = if n > 0 { o[n - 1].to_u64() } else { 0 }
+            let base = LITERAL + 0x300 * (((n & ((1u64 << lp) - 1)) << lc) + (before >> (8 - lc)))
+            let m: u64 = 1
+            if state >= 7 && rep[0] < n {
+                let other = o[n - rep[0] - 1].to_u64()
+                while m < 0x100 {
+                    let want = other >> 7 & 1
+                    other <<= 1
+                    let b = r.bit(d, mut odds, base + ((1 + want) << 8) + m).to_u64()
+                    m = m << 1 | b
+                    if want != b { break }
+                }
+            }
+            while m < 0x100 { m = m << 1 | r.bit(d, mut odds, base + m).to_u64() }
+            o[n] = (m & 0xff).to_u8()
+            n += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let len: u64 = 0
+        if r.bit(d, mut odds, REP + state) == 0 {
+            rep = [0, rep[0], rep[1], rep[2]]
+            len = r.length(d, mut odds, LENGTH, place)
+            state = if state < 7 { 7 } else { 10 }
+            let slot = r.tree(d, mut odds, SLOTS + std.num.min(len, 3) * 64, 6).to_u64()
+            if slot < 4 { rep[0] = slot } else {
+                let bits = (slot >> 1) - 1
+                let far = (2 | (slot & 1)) << bits
+                if slot < 14 { far += r.tree_back(d, mut odds, NEAR + far - slot, bits).to_u64() } else {
+                    let v: u64 = 0
+                    for _ in 0..bits - 4 {
+                        r.range >>= 1
+                        let b: u64 = if r.code >= r.range { r.code -= r.range; 1 } else { 0 }
+                        v = v << 1 | b
+                        r.fill(d)
+                    }
+                    far += (v << 4) + r.tree_back(d, mut odds, ALIGN, 4).to_u64()
+                }
+                rep[0] = far
+            }
+        } else {
+            if r.bit(d, mut odds, REP0 + state) == 0 {
+                if r.bit(d, mut odds, REP0_LONG + state * 16 + place) == 0 {
+                    state = if state < 7 { 9 } else { 11 }
+                    if rep[0] >= n { return out }
+                    o[n] = o[n - rep[0] - 1]
+                    n += 1
+                    continue
+                }
+            } else if r.bit(d, mut odds, REP1 + state) == 0 {
+                rep = [rep[1], rep[0], rep[2], rep[3]]
+            } else if r.bit(d, mut odds, REP2 + state) == 0 {
+                rep = [rep[2], rep[0], rep[1], rep[3]]
+            } else {
+                rep = [rep[3], rep[0], rep[1], rep[2]]
+            }
+            len = r.length(d, mut odds, REP_LENGTH, place)
+            state = if state < 7 { 8 } else { 11 }
+        }
+        len += 2
+        if rep[0] >= n { return out }
+        for _ in 0..len {
+            if n >= size { break }
+            o[n] = o[n - rep[0] - 1]
+            n += 1
+        }
+    }
+    out
+}

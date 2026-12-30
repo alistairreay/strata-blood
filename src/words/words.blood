@@ -1,0 +1,284 @@
+/// The text for people, in their language: `t("the English text")`.
+///
+/// The catalogs are made from data/locales by `tools/words`. In English a key is its own text, but
+/// for a few; another language is unpacked once into pages that every thread reads.
+namespace strata.words
+
+/// One language, ready to be used. A copy names the same pages.
+@derive(Copy)
+pub struct Words {
+    pub language: Language = .English
+    /// The unpacked catalog: how many slots less one, the language, then the slots with the hash of a
+    /// key and where its text begins, then the texts, each with a NUL. 0 when there is none.
+    at: u64 = 0
+    size: u64 = 0
+}
+
+/// Unpacks a language. English needs no memory at all.
+pub fn Words.load(l: Language) -> Words needs { strata.sys.Sys } {
+    let language = if l == .Auto { detect() } else { l }
+    let text = catalog(language)
+    if text.is_empty() { return Words {} }
+    let slots: u64 = 1024
+    while slots * 4 < HASHES.len() * 5 { slots *= 2 }
+    let head = std.bytes.Bytes.with_capacity(8 + slots * 8)
+    head.resize(8 + slots * 8, 0)
+    head.put_u32_le(0, (slots - 1).to_u32())
+    let index: u32 = 0
+    for i in 0..CHOICES.len() { if CHOICES[i].2 == language { index = i.to_u32() } }
+    head.put_u32_le(4, index)
+    let at: u64 = 0
+    for h in HASHES {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        // An empty text is one that is the same as its key.
+        if end > at {
+            let s = h.to_u64() & (slots - 1)
+            while std.bytes.load_u32_le(head, 12 + s * 8) != 0 { s = (s + 1) & (slots - 1) }
+            head.put_u32_le(8 + s * 8, h)
+            head.put_u32_le(12 + s * 8, (head.len() + at).to_u32())
+        }
+        at = end + 1
+    }
+    let size = head.len() + text.len()
+    let pages = strata.sys.map_pages(size)
+    if pages == 0 { return Words {} }
+    let _ = strata.sys.Sys.copy_to(pages, head.view_of(), head.len())
+    let _ = strata.sys.Sys.copy_to(pages + head.len(), text, text.len())
+    Words { language, at: pages, size }
+}
+
+pub fn Words.free(w: Words) needs { strata.sys.Sys } { if w.at != 0 { let _ = strata.sys.Sys.munmap(w.at, w.size) } }
+
+/// The texts of a language, in the order of `HASHES`; empty for English.
+priv fn catalog(l: Language) -> Vec<u8> {
+    let code = l.code()
+    for p in PARTS {
+        if p.0 == code {
+            // Two languages that are much alike share one stream; the second needs the first one's text.
+            let all = unpack(DATA[p.1..p.2], p.3, p.5)
+            return all[p.4..p.5].to_vec()
+        }
+    }
+    []
+}
+
+@overflow(wrap)
+priv fn hash(key: str) -> u32 {
+    let h: u32 = 0x811c_9dc5
+    let d: [u8] = key
+    for c in d { h = (h ^ c.to_u32()) * 0x0100_0193 }
+    h
+}
+
+/// The text of a key, or `.None` when there is no such key, or its text is the key itself.
+pub fn Words.find(w: Words, key: str) -> Option<str> needs { strata.sys.Sys } {
+    let h = hash(key)
+    if w.at == 0 { return english(h) }
+    let part: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.Sys.copy_from(mut part, w.at, 4)
+    let mask = std.bytes.load_u32_le(part, 0).to_u64()
+    let s = h.to_u64() & mask
+    while true {
+        let _ = strata.sys.Sys.copy_from(mut part, w.at + 8 + s * 8, 8)
+        let from = std.bytes.load_u32_le(part, 4).to_u64()
+        // A key that only English has a text for.
+        if from == 0 { return english(h) }
+        if std.bytes.load_u32_le(part, 0) == h {
+            let n = strata.sys.Sys.strnlen(w.at + from, w.size - from)
+            let buf: Vec<u8> = Vec.filled(n, 0)
+            let _ = strata.sys.Sys.copy_from(mut buf.view_of_mut(), w.at + from, n)
+            return .Some(std.text.from_utf8_lossy(buf))
+        }
+        s = (s + 1) & mask
+    }
+    .None
+}
+
+priv fn english(h: u32) -> Option<str> {
+    let lo: u64 = 0
+    let hi = ENGLISH_KEYS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ENGLISH_KEYS[mid] < h { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == ENGLISH_KEYS.len() || ENGLISH_KEYS[lo] != h { return .None }
+    let from: u64 = if lo == 0 { 0 } else { ENGLISH_ENDS[lo - 1].to_u64() }
+    let found: view str = ENGLISH[from..ENGLISH_ENDS[lo].to_u64()]
+    .Some(found.to_owned())
+}
+
+/// True when the catalogs have this key.
+pub fn known(key: str) -> bool {
+    let h = hash(key)
+    for k in HASHES { if k == h { return true } }
+    false
+}
+
+/// The text of a key; a key nobody knows is its own text.
+pub fn Words.t(w: Words, key: str) -> str needs { strata.sys.Sys } { w.find(key) ?? key.clone() }
+
+/// The text with `%{name}` replaced by each argument. What is put in is not looked at again.
+pub fn Words.tf(w: Words, key: str, args: [(str, str)]) -> str needs { strata.sys.Sys } { fill(w.t(key), args) }
+
+priv fn fill(pattern: str, args: [(str, str)]) -> str {
+    let out = std.text.with_capacity(pattern.len() + 32)
+    let at: u64 = 0
+    while true {
+        let open = pattern.find_from("%{", at) ?? pattern.len()
+        let before: view str = pattern[at..open]
+        out.push(before)
+        if open == pattern.len() { return out }
+        let close = pattern.find_from("}", open) ?? pattern.len()
+        if close == pattern.len() { let rest: view str = pattern[open..]; out.push(rest); return out }
+        let name: view str = pattern[open + 2..close]
+        let found = false
+        for a in args { if a.0 == name { out.push(a.1); found = true; break } }
+        if !found { let whole: view str = pattern[open..close + 1]; out.push(whole) }
+        at = close + 1
+    }
+    out
+}
+
+/// A name in the language's quotation marks.
+pub fn Words.quoted(w: Words, name: str) -> str needs { strata.sys.Sys } { w.tf("“%{name}”", [("name", name.clone())]) }
+
+/// Items that are translated already, with the language's separator between them.
+pub fn Words.list(w: Words, items: [str]) -> str needs { strata.sys.Sys } {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i == 0 { out = items[0].clone() } else { out = w.tf("%{first}, %{second}", [("first", out.clone()), ("second", items[i].clone())]) }
+    }
+    out
+}
+
+/// Two sentences after each other. A first one without a full stop gets the language's.
+pub fn Words.sentences(w: Words, first: str, second: str) -> str needs { strata.sys.Sys } {
+    if first.ends_with("。") || first.ends_with("！") || first.ends_with("？") { return "$first$second" }
+    if first.ends_with(".") || first.ends_with("!") || first.ends_with("?") { return "$first $second" }
+    w.tf("%{first}. %{second}", [("first", first.clone()), ("second", second.clone())])
+}
+
+/// For a fragment that begins a sentence.
+pub fn Words.capitalized(w: Words, s: str) -> str {
+    if s.is_empty() { return "" }
+    let n = std.text.next_grapheme(s, 0)
+    let first: view str = s[0..n]
+    let rest: view str = s[n..]
+    "${upper_in(w.language, first)}$rest"
+}
+/// For headings in capitals.
+pub fn Words.upper(w: Words, s: str) -> str { upper_in(w.language, s) }
+pub fn Words.lower(w: Words, s: str) -> str { lower_in(w.language, s) }
+
+/// The reason after a colon: "Could not open x: permission denied" begins in lower case where the
+/// language does so.
+pub fn Words.detail(w: Words, s: str) -> str {
+    if s.is_empty() || w.language is .Auto | .English | .German | .Japanese | .Korean | .SimplifiedChinese | .TraditionalChinese { return s.clone() }
+    let first = std.text.decode_char(s, 0)
+    let n = first.len
+    let head: view str = s[0..n]
+    if std.text.lower(head) == head { return s.clone() }
+    if n < s.len() {
+        let second = std.text.decode_char(s, n)
+        let next: view str = s[n..n + second.len]
+        // Another capital: an acronym, such as HTTP.
+        if std.text.lower(next) != next { return s.clone() }
+    }
+    let rest: view str = s[n..]
+    "${lower_in(w.language, head)}$rest"
+}
+
+/// A counted message, `counts.<kind>` in the catalogs: "3,000 files".
+pub fn Words.count(w: Words, kind: str, n: u64) -> str needs { strata.sys.Sys } { w.count_with(kind, n, []) }
+/// The same for one with more in it.
+pub fn Words.count_with(w: Words, kind: str, n: u64, args: [(str, str)]) -> str needs { strata.sys.Sys } {
+    let all: Vec<(str, str)> = [("count", w.integer(n))]
+    for a in args { all.push((a.0.clone(), a.1.clone())) }
+    w.tf("counts.$kind.${plural(w.language, n)}", all)
+}
+
+/// A whole number in groups of three digits.
+pub fn Words.integer(w: Words, n: u64) -> str { grouped(w.language, "$n") }
+/// A number with exactly this many digits after the point.
+pub fn Words.decimal(w: Words, v: f64, decimals: u64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even(if v < 0.0 { -v } else { v }, decimals)
+    let dot = s.find(".") ?? s.len()
+    let whole = s[0..dot].clone()
+    let out: str = if v < 0.0 { "-" } else { "" }
+    out.push(grouped(w.language, whole))
+    if dot < s.len() {
+        out.push(point(w.language))
+        let rest: view str = s[dot + 1..]
+        out.push(rest)
+    }
+    out
+}
+pub fn Words.percent(w: Words, n: u64) -> str needs { strata.sys.Sys } { w.tf("%{value}%", [("value", w.integer(n))]) }
+
+priv const UNITS: [str; 5] = ["%{size} B", "%{size} kB", "%{size} MB", "%{size} GB", "%{size} TB"]
+
+/// "1.5 MB", in units of a thousand.
+pub fn Words.size(w: Words, bytes: u64) -> str needs { strata.sys.Sys } {
+    let tenths = bytes
+    let unit: u64 = 0
+    if bytes < 1000 { tenths = bytes * 10 } else {
+        let tenth: u64 = 100
+        unit = 1
+        while unit < 4 && bytes / tenth >= 10_000 { unit += 1; tenth *= 1000 }
+        tenths = bytes / tenth + (if bytes % tenth >= tenth / 2 { 1 } else { 0 })
+        if tenths >= 10_000 && unit < 4 { unit += 1; tenths = 10 }
+    }
+    let n = w.integer(tenths / 10)
+    if tenths % 10 != 0 { n.push(point(w.language)); n.push_u64(tenths % 10) }
+    w.tf(UNITS[unit], [("size", n)])
+}
+/// "1.5 MB/s"
+pub fn Words.rate(w: Words, bytes_per_second: u64) -> str needs { strata.sys.Sys } { w.tf("%{size}/s", [("size", w.size(bytes_per_second))]) }
+
+/// "45s", "2m 5s" or "1h 3m".
+pub fn Words.duration(w: Words, seconds: u64) -> str needs { strata.sys.Sys } {
+    if seconds < 60 { return w.tf("%{seconds}s", [("seconds", "$seconds")]) }
+    if seconds < 3600 { return w.tf("%{minutes}m %{seconds}s", [("minutes", "${seconds / 60}"), ("seconds", "${seconds % 60}")]) }
+    w.tf("%{hours}h %{minutes}m", [("hours", w.integer(seconds / 3600)), ("minutes", "${seconds % 3600 / 60}")])
+}
+
+// ---- the program's own language
+
+/// Chooses the program's language. Once, before anything is written; without it, that is English.
+pub fn begin(choice: Language) needs { strata.sys.Sys } {
+    let w = Words.load(choice)
+    strata.sys.set_slot(strata.sys.SLOT_WORDS, w.at)
+}
+
+/// The program's language.
+pub fn here() -> Words needs { strata.sys.Sys } {
+    let at = strata.sys.slot(strata.sys.SLOT_WORDS)
+    if at == 0 { return Words {} }
+    let part: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.Sys.copy_from(mut part, at, 8)
+    // The size is only to be safe; the pages end with a NUL.
+    Words { language: CHOICES[std.bytes.load_u32_le(part, 4).to_u64()].2, at, size: 1 << 24 }
+}
+
+pub fn t(key: str) -> str needs { strata.sys.Sys } { here().t(key) }
+pub fn tf(key: str, args: [(str, str)]) -> str needs { strata.sys.Sys } { here().tf(key, args) }
+/// With one, two or three arguments: `t1("Open %{name}", "name", x)`.
+pub fn t1(key: str, a: str, va: str) -> str needs { strata.sys.Sys } { here().tf(key, [(a.clone(), va.clone())]) }
+pub fn t2(key: str, a: str, va: str, b: str, vb: str) -> str needs { strata.sys.Sys } { here().tf(key, [(a.clone(), va.clone()), (b.clone(), vb.clone())]) }
+pub fn t3(key: str, a: str, va: str, b: str, vb: str, c: str, vc: str) -> str needs { strata.sys.Sys } {
+    here().tf(key, [(a.clone(), va.clone()), (b.clone(), vb.clone()), (c.clone(), vc.clone())])
+}
+pub fn count(kind: str, n: u64) -> str needs { strata.sys.Sys } { here().count(kind, n) }
+pub fn integer(n: u64) -> str needs { strata.sys.Sys } { here().integer(n) }
+pub fn decimal(v: f64, decimals: u64) -> str needs { strata.sys.Sys } { here().decimal(v, decimals) }
+pub fn percent(n: u64) -> str needs { strata.sys.Sys } { here().percent(n) }
+pub fn size(bytes: u64) -> str needs { strata.sys.Sys } { here().size(bytes) }
+pub fn rate(bytes_per_second: u64) -> str needs { strata.sys.Sys } { here().rate(bytes_per_second) }
+pub fn duration(seconds: u64) -> str needs { strata.sys.Sys } { here().duration(seconds) }
+pub fn quoted(name: str) -> str needs { strata.sys.Sys } { here().quoted(name) }
+pub fn list(items: [str]) -> str needs { strata.sys.Sys } { here().list(items) }
+pub fn sentences(first: str, second: str) -> str needs { strata.sys.Sys } { here().sentences(first, second) }
+pub fn capitalized(s: str) -> str needs { strata.sys.Sys } { here().capitalized(s) }
+pub fn upper(s: str) -> str needs { strata.sys.Sys } { here().upper(s) }
+pub fn lower(s: str) -> str needs { strata.sys.Sys } { here().lower(s) }
+pub fn detail(s: str) -> str needs { strata.sys.Sys } { here().detail(s) }

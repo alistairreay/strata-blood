@@ -123,6 +123,11 @@ pub shareable extern service Sys {
     fn connect_unix(fd: i32, addr: UnixAddr, len: u32) -> i32 fails { std.os.Errno } = "connect"
     priv fn dlopen_c(@ptr path: [u8], flags: i32) -> std.ffi.CSize = "dlopen"
     priv fn dlsym_c(lib: std.ffi.CSize, @ptr name: [u8]) -> std.ffi.CSize = "dlsym"
+    priv fn getenv_c(@ptr name: [u8]) -> std.ffi.CSize = "getenv"
+    priv fn newlocale_c(mask: i32, @ptr name: [u8], base: std.ffi.CSize) -> std.ffi.CSize = "newlocale"
+    priv fn strftime_c(@ptr mut out: [u8], max: std.ffi.CSize, @ptr pattern: [u8], tm: std.sys.CTm, locale: std.ffi.CSize) -> std.ffi.CSize = "strftime_l"
+    priv fn slot_c(n: u32) -> std.ffi.CSize = "strata_slot"
+    priv fn slot_set_c(n: u32, v: std.ffi.CSize) = "strata_slot_set"
     @indirect priv fn call_c(fp: u64, a: std.ffi.CSize, b: std.ffi.CSize, c: std.ffi.CSize, d: std.ffi.CSize, e: std.ffi.CSize, f: std.ffi.CSize, g: std.ffi.CSize) -> std.ffi.CSize
 }
 
@@ -272,18 +277,59 @@ pub fn make_dirs(path: str) needs { Sys } {
 /// Milliseconds on a clock that only moves forward.
 pub fn now_ms() -> i64 { (std.perf.now_ns() / 1_000_000).to_i64() }
 
-/// A moment in the machine's own time zone.
-@derive(Copy)
-pub struct Local { pub second: i32, pub minute: i32, pub hour: i32, pub day: i32, pub month: i32, pub year: i32 }
+/// A moment in the machine's own time zone. Months count from 0, weekdays from Sunday.
+@derive(Copy, Eq)
+pub struct Local {
+    pub second: i32, pub minute: i32, pub hour: i32, pub day: i32, pub month: i32, pub year: i32,
+    pub weekday: i32 = 0, pub yearday: i32 = 0,
+    /// Seconds east of Greenwich.
+    pub offset: i32 = 0,
+}
 
-pub fn local_time(epoch: i64) -> Local needs { Sys } {
+pub fn local_time(epoch: i64) -> Local needs { Sys } { broken_down(epoch).0 }
+
+priv fn broken_down(epoch: i64) -> (Local, std.sys.CTm) needs { Sys } {
     let tm = std.sys.CTm { words: [0, 0, 0, 0, 0, 0, 0] }
     // A time_t is as wide as a pointer.
     let _ = Sys.localtime_c(native([epoch.to_u64()]), mut tm)
-    // struct tm starts with six ints: sec, min, hour, mday, mon, year.
-    let field: [i32; 6] = [0, 0, 0, 0, 0, 0]
-    for i in 0..6 { field[i] = ((tm.words[i / 2] >> (i % 2 * 32).to_i64()) & 0xffff_ffff).to_i32() }
-    Local { second: field[0], minute: field[1], hour: field[2], day: field[3], month: field[4], year: field[5] + 1900 }
+    // struct tm starts with nine ints: sec, min, hour, mday, mon, year, wday, yday, isdst. The
+    // offset is a `long` after them.
+    let f: [i32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..8 { f[i] = half(tm, i) }
+    (Local { second: f[0], minute: f[1], hour: f[2], day: f[3], month: f[4], year: f[5] + 1900, weekday: f[6], yearday: f[7], offset: half(tm, if narrow() { 9 } else { 10 }) }, tm)
+}
+priv fn half(tm: std.sys.CTm, i: u64) -> i32 { ((tm.words[i / 2] >> (i % 2 * 32).to_i64()) & 0xffff_ffff).to_i32() }
+
+/// The time by `strftime`, in the language of the machine's LC_TIME, whatever this program speaks.
+pub fn system_time(epoch: i64, pattern: str) -> str needs { Sys } {
+    let locale = slot(SLOT_TIME)
+    if locale == 0 {
+        locale = Sys.newlocale_c(4, "\0", word(0)).to_u64() // LC_TIME_MASK
+        if locale == 0 { locale = Sys.newlocale_c(4, "C\0", word(0)).to_u64() }
+        if locale == 0 { return "" }
+        set_slot(SLOT_TIME, locale)
+    }
+    let out: Vec<u8> = Vec.filled(1024, 0)
+    let n = Sys.strftime_c(mut out.view_of_mut(), word(1024), "$pattern\0", broken_down(epoch).1, word(locale)).to_u64()
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+/// Numbers that belong to the whole process, 0 at first: Blood has no global that can change.
+pub const SLOT_WORDS: u32 = 0
+pub const SLOT_TIME: u32 = 1
+pub fn slot(n: u32) -> u64 needs { Sys } { Sys.slot_c(n).to_u64() }
+pub fn set_slot(n: u32, v: u64) needs { Sys } { Sys.slot_set_c(n, word(v)) }
+
+/// A variable of the environment, as it was when the program started; empty when it isn't set.
+pub fn env(name: str) -> str needs { Sys } { std.text.from_utf8_lossy(env_bytes(name)) }
+/// The same for a path, whose bytes need not be UTF-8.
+pub fn env_bytes(name: str) -> Vec<u8> needs { Sys } {
+    let at = Sys.getenv_c("$name\0").to_u64()
+    if at == 0 { return [] }
+    let n = Sys.strnlen(at, 1 << 20)
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = Sys.copy_from(mut out.view_of_mut(), at, n) }
+    out
 }
 
 /// Zeroed memory at an address the kernel can be given. Answers 0 when there is none.

@@ -29,7 +29,10 @@ a fraction of that here.
    differ (`stat`: use `statx`, which is the same everywhere).
 7. **Memory.** Keep what a list of 100,000 files needs small: one shared buffer for names and an array of
    small `Copy` records, not a heap object per file. Give memory back after something big (`malloc_trim`).
-8. **Text for people goes through `strata.words.t("key")`**, with the original's keys from `data/locales`.
+8. **Text for people goes through `strata.words.t("key")`**, with the original's keys from `data/locales`: `t1(key, "name",
+   value)`, `t2`, `t3` and `tf(key, [("name", value)])` fill in `%{name}`; `count(kind, n)`, `size`, `rate`, `percent`,
+   `integer`, `decimal`, `duration`, `list`, `sentences`, `quoted`, `error(errno)`, `detail` and `Dates` do the rest. They need
+   `strata.sys.Sys`. After a change in `data/locales`, run `blood run tools/words.blood`.
 9. **Everything visible uses the theme's tokens**, never fixed colours.
 10. **Tests.** Every module gets tests next to it, `name_tests.blood`, that need no display. Port the
     original's cases that check behaviour, especially for file safety, parsers and keys. A test makes its

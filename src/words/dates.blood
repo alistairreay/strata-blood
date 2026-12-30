@@ -1,0 +1,162 @@
+/// Dates and times as the settings want them. "Relative" is what a list shows: "Just now", "5m ago",
+/// a weekday, "2w ago", then a date.
+namespace strata.words
+
+@derive(Copy, Eq)
+pub enum DateStyle { Relative, Iso, Long, System, Custom }
+
+pub fn DateStyle.of(name: str) -> DateStyle {
+    match std.text.ascii_lower_str(name.trim()) {
+        "iso" | "iso8601" | "iso-8601" => .Iso,
+        "long" => .Long,
+        "system" => .System,
+        "custom" => .Custom,
+        _ => .Relative,
+    }
+}
+pub fn DateStyle.name(s: DateStyle) -> str { match s { .Relative => "relative", .Iso => "iso", .Long => "long", .System => "system", .Custom => "custom" } }
+
+/// The moment that relative dates count from, and how to write the others. Make it once for a pass.
+pub struct Dates {
+    pub style: DateStyle = .Relative,
+    /// For `Custom`, as in strftime.
+    pub pattern: str = "",
+    now: i64 = 0,
+    today: strata.sys.Local = strata.sys.Local { second: 0, minute: 0, hour: 0, day: 1, month: 0, year: 1970 },
+}
+
+/// `now` is in seconds since 1970, as all times here.
+pub fn Dates.new(style: DateStyle, pattern: str, now: i64) -> Dates needs { strata.sys.Sys } {
+    Dates { style, pattern: pattern.clone(), now, today: strata.sys.local_time(now) }
+}
+
+/// When a file was changed, short.
+pub fn Dates.short(d: Dates, seconds: i64) -> str needs { strata.sys.Sys } {
+    if d.style != .Relative { return d.absolute(seconds) }
+    relative(here(), d.now, d.today, seconds, strata.sys.local_time(seconds))
+}
+
+/// The whole date and time.
+pub fn Dates.full(d: Dates, seconds: i64) -> str needs { strata.sys.Sys } {
+    if d.style != .Relative { return d.absolute(seconds) }
+    written(here(), strata.sys.local_time(seconds), "dates.full")
+}
+
+priv fn Dates.absolute(d: Dates, seconds: i64) -> str needs { strata.sys.Sys } {
+    let l = strata.sys.local_time(seconds)
+    let s: str = match d.style {
+        .Long => return written(here(), l, "dates.long"),
+        .System => strata.sys.system_time(seconds, "%x %X"),
+        .Custom => if valid(d.pattern) { strata.sys.system_time(seconds, d.pattern.replace("%f", "000000")) } else { "" },
+        _ => "",
+    }
+    if s.is_empty() { iso(l) } else { s }
+}
+
+/// What the settings show for a style: a file changed five minutes ago.
+pub fn example(style: DateStyle, pattern: str) -> str needs { strata.sys.Sys } {
+    let now = strata.sys.epoch()
+    Dates.new(style, pattern, now).short(now - 300)
+}
+
+/// What a pattern of the user's gives now; `.None` when it isn't one: more than one line, too long,
+/// or without any field of a date.
+pub fn custom_example(pattern: str) -> Option<str> needs { strata.sys.Sys } {
+    if pattern.len() > 128 || control(pattern) { return .None }
+    let fields = pattern.replace("%%", "")
+    // C drops a field that isn't finished without a word.
+    let at = fields.rfind("%") catch { _ => return .None }
+    let tail: [u8] = fields
+    let i = at + 1
+    while i < tail.len() && modifier(tail[i]) { i += 1 }
+    if i == tail.len() || !valid(pattern) { return .None }
+    let s = strata.sys.system_time(strata.sys.epoch(), pattern.replace("%f", "000000"))
+    if s.trim().is_empty() || control(s) { .None } else { .Some(s) }
+}
+priv fn control(s: str) -> bool {
+    let d: [u8] = s
+    for i in 0..d.len() { if d[i] < 32 || d[i] == 127 || (d[i] == 0xc2 && i + 1 < d.len() && d[i + 1] < 0xa0) { return true } }
+    false
+}
+priv fn modifier(c: u8) -> bool { c == '-' || c == '_' || c == '0' || c == '^' || c == '#' || c == ':' || c == 'O' || c == 'E' }
+/// Only fields that GLib knows, as the original has it.
+priv fn valid(pattern: str) -> bool {
+    let d: [u8] = pattern
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' { i += 1; continue }
+        i += 1
+        while i < d.len() && modifier(d[i]) { i += 1 }
+        if i == d.len() || std.bytes.find_byte("aAbBcCdefFgGhHIjklmMnpPrRsStTuVwxXyYzZ%", 0, 39, d[i]) == 39 { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn iso(l: strata.sys.Local) -> str {
+    let out: str = ""
+    out.push_u64_pad_start(std.num.max(l.year, 0).to_u64(), 4, std.text.Char('0'))
+    out.push("-"); two(mut out, l.month + 1)
+    out.push("-"); two(mut out, l.day)
+    out.push(" "); two(mut out, l.hour)
+    out.push(":"); two(mut out, l.minute)
+    out
+}
+priv fn two(mut out: str, n: i32) { out.push_u64_pad_start(n.to_u64(), 2, std.text.Char('0')) }
+
+/// Days since a day long ago, so that dates can be subtracted.
+priv fn day_number(l: strata.sys.Local) -> i64 {
+    // The year begins in March here, which puts the leap day last.
+    let y = l.year.to_i64() - (if l.month < 2 { 1 } else { 0 })
+    let m = (l.month.to_i64() + 10) % 12
+    y * 365 + y / 4 - y / 100 + y / 400 + (m * 153 + 2) / 5 + l.day.to_i64()
+}
+
+priv fn relative(w: Words, now: i64, today: strata.sys.Local, seconds: i64, l: strata.sys.Local) -> str needs { strata.sys.Sys } {
+    let past = now - seconds
+    // A clock may be a minute off.
+    if past < -60 { return iso(l) }
+    if past < 60 { return w.t("Just now") }
+    if past < 3600 { return w.tf("%{count}m ago", [("count", "${past / 60}")]) }
+    let days = day_number(today) - day_number(l)
+    // A day on which the clocks go back is longer than 24 hours.
+    if past < 86_400 || days == 0 { return w.tf("%{count}h ago", [("count", "${past / 3600}")]) }
+    if days <= 6 { return w.t("dates.weekday.${if l.weekday == 0 { 7 } else { l.weekday }}") }
+    if days <= 30 { return w.tf("%{count}w ago", [("count", "${days / 7}")]) }
+    written(w, l, if today.year == l.year { "dates.recent" } else { "dates.older" })
+}
+
+/// A date by one of the catalogs' patterns, with the months of the program's language.
+pub fn Words.date(w: Words, l: strata.sys.Local, key: str) -> str needs { strata.sys.Sys } { written(w, l, key) }
+
+priv fn written(w: Words, l: strata.sys.Local, key: str) -> str needs { strata.sys.Sys } {
+    let pattern = w.t(key)
+    let d: [u8] = pattern
+    let out: str = ""
+    let at: u64 = 0
+    while at < d.len() {
+        let next = std.bytes.find_byte(d, at, d.len(), '%')
+        let plain: view str = pattern[at..next]
+        out.push(plain)
+        if next + 1 >= d.len() { return out }
+        let bare = d[next + 1] == '-'
+        at = next + (if bare { 2 } else { 1 })
+        if at >= d.len() { return out }
+        let n: i32 = match d[at] {
+            'B' => { out.push(w.t("dates.month.${l.month + 1}")); -1 },
+            'b' => { out.push(w.t("dates.short_month.${l.month + 1}")); -1 },
+            'p' => { out.push(if l.hour < 12 { "AM" } else { "PM" }); -1 },
+            'Y' => { out.push_i64(l.year.to_i64()); -1 },
+            'm' => l.month + 1,
+            'd' => l.day,
+            'H' => l.hour,
+            'I' => (l.hour + 11) % 12 + 1,
+            'M' => l.minute,
+            'S' => l.second,
+            _ => -1,
+        }
+        if n >= 0 { if bare { out.push_i64(n.to_i64()) } else { two(mut out, n) } }
+        at += 1
+    }
+    out
+}
