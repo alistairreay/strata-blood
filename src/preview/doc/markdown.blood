@@ -1,0 +1,452 @@
+/// Markdown as blocks, through package `md`: what GitHub shows, with formulas and diagrams.
+/// Raw HTML is shown as it is written, and pictures are only named: the panel fetches those that
+/// lie in the document's own folder.
+namespace strata.preview.doc
+
+const INPUT_LIMIT: u64 = 1024 * 1024
+const EVENT_LIMIT: u64 = 20_000
+const DEPTH_LIMIT: u64 = 32
+const COLUMN_LIMIT: u64 = 256
+const TEXT_LIMIT: u64 = 4 * 1024 * 1024
+const MATH_LIMIT: u64 = 4096
+const DIAGRAM_LIMIT: u64 = 16 * 1024
+const DIAGRAM_LINES: u64 = 256
+
+const TOO_LONG: str = "Rendered preview is limited to documents of 1 MB or less"
+const TOO_MANY: str = "Rendered preview exceeded the 20,000 parser-event limit"
+const TOO_DEEP: str = "Rendered preview exceeded the nesting-depth limit of 32"
+const TOO_WIDE: str = "Rendered preview exceeded the column budget for one table"
+const TOO_MUCH: str = "Rendered preview exceeded the 4 MB markup limit"
+const HAS_NUL: str = "Rendered preview is unavailable because the document contains NUL bytes"
+const RAW_HTML: str = "Raw HTML is shown as inert text in Markdown previews."
+const FAR_IMAGES: str = "Remote and absolute image URLs are not loaded. Use images inside the document's folder."
+
+/// A picture that waits for the end of its paragraph.
+@derive(Copy)
+struct Waiting { target: Cut, alt: Cut, before: u32 }
+
+struct Reader {
+    f: Flow = Flow {}
+    /// Tables, formulas, quotes and pictures; the notes of a release have none of them.
+    full: bool = true
+    events: u64 = 0
+    why: str = ""
+    raw: bool = false
+    far: bool = false
+    waiting: Vec<Waiting> = []
+    /// Formulas taken out of the text being read.
+    formulas: Vec<Formula> = []
+}
+
+@derive(Copy)
+struct Formula { from: u64, to: u64, display: bool }
+
+priv fn Reader.count(mut r: Reader, n: u64) {
+    r.events += n
+    if r.events > EVENT_LIMIT && r.full { r.stop(TOO_MANY) }
+}
+priv fn Reader.stop(mut r: Reader, why: str) { if r.why.is_empty() { r.why = why.clone() } }
+
+pub fn markdown(source: [u8]) -> Doc fails { Refused } {
+    if source.len() > INPUT_LIMIT { fail Refused { why: TOO_LONG } }
+    if std.bytes.find_byte(source, 0, source.len(), 0) < source.len() { fail Refused { why: HAS_NUL } }
+    let r = Reader {}
+    let from = r.front_matter(source)
+    r.read(source[from..source.len()], .Gfm)
+    if !r.why.is_empty() { fail Refused { why: r.why } }
+    if r.raw { r.f.doc.warn(RAW_HTML) }
+    if r.far { r.f.doc.warn(FAR_IMAGES) }
+    r.f.done()?
+}
+
+/// The notes of a release: only headings, lists, paragraphs and code, and no comments. Never
+/// refused, but possibly empty.
+pub fn release_notes(source: [u8]) -> Doc {
+    let clean: Vec<u8> = []
+    for b in source { clean.push(if b == 0 { ' ' } else { b }) }
+    let r = Reader { full: false }
+    r.read(clean, .CommonMark)
+    r.f.done() catch { Refused { .. } => Doc {} }
+}
+
+/// Settings at the top of the file, between lines of "---", are shown as the YAML they are.
+priv fn Reader.front_matter(mut r: Reader, d: [u8]) -> u64 {
+    let at: u64 = 0
+    let end = std.bytes.next_line(d, mut at)
+    if !line_is(d[0..end], "---") { return 0 }
+    let from = at
+    while at < d.len() {
+        let start = at
+        let end = std.bytes.next_line(d, mut at)
+        let line = d[start..end]
+        if line_is(line, "---") || line_is(line, "...") {
+            if start == from { return 0 }
+            r.f.code("yaml", d[from..start])
+            return at
+        }
+        // The first line must be a setting, or this is just a rule.
+        if start == from && std.bytes.find_byte(line, 0, line.len(), ':') == line.len() && !(line.len() > 0 && line[0] == '#') { return 0 }
+    }
+    0
+}
+priv fn line_is(line: [u8], t: [u8]) -> bool {
+    let n = line.len()
+    while n > 0 && (line[n - 1] == ' ' || line[n - 1] == '\t') { n -= 1 }
+    line[0..n] == t
+}
+
+priv fn Reader.read(mut r: Reader, source: [u8], flavor: md.Flavor) {
+    let s = md.EventStream.new(flavor)
+    s.feed(source) { batch, mut inlines => r.batch(batch, mut inlines) }
+    s.finish() { batch, mut inlines => r.batch(batch, mut inlines) }
+    r.f.finish()
+    r.flush(true)
+}
+
+priv fn Reader.batch(mut r: Reader, batch: md.Batch, mut inlines: md.Inlines) {
+    for i in 0..batch.events.len() {
+        if !r.why.is_empty() { return }
+        r.count(2)
+        match batch.events[i] {
+            .Quote { count: n } => {
+                if !r.full { continue }
+                r.count(n * 2)
+                r.f.finish_parent()
+                r.f.quotes += std.num.min(n, 1000).to_u32()
+                r.deep(0)
+                r.f.open(.Quote, 0)
+            }
+            .EndQuote { count: n } => {
+                if !r.full { continue }
+                r.f.finish()
+                r.f.quotes = r.f.quotes.saturating_sub(std.num.min(n, 1000).to_u32())
+            }
+            .Item { kind, position, task } => {
+                if position is .First { .. } {
+                    r.f.list(match kind { .Bullet => .None, .Ordered { start } => .Some(start) })
+                    r.count(2)
+                }
+                r.f.item()
+                r.deep(0)
+                match task { .None => {}, .Unchecked => r.f.text("☐ "), .Checked => r.f.text("☑ ") }
+                // The box is no text yet: the paragraph that follows belongs beside it.
+                r.f.seen = false
+            }
+            .EndItem => r.end_item(),
+            .EndList { count: n, .. } => {
+                for _ in 0..n {
+                    r.end_item()
+                    let _ = r.f.lists.try_pop()
+                }
+            }
+            .Heading { level, text } => {
+                r.f.finish_parent()
+                r.f.open(.Heading, level.to_u8())
+                r.inlines(text.slice(batch.text), mut inlines)
+                r.f.finish()
+            }
+            .Para { text, .. } => {
+                if r.f.item_began(.Paragraph) { r.f.finish() }
+                if !r.f.active { r.f.paragraph() }
+                r.inlines(text.slice(batch.text), mut inlines)
+                if !r.f.active || !(r.f.block.kind is .Item) { r.f.finish() }
+            }
+            .Rule => r.f.rule(),
+            .Code { info, text } => r.code(info.slice(batch.text), text.slice(batch.text)),
+            .Raw { text } => {
+                let t = text.slice(batch.text)
+                if !r.full && starts_like(strata.sys.parse.trim(t), "<!--") { continue }
+                r.raw = true
+                r.f.text(t)
+            }
+            .Table { text, layout } => r.table(batch, text.slice(batch.text), layout, mut inlines),
+        }
+        r.flush(false)
+        if r.f.doc.text.len() > TEXT_LIMIT { r.stop(TOO_MUCH) }
+    }
+}
+
+priv fn Reader.deep(mut r: Reader, more: u64) {
+    if r.full && r.f.quotes.to_u64() + r.f.items.len() * 2 + more > DEPTH_LIMIT { r.stop(TOO_DEEP) }
+}
+
+priv fn Reader.end_item(mut r: Reader) {
+    if r.f.active && (r.f.block.kind is .Item || r.f.block.kind is .ItemPart) { r.f.finish() }
+    let _ = r.f.items.try_pop()
+}
+
+priv fn Reader.code(mut r: Reader, info: [u8], text: [u8]) {
+    let word: u64 = 0
+    while word < info.len() && !(info[word] == ' ' || info[word] == '\t') { word += 1 }
+    let language = code_language(info[0..word])
+    let drawn = r.full && (same(language, "latex") || same(language, "mermaid"))
+    if !drawn && r.f.active && r.f.quotes > 0 && r.f.within(.Quote) {
+        r.f.styled(text, MONO)
+        return
+    }
+    r.f.finish_parent()
+    if drawn && same(language, "latex") { r.f.equation(text) } else { r.f.code(language, text) }
+}
+
+/// A block of code, or the diagram it describes.
+pub fn Flow.code(mut f: Flow, language: str, text: [u8]) {
+    f.open(.Code, 0)
+    let name = f.doc.put(language)
+    f.block.note = name
+    f.text(text)
+    f.finish()
+}
+
+/// A formula on a line of its own; its source when it can't be drawn.
+pub fn Flow.equation(mut f: Flow, source: [u8]) {
+    f.finish()
+    let drawing = if source.len() <= MATH_LIMIT { f.typeset(source, true) } else { NONE }
+    if drawing == NONE {
+        f.code("latex", source)
+        return
+    }
+    f.open(.Paragraph, 0)
+    f.block = Block { kind: .Formula, depth: f.depth() ?? 0, level: f.listed(), of: drawing, runs: f.block.runs }
+    f.text(source)
+    f.finish()
+}
+/// 1 within a list item.
+priv fn Flow.listed(f: Flow) -> u8 { if f.items.len() > 0 { 1 } else { 0 } }
+
+/// Draws a formula, and returns the number of its drawing, or NONE.
+pub fn Flow.typeset(mut _f: Flow, _source: [u8], _display: bool) -> u32 { NONE }
+
+// ---- the text of a paragraph
+
+/// Takes the formulas out of a text, since to `md` they would be full of emphasis. A NUL takes
+/// the place of each: the document has none of its own.
+priv fn Reader.take_formulas(mut r: Reader, t: [u8]) -> Vec<u8> {
+    r.formulas.clear()
+    let out: Vec<u8> = Vec.with_capacity(t.len())
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < t.len() {
+        let b = t[at]
+        if b == '\\' { at += 2; continue }
+        if b == '`' {
+            let n: u64 = 1
+            while at + n < t.len() && t[at + n] == '`' { n += 1 }
+            at = code_end(t, at + n, n)
+            continue
+        }
+        if b != '$' { at += 1; continue }
+        let display = at + 1 < t.len() && t[at + 1] == '$'
+        let start = at + (if display { 2u64 } else { 1 })
+        let end = formula_end(t, start, display)
+        if end == 0 { at = start; continue }
+        out.push_bytes(t[from..at])
+        out.push(0)
+        r.formulas.push(Formula { from: start, to: end, display })
+        at = end + (if display { 2u64 } else { 1 })
+        from = at
+    }
+    out.push_bytes(t[from..t.len()])
+    out
+}
+/// The end of a code span that `n` backticks opened, or `at` when nothing closes it.
+priv fn code_end(t: [u8], at: u64, n: u64) -> u64 {
+    let i = at
+    while i < t.len() {
+        if t[i] != '`' { i += 1; continue }
+        let m: u64 = 0
+        while i + m < t.len() && t[i + m] == '`' { m += 1 }
+        i += m
+        if m == n { return i }
+    }
+    at
+}
+/// Where the formula that starts at `from` ends, or 0. Dollars within braces don't end it, and an
+/// inline one has no space inside its dollars.
+priv fn formula_end(t: [u8], from: u64, display: bool) -> u64 {
+    if from >= t.len() || !display && blank(t[from]) { return 0 }
+    let depth: u64 = 0
+    let i = from
+    while i < t.len() {
+        match t[i] {
+            '\\' => i += 1,
+            '{' => depth += 1,
+            '}' => { if depth == 0 { return 0 }; depth -= 1 }
+            '$' => {
+                if display {
+                    if depth == 0 && i + 1 < t.len() && t[i + 1] == '$' { return if i > from { i } else { 0 } }
+                } else if depth == 0 {
+                    if i > from && !blank(t[i - 1]) { return i }
+                    return 0
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    0
+}
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+/// Which kind of link is open, and the picture whose text is being collected.
+struct Around { links: Vec<bool>, image: bool, target: Vec<u8>, alt: Vec<u8>, deep: u64, next: u64, cell: bool }
+
+priv fn Reader.inlines(mut r: Reader, t: [u8], mut md_inlines: md.Inlines) {
+    let a = Around { links: [], image: false, target: [], alt: [], deep: 1, next: 0, cell: false }
+    if r.full && std.bytes.find_byte(t, 0, t.len(), '$') < t.len() {
+        let clean = r.take_formulas(t)
+        md_inlines.parse(clean) { ev => r.inline(ev, t, mut a) }
+    } else {
+        r.formulas.clear()
+        md_inlines.parse(t) { ev => r.inline(ev, t, mut a) }
+    }
+}
+
+/// Text with the formulas put back; `t` is what they were taken from.
+priv fn Reader.words(mut r: Reader, text: [u8], t: [u8], mut a: Around) {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(text, at, text.len(), 0)
+        if end > at {
+            if a.image { a.alt.push_bytes(text[at..end]) }
+            r.f.text(text[at..end])
+        }
+        if end >= text.len() { return }
+        if a.next < r.formulas.len() {
+            let m = r.formulas[a.next]
+            a.next += 1
+            let source = t[m.from..m.to]
+            if a.cell || a.image || source.len() > MATH_LIMIT {
+                r.f.on(MONO)
+                r.f.text(if m.display { "$$$$" } else { "$" })
+                r.f.text(source)
+                r.f.text(if m.display { "$$$$" } else { "$" })
+                r.f.off(MONO)
+            } else if m.display { r.f.equation(source) } else {
+                let drawing = r.f.typeset(source, false)
+                r.f.formula(source, drawing)
+            }
+        }
+        at = end + 1
+    }
+}
+
+priv fn Reader.inline(mut r: Reader, ev: md.Inline, t: [u8], mut a: Around) {
+    if !r.why.is_empty() { return }
+    r.count(1)
+    match ev {
+        .Text { text } => r.words(text, t, mut a),
+        .Code { text } => {
+            if a.image { a.alt.push_bytes(text) }
+            r.f.styled(text, MONO)
+        }
+        .Html { text } => {
+            if !r.full && starts_like(text, "<!--") { return }
+            r.raw = true
+            r.f.text(text)
+        }
+        .Autolink { kind, text, .. } => {
+            let mail = kind is .Email || kind is .Address
+            let target: Vec<u8> = []
+            if kind is .Www { target.push_bytes("http://") }
+            target.push_bytes(text)
+            if mail || !web(target) {
+                r.f.styled(text, UNDERLINE)
+            } else {
+                let l = r.f.link(target)
+                r.f.on_link(l)
+                r.f.text(text)
+                r.f.off(LINK)
+            }
+        }
+        .Open { tag } => { a.deep += 1; r.deep(a.deep); r.f.on(look(tag)) }
+        .Close { tag } => { a.deep -= 1; r.f.off(look(tag)) }
+        .Link { dest, .. } => {
+            a.deep += 1
+            r.deep(a.deep)
+            let ok = web(dest)
+            a.links.push(ok)
+            if ok { let l = r.f.link(dest); r.f.on_link(l) } else { r.f.on(UNDERLINE) }
+        }
+        .EndLink => { a.deep -= 1; r.f.off(if a.links.try_pop() ?? false { LINK } else { UNDERLINE }) }
+        .Image { dest, .. } => {
+            if r.full && !a.cell {
+                // A colon names a scheme, or a drive.
+                a.image = dest.len() > 0 && dest[0] != '/' && std.bytes.find_byte(dest, 0, dest.len(), ':') == dest.len()
+                if a.image { a.target = dest.to_vec(); a.alt = [] } else { r.far = true }
+            }
+            r.f.text("[Image: ")
+        }
+        .EndImage => {
+            r.f.text("]")
+            if a.image {
+                a.image = false
+                let target = r.f.doc.put(a.target)
+                let alt = r.f.doc.put(a.alt)
+                r.waiting.push(Waiting { target, alt, before: r.f.doc.blocks.len().to_u32() })
+            }
+        }
+        .Break { .. } => {
+            if a.image { a.alt.push(' ') }
+            r.f.text("\n")
+        }
+    }
+}
+priv fn look(tag: md.Tag) -> u16 { match tag { .Em => ITALIC, .Strong => BOLD, .Del => STRIKE } }
+
+/// Puts the pictures of a paragraph below it, in its place when it was nothing but one of them.
+priv fn Reader.flush(mut r: Reader, last: bool) {
+    if r.waiting.len() == 0 || !last && r.f.active && !(r.f.block.kind is .Item) { return }
+    r.f.finish()
+    let n = r.f.doc.blocks.len()
+    if r.waiting.len() == 1 && n > 0 && r.f.doc.blocks[n - 1].kind is .Paragraph {
+        let whole: Vec<u8> = []
+        whole.push_bytes("[Image: ")
+        whole.push_bytes(r.f.doc.cut(r.waiting[0].alt))
+        whole.push(']')
+        if same(r.f.doc.block_text(r.f.doc.blocks[n - 1]), whole) { let _ = r.f.doc.blocks.try_pop() }
+    }
+    for w in r.waiting {
+        r.f.doc.blocks.push(Block { kind: .Image, target: w.target, note: w.alt, depth: r.f.depth() ?? 0, level: r.f.listed() })
+    }
+    r.waiting.clear()
+}
+
+// ---- tables
+
+priv fn side(a: md.Align) -> Side { match a { .Center => .Middle, .Right => .End, _ => .Start } }
+
+priv fn Reader.table(mut r: Reader, batch: md.Batch, t: [u8], layout: md.TableLayout, mut md_inlines: md.Inlines) {
+    let n = layout.end - layout.start
+    if n > COLUMN_LIMIT { r.stop(TOO_WIDE); return }
+    r.f.table()
+    r.f.start_row()
+    for c in layout.start..layout.end {
+        let column = batch.columns[c]
+        r.cell(column.cell.slice(t), true, side(column.align), mut md_inlines)
+    }
+    r.f.end_row()
+    let at = layout.body
+    let spans: Vec<md.Span> = []
+    while at < t.len() && r.why.is_empty() {
+        let end = std.bytes.find_byte(t, at, t.len(), '\n')
+        let row = t[at..end]
+        spans.clear()
+        md.split_table_row(row, mut spans)
+        r.count(2)
+        r.f.start_row()
+        for c in 0..n {
+            let s = if c < spans.len() { spans[c].slice(row) } else { row[0..0] }
+            r.cell(s, false, side(batch.columns[layout.start + c].align), mut md_inlines)
+        }
+        r.f.end_row()
+        at = end + 1
+    }
+}
+priv fn Reader.cell(mut r: Reader, t: [u8], header: bool, s: Side, mut md_inlines: md.Inlines) {
+    r.count(2)
+    r.f.start_cell(header, s)
+    let a = Around { links: [], image: false, target: [], alt: [], deep: 3, next: 0, cell: true }
+    let clean = r.take_formulas(t)
+    md_inlines.parse_cell(clean) { ev => r.inline(ev, t, mut a) }
+    r.f.end_cell()
+}

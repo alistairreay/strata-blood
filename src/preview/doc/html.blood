@@ -1,0 +1,333 @@
+/// A page as blocks: its text and structure, and nothing that acts, loads or styles. The rules
+/// are the original's: what is left out is told, and a page that isn't well formed is refused, so
+/// that its source is shown.
+namespace strata.preview.doc
+
+const OMITTED: str = "Unsupported or active HTML content was omitted."
+const MALFORMED: str = "Rendered preview is unavailable because the HTML is malformed"
+
+@derive(Copy)
+enum Anchor { Web { link: u32 }, Underlined, Inert }
+
+/// Reads the elements of a page into a flow. Also reads the chapters of a book, which are less
+/// strictly kept.
+pub struct Page_reader {
+    pub f: Flow = Flow {}
+    stack: Vec<Vec<u8>> = []
+    /// How many of the open elements are in one that is left out.
+    skipped: u64 = 0
+    links: Vec<Anchor> = []
+    preformatted: bool = false
+    /// White space was seen that shows only when text follows.
+    gap: bool = false
+    line_start: bool = true
+    pub omitted: bool = false
+    pub wrong: bool = false
+    /// A chapter: unknown elements are no reason to warn, and pictures are kept.
+    pub book: bool = false
+    /// The folder of the chapter in the archive, for its pictures.
+    pub base: Vec<u8> = []
+    pub events: u64 = 0
+}
+
+pub fn html_page(source: [u8]) -> Doc fails { Refused } {
+    if source.len() > INPUT_LIMIT { fail Refused { why: TOO_LONG } }
+    if std.bytes.find_byte(source, 0, source.len(), 0) < source.len() { fail Refused { why: HAS_NUL } }
+    let h = Page_reader {}
+    h.read(source)?
+    if h.wrong { fail Refused { why: MALFORMED } }
+    if h.omitted { h.f.doc.warn(OMITTED) }
+    h.f.done()?
+}
+
+/// Reads a whole page, and closes what it left open.
+pub fn Page_reader.read(mut h: Page_reader, source: [u8]) fails { Refused } {
+    let t = Tags {}
+    loop {
+        let p = t.next(source)
+        if p is .Done { break }
+        h.events += 1
+        if h.events > EVENT_LIMIT {
+            if !h.book { fail Refused { why: TOO_MANY } }
+            h.f.doc.clipped = true
+            break
+        }
+        match p {
+            .Text => h.text(t.text),
+            .Start => h.start(t),
+            .End => h.end(t.name),
+            _ => {}
+        }
+        if h.stack.len() > DEPTH_LIMIT && !h.book { fail Refused { why: TOO_DEEP } }
+        if h.f.row_len() > COLUMN_LIMIT { fail Refused { why: TOO_WIDE } }
+        if h.f.doc.text.len() > TEXT_LIMIT { fail Refused { why: TOO_MUCH } }
+    }
+    if t.wrong { h.wrong = true }
+    while h.stack.len() > 0 { h.close_top() }
+    h.finish(false)
+}
+
+// ---- elements
+
+const OMIT: str = " head title script style form input button select option textarea iframe frame frameset object embed img picture audio video source track canvas svg math link meta base "
+const VOID: str = " area base br col embed hr img input link meta param source track wbr "
+const ENDS_P: str = " address article aside blockquote div dl fieldset footer form h1 h2 h3 h4 h5 h6 header hr menu nav ol p pre section table ul "
+
+priv fn listed_in(all: str, name: [u8]) -> bool {
+    let d: [u8] = all
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(d, at, d.len(), name)
+        if at >= d.len() { return false }
+        if d[at - 1] == ' ' && d[at + name.len()] == ' ' { return name.len() > 0 }
+        at += 1
+    }
+}
+
+priv fn Page_reader.start(mut h: Page_reader, t: Tags) {
+    let void = listed_in(VOID, t.name) || t.closed
+    if h.skipped > 0 {
+        if !void { h.stack.push(t.name.clone()); h.skipped += 1 }
+        return
+    }
+    let href: Vec<u8> = []
+    let has_href = false
+    let language: str = ""
+    for (n, v) in t.attrs {
+        if same(n, "href") && same(t.name, "a") { href = v.clone(); has_href = true } else if same(n, "class") && same(t.name, "code") {
+            language = class_language(v)
+            if language.is_empty() { h.omitted = true }
+        } else { h.omitted = true }
+    }
+    h.imply(t.name)
+    if h.book && (same(t.name, "img") || same(t.name, "image")) { h.picture(t) }
+    if listed_in(OMIT, t.name) {
+        h.omitted = true
+        if !void { h.stack.push(t.name.clone()); h.skipped = 1 }
+        return
+    }
+    h.open(t.name, href, has_href, language)
+    if !void { h.stack.push(t.name.clone()) } else if t.closed { h.shut(t.name) }
+}
+
+priv fn class_language(classes: [u8]) -> str {
+    let f = strata.sys.parse.Fields.of(classes)
+    loop {
+        let w = f.next(classes)
+        if w.len() == 0 { return "" }
+        if starts_like(w, "language-") {
+            let l = code_language(w[9..w.len()])
+            if !l.is_empty() { return l }
+        }
+    }
+}
+
+/// What an element is for, the same for the books' older names.
+priv fn role(name: [u8], book: bool) -> str {
+    let n = std.text.from_utf8_lossy(name)
+    match n {
+        "i" | "em" => "em", "b" | "strong" => "strong", "s" | "del" => "s", "u" | "ins" => "u",
+        "main" | "article" | "section" | "header" | "footer" | "nav" | "aside" | "div" => "div",
+        "html" | "body" | "span" | "thead" | "tbody" | "tfoot" => "span",
+        "dt" | "dd" | "figcaption" | "address" | "center" if book => "p",
+        "strike" if book => "s", "kbd" | "samp" | "tt" | "var" if book => "code", "cite" | "dfn" if book => "em",
+        "dl" | "figure" if book => "div",
+        _ => n,
+    }
+}
+
+priv fn Page_reader.open(mut h: Page_reader, name: [u8], href: [u8], has_href: bool, language: str) {
+    match role(name, h.book) {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => { h.finish(true); h.begin(.Heading, name[1] - '0') }
+        "p" => h.paragraph(),
+        "blockquote" => { h.finish(true); h.f.quotes += 1; h.begin(.Quote, 0) }
+        "ul" => { h.finish(true); h.f.list(.None) }
+        "ol" => { h.finish(true); h.f.list(.Some(1)) }
+        "li" => { h.finish(false); h.f.item(); h.fresh(); h.reopen_links() }
+        "em" => h.style(ITALIC),
+        "strong" => h.style(BOLD),
+        "s" => h.style(STRIKE),
+        "u" => h.style(UNDERLINE),
+        "a" => h.anchor(href, has_href),
+        "pre" => { h.finish(true); h.begin(.Code, 0); h.preformatted = true }
+        "code" => {
+            if !h.preformatted { h.style(MONO) } else if !language.is_empty() && h.f.within(.Code) {
+                let c = h.f.doc.put(language)
+                h.f.block.note = c
+            }
+        }
+        "hr" => { h.finish(true); h.f.rule() }
+        "br" => {
+            h.target()
+            h.gap = false
+            h.line_start = true
+            h.f.text("\n")
+        }
+        "table" => { h.finish(true); h.f.table() }
+        "tr" => { h.f.end_cell(); h.f.start_row() }
+        "th" | "td" => {
+            h.finish(false)
+            h.f.start_cell(name[1] == 'h', .Start)
+            h.fresh()
+            h.reopen_links()
+        }
+        "div" => h.finish(true),
+        "span" => {}
+        _ => h.omitted = true,
+    }
+}
+
+priv fn Page_reader.shut(mut h: Page_reader, name: [u8]) {
+    match role(name, h.book) {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "div" => h.finish(false),
+        "li" => { h.finish(false); let _ = h.f.items.try_pop() }
+        "p" => if h.f.within(.Paragraph) || h.f.within(.Quote) { h.finish(false) },
+        "blockquote" => { h.finish(false); h.f.quotes = h.f.quotes.saturating_sub(1) }
+        "ul" | "ol" => {
+            if h.f.active && (h.f.block.kind is .Item || h.f.block.kind is .ItemPart) { h.finish(false) }
+            let _ = h.f.lists.try_pop()
+        }
+        "em" => h.f.off(ITALIC),
+        "strong" => h.f.off(BOLD),
+        "s" => h.f.off(STRIKE),
+        "u" => h.f.off(UNDERLINE),
+        "a" => if h.links.try_pop() is .Some(l) { h.close_link(l) },
+        "pre" => { h.finish(false); h.preformatted = false }
+        "code" => if !h.preformatted { h.f.off(MONO) },
+        "tr" => h.f.end_row(),
+        "th" | "td" => {
+            let i = if h.f.loose { 0 } else { h.links.len() }
+            while i > 0 { i -= 1; h.close_link(h.links[i]) }
+            h.f.end_cell()
+        }
+        _ => {}
+    }
+}
+
+priv fn Page_reader.paragraph(mut h: Page_reader) {
+    if h.f.items.len() == 0 {
+        h.finish(false)
+        h.begin(if h.f.quotes > 0 { .Quote } else { .Paragraph }, 0)
+        return
+    }
+    let kind: BlockKind = if h.f.quotes > 0 { .Quote } else { .Paragraph }
+    if h.f.item_began(kind) { h.finish(false) }
+    if !h.f.active { h.begin(kind, 0) }
+}
+
+priv fn Page_reader.end(mut h: Page_reader, name: [u8]) {
+    let i = h.stack.len()
+    while i > 0 {
+        i -= 1
+        if h.stack[i] == name {
+            while h.stack.len() > i { h.close_top() }
+            return
+        }
+    }
+    h.wrong = true
+}
+priv fn Page_reader.close_top(mut h: Page_reader) {
+    let .Some(name) = h.stack.try_pop() else { return }
+    if h.skipped > 0 { h.skipped -= 1 } else { h.shut(name) }
+}
+
+/// Ends what the coming element can't be in.
+priv fn Page_reader.imply(mut h: Page_reader, coming: [u8]) {
+    match std.text.from_utf8_lossy(coming) {
+        "th" | "td" => h.close_in_table(" th td "),
+        "tr" => h.close_in_table(" tr "),
+        "thead" | "tbody" | "tfoot" => { h.close_in_table(" tr "); h.close_in_table(" thead tbody tfoot ") }
+        _ => {}
+    }
+    while h.stack.len() > 0 {
+        let open = h.stack[h.stack.len() - 1]
+        let ends = same(open, "li") && same(coming, "li") || same(open, "p") && listed_in(ENDS_P, coming)
+            || h.book && (same(open, "dt") || same(open, "dd")) && (same(coming, "dt") || same(coming, "dd"))
+        if !ends { return }
+        h.close_top()
+    }
+}
+priv fn Page_reader.close_in_table(mut h: Page_reader, names: str) {
+    let i = h.stack.len()
+    while i > 0 {
+        i -= 1
+        if same(h.stack[i], "table") { return }
+        if listed_in(names, h.stack[i]) {
+            while h.stack.len() > i { h.close_top() }
+            return
+        }
+    }
+}
+
+// ---- text
+
+priv fn Page_reader.text(mut h: Page_reader, t: [u8]) {
+    if h.skipped > 0 { return }
+    if !h.f.active && !h.f.in_cell {
+        let empty = true
+        for b in t { if !space(b) { empty = false; break } }
+        if empty { return }
+    }
+    h.target()
+    if h.preformatted { h.f.text(t); return }
+    let at: u64 = 0
+    while at < t.len() {
+        if space(t[at]) {
+            if !h.line_start { h.gap = true }
+            at += 1
+            continue
+        }
+        let end = at
+        while end < t.len() && !space(t[end]) { end += 1 }
+        if h.gap { h.gap = false; h.f.text(" ") }
+        h.f.text(t[at..end])
+        h.line_start = false
+        at = end
+    }
+}
+
+priv fn Page_reader.fresh(mut h: Page_reader) { h.gap = false; h.line_start = true }
+
+priv fn Page_reader.begin(mut h: Page_reader, kind: BlockKind, level: u8) {
+    h.f.open(kind, level)
+    h.fresh()
+    h.reopen_links()
+}
+priv fn Page_reader.target(mut h: Page_reader) {
+    if !h.f.active && !h.f.in_cell { h.begin(if h.f.quotes > 0 { .Quote } else { .Paragraph }, 0) }
+}
+/// Ends the open block. `parent`: more of its list item follows.
+priv fn Page_reader.finish(mut h: Page_reader, parent: bool) {
+    if !h.f.active { return }
+    h.fresh()
+    // A cell takes all text while it is open, the ends of links too.
+    let i = h.links.len()
+    if !h.f.in_cell && !h.f.loose { while i > 0 { i -= 1; h.close_link(h.links[i]) } }
+    if parent { h.f.finish_parent() } else { h.f.finish() }
+}
+priv fn Page_reader.style(mut h: Page_reader, s: u16) {
+    h.target()
+    h.show_gap()
+    h.f.on(s)
+}
+priv fn Page_reader.show_gap(mut h: Page_reader) { if h.gap && !h.line_start { h.gap = false; h.f.text(" ") } }
+
+// ---- links. One that spans several blocks is opened again in each.
+
+priv fn Page_reader.anchor(mut h: Page_reader, href: [u8], has: bool) {
+    h.target()
+    h.show_gap()
+    let a: Anchor = .Underlined
+    if h.links.len() > 0 { a = .Inert; h.omitted = true } else if has && web(href) { let link = h.f.link(href); a = .Web { link } } else if has { h.omitted = true }
+    h.links.push(a)
+    h.open_link(a)
+}
+priv fn Page_reader.open_link(mut h: Page_reader, a: Anchor) { match a { .Web { link } => h.f.on_link(link), .Underlined => h.f.on(UNDERLINE), .Inert => {} } }
+priv fn Page_reader.close_link(mut h: Page_reader, a: Anchor) {
+    if !h.f.active && !h.f.in_cell && !h.f.loose { return }
+    match a { .Web { .. } => h.f.off(LINK), .Underlined => h.f.off(UNDERLINE), .Inert => {} }
+}
+priv fn Page_reader.reopen_links(mut h: Page_reader) { if !h.f.loose { for i in 0..h.links.len() { h.open_link(h.links[i]) } } }
+
+/// A picture of a book, by its path in the archive.
+priv fn Page_reader.picture(mut h: Page_reader, t: Tags) {}

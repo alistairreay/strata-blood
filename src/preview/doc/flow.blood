@@ -1,0 +1,320 @@
+/// Puts headings, paragraphs, lists and tables into a document while a reader walks through a
+/// Markdown, HTML or office text. It keeps the one block that is open, and the styles that are
+/// open in it.
+namespace strata.preview.doc
+
+pub const BUDGET: str = "Document preview reached its size budget; open the file to see all content."
+
+@derive(Copy)
+struct Open { style: u16, of: u32 }
+
+pub struct Flow {
+    pub doc: Doc = Doc {}
+    /// The open block, when `active`.
+    pub block: Block = Block { kind: .Paragraph }
+    pub active: bool = false
+    /// The open cell of a table; text goes there first.
+    pub cell: Cell = Cell {}
+    pub in_cell: bool = false
+    /// The cells of the open row.
+    row: u32 = 0
+    in_row: bool = false
+    /// There is something to see in the open block, or in the open cell.
+    seen: bool = false
+    /// The styles open in the block or the cell, in the order they were opened.
+    styles: Vec<Open> = []
+    style: u16 = 0
+    of: u32 = 0
+    tangled: bool = false
+    /// Styles go on into the next block, and may be closed in any order: for books and office
+    /// texts, which the program that wrote them can always read.
+    pub loose: bool = false
+    /// Styles were not closed in the order they were opened, or not within their block.
+    pub unsupported: bool = false
+    /// Markers of the lists around: the next number, or none for bullets.
+    pub lists: Vec<Option<u64>> = []
+    /// The depth of each list item around.
+    pub items: Vec<u8> = []
+    pub quotes: u32 = 0
+}
+
+/// A character that shows: any but white space.
+pub fn visible(t: [u8]) -> bool {
+    let at: u64 = 0
+    while at < t.len() {
+        let b = t[at]
+        if b > ' ' && b < 0x80 { return true }
+        if b >= 0x80 {
+            // No-break, en, em, ideographic and similar spaces are white too.
+            if at + 1 < t.len() && b == 0xc2 && (t[at + 1] == 0xa0 || t[at + 1] == 0x85) { at += 2; continue }
+            if at + 2 < t.len() && b == 0xe2 && t[at + 1] == 0x80 && (t[at + 2] <= 0x8a || t[at + 2] == 0xa8 || t[at + 2] == 0xa9 || t[at + 2] == 0xaf) { at += 3; continue }
+            if at + 2 < t.len() && b == 0xe3 && t[at + 1] == 0x80 && t[at + 2] == 0x80 { at += 3; continue }
+            return true
+        }
+        at += 1
+    }
+    false
+}
+
+pub fn web(uri: [u8]) -> bool {
+    uri.len() > 5 && (starts_like(uri, "http:") || starts_like(uri, "https:"))
+}
+/// The beginning, whatever the case of its letters. `with` is in small letters.
+pub fn starts_like(t: [u8], with: [u8]) -> bool {
+    if t.len() < with.len() { return false }
+    for i in 0..with.len() { if lower(t[i]) != with[i] { return false } }
+    true
+}
+@inline
+pub fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+pub fn lower_all(t: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(t.len())
+    for b in t { out.push(lower(b)) }
+    out
+}
+
+// ---- blocks
+
+/// Opens a block after ending the one before. Within a list item it becomes a part of the item.
+pub fn Flow.open(mut f: Flow, kind: BlockKind, level: u8) {
+    f.finish()
+    f.begin(f.placed(kind, level))
+}
+/// The depth of the list item around.
+pub fn Flow.depth(f: Flow) -> Option<u8> {
+    let n = f.items.len()
+    if n == 0 { .None } else { .Some(f.items[n - 1]) }
+}
+/// The block, as a part of the list item around it.
+priv fn Flow.placed(f: Flow, kind: BlockKind, level: u8) -> Block {
+    if f.depth() is .Some(depth) { Block { kind: .ItemPart, within: kind, level, depth } } else { Block { kind, within: kind, level } }
+}
+priv fn Flow.begin(mut f: Flow, b: Block) {
+    f.block = b
+    f.block.runs = Range { first: f.doc.runs.len().to_u32(), count: 0 }
+    f.active = true
+    f.clean()
+}
+priv fn Flow.clean(mut f: Flow) {
+    f.seen = false
+    f.tangled = false
+    if f.loose { return }
+    f.styles.clear()
+    f.style = 0
+    f.of = 0
+}
+
+/// Paragraph, or quote inside of one.
+pub fn Flow.paragraph(mut f: Flow) { f.open(if f.quotes > 0 { .Quote } else { .Paragraph }, 0) }
+
+pub fn Flow.item(mut f: Flow) {
+    f.finish()
+    let depth = std.num.min(f.lists.len().saturating_sub(1), 255).to_u8()
+    let marker: str = "•"
+    if f.lists.len() > 0 {
+        let last = f.lists.len() - 1
+        if f.lists[last] is .Some(n) {
+            marker = "${n}."
+            f.lists[last] = .Some(n.saturating_add(1))
+        }
+    }
+    f.items.push(depth)
+    f.item_with(marker, depth)
+}
+pub fn Flow.item_with(mut f: Flow, marker: str, depth: u8) {
+    f.begin(Block { kind: .Item, depth })
+    let c = f.doc.put("$marker ")
+    f.doc.runs.push(Run { at: c.at, len: c.len, style: ACCENT })
+}
+
+/// Opens a list, and says that it isn't the one just before.
+pub fn Flow.list(mut f: Flow, start: Option<u64>) {
+    f.finish_parent()
+    if f.lists.len() == 0 && f.last_kind() is .Some(k) && (k is .Item || k is .ItemPart) { f.doc.blocks.push(Block { kind: .Gap }) }
+    f.lists.push(start)
+}
+
+priv fn Flow.last_kind(f: Flow) -> Option<BlockKind> {
+    let n = f.doc.blocks.len()
+    if n == 0 { .None } else { .Some(f.doc.blocks[n - 1].kind) }
+}
+
+/// Ends the open block; it is left out when there is nothing in it to see.
+pub fn Flow.finish(mut f: Flow) {
+    if !f.active { return }
+    f.active = false
+    f.block.runs.count = f.doc.runs.len().to_u32() - f.block.runs.first
+    if f.seen {
+        if !f.loose && (f.tangled || f.styles.len() > 0) { f.unsupported = true }
+        f.doc.blocks.push(f.block)
+    }
+    f.clean()
+}
+/// The same, but the first line of a list item stays even when it is empty: something else in
+/// the item follows.
+pub fn Flow.finish_parent(mut f: Flow) {
+    if f.active && f.block.kind is .Item { f.seen = true }
+    f.finish()
+}
+
+pub fn Flow.rule(mut f: Flow) {
+    f.finish_parent()
+    f.doc.blocks.push(f.placed(.Rule, 0))
+}
+
+/// Somewhere for text to go.
+pub fn Flow.target(mut f: Flow) { if !f.active && !f.in_cell { f.paragraph() } }
+
+/// Whether the open block is this, on its own or in a list item.
+pub fn Flow.within(f: Flow, kind: BlockKind) -> bool {
+    f.active && (f.block.kind == kind || f.block.kind is .ItemPart && f.block.within == kind)
+}
+
+/// Whether the text of a list item already began, so that another paragraph is one of its own.
+pub fn Flow.item_began(f: Flow, kind: BlockKind) -> bool {
+    f.active && f.seen && (f.block.kind is .Item || f.block.kind is .ItemPart && f.block.within == kind)
+}
+
+// ---- text
+
+pub fn Flow.text(mut f: Flow, t: [u8]) {
+    if t.len() == 0 { return }
+    f.target()
+    if !f.seen && visible(t) { f.seen = true }
+    let at = f.doc.text.len().to_u32()
+    f.doc.text.push_bytes(t)
+    let n = f.doc.runs.len()
+    let from = if f.in_cell { f.cell.runs.first } else { f.block.runs.first }
+    if n > from.to_u64() {
+        let last = f.doc.runs[n - 1]
+        if last.style == f.style && last.of == f.of && last.at + last.len == at && last.tone is .Plain {
+            f.doc.runs[n - 1].len = last.len + t.len().to_u32()
+            return
+        }
+    }
+    f.doc.runs.push(Run { at, len: t.len().to_u32(), style: f.style, of: f.of })
+}
+
+/// Text in a style of its own.
+pub fn Flow.styled(mut f: Flow, t: [u8], style: u16) {
+    f.on(style)
+    f.text(t)
+    f.off(style)
+}
+
+pub fn Flow.formula(mut f: Flow, source: [u8], drawing: u32) {
+    f.target()
+    f.seen = true
+    let c = f.doc.put(source)
+    f.doc.runs.push(Run { at: c.at, len: c.len, style: f.style & ~(LINK) | MATH, of: drawing })
+}
+
+pub fn Flow.on(mut f: Flow, style: u16) { if !f.loose { f.target() }; f.styles.push(Open { style, of: 0 }); f.restyle() }
+pub fn Flow.on_link(mut f: Flow, link: u32) { if !f.loose { f.target() }; f.styles.push(Open { style: LINK, of: link }); f.restyle() }
+
+/// Closes a style. Closing another than the last one opened tangles the block.
+pub fn Flow.off(mut f: Flow, style: u16) {
+    if f.loose {
+        let i = f.styles.len()
+        while i > 0 {
+            i -= 1
+            if f.styles[i].style == style { let _ = try f.styles.remove(i); break }
+        }
+        f.restyle()
+        return
+    }
+    f.target()
+    let n = f.styles.len()
+    if n > 0 && f.styles[n - 1].style == style { let _ = f.styles.try_pop() } else { f.tangled = true }
+    f.restyle()
+}
+priv fn Flow.restyle(mut f: Flow) {
+    f.style = 0
+    f.of = 0
+    for s in f.styles {
+        f.style |= s.style
+        if s.style == LINK { f.of = s.of }
+    }
+}
+
+/// The style of the text that follows, whatever was open: for formats that tell it anew for each
+/// piece of text.
+pub fn Flow.wear(mut f: Flow, style: u16) { f.style = style; f.of = 0 }
+pub fn Flow.wear_link(mut f: Flow, style: u16, link: u32) { f.style = style | LINK; f.of = link }
+
+pub fn Flow.link(mut f: Flow, target: [u8]) -> u32 {
+    let c = f.doc.put(target)
+    f.doc.links.push(Link { target: c })
+    f.doc.links.len().to_u32() - 1
+}
+
+// ---- tables
+
+pub fn Flow.table(mut f: Flow) {
+    f.finish_parent()
+    let n = f.doc.blocks.len()
+    if n == 0 { return }
+    let last = f.doc.blocks[n - 1]
+    let same = match f.depth() {
+        .Some(depth) => last.kind is .ItemPart && last.within is .Row && last.depth == depth,
+        .None => last.kind is .Row,
+    }
+    if same { f.doc.blocks.push(Block { kind: .Gap }) }
+}
+pub fn Flow.start_row(mut f: Flow) {
+    f.row = f.doc.cells.len().to_u32()
+    f.in_row = true
+}
+pub fn Flow.start_cell(mut f: Flow, header: bool, side: Side) {
+    f.finish()
+    if !f.in_row { f.start_row() }
+    f.cell = Cell { runs: Range { first: f.doc.runs.len().to_u32(), count: 0 }, header, side }
+    f.in_cell = true
+    f.clean()
+}
+pub fn Flow.end_cell(mut f: Flow) {
+    if !f.in_cell { return }
+    f.in_cell = false
+    if !f.loose && (f.tangled || f.styles.len() > 0) { f.unsupported = true }
+    f.cell.runs.count = f.doc.runs.len().to_u32() - f.cell.runs.first
+    f.doc.cells.push(f.cell)
+    f.clean()
+}
+/// How many cells the open row has.
+pub fn Flow.row_len(f: Flow) -> u64 { if f.in_row { f.doc.cells.len() - f.row.to_u64() } else { 0 } }
+
+pub fn Flow.end_row(mut f: Flow) {
+    if !f.in_row { return }
+    f.in_row = false
+    let count = f.doc.cells.len().to_u32() - f.row
+    if count == 0 { return }
+    let b = f.placed(.Row, 0)
+    b.runs = Range { first: f.row, count }
+    f.doc.blocks.push(b)
+}
+
+// ---- the end
+
+/// What a language is called in the original, for the hint of a code block.
+pub fn code_language(hint: [u8]) -> str {
+    let h = std.text.from_utf8_lossy(lower_all(strata.sys.parse.trim(hint)))
+    match h {
+        "bash" | "shell" | "sh" => "sh", "c" => "c", "c++" | "cpp" => "cpp", "c#" | "csharp" | "cs" => "c-sharp",
+        "css" => "css", "dart" => "dart", "diff" | "patch" => "diff", "docker" | "dockerfile" => "docker",
+        "go" | "golang" => "go", "html" => "html", "java" => "java", "javascript" | "js" => "js", "json" => "json",
+        "jsx" => "jsx", "kotlin" | "kt" => "kotlin", "lua" => "lua", "luau" => "luau", "make" | "makefile" => "makefile",
+        "markdown" | "md" => "markdown", "mermaid" => "mermaid", "latex" | "math" => "latex", "php" => "php",
+        "powershell" | "ps1" => "powershell", "py" | "python" | "python3" => "python3", "rb" | "ruby" => "ruby",
+        "rs" | "rust" => "rust", "sql" => "sql", "swift" => "swift", "toml" => "toml", "ts" | "typescript" => "typescript",
+        "tsx" => "typescript-jsx", "vala" => "vala", "xml" => "xml", "yaml" | "yml" => "yaml", _ => "",
+    }
+}
+
+/// The finished document, or why there is none.
+pub fn Flow.done(move f: Flow) -> Doc fails { Refused } {
+    f.finish()
+    if f.unsupported { fail Refused { why: "Rendered preview contains unsupported document structure" } }
+    if f.doc.blocks.len() == 0 { fail Refused { why: "Rendered preview found no supported document content" } }
+    f.doc
+}

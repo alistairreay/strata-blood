@@ -1,0 +1,275 @@
+/// Cuts HTML into tags and text, as the standard describes for a page without scripts. What the
+/// standard calls an error is counted: the original shows the source of such a file instead.
+namespace strata.preview.doc
+
+@derive(Copy, Eq)
+pub enum Piece { Text, Start, End, Other, Done }
+
+pub struct Tags {
+    pub at: u64 = 0
+    /// In small letters.
+    pub name: Vec<u8> = []
+    /// Names in small letters, and values with their references replaced.
+    pub attrs: Vec<(Vec<u8>, Vec<u8>)> = []
+    /// The tag ends in "/>".
+    pub closed: bool = false
+    pub text: Vec<u8> = []
+    pub wrong: bool = false
+    /// The element whose content is text up to its end tag; references count only in some.
+    raw: Vec<u8> = []
+    raw_references: bool = false
+}
+
+priv fn letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' }
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0x0c }
+
+pub fn Tags.next(mut s: Tags, d: [u8]) -> Piece {
+    if s.at >= d.len() { return .Done }
+    if s.raw.len() > 0 { return s.raw_text(d) }
+    if d[s.at] != '<' { return s.words(d, std.bytes.find_byte(d, s.at, d.len(), '<')) }
+    if s.at + 1 >= d.len() { s.wrong = true; return s.words(d, d.len()) }
+    let b = d[s.at + 1]
+    if letter(b) { return s.tag(d, s.at + 1, .Start) }
+    if b == '/' {
+        if s.at + 2 < d.len() && letter(d[s.at + 2]) { return s.tag(d, s.at + 2, .End) }
+        s.wrong = true
+        if s.at + 2 >= d.len() { return s.words(d, d.len()) }
+        s.at = after(d, s.at + 2, ">")
+        return .Other
+    }
+    if b == '!' { return s.declaration(d) }
+    s.wrong = true
+    if b == '?' {
+        s.at = after(d, s.at + 1, ">")
+        return .Other
+    }
+    // A bare "<" is text.
+    s.words(d, std.bytes.find_byte(d, s.at + 1, d.len(), '<'))
+}
+
+/// Behind the next `t`, or the end.
+priv fn after(d: [u8], from: u64, t: [u8]) -> u64 { std.num.min(std.bytes.find(d, from, d.len(), t) + t.len(), d.len()) }
+
+priv fn Tags.words(mut s: Tags, d: [u8], end: u64) -> Piece {
+    s.text.clear()
+    if !decode(d[s.at..end], false, mut s.text) { s.wrong = true }
+    s.at = end
+    .Text
+}
+
+priv fn Tags.declaration(mut s: Tags, d: [u8]) -> Piece {
+    let at = s.at + 2
+    if at + 2 <= d.len() && d[at] == '-' && d[at + 1] == '-' {
+        at += 2
+        if at < d.len() && d[at] == '>' || at + 1 < d.len() && d[at] == '-' && d[at + 1] == '>' {
+            s.wrong = true
+            s.at = after(d, at, ">")
+            return .Other
+        }
+        let end = std.bytes.find(d, at, d.len(), "-->")
+        let bang = std.bytes.find(d, at, end, "--!>")
+        let inner = std.bytes.find(d, at, end, "<!--")
+        if end == d.len() || bang < end || inner < end && inner + 3 < end { s.wrong = true }
+        s.at = if bang < end { bang + 4 } else { std.num.min(end + 3, d.len()) }
+        return .Other
+    }
+    if !starts_like(d[at..d.len()], "doctype") { s.wrong = true } else if at + 7 >= d.len() || !space(d[at + 7]) { s.wrong = true }
+    s.at = after(d, at, ">")
+    if d[s.at - 1] != '>' { s.wrong = true }
+    .Other
+}
+
+priv fn Tags.tag(mut s: Tags, d: [u8], from: u64, kind: Piece) -> Piece {
+    s.name.clear()
+    s.attrs.clear()
+    s.closed = false
+    let i = from
+    while i < d.len() && !space(d[i]) && d[i] != '/' && d[i] != '>' { s.name.push(lower(d[i])); i += 1 }
+    loop {
+        while i < d.len() && space(d[i]) { i += 1 }
+        if i >= d.len() {
+            // The file ends within the tag.
+            s.wrong = true
+            s.at = i
+            return .Other
+        }
+        if d[i] == '>' { i += 1; break }
+        if d[i] == '/' {
+            i += 1
+            if i < d.len() && d[i] == '>' { s.closed = true; i += 1; break }
+            s.wrong = true
+            continue
+        }
+        let name: Vec<u8> = []
+        if d[i] == '=' { s.wrong = true; name.push('='); i += 1 }
+        while i < d.len() && !space(d[i]) && d[i] != '/' && d[i] != '>' && d[i] != '=' {
+            if d[i] == '"' || d[i] == '\'' || d[i] == '<' { s.wrong = true }
+            name.push(lower(d[i]))
+            i += 1
+        }
+        let value: Vec<u8> = []
+        let next = i
+        while next < d.len() && space(d[next]) { next += 1 }
+        if next < d.len() && d[next] == '=' {
+            i = next + 1
+            while i < d.len() && space(d[i]) { i += 1 }
+            if i < d.len() && (d[i] == '"' || d[i] == '\'') {
+                let end = std.bytes.find_byte(d, i + 1, d.len(), d[i])
+                if !decode(d[i + 1..end], true, mut value) { s.wrong = true }
+                i = std.num.min(end + 1, d.len())
+                if i < d.len() && !space(d[i]) && d[i] != '/' && d[i] != '>' { s.wrong = true }
+            } else {
+                let start = i
+                while i < d.len() && !space(d[i]) && d[i] != '>' {
+                    if d[i] == '"' || d[i] == '\'' || d[i] == '<' || d[i] == '=' || d[i] == '`' { s.wrong = true }
+                    i += 1
+                }
+                if i == start { s.wrong = true }
+                if !decode(d[start..i], true, mut value) { s.wrong = true }
+            }
+        }
+        let known = false
+        for (n, _) in s.attrs { if n == name { known = true } }
+        if known { s.wrong = true } else { s.attrs.push((move name, move value)) }
+    }
+    s.at = i
+    if kind is .End {
+        if s.closed || s.attrs.len() > 0 { s.wrong = true }
+        return kind
+    }
+    let name = std.text.from_utf8_lossy(s.name)
+    match name {
+        "title" | "textarea" => { s.raw = s.name.clone(); s.raw_references = true }
+        "style" | "script" | "xmp" | "iframe" | "noembed" | "noframes" => { s.raw = s.name.clone(); s.raw_references = false }
+        "plaintext" => { s.raw = [0]; s.raw_references = false }
+        _ => {}
+    }
+    kind
+}
+
+priv fn Tags.raw_text(mut s: Tags, d: [u8]) -> Piece {
+    let i = s.at
+    let end = d.len()
+    while i < end {
+        i = std.bytes.find_byte(d, i, end, '<')
+        if i + 2 + s.raw.len() <= end && d[i + 1] == '/' && starts_like(d[i + 2..end], s.raw) {
+            let stop = i + 2 + s.raw.len()
+            if stop == end || space(d[stop]) || d[stop] == '/' || d[stop] == '>' { break }
+        }
+        i += 1
+    }
+    let i = std.num.min(i, end)
+    if i == s.at {
+        s.raw.clear()
+        return s.next(d)
+    }
+    s.text.clear()
+    if s.raw_references { if !decode(d[s.at..i], false, mut s.text) { s.wrong = true } } else { s.text.push_bytes(d[s.at..i]) }
+    s.at = i
+    .Text
+}
+
+/// Appends a text with its references replaced. False when one isn't written as it should be;
+/// then it stays as it is.
+pub fn decode(t: [u8], attribute: bool, mut out: Vec<u8>) -> bool {
+    let good = true
+    let at: u64 = 0
+    while at < t.len() {
+        let amp = std.bytes.find_byte(t, at, t.len(), '&')
+        out.push_bytes(t[at..amp])
+        if amp >= t.len() { break }
+        let i = amp + 1
+        if i < t.len() && t[i] == '#' {
+            let (cp, end, fine) = number_reference(t, i + 1)
+            if end == 0 { out.push('&'); at = i; good = false; continue }
+            if !fine { good = false }
+            push_char(mut out, cp)
+            at = end
+            continue
+        }
+        while i < t.len() && (letter(t[i]) || digit(t[i])) && i - amp < 40 { i += 1 }
+        let room: [u8; 8] = [0; 8]
+        if i < t.len() && t[i] == ';' {
+            let n = html.named_entity_into(t[amp + 1..i], mut room)
+            if n == 0 { good = good && i == amp + 1; out.push('&'); at = amp + 1; continue }
+            out.push_bytes(room[0..n])
+            at = i + 1
+            continue
+        }
+        // The old names work without their semicolon, but not before more letters in an address.
+        let end = i
+        let n: u64 = 0
+        while end > amp + 2 {
+            if old_name(t[amp + 1..end]) { n = html.named_entity_into(t[amp + 1..end], mut room) }
+            if n > 0 { break }
+            end -= 1
+        }
+        if n == 0 { out.push('&'); at = amp + 1; continue }
+        if attribute && (end < i || end < t.len() && t[end] == '=') { out.push('&'); at = amp + 1; continue }
+        good = false
+        out.push_bytes(room[0..n])
+        at = end
+    }
+    good
+}
+
+/// Names that a page may write without the semicolon: those of HTML 2 and Latin 1.
+priv fn old_name(n: [u8]) -> bool {
+    let all: str = " amp AMP lt LT gt GT quot QUOT copy COPY reg REG nbsp iexcl cent pound curren yen brvbar sect uml ordf laquo not shy macr deg plusmn sup1 sup2 sup3 acute micro para middot cedil ordm raquo frac12 frac14 frac34 iquest times divide szlig Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ETH Ntilde Ograve Oacute Ocirc Otilde Ouml Oslash Ugrave Uacute Ucirc Uuml Yacute THORN agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml eth ntilde ograve oacute ocirc otilde ouml oslash ugrave uacute ucirc uuml yacute thorn yuml "
+    let w: Vec<u8> = [' ']
+    w.push_bytes(n)
+    w.push(' ')
+    let d: [u8] = all
+    std.bytes.find(d, 0, d.len(), w) < d.len()
+}
+
+/// The character of "123;" or "x7b;", where it ends (0 when there are no digits), and whether it
+/// is written well.
+priv fn number_reference(t: [u8], from: u64) -> (u32, u64, bool) {
+    let i = from
+    let base: u32 = 10
+    if i < t.len() && (t[i] == 'x' || t[i] == 'X') { base = 16; i += 1 }
+    let start = i
+    let v: u32 = 0
+    while i < t.len() {
+        let b = lower(t[i])
+        let n: u32 = if digit(b) { (b - '0').to_u32() } else if base == 16 && b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 } else { break }
+        if v < 0x20_0000 { v = v * base + n }
+        i += 1
+    }
+    if i == start { return (0, 0, false) }
+    let fine = i < t.len() && t[i] == ';'
+    if fine { i += 1 }
+    if v == 0 || v > 0x10_ffff || v >= 0xd800 && v < 0xe000 { return (0xfffd, i, false) }
+    if v >= 0x80 && v < 0xa0 { return (cp1252(v.to_u8()), i, false) }
+    if v < 0x20 && !(v == 9 || v == 10 || v == 12) || v == 0x7f || v >= 0xfdd0 && v <= 0xfdef || v & 0xfffe == 0xfffe { fine = false }
+    (v, i, fine)
+}
+
+/// Windows' own characters where Latin 1 has controls.
+pub fn cp1252(b: u8) -> u32 {
+    let high: [u16; 32] = [
+        0x20ac, 0xfffd, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021, 0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0xfffd, 0x017d, 0xfffd,
+        0xfffd, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0xfffd, 0x017e, 0x0178,
+    ]
+    if b >= 0x80 && b < 0xa0 { high[(b - 0x80).to_u64()].to_u32() } else { b.to_u32() }
+}
+
+/// Appends a character as UTF-8; one that isn't a character as U+FFFD.
+pub fn push_char(mut out: Vec<u8>, cp: u32) {
+    let c = if cp > 0x10_ffff || cp >= 0xd800 && cp < 0xe000 { 0xfffdu32 } else { cp }
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xc0 | c >> 6).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    } else if c < 0x1_0000 {
+        out.push((0xe0 | c >> 12).to_u8())
+        out.push((0x80 | c >> 6 & 0x3f).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    } else {
+        out.push((0xf0 | c >> 18).to_u8())
+        out.push((0x80 | c >> 12 & 0x3f).to_u8())
+        out.push((0x80 | c >> 6 & 0x3f).to_u8())
+        out.push((0x80 | c & 0x3f).to_u8())
+    }
+}

@@ -1,0 +1,193 @@
+/// Rich Text Format: its paragraphs, and bold, italic, underlined and struck text. Everything
+/// else that a word processor writes into it, fonts to pictures, is passed over.
+namespace strata.preview.doc
+
+const NOT_RTF: str = "Rendered preview is unavailable because the file is not RTF"
+
+@derive(Copy)
+struct Group { style: u16 = 0, skip: u32 = 1, hidden: bool = false }
+
+struct Rtf {
+    f: Flow = Flow { loose: true }
+    groups: Vec<Group> = [Group {}]
+    /// How many of the open groups are hidden.
+    hidden: u32 = 0
+    /// Half of a character beyond the first 65536, and its style.
+    half: u32 = 0
+    half_style: u16 = 0
+    open: bool = false
+}
+
+pub fn rtf(source: [u8]) -> Doc fails { Refused } {
+    if source.len() > INPUT_LIMIT { fail Refused { why: TOO_LONG } }
+    let start: u64 = 0
+    while start < source.len() && space(source[start]) { start += 1 }
+    if !starts_like(source[start..source.len()], "{\\rtf") { fail Refused { why: NOT_RTF } }
+    let r = Rtf {}
+    let at = start
+    while at < source.len() {
+        if r.f.doc.text.len() > TEXT_LIMIT { fail Refused { why: TOO_MUCH } }
+        match source[at] {
+            '{' => {
+                let g = r.groups[r.groups.len() - 1]
+                g.hidden = false
+                r.groups.push(g)
+                at += 1
+            }
+            '}' => {
+                if r.groups.len() > 1 && (r.groups.try_pop() ?? Group {}).hidden { r.hidden -= 1 }
+                at += 1
+            }
+            '\\' => at = r.control(source, at + 1),
+            '\r' | '\n' | 0 => at += 1,
+            _ => {
+                let end = at
+                while end < source.len() && !(source[end] == '{' || source[end] == '}' || source[end] == '\\' || source[end] == '\r' || source[end] == '\n' || source[end] == 0) { end += 1 }
+                if r.hidden == 0 { r.raw(source[at..end]) }
+                at = end
+            }
+        }
+    }
+    r.paragraph()
+    r.f.done()?
+}
+
+priv fn Rtf.look(r: Rtf) -> u16 { r.groups[r.groups.len() - 1].style }
+
+/// Text as it stands in the file: ASCII, or what an old Windows or a new program put there.
+priv fn Rtf.raw(mut r: Rtf, t: [u8]) {
+    if std.bytes.is_valid_utf8(t) { r.write(t); return }
+    let out: Vec<u8> = []
+    for b in t { push_char(mut out, cp1252(b)) }
+    r.write(out)
+}
+priv fn Rtf.write(mut r: Rtf, t: [u8]) {
+    if t.len() == 0 { return }
+    r.lone_half()
+    let style = r.look()
+    r.put(t, style)
+}
+priv fn Rtf.put(mut r: Rtf, t: [u8], style: u16) {
+    if !r.open { r.f.open(.Paragraph, 0); r.open = true }
+    r.f.wear(style)
+    r.f.text(t)
+}
+priv fn Rtf.lone_half(mut r: Rtf) {
+    if r.half == 0 { return }
+    r.half = 0
+    let style = r.half_style
+    r.put("\u{fffd}", style)
+}
+/// A character given as one or two numbers of 16 bits.
+priv fn Rtf.unicode(mut r: Rtf, value: i64) {
+    let unit: u32 = if value >= -32768 && value < 0 { (value + 0x1_0000).to_u32() } else if value >= 0 && value <= 0xffff { value.to_u32() } else { 0xfffd }
+    let style = r.look()
+    if r.half != 0 && unit >= 0xdc00 && unit < 0xe000 {
+        unit = 0x1_0000 + (r.half - 0xd800 << 10) + (unit - 0xdc00)
+        r.half = 0
+        style = r.half_style
+    }
+    r.lone_half()
+    if unit >= 0xd800 && unit < 0xdc00 { r.half = unit; r.half_style = style; return }
+    let c: Vec<u8> = []
+    push_char(mut c, if unit == 0 { 0xfffd } else { unit })
+    r.put(c, style)
+}
+priv fn Rtf.paragraph(mut r: Rtf) {
+    r.lone_half()
+    r.f.finish()
+    r.open = false
+}
+
+/// The word after a backslash at `at`, its number, and where it ends.
+priv fn control_word(d: [u8], at: u64) -> (u64, Option<i64>, u64) {
+    let end = at
+    while end < d.len() && letter(d[end]) { end += 1 }
+    let i = end
+    let minus = i < d.len() && d[i] == '-'
+    if minus { i += 1 }
+    let from = i
+    let v: i64 = 0
+    while i < d.len() && digit(d[i]) { if v < 1 << 40 { v = v * 10 + (d[i] - '0').to_i64() }; i += 1 }
+    let n: Option<i64> = if i > from { .Some(if minus { -v } else { v }) } else { .None }
+    if i < d.len() && d[i] == ' ' { i += 1 }
+    (end, n, i)
+}
+
+/// What follows a backslash, up to where the text goes on.
+priv fn Rtf.control(mut r: Rtf, d: [u8], at: u64) -> u64 {
+    if at >= d.len() { return at }
+    let b = d[at]
+    if b == '\'' {
+        if at + 3 > d.len() || !hex(d[at + 1]) || !hex(d[at + 2]) { return at + 1 }
+        if r.hidden == 0 {
+            let c: Vec<u8> = []
+            let v = strata.sys.parse.hex_u64(d[at + 1..at + 3]).to_u8()
+            push_char(mut c, if v == 0 { 0xfffd } else { cp1252(v) })
+            r.write(c)
+        }
+        return at + 3
+    }
+    if !letter(b) {
+        match b {
+            '*' => r.hide(),
+            '\r' | '\n' => if r.hidden == 0 { r.paragraph() },
+            '\\' | '{' | '}' => if r.hidden == 0 { r.write([b]) },
+            '~' => if r.hidden == 0 { r.write("\u{a0}") },
+            '_' => if r.hidden == 0 { r.write("-") },
+            _ => {}
+        }
+        return at + 1
+    }
+    let (end, n, next) = control_word(d, at)
+    let on = !(n is .Some(v) && v == 0)
+    let g = r.groups.len() - 1
+    let shown = r.hidden == 0
+    match std.text.from_utf8_lossy(d[at..end]) {
+        "b" => r.set(BOLD, on),
+        "i" => r.set(ITALIC, on),
+        "ul" => r.set(UNDERLINE, on),
+        "ulnone" => r.set(UNDERLINE, false),
+        "strike" => r.set(STRIKE, on),
+        "plain" => r.groups[g].style = 0,
+        "uc" => r.groups[g].skip = std.num.clamp(n ?? 1, 0, 32).to_u32(),
+        "u" => {
+            let .Some(v) = n else { return next }
+            if shown { r.unicode(v) }
+            return passed_over(d, next, r.groups[g].skip)
+        }
+        // So many bytes of a picture or an object.
+        "bin" => return next + std.num.min(std.num.max(n ?? 0, 0).to_u64(), d.len() - next),
+        "par" | "sect" | "page" | "row" | "pard" => if shown { r.paragraph() },
+        "line" => if shown { r.lone_half(); if r.open { r.f.text("\n") } },
+        "tab" | "cell" => if shown { r.write("\t") },
+        "fonttbl" | "colortbl" | "stylesheet" | "listtable" | "listoverridetable" | "revtbl" | "rsidtbl" | "filetbl" | "xmlnstbl"
+            | "info" | "pict" | "object" | "objdata" | "themedata" | "colorschememapping" | "datastore" | "latentstyles" | "generator"
+            | "fldinst" | "footnote" | "annotation" | "atnauthor" | "atnid" | "header" | "headerl" | "headerr" | "headerf"
+            | "footer" | "footerl" | "footerr" | "footerf" | "bkmkstart" | "bkmkend" | "panose" | "falt" => r.hide(),
+        _ => {}
+    }
+    next
+}
+priv fn Rtf.set(mut r: Rtf, style: u16, on: bool) {
+    let g = r.groups.len() - 1
+    r.groups[g].style = if on { r.groups[g].style | style } else { r.groups[g].style & ~style }
+}
+priv fn Rtf.hide(mut r: Rtf) {
+    let g = r.groups.len() - 1
+    if !r.groups[g].hidden { r.groups[g].hidden = true; r.hidden += 1 }
+}
+priv fn hex(b: u8) -> bool { digit(b) || lower(b) >= 'a' && lower(b) <= 'f' }
+
+/// Behind the characters that stand in for one that an old reader doesn't know.
+priv fn passed_over(d: [u8], from: u64, count: u32) -> u64 {
+    let i = from
+    for _ in 0..count {
+        if i >= d.len() || d[i] == '{' || d[i] == '}' { break }
+        if d[i] == '\\' && i + 1 < d.len() && d[i + 1] == '\'' { i += 4 } else if d[i] == '\\' && i + 1 < d.len() && letter(d[i + 1]) { i = control_word(d, i + 1).2 } else {
+            i += 1
+            while i < d.len() && d[i] & 0xc0 == 0x80 { i += 1 }
+        }
+    }
+    std.num.min(i, d.len())
+}
