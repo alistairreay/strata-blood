@@ -1,0 +1,138 @@
+/// The helper: a small process inside bubblewrap that waits for files, and makes a process of its
+/// own for each. It never touches a file's bytes itself, so nothing of one file can reach the
+/// next through it.
+///
+/// With every request come the file, the memory for the answer, and a line: one end of a socket pair
+/// whose other end the asker keeps. The asker hangs up when it doesn't want the answer any more, and
+/// the job is killed; the helper says one byte on it when the job is over. When the helper itself
+/// dies, the line breaks, and the asker knows.
+namespace strata.preview
+
+/// The hidden option, and the first thing the helper says.
+pub const OPTION: str = "--preview-worker"
+/// The same for one file only: without namespaces inside the namespaces.
+pub const OPTION_ONCE: str = "--preview-once"
+pub const READY: str = "ready"
+
+pub const DONE: u8 = 1
+/// The decoder ended without an answer.
+pub const DIED: u8 = 2
+/// Its CPU time was used up.
+pub const LATE: u8 = 3
+/// This system lets the helper make no cage for the job.
+pub const NO_CAGE: u8 = 4
+
+/// In a job: the file, the answer, the line, and what else came along.
+pub const FILE: i32 = 0
+pub const ANSWER: i32 = 3
+pub const LINE: i32 = 4
+pub const MORE: i32 = 5
+
+priv const CAGE_FAILED: u64 = 96
+
+struct Running { pid: i32, watch: i32, line: i32 }
+
+priv fn exit(code: u64) needs { Kernel } { while true { let _ = sys(.Exit, code) } }
+
+/// The helper's life. `once` when it is there for one file.
+pub fn serve(once: bool) -> u8 needs { strata.sys.Sys, Kernel } {
+    let uid = strata.sys.Sys.geteuid()
+    let gid = own_group()
+    if !guard_files() || landlock_version() < 3 { return 3 }
+    if strata.sys.post(0, READY) < 0 { return 3 }
+    // What bubblewrap had to say has been said. What decoders print is of no use to anyone.
+    let nowhere = strata.sys.Sys.openat(strata.sys.AT_FDCWD, "/dev/null\0", strata.sys.O_RDWR | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return 3 }
+    for fd in 1..3u64 { let _ = sys(.Dup3, nowhere.to_u64(), fd, 0) }
+    let _ = strata.sys.Sys.fcntl(0, 2, 1) catch { std.os.Errno { .. } => 0i32 }
+    let jobs: Vec<Running> = []
+    while true {
+        let watched: Vec<strata.sys.PollFd> = [strata.sys.PollFd { fd: 0, events: strata.sys.POLLIN, revents: 0 }]
+        for j in jobs {
+            watched.push(strata.sys.PollFd { fd: j.watch, events: strata.sys.POLLIN, revents: 0 })
+            watched.push(strata.sys.PollFd { fd: j.line, events: 0, revents: 0 })
+        }
+        let _ = strata.sys.Sys.poll(mut watched.view_of_mut(), -1) catch { std.os.Errno { .. } => continue }
+        for i in 0..jobs.len() {
+            // The asker hung up. The first process of a process namespace takes all others along.
+            if watched[2 + i * 2].revents != 0 && jobs[i].line >= 0 {
+                let _ = strata.sys.Sys.kill(jobs[i].pid, 9) catch { std.os.Errno { .. } => 0i32 }
+                shut(jobs[i].line)
+                jobs[i].line = -1
+            }
+            if watched[1 + i * 2].revents != 0 {
+                let say: [u8; 1] = [outcome(jobs[i].pid)]
+                if jobs[i].line >= 0 { let _ = strata.sys.post(jobs[i].line, say) }
+                shut(jobs[i].line)
+                shut(jobs[i].watch)
+                jobs[i].pid = 0
+            }
+        }
+        jobs.retain { j => j.pid != 0 }
+        if watched[0].revents == 0 { continue }
+        let fds: Vec<i32> = []
+        let packet = receive_with(0, 1 + REQUEST_MOST, mut fds)
+        let .Some(data) = packet else { break }
+        let d = data.view_of()
+        let request = unpack(d[1..d.len()])
+        if fds.len() < 3 || request is .None { shut_all(mut fds); break }
+        let .Some(q) = request else { break }
+        let inner = d[0] == 1
+        let pid: i64 = if once { 0 } else { sys(.Clone, if inner { 17 } else { OWN_NAMESPACES }) }
+        if pid == 0 {
+            // From here on this is the job.
+            take_places(fds)
+            let caged = if inner { inner_cage() } else { outer_cage(!once, uid, gid, q.kind.long()) }
+            if !caged { exit(CAGE_FAILED) }
+            finish(work(Job { request: move q }))
+            exit(0)
+        }
+        let line = fds[2]
+        let watch = if pid > 0 { sys(.PidfdOpen, pid.to_u64()) } else { -1 }
+        for i in 0..fds.len() { if i != 2 { shut(fds[i]) } }
+        if pid < 0 {
+            let say: [u8; 1] = [NO_CAGE]
+            let _ = strata.sys.post(line, say)
+            shut(line)
+            continue
+        }
+        jobs.push(Running { pid: pid.to_i32(), watch: watch.to_i32(), line })
+    }
+    for j in jobs { let _ = strata.sys.Sys.kill(j.pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+    0
+}
+
+priv fn own_group() -> u32 needs { strata.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/proc/self/status", mut b)
+    for line in std.text.from_utf8_lossy(b.view_of()).split("\n") {
+        if !line.starts_with("Gid:") { continue }
+        // The name, the real one, the effective one.
+        let d: [u8] = line
+        let f = strata.sys.parse.Fields.of(d)
+        f.skip(d, 2)
+        return strata.sys.parse.to_u64(f.next(d)).to_u32()
+    }
+    0
+}
+
+priv fn outcome(pid: i32) -> u8 needs { strata.sys.Sys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    if strata.sys.Sys.waitpid(pid, mut status, 0) != pid { return DIED }
+    if status.value == 0 { return DONE }
+    if status.value & 0x7f == 24 { return LATE } // SIGXCPU
+    if status.value == CAGE_FAILED.to_i32() << 8 { return NO_CAGE }
+    DIED
+}
+
+/// Puts the job's descriptors where it looks for them and closes everything else, above all the
+/// lines of other jobs.
+priv fn take_places(fds: Vec<i32>) needs { strata.sys.Sys, Kernel } {
+    let high: Vec<u64> = []
+    for fd in fds { high.push((strata.sys.Sys.fcntl(fd, 0, 100) catch { std.os.Errno { .. } => 100i32 }).to_u64()) }
+    let _ = sys(.Dup3, high[0], 0, 0)
+    for i in 1..high.len() { let _ = sys(.Dup3, high[i], 2 + i, 0) }
+    let _ = sys(.CloseRange, 2 + high.len(), 0xffff_ffff, 0)
+    // The answer and the line are nothing for the programs that a job starts.
+    for fd in 3..5u64 { let _ = strata.sys.Sys.fcntl(fd.to_i32(), 2, 1) catch { std.os.Errno { .. } => 0i32 } }
+    let _ = sys(.Prctl, 1, 9) // killed when the helper dies
+}

@@ -1,0 +1,146 @@
+/// Starts the helper in bubblewrap, for the threads of pool.blood.
+namespace strata.preview
+
+/// Where the programs that decoders use are, and how much work happens at once. A package for a
+/// system without /usr sets these with the original's variables; what is not a plain
+/// absolute path is ignored, and what was built in stays.
+pub struct Options {
+    /// Folders with programs, as the sandbox sees them.
+    pub path: str = "/usr/bin",
+    /// The system, shown read only at the same place.
+    pub root: str = "/usr",
+    pub pixbuf_loaders: str = "",
+    /// Thumbnails made at the same time; 0 for as many as there are processors, at most 4.
+    pub workers: u32 = 0,
+    /// The helper ends after this long without work.
+    pub idle_ms: i64 = 60000,
+    /// Where bubblewrap is looked for besides the system's folders.
+    pub trusted: Vec<str> = [],
+    /// What to start as the helper: this program.
+    pub program: str = "/proc/self/exe",
+    /// The folder of the shared thumbnail cache; "" for none.
+    pub cache: str = "",
+}
+
+priv fn plain(p: str) -> bool {
+    p.starts_with("/") && !p.split("/").any({ part => part == ".." || part == "." })
+}
+
+pub fn Options.from_env() -> Options needs { std.sys.Env } {
+    let o = Options {}
+    if std.sys.Env.var_non_empty("STRATA_SANDBOX_PATH") is .Some(v) { if v.split(":").all({ p => plain(p) }) { o.path = v } }
+    if std.sys.Env.var_non_empty("STRATA_SANDBOX_ROOT") is .Some(v) {
+        if plain(v) && (["/usr", "/nix/store", "/gnu/store"].any({ r => v == r || v.starts_with("$r/") })) { o.root = v }
+    }
+    if std.sys.Env.var_non_empty("STRATA_SANDBOX_GDK_PIXBUF_MODULE_FILE") is .Some(v) { if plain(v) { o.pixbuf_loaders = v } }
+    if std.sys.Env.var_non_empty("STRATA_THUMBNAIL_WORKERS") is .Some(v) { o.workers = std.num.min(strata.sys.parse.to_u64(v), 16).to_u32() }
+    if std.sys.Env.var_non_empty("STRATA_THUMBNAIL_IDLE_SECONDS") is .Some(v) { o.idle_ms = std.num.clamp(strata.sys.parse.to_u64(v), 1, 3600).to_i64() * 1000 }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let cache = std.sys.Env.var_non_empty("XDG_CACHE_HOME") ?? ""
+    if !cache.starts_with("/") { cache = if home.is_empty() { "" } else { "$home/.cache" } }
+    if !cache.is_empty() { o.cache = "$cache/thumbnails" }
+    o
+}
+
+priv const PLACES: [str; 7] = ["/run/wrappers/bin", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/run/current-system/sw/bin", "/run/current-system/profile/bin"]
+priv const TRUSTED: [str; 7] = ["/usr/bin", "/usr/sbin", "/bin", "/sbin", "/run/wrappers/bin", "/nix/store", "/gnu/store"]
+
+/// A program that only an administrator can have put there, and that runs without privileges of
+/// its own: never what a user's PATH leads to.
+pub fn trusted_program(name: str, more: Vec<str>) -> str needs { strata.sys.Sys, Kernel } {
+    let places: Vec<str> = PLACES.to_vec()
+    for m in more { places.push(m.clone()) }
+    for place in places {
+        let at = "$place/$name"
+        let fd = strata.sys.open_read(strata.sys.AT_FDCWD, at, strata.sys.O_PATH)
+        if fd < 0 { continue }
+        let stat = stat_of(fd)
+        // Where all links lead in the end.
+        let real = strata.sys.read_link(strata.sys.AT_FDCWD, "/proc/self/fd/$fd")
+        shut(fd)
+        let .Some(s) = stat else { continue }
+        // Neither setuid nor setgid: bubblewrap can't limit /tmp then.
+        if !s.regular() || s.mode & 0o111 == 0 || s.mode & 0o6000 != 0 { continue }
+        if TRUSTED.any({ t => real.starts_with("$t/") }) { return at }
+    }
+    ""
+}
+
+/// The command line of the original's docs/preview-sandbox.md.
+priv fn cage_line(o: Options, bwrap: str, devices: Vec<str>) -> Vec<str> {
+    let a: Vec<str> = [bwrap.clone(), "--unshare-all", "--die-with-parent", "--new-session", "--clearenv"]
+    for (name, value) in [("PATH", o.path.clone()), ("HOME", "/nonexistent"), ("XDG_CACHE_HOME", "/tmp/cache"), ("LC_ALL", "C.UTF-8"), ("MALLOC_ARENA_MAX", "1"),
+        ("OMP_NUM_THREADS", "1"), ("OPENBLAS_NUM_THREADS", "1"), ("MAGICK_THREAD_LIMIT", "1"), ("GLYCIN_DISABLE_SANDBOX", "1"), ("GDK_PIXBUF_MODULE_FILE", o.pixbuf_loaders.clone())] {
+        if value.is_empty() { continue }
+        a.push("--setenv")
+        a.push(name.clone())
+        a.push(value.clone())
+    }
+    for s in ["--proc", "/proc", "--dev", "/dev", "--size", "$FILE_MOST", "--tmpfs", "/tmp", "--dir", "/etc", "--ro-bind"] { a.push(s.clone()) }
+    a.push(o.root.clone())
+    a.push(o.root.clone())
+    let more: Vec<str> = ["/lib", "/lib64", "/etc/fonts", "/var/cache/fontconfig", "/etc/ld.so.cache", "/etc/ImageMagick-7", "/etc/ImageMagick-6",
+        "/etc/alternatives/magick", "/etc/alternatives/convert"]
+    // Debian's ffmpeg finds these through such links; the rest of the folder stays hidden.
+    let arch = match machine() { .X86 => "x86_64-linux-gnu", .Arm64 => "aarch64-linux-gnu", .Arm => "arm-linux-gnueabihf" }
+    for lib in ["libblas.so.3", "liblapack.so.3"] { more.push("/etc/alternatives/$lib-$arch") }
+    for lib in ["libGL.so.1", "libEGL.so.1", "libGLESv2.so.2", "libGLESv1_CM.so.1", "libGL.so", "libEGL.so", "libGLESv2.so", "libGLESv1_CM.so", "libGLX_indirect.so.0"] {
+        more.push("/etc/alternatives/glx--$lib-$arch")
+    }
+    if devices.len() > 0 { more.push("/run/opengl-driver"); more.push("/sys") }
+    for m in more { a.push("--ro-bind-try"); a.push(m.clone()); a.push(m.clone()) }
+    for d in devices { a.push("--dev-bind-try"); a.push(d.clone()); a.push(d.clone()) }
+    a
+}
+
+/// A helper that runs, and the socket it takes requests on.
+@derive(Copy)
+pub struct Helper { pub pid: i32, pub sock: i32 }
+
+/// Why the last start failed, in the words of bubblewrap, for the diagnostics page.
+pub struct Trouble { pub reason: Reason, pub words: str }
+
+/// Starts a helper and waits until it is ready. With `once` it is there for one file, and may use `devices`.
+pub fn start_helper(o: Options, once: bool, devices: Vec<str>) -> Result<Helper, Trouble> needs { strata.sys.Sys, Kernel } {
+    let bwrap = trusted_program("bwrap", o.trusted)
+    if bwrap.is_empty() { return .Err(Trouble { reason: .NoSandbox, words: "" }) }
+    let program = strata.sys.open_read(strata.sys.AT_FDCWD, o.program, 0)
+    if program < 0 { return .Err(Trouble { reason: .Crashed, words: "can't open ${o.program}" }) }
+    let .Some(line) = pair() else { shut(program); return .Err(Trouble { reason: .Crashed, words: "" }) }
+    let nowhere = strata.sys.open_read(strata.sys.AT_FDCWD, "/dev/null", strata.sys.O_RDWR)
+    // What it complains about. Not a pipe: nobody would read on after the start.
+    let said = strata.sys.Sys.memfd_create("strata-bwrap\0", 1) catch { std.os.Errno { .. } => nowhere }
+    let argv = cage_line(o, bwrap, devices)
+    // The open program is started, not a path: an update may have put another one there.
+    for s in ["--", "/proc/self/fd/3", if once { OPTION_ONCE } else { OPTION }] { argv.push(s.clone()) }
+    let pid = launch(argv, [], [line.second, nowhere, said, program])
+    for fd in [program, line.second, nowhere] { shut(fd) }
+    if pid < 0 {
+        shut(line.first)
+        if said != nowhere { shut(said) }
+        return .Err(Trouble { reason: .NoSandbox, words: "error ${-pid}" })
+    }
+    let none: Vec<i32> = []
+    let ready = strata.sys.wait(line.first, 5000, strata.sys.POLLIN) && receive_with(line.first, 64, mut none) is .Some(_)
+    if ready {
+        if said != nowhere { shut(said) }
+        return .Ok(Helper { pid, sock: line.first })
+    }
+    let _ = strata.sys.Sys.kill(pid, 9) catch { std.os.Errno { .. } => 0i32 }
+    let _ = ended(pid)
+    shut(line.first)
+    let words = std.bytes.Bytes.new()
+    if said != nowhere {
+        let _ = sys(.Lseek, said.to_u64(), 0, 0)
+        let _ = strata.sys.drain(said, mut words)
+        shut(said)
+    }
+    .Err(Trouble { reason: .Forbidden, words: std.text.from_utf8_lossy(words.view_of()) })
+}
+
+pub fn Helper.stop(h: Helper) needs { strata.sys.Sys } {
+    shut(h.sock)
+    // It ends by itself when its socket closes, and everything in the sandbox with it.
+    let _ = strata.sys.Sys.kill(h.pid, 9) catch { std.os.Errno { .. } => 0i32 }
+    let _ = ended(h.pid)
+}

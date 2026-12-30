@@ -1,0 +1,257 @@
+/// What a process that reads someone's file may still do. The rules are those of the original's
+/// docs/preview-sandbox.md, and a little more.
+///
+/// Around everything is bubblewrap (see launch.blood): no network, no home folder, no devices, a
+/// cleared environment, /usr read only. In it runs the supervisor of worker.blood, which never
+/// looks at a file's bytes. Each file gets a process of its own, in one of two cages:
+///
+/// - `inner_cage` for what Blood code decodes by itself. After it, the process can compute, use
+///   memory, and read and write the descriptors it has. It can open nothing, start nothing and
+///   signal nobody.
+/// - `outer_cage` for decoders that are programs or libraries of the system: namespaces of their
+///   own (users, mounts, processes, messages), an empty /tmp of at most 512 MiB, and nothing else to write to.
+namespace strata.preview
+
+pub const MEMORY_MOST: u64 = 2_147_483_648
+pub const FILE_MOST: u64 = 536_870_912
+pub const CPU_SECONDS: u64 = 10
+
+priv const EPERM_ANSWER: u32 = 0x0005_0001
+priv const ENOSYS_ANSWER: u32 = 0x0005_0026
+priv const ALLOW: u32 = 0x7fff_0000
+priv const KILL: u32 = 0x8000_0000
+
+/// A seccomp program: one 8-byte instruction after the other.
+struct Filter { code: Vec<u32> }
+
+priv fn Filter.new() -> Filter {
+    let f = Filter { code: [] }
+    f.load(4) // the architecture
+    f.jump(0x15, match machine() { .X86 => 0xc000_003e, .Arm64 => 0xc000_00b7, .Arm => 0x4000_0028 }, 1, 0)
+    f.answer(KILL)
+    f.load(0) // the number of the call
+    f
+}
+priv fn Filter.step(mut f: Filter, code: u32, yes: u32, no: u32, k: u32) { f.code.push(code | (yes << 16) | (no << 24)); f.code.push(k) }
+priv fn Filter.load(mut f: Filter, at: u32) { f.step(0x20, 0, 0, at) }
+/// `how` is 0x15 for equal, 0x35 for at least, 0x45 for has-any-bit-of.
+priv fn Filter.jump(mut f: Filter, how: u32, k: u32, yes: u32, no: u32) { f.step(how, yes, no, k) }
+priv fn Filter.answer(mut f: Filter, what: u32) { f.step(0x06, 0, 0, what) }
+/// This call gets this answer.
+priv fn Filter.on(mut f: Filter, call: i64, what: u32) {
+    if call < 0 { return }
+    f.jump(0x15, call.to_u32(), 0, 1)
+    f.answer(what)
+}
+
+/// Puts it into force, for this process and all it starts.
+priv fn Filter.install(f: Filter) -> bool needs { strata.sys.Sys, Kernel } {
+    let bytes = f.code.len() * 4
+    let at = strata.sys.map_pages(bytes + 64)
+    if at == 0 { return false }
+    let _ = strata.sys.Sys.copy_words_to(at + 64, f.code, bytes)
+    let head = std.bytes.Bytes.new()
+    for v in strata.sys.native([f.code.len() / 2, at + 64]) { head.push_u64_le(v) }
+    let _ = strata.sys.Sys.copy_to(at, head.view_of(), head.len())
+    no_new_privileges() && sys(.Seccomp, 1, 0, at) == 0
+}
+
+pub fn no_new_privileges() -> bool needs { Kernel } { sys(.Prctl, 38, 1) == 0 }
+
+/// Offsets of the calls' arguments in `struct seccomp_data` (low halves).
+priv fn argument(n: u32) -> u32 { 16 + n * 8 }
+
+/// On x86-64, 64-bit ARM and 32-bit ARM.
+priv fn pick(table: [i64; 3]) -> i64 { let at: u64 = match machine() { .X86 => 0, .Arm64 => 1, .Arm => 2 }; table[at] }
+
+/// For the supervisor and everything after it: what Landlock doesn't cover of changing a file
+/// through a descriptor (mode, owner, times, attributes), ioctls, and io_uring, which would go around
+/// all this. Calls newer than the ones this list was made for don't exist.
+pub fn guard_files() -> bool needs { strata.sys.Sys, Kernel } {
+    let f = Filter.new()
+    f.jump(0x35, 453, 0, 1)
+    f.answer(ENOSYS_ANSWER)
+    let calls: [[i64; 3]; 26] = [
+        [91, 52, 94], [268, 53, 333], [452, 452, 452], // fchmod, fchmodat, fchmodat2
+        [93, 55, 95], [-1, -1, 207], [260, 54, 325], // fchown, fchown32, fchownat
+        [280, 88, 348], [-1, -1, 412], // utimensat, with 64-bit time
+        [188, 5, 226], [189, 6, 227], [190, 7, 228], // setxattr, l-, f-
+        [197, 14, 235], [198, 15, 236], [199, 16, 237], // removexattr, l-, f-
+        [425, 425, 425], [426, 426, 426], [427, 427, 427], // io_uring
+        [90, -1, 15], [92, -1, 182], [-1, -1, 212], // chmod, chown, chown32
+        [94, -1, 16], [-1, -1, 198], // lchown, lchown32
+        [132, -1, 30], [235, -1, 269], [261, -1, 326], // utime, utimes, futimesat
+        [-1, -1, -1],
+    ]
+    for c in calls { f.on(pick(c), ENOSYS_ANSWER) }
+    // ioctl only for a descriptor's own flags, and what glibc's if_nametoindex wants.
+    let ioctl = pick([16, 29, 54])
+    f.jump(0x15, ioctl.to_u32(), 0, 7)
+    f.load(argument(1))
+    // FIOCLEX, FIONCLEX, FIONBIO, FIONREAD, SIOCGIFINDEX
+    let requests: [u32; 5] = [0x5451, 0x5450, 0x5421, 0x541b, 0x8933]
+    for i in 0..5u32 { f.jump(0x15, requests[i.to_u64()], 5 - i, 0) }
+    f.answer(ENOSYS_ANSWER)
+    f.answer(ALLOW)
+    f.install()
+}
+
+/// For a decoder that is a program: no new namespaces or mounts, no looking into other
+/// processes, no kernel interfaces that a decoder has no use for.
+priv fn guard_kernel() -> bool needs { strata.sys.Sys, Kernel } {
+    let f = Filter.new()
+    // clone may start threads and processes, but not namespaces; clone3 hides its flags behind a
+    // pointer, so it doesn't exist and libc falls back to clone.
+    f.on(435, ENOSYS_ANSWER)
+    f.jump(0x15, pick([56, 220, 120]).to_u32(), 0, 4)
+    f.load(argument(0))
+    f.jump(0x45, 0x7e02_0080, 0, 1)
+    f.answer(EPERM_ANSWER)
+    f.answer(ALLOW)
+    let calls: [[i64; 3]; 40] = [
+        [272, 97, 337], [308, 268, 375], [165, 40, 21], [166, 39, 52], [155, 41, 218], [161, 51, 61], // unshare, setns, mount, umount2, pivot_root, chroot
+        [428, 428, 428], [429, 429, 429], [430, 430, 430], [431, 431, 431], [432, 432, 432], [433, 433, 433], [442, 442, 442], // the new mount calls
+        [101, 117, 26], [310, 270, 376], [311, 271, 377], [312, 272, 378], [438, 438, 438], // ptrace, process_vm_readv, -writev, kcmp, pidfd_getfd
+        [321, 280, 386], [298, 241, 364], [323, 282, 388], // bpf, perf_event_open, userfaultfd
+        [248, 217, 309], [249, 218, 310], [250, 219, 311], // add_key, request_key, keyctl
+        [303, 264, 370], [304, 265, 371], // name_to_handle_at, open_by_handle_at
+        [175, 105, 128], [313, 273, 379], [176, 106, 129], [246, 104, 347], [320, 294, 401], // modules, kexec
+        [103, 116, 103], [167, 224, 87], [168, 225, 115], [169, 142, 88], [163, 89, 51], // syslog, swapon, swapoff, reboot, acct
+        [135, 92, 136], [170, 161, 74], [171, 162, 121], // personality, sethostname, setdomainname
+        [-1, -1, -1],
+    ]
+    for c in calls { f.on(pick(c), EPERM_ANSWER) }
+    f.answer(ALLOW)
+    f.install()
+}
+
+/// For Blood's own decoders: the calls that computing takes. Whatever else is asked for fails.
+priv fn only_compute() -> bool needs { strata.sys.Sys, Kernel } {
+    let f = Filter.new()
+    let calls: [[i64; 3]; 40] = [
+        [9, 222, 192], [11, 215, 91], [10, 226, 125], [25, 216, 163], [12, 214, 45], [28, 233, 220], // mmap(2), munmap, mprotect, mremap, brk, madvise
+        [0, 63, 3], [17, 67, 180], [19, 65, 145], [1, 64, 4], [18, 68, 181], [20, 66, 146], // read, pread, readv, write, pwrite, writev
+        [8, 62, 19], [-1, -1, 140], [3, 57, 6], // lseek, _llseek, close
+        [202, 98, 240], [-1, -1, 422], [60, 93, 1], [231, 94, 248], // futex, futex with 64-bit time, exit, exit_group
+        [228, 113, 263], [-1, -1, 403], [96, 169, 78], // clock_gettime, with 64-bit time, gettimeofday
+        [318, 278, 384], [13, 134, 174], [14, 135, 175], [15, 139, 173], [131, 132, 186], // getrandom, rt_sigaction, rt_sigprocmask, rt_sigreturn, sigaltstack
+        [24, 124, 158], [5, 80, 197], [332, 291, 397], [39, 172, 20], [186, 178, 224], // sched_yield, fstat, statx, getpid, gettid
+        [204, 123, 242], [324, 283, 389], [334, 293, 398], // sched_getaffinity, membarrier, rseq
+        [221, 223, 270], // fadvise64
+        [-1, -1, 983042], [-1, -1, 983045], // ARM: flush the instruction cache, set the thread's pointer
+        [-1, -1, -1], [-1, -1, -1],
+    ]
+    for c in calls { f.on(pick(c), ALLOW) }
+    f.answer(EPERM_ANSWER)
+    f.install()
+}
+
+// ---- Landlock
+
+/// The version of Landlock the kernel has, or 0.
+pub fn landlock_version() -> i64 needs { Kernel } { std.num.max(sys(.LandlockCreate, 0, 0, 1), 0) }
+
+priv const EVERYTHING: u64 = 0x7fff
+/// Everything but executing, reading files and listing folders.
+priv const WRITING: u64 = 0x7ff2
+
+/// Forbids changing files anywhere but under `writable`, or with `sealed` opening anything at all.
+/// Needs Linux 6.2: before it, a file could still be cut off through /proc.
+priv fn fence(writable: Vec<str>, sealed: bool) -> bool needs { strata.sys.Sys, Kernel } {
+    let version = landlock_version()
+    if version < 3 { return false }
+    let page = strata.sys.map_pages(64)
+    if page == 0 { return false }
+    let rights = if sealed { EVERYTHING } else { WRITING }
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(if version >= 5 { rights | 0x8000 } else { rights }) // ioctls on devices
+    head.push_u64_le(if version >= 4 { 3 } else { 0 }) // TCP: bind and connect
+    head.push_u64_le(if version >= 6 { 3 } else { 0 }) // abstract sockets and signals: only among ourselves
+    let _ = strata.sys.Sys.copy_to(page, head.view_of(), 24)
+    let set = sys(.LandlockCreate, page, if version >= 6 { 24 } else if version >= 4 { 16 } else { 8 })
+    if set < 0 { return false }
+    for p in writable {
+        let buf = std.bytes.Bytes.new()
+        strata.sys.cpath(mut buf, p)
+        let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, buf.view_of(), strata.sys.O_PATH | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return false }
+        let rule = std.bytes.Bytes.new()
+        // A device takes no more than writing and truncating.
+        rule.push_u64_le(if p == "/dev/null" { 0x4002 } else { WRITING })
+        rule.push_u32_le(fd.to_u32())
+        let _ = strata.sys.Sys.copy_to(page, rule.view_of(), 12)
+        let ok = sys(.LandlockAdd, set.to_u64(), 1, page) == 0
+        shut(fd)
+        if !ok { return false }
+    }
+    let ok = no_new_privileges() && sys(.LandlockRestrict, set.to_u64(), 0) == 0
+    shut(set.to_i32())
+    let _ = strata.sys.Sys.munmap(page, 64)
+    ok
+}
+
+// ---- limits, namespaces, privileges
+
+/// A resource limit, soft and hard.
+pub fn limit(what: u64, most: u64) -> bool needs { Kernel } {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(most)
+    b.push_u64_le(most)
+    sys_third(.Prlimit, 0, what, mut b.slice_mut(0, 16)) == 0
+}
+
+/// Memory, CPU time, file size, no core dumps. With `long`, CPU time is the player's to watch.
+pub fn limits(long: bool) -> bool needs { Kernel } {
+    limit(9, MEMORY_MOST) && limit(1, FILE_MOST) && limit(4, 0) && (long || limit(0, CPU_SECONDS))
+}
+
+priv fn write_file(path: str, text: str) -> bool needs { strata.sys.Sys } {
+    let buf = std.bytes.Bytes.new()
+    strata.sys.cpath(mut buf, path)
+    let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, buf.view_of(), strata.sys.O_WRONLY | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return false }
+    let n = strata.sys.put(fd, text)
+    shut(fd)
+    n == text.len().to_i64()
+}
+
+/// NEWUSER, NEWNS, NEWPID, NEWIPC, and SIGCHLD at the end.
+pub const OWN_NAMESPACES: u64 = 0x1000_0000 | 0x2_0000 | 0x2000_0000 | 0x0800_0000 | 17
+
+/// The first things in a process that was cloned with `OWN_NAMESPACES` by user `uid`.
+priv fn settle(uid: u32, gid: u32) -> bool needs { strata.sys.Sys, Kernel } {
+    if !write_file("/proc/self/uid_map", "0 $uid 1") { return false }
+    if !write_file("/proc/self/setgroups", "deny") || !write_file("/proc/self/gid_map", "0 $gid 1") { return false }
+    // Nothing mounted from here on shows outside: MS_REC | MS_PRIVATE.
+    if mount("none", "/", "none", 0x4000 | 0x4_0000) != 0 { return false }
+    // NOSUID, NODEV, NOEXEC.
+    if mount("proc", "/proc", "proc", 2 | 4 | 8) != 0 { return false }
+    for place in ["/tmp", "/dev/shm"] { if mount("tmpfs", place, "tmpfs", 2 | 4, "size=$FILE_MOST,mode=1777") != 0 { return false } }
+    true
+}
+
+/// Gives up every capability for good, also for the programs this starts.
+priv fn drop_capabilities() -> bool needs { strata.sys.Sys, Kernel } {
+    // PR_CAPBSET_DROP, until the kernel knows no more.
+    for c in 0..64u64 { if sys(.Prctl, 24, c) != 0 { break } }
+    let page = strata.sys.map_pages(64)
+    if page == 0 { return false }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0x2008_0522)
+    b.resize(64, 0)
+    let _ = strata.sys.Sys.copy_to(page, b.view_of(), 64)
+    let ok = sys(.Capset, page, page + 16) == 0
+    let _ = strata.sys.Sys.munmap(page, 64)
+    ok
+}
+
+/// For a decoder that starts programs or loads libraries. In a process cloned with
+/// `OWN_NAMESPACES`; with `own` false, in the one process of a sandbox that is only for this file.
+pub fn outer_cage(own: bool, uid: u32, gid: u32, long: bool) -> bool needs { strata.sys.Sys, Kernel } {
+    let _ = sys(.Setsid)
+    if own && !settle(uid, gid) { return false }
+    limits(long) && drop_capabilities() && fence(["/tmp", "/dev/shm", "/dev/null"], false) && guard_kernel()
+}
+
+/// For Blood's own decoders.
+pub fn inner_cage() -> bool needs { strata.sys.Sys, Kernel } {
+    limits(false) && drop_capabilities() && fence([], true) && only_compute()
+}

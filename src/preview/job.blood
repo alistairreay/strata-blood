@@ -1,0 +1,242 @@
+/// What the program asks the sandboxed helper for, and what comes back.
+///
+/// The program never decodes a file itself. It opens the file, and the helper gets the open
+/// descriptor with a `Request`. For every request the helper makes a process of its own, which sees
+/// nothing but that descriptor and the system's programs, has no network, may write nowhere but in
+/// a small temporary folder, and is gone after its `Answer`.
+///
+/// Whoever can turn a file into something writes a function that takes the `Job` and answers an
+/// `Answer`, and adds it to `work` in `worker.blood`. It runs inside that process: it may take time
+/// and memory (2 GiB, 10 s of CPU), start programs with `Job.run`, and crash.
+namespace strata.preview
+
+/// What becomes of the file.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Any picture file, as a picture that fits `width` x `height`, upright.
+    Image,
+    /// The same of a camera's raw file.
+    Raw,
+    /// A telling frame of a video, or the cover of a song.
+    Video,
+    /// The cover inside a comic, a book or a document.
+    Cover,
+    /// The icon of an AppImage.
+    AppImage,
+    /// A 3D model.
+    Model,
+    /// The file as PNG, for the clipboard or an upload.
+    Convert,
+    /// The camera, lens and exposure, as `RawInfo`.
+    Camera,
+    /// What ffprobe says, as `media.Details`.
+    Media,
+    /// Title, artist and album.
+    Tags,
+    /// The cover of a song, as large as asked.
+    Art,
+    /// Loudness over time, for the waveform.
+    Peaks,
+    /// Small frames from all over a video, as they are done.
+    Storyboard,
+    /// The entries of an archive.
+    Archive,
+    /// Frames and sound, until the player has enough.
+    Play,
+    /// What `src/preview/doc` makes: its own number.
+    Document(u16),
+}
+
+priv const DOCUMENT: u16 = 256
+
+/// The number on the wire.
+pub fn Kind.number(k: Kind) -> u16 {
+    match k {
+        .Image => 1, .Raw => 2, .Video => 3, .Cover => 4, .AppImage => 5, .Model => 6, .Convert => 7, .Camera => 8,
+        .Media => 9, .Tags => 10, .Art => 11, .Peaks => 12, .Storyboard => 13, .Archive => 14, .Play => 15,
+        .Document(n) => DOCUMENT + n % DOCUMENT,
+    }
+}
+pub fn kind_of(n: u16) -> Option<Kind> {
+    if n >= DOCUMENT && n < 2 * DOCUMENT { return .Some(.Document(n - DOCUMENT)) }
+    match n {
+        1 => .Some(.Image), 2 => .Some(.Raw), 3 => .Some(.Video), 4 => .Some(.Cover), 5 => .Some(.AppImage),
+        6 => .Some(.Model), 7 => .Some(.Convert), 8 => .Some(.Camera), 9 => .Some(.Media), 10 => .Some(.Tags),
+        11 => .Some(.Art), 12 => .Some(.Peaks), 13 => .Some(.Storyboard), 14 => .Some(.Archive), 15 => .Some(.Play),
+        _ => .None,
+    }
+}
+
+pub struct Request {
+    pub kind: Kind,
+    /// The file's extension in lower case, letters and digits only: a hint, never trusted.
+    pub ext: str = "",
+    /// The picture is no larger than this.
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    /// Which page, slide or track.
+    pub page: u32 = 0,
+    /// Where in time, in milliseconds.
+    pub at: i64 = 0,
+    /// Meaning depends on `kind`.
+    pub flags: u32 = 0,
+    /// Colours, source text, a password: whatever the kind takes. At most `EXTRA_MOST` bytes.
+    pub extra: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+pub const EXTRA_MOST: u64 = 65536
+
+/// The extension of a file name as `Request.ext` wants it: "" when it is none.
+pub fn extension(name: [u8]) -> str {
+    let dot = name.len()
+    for i in 1..name.len() { if name[i] == '.' { dot = i }; if name[i] == '/' { dot = name.len() } }
+    if dot + 1 >= name.len() || name.len() - dot - 1 > 16 { return "" }
+    let out = ""
+    for c in name[dot + 1..name.len()] {
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) }
+        else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+        else { return "" }
+    }
+    out
+}
+
+/// Pixels as the screen takes them: blue, green, red, alpha, with the colours already multiplied
+/// by alpha, rows without gaps.
+pub struct Picture {
+    pub w: u32,
+    pub h: u32,
+    pub pixels: Vec<u8>,
+    /// The size of the original, upright; 0 when it is not known.
+    pub full_w: u32 = 0,
+    pub full_h: u32 = 0,
+}
+
+pub enum Answer {
+    Picture(Picture),
+    /// In the form that the kind's owner chose.
+    Data(std.bytes.Bytes),
+    Failed(Reason),
+}
+
+/// Why there is nothing to show.
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    /// Nobody here can read this format.
+    Unsupported,
+    /// The file is not what it says, or cut off.
+    Damaged,
+    TooLarge,
+    /// It has a password.
+    Locked,
+    /// The program that reads this format is not installed; `Reason.program` of the request says which.
+    NoProgram,
+    TimedOut,
+    /// The decoder ended without an answer.
+    Crashed,
+    /// Nobody wants it any more.
+    Cancelled,
+    /// The file is gone, or may not be read.
+    NoFile,
+    /// It changed while it was read.
+    Changed,
+    /// bubblewrap is not installed.
+    NoSandbox,
+    /// The system does not let the sandbox start.
+    Forbidden,
+    /// The file has none of what was asked for: no cover, no sound.
+    Nothing,
+}
+
+pub fn Reason.number(r: Reason) -> u16 {
+    match r {
+        .Unsupported => 1, .Damaged => 2, .TooLarge => 3, .Locked => 4, .NoProgram => 5, .TimedOut => 6, .Crashed => 7,
+        .Cancelled => 8, .NoFile => 9, .Changed => 10, .NoSandbox => 11, .Forbidden => 12, .Nothing => 13,
+    }
+}
+pub fn reason_of(n: u16) -> Reason {
+    match n {
+        1 => .Unsupported, 2 => .Damaged, 3 => .TooLarge, 4 => .Locked, 5 => .NoProgram, 6 => .TimedOut,
+        8 => .Cancelled, 9 => .NoFile, 10 => .Changed, 11 => .NoSandbox, 12 => .Forbidden, 13 => .Nothing,
+        _ => .Crashed,
+    }
+}
+
+// ---- on the wire: one packet with the numbers, then the extension, then `extra`
+
+pub const REQUEST_HEAD: u64 = 40
+pub const REQUEST_MOST: u64 = REQUEST_HEAD + 16 + EXTRA_MOST
+
+pub fn put16(mut b: std.bytes.Bytes, v: u16) { b.push_byte((v & 255).to_u8()); b.push_byte((v >> 8).to_u8()) }
+pub fn put32(mut b: std.bytes.Bytes, v: u32) { for i in 0..4u32 { b.push_byte(((v >> (i * 8)) & 255).to_u8()) } }
+pub fn put64(mut b: std.bytes.Bytes, v: u64) { for i in 0..8u64 { b.push_byte(((v >> (i * 8)) & 255).to_u8()) } }
+/// A text with its length before it.
+pub fn put_text(mut b: std.bytes.Bytes, s: [u8]) { put32(mut b, s.len().to_u32()); b.push_bytes(s) }
+
+/// Reads back what the `put`s wrote. What comes out of the helper is not trusted: past the end
+/// everything is 0 or empty, and `bad` says so.
+pub struct Reader { pub at: u64 = 0, pub bad: bool = false }
+pub fn Reader.u8(mut r: Reader, d: [u8]) -> u8 { r.number(d, 1).to_u8() }
+pub fn Reader.u16(mut r: Reader, d: [u8]) -> u16 { r.number(d, 2).to_u16() }
+pub fn Reader.u32(mut r: Reader, d: [u8]) -> u32 { r.number(d, 4).to_u32() }
+pub fn Reader.u64(mut r: Reader, d: [u8]) -> u64 { r.number(d, 8) }
+priv fn Reader.number(mut r: Reader, d: [u8], n: u64) -> u64 {
+    if r.bad || n > d.len() || r.at > d.len() - n { r.bad = true; return 0 }
+    let v: u64 = 0
+    for i in 0..n { v |= d[r.at + i].to_u64() << (i * 8) }
+    r.at += n
+    v
+}
+/// Where the next text lies; it starts and ends at the same place when there is none.
+pub fn Reader.span(mut r: Reader, d: [u8]) -> (u64, u64) {
+    let n = r.u32(d).to_u64()
+    if r.bad || n > d.len() - r.at { r.bad = true; return (0, 0) }
+    r.at += n
+    (r.at - n, r.at)
+}
+/// A text with anything that is no UTF-8 replaced.
+pub fn Reader.text(mut r: Reader, d: [u8]) -> str {
+    let (a, b) = r.span(d)
+    std.text.from_utf8_lossy(d[a..b])
+}
+
+pub fn bytes_of(d: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(d.len())
+    b.push_bytes(d)
+    b
+}
+
+pub fn Request.pack(q: Request) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(REQUEST_HEAD + 16 + q.extra.len())
+    put16(mut b, q.kind.number())
+    put16(mut b, q.ext.len().to_u16())
+    put32(mut b, q.width)
+    put32(mut b, q.height)
+    put32(mut b, q.page)
+    put32(mut b, q.flags)
+    put32(mut b, q.extra.len().to_u32())
+    put64(mut b, q.at.to_u64())
+    put64(mut b, 0)
+    b.push_bytes(q.ext)
+    b.push_bytes(q.extra.view_of())
+    b
+}
+
+pub fn unpack(d: [u8]) -> Option<Request> {
+    let r = Reader {}
+    let kind = kind_of(r.u16(d))?
+    let ext = r.u16(d).to_u64()
+    let width = r.u32(d)
+    let height = r.u32(d)
+    let page = r.u32(d)
+    let flags = r.u32(d)
+    let extra = r.u32(d).to_u64()
+    let at = r.u64(d).to_i64()
+    let _ = r.u64(d)
+    if r.bad || ext > 16 || extra > EXTRA_MOST || d.len() != REQUEST_HEAD + ext + extra { return .None }
+    let mid = REQUEST_HEAD + ext
+    .Some(Request {
+        kind, width, height, page, flags, at,
+        ext: std.text.from_utf8_lossy(d[REQUEST_HEAD..mid]),
+        extra: bytes_of(d[mid..d.len()]),
+    })
+}

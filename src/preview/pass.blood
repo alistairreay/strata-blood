@@ -1,0 +1,196 @@
+/// Descriptors handed from process to process, and programs started with exactly the descriptors
+/// they are meant to have.
+namespace strata.preview
+
+priv const CONTROL: u64 = 128
+priv const BODY: u64 = 512
+priv const NOSIGNAL: i32 = 0x4000
+
+/// `struct msghdr` with one part and room for `control` bytes of descriptors, in the page at `at`.
+priv fn message(at: u64, control: u64, bytes: u64) needs { strata.sys.Sys } {
+    let head = strata.sys.native([0, 0, at + 64, 1, at + CONTROL, control, 0])
+    let part = strata.sys.native([at + BODY, bytes])
+    let out = std.bytes.Bytes.new()
+    for v in head { out.push_u64_le(v) }
+    out.resize(64, 0)
+    for v in part { out.push_u64_le(v) }
+    let _ = strata.sys.Sys.copy_to(at, out.view_of(), out.len())
+}
+
+/// Sends one packet with descriptors. False when nobody is there.
+pub fn send_with(sock: i32, data: [u8], fds: [i32]) -> bool needs { strata.sys.Sys } {
+    let room = BODY + data.len()
+    let at = strata.sys.map_pages(room)
+    if at == 0 { return false }
+    let word = strata.sys.WORD
+    let n = fds.len()
+    // A cmsghdr is its length, a word, then its level and its type.
+    let space = if n == 0 { 0 } else { (word + 8 + n * 4 + word - 1) / word * word }
+    message(at, space, data.len())
+    if n > 0 {
+        let c = std.bytes.Bytes.new()
+        c.push_u64_le(word + 8 + n * 4)
+        c.truncate(word)
+        c.push_u32_le(1) // SOL_SOCKET
+        c.push_u32_le(1) // SCM_RIGHTS
+        for fd in fds { c.push_u32_le(fd.to_u32()) }
+        c.resize(space, 0)
+        let _ = strata.sys.Sys.copy_to(at + CONTROL, c.view_of(), c.len())
+    }
+    if data.len() > 0 { let _ = strata.sys.Sys.copy_to(at + BODY, data, data.len()) }
+    let sent: i64 = -1
+    while true {
+        sent = strata.sys.Sys.sendmsg(sock, at, NOSIGNAL) catch { std.os.Errno { code } => if code == strata.sys.EINTR { continue } else { -1i64 } }
+        break
+    }
+    let _ = strata.sys.Sys.munmap(at, room)
+    sent == data.len().to_i64()
+}
+
+/// Waits for one packet of at most `most` bytes. `.None` when the other end is gone, or sent more
+/// than that or more than `BODY` has room for: then nobody there can be trusted.
+pub fn receive_with(sock: i32, most: u64, mut fds: Vec<i32>) -> Option<std.bytes.Bytes> needs { strata.sys.Sys } {
+    let room = BODY + most
+    let at = strata.sys.map_pages(room)
+    if at == 0 { return .None }
+    message(at, BODY - CONTROL, most)
+    let n: i64 = -1
+    while true {
+        // Close-on-exec for what arrives.
+        n = strata.sys.Sys.recvmsg(sock, at, 0x40000000) catch { std.os.Errno { code } => if code == strata.sys.EINTR { continue } else { -1i64 } }
+        break
+    }
+    let head: Vec<u8> = Vec.filled(BODY, 0)
+    let _ = strata.sys.Sys.copy_from(mut head.view_of_mut(), at, BODY)
+    let out: Option<std.bytes.Bytes> = .None
+    if n >= 0 {
+        let word = strata.sys.WORD
+        let used = std.num.min(strata.sys.native_at(head, word * 5), BODY - CONTROL)
+        let p: u64 = 0
+        while p + word + 8 <= used {
+            let len = strata.sys.native_at(head, CONTROL + p)
+            if len < word + 8 || len > used - p { break }
+            let k: u64 = p + word + 8
+            while k + 4 <= p + len {
+                fds.push(std.bytes.load_u32_le(head, CONTROL + k).to_i32())
+                k += 4
+            }
+            p += (len + word - 1) / word * word
+        }
+        // MSG_TRUNC, MSG_CTRUNC
+        let flags = strata.sys.native_at(head, word * 6) & 0xffff_ffff
+        if n > 0 && flags & 0x28 == 0 {
+            let body = std.bytes.Bytes.new()
+            body.resize(n.to_u64(), 0)
+            let _ = strata.sys.Sys.copy_from(mut body.slice_mut(0, n.to_u64()), at + BODY, n.to_u64())
+            out = .Some(move body)
+        }
+    }
+    let _ = strata.sys.Sys.munmap(at, room)
+    if out is .None { shut_all(mut fds) }
+    out
+}
+
+pub fn shut(fd: i32) needs { strata.sys.Sys } { if fd >= 0 { let _ = strata.sys.Sys.close(fd) } }
+pub fn shut_all(mut fds: Vec<i32>) needs { strata.sys.Sys } {
+    for fd in fds { shut(fd) }
+    fds.clear()
+}
+
+/// Two connected sockets that keep packets apart (or, with `stream`, don't), closed on exec.
+pub fn pair(stream: bool = false) -> Option<strata.sys.FdPair> needs { strata.sys.Sys } {
+    let p = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.socketpair(1, (if stream { 1 } else { 5 }) | strata.sys.O_CLOEXEC, 0, mut p) catch { std.os.Errno { .. } => return .None }
+    .Some(p)
+}
+
+/// Memory with a descriptor. Its size can't change any more, so whoever maps it can't be hurt by
+/// someone else cutting it off; pages that nobody writes cost nothing.
+pub fn shared_memory(bytes: u64) -> i32 needs { strata.sys.Sys } {
+    // Close-on-exec, sealable.
+    let fd = strata.sys.Sys.memfd_create("strata-preview\0", 3) catch { std.os.Errno { .. } => return -1 }
+    let _ = strata.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => { shut(fd); return -1 } }
+    // F_ADD_SEALS: no other seals, no shrinking, no growing.
+    let _ = strata.sys.Sys.fcntl(fd, 1033, 7) catch { std.os.Errno { .. } => { shut(fd); return -1 } }
+    fd
+}
+
+/// Writes all of `data` at `at`. False when it doesn't fit.
+pub fn write_at(fd: i32, data: [u8], at: u64) -> bool needs { strata.sys.Sys } {
+    if data.len() == 0 { return true }
+    let lead = at % 4096
+    let bytes = lead + data.len()
+    // Through a mapping: one copy, and no 64-bit offset to pass on 32-bit machines.
+    let p = strata.sys.Sys.mmap(0, bytes, 3, 1, fd, at - lead)
+    if p == ~0u64 { return false }
+    let _ = strata.sys.Sys.copy_to(p + lead, data, data.len())
+    let _ = strata.sys.Sys.munmap(p, bytes)
+    true
+}
+
+/// Reads `n` bytes at `at` of a descriptor whose size is known to reach that far.
+pub fn read_from(fd: i32, at: u64, n: u64) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<u8> = Vec.filled(n, 0)
+    if n == 0 { return .Some(out) }
+    let lead = at % 4096
+    let p = strata.sys.Sys.mmap(0, lead + n, 1, 1, fd, at - lead)
+    if p == ~0u64 { return .None }
+    let _ = strata.sys.Sys.copy_from(mut out.view_of_mut(), p + lead, n)
+    let _ = strata.sys.Sys.munmap(p, lead + n)
+    .Some(out)
+}
+
+/// Starts a program. `fds[0]` becomes its standard input, `fds[1]` its output, and so on; it gets
+/// no other descriptor, and no environment but `vars`. The process id, or an error's number negated.
+pub fn launch(argv: Vec<str>, vars: Vec<str>, fds: [i32]) -> i32 needs { strata.sys.Sys } {
+    let actions = std.sys.SpawnActions { words: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = strata.sys.Sys.actions_init(mut actions)
+    // A descriptor that already has a number that another is about to get is moved out of the way
+    // first; the copies are closed on exec.
+    let from = fds.to_vec()
+    let moved: Vec<i32> = []
+    for i in 0..from.len() {
+        if from[i] >= 0 && from[i] < from.len().to_i32() && from[i] != i.to_i32() {
+            let up = strata.sys.Sys.fcntl(from[i], 1030, 64) catch { std.os.Errno { .. } => -1i32 } // F_DUPFD_CLOEXEC
+            from[i] = up
+            moved.push(up)
+        }
+    }
+    for i in 0..from.len() { let _ = strata.sys.Sys.actions_dup(mut actions, from[i], i.to_i32()) }
+    let text = std.bytes.Bytes.new()
+    let args: Vec<u64> = []
+    for s in argv { args.push(text.len()); text.push_bytes(s); text.push_byte(0) }
+    let names: Vec<u64> = []
+    for s in vars { names.push(text.len()); text.push_bytes(s); text.push_byte(0) }
+    let base = strata.sys.map_pages(text.len())
+    let rc: i32 = 12
+    let pid = std.sys.SpawnPid { value: -1 }
+    if base != 0 {
+        let _ = strata.sys.Sys.copy_to(base, text.view_of(), text.len())
+        for i in 0..args.len() { args[i] += base }
+        for i in 0..names.len() { names[i] += base }
+        args.push(0)
+        names.push(0)
+        rc = strata.sys.Sys.spawnp(mut pid, "${argv[0]}\0", .Some(actions), .None, strata.sys.native(args), strata.sys.native(names))
+        let _ = strata.sys.Sys.munmap(base, text.len())
+    }
+    let _ = strata.sys.Sys.actions_destroy(mut actions)
+    for fd in moved { shut(fd) }
+    if rc != 0 { -rc } else { pid.value }
+}
+
+/// Waits for a child to end. Its exit code, or 255 when a signal ended it.
+pub fn ended(pid: i32) -> i32 needs { strata.sys.Sys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        // __WALL: also children that were cloned without a signal.
+        let got = strata.sys.Sys.waitpid(pid, mut status, 0x40000000)
+        if got == pid { break }
+        // Interrupted, or not our child.
+        if got == -1 && !alive(pid) { return 255 }
+    }
+    if status.value & 0x7f == 0 { (status.value >> 8) & 0xff } else { 255 }
+}
+priv fn alive(pid: i32) -> bool needs { strata.sys.Sys } {
+    (strata.sys.Sys.kill(pid, 0) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
