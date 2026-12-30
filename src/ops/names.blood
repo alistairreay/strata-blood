@@ -1,0 +1,583 @@
+/// Which names a file system can store, what a name becomes where it can't be stored as it is, and
+/// how a copy is numbered.
+///
+/// A stand-in until `strata.fs` has name rules: the rest of `strata.ops` knows names only from here.
+namespace strata.ops
+
+@derive(Copy, Eq)
+pub enum Encoding { Any, Utf8, Bmp, Ascii }
+@derive(Copy, Eq)
+pub enum Strip {
+    None,
+    /// Dots and spaces at the end.
+    Trailing,
+    /// These, and spaces at the start.
+    Ends,
+}
+@derive(Copy, Eq)
+pub enum Reserved {
+    None,
+    /// `CON`, and `NUL.txt`, but not `CON.txt`.
+    Bare,
+    /// A device name before any extension, as every Windows version reserves.
+    Full,
+}
+/// The private-use characters that an SMB client turns back into ASCII.
+@derive(Copy, Eq)
+pub enum Mapped { None, Sfm, Sfu }
+
+/// 0 where there is no limit. A name fits when its UTF-8 and its UTF-16 length both do.
+@derive(Copy, Eq)
+pub struct Limit { pub bytes: u64 = 0, pub units: u64 = 0, pub folder_bytes: u64 = 0 }
+
+@derive(Copy, Eq)
+pub struct Rules {
+    /// `< > : " \ | ? *` and U+0001 to U+001F are refused.
+    pub windows: bool = false,
+    pub strip: Strip = Strip.None,
+    pub reserved: Reserved = Reserved.None,
+    pub encoding: Encoding = Encoding.Any,
+    pub mapped: Mapped = Mapped.None,
+    pub limit: Limit = Limit {},
+    /// Names that differ only in case, or in how a character is composed, are one.
+    pub folds: bool = false,
+    /// Nobody can say what it refuses until it does.
+    pub learns: bool = false,
+}
+
+/// Bits of a set: what a mount has turned out to refuse.
+pub const STRICT_UTF8: u8 = 1
+pub const STRICT_CHARACTERS: u8 = 2
+pub const STRICT_DOTS: u8 = 4
+pub const STRICT_DEVICES: u8 = 8
+pub const STRICT_LENGTH: u8 = 16
+
+@derive(Copy, Eq)
+pub enum Cause {
+    None,
+    /// Characters, an ending or a word that can't be stored.
+    Invalid,
+    TooLong,
+    /// Another item of the same operation has the name.
+    Taken,
+    /// Another item has a name that differs only in case.
+    Alias,
+}
+
+pub struct Fixed { pub name: Vec<u8>, pub cause: Cause }
+
+pub fn Rules.posix(bytes: u64) -> Rules { Rules { limit: Limit { bytes } } }
+pub fn Rules.of_windows(reserved: Reserved, encoding: Encoding) -> Rules {
+    Rules { windows: true, strip: .Trailing, reserved, encoding, limit: Limit { units: 255 } }
+}
+/// Samba keeps 42 of a folder name's 255 bytes for its own suffix.
+priv const SAMBA_FOLDER: u64 = 213
+pub fn Rules.smb(bytes: u64) -> Rules {
+    Rules { folds: true, limit: Limit { bytes, units: 255, folder_bytes: SAMBA_FOLDER }, ..Rules.of_windows(.Full, .Utf8) }
+}
+pub fn Rules.smb_posix(bytes: u64) -> Rules { Rules { encoding: .Utf8, limit: Limit { bytes, folder_bytes: SAMBA_FOLDER } } }
+pub fn Rules.unknown(bytes: u64) -> Rules { Rules { learns: true, ..Rules.posix(bytes) } }
+/// What `statfs` says about the length of names, in a range that makes sense.
+pub fn name_bytes(name_max: u32) -> u64 { if name_max == 0 { 0 } else { std.num.min(std.num.max(name_max, 64), 4095).to_u64() } }
+
+/// The rules of a GVfs backend, by the scheme of its address.
+pub fn Rules.gvfs(scheme: [u8]) -> Rules {
+    if scheme.eq("smb") || scheme.eq("smb-share") { return Rules.smb(255) }
+    if scheme.eq("mtp") { return Rules { strip: .Ends, limit: Limit { bytes: 255, units: 254 }, ..Rules.of_windows(.Full, .Utf8) } }
+    if scheme.eq("sftp") { return Rules.unknown(255) }
+    Rules.unknown(0)
+}
+/// Under the FUSE bridge of GVfs a folder is called `<scheme>:<details>`. Without one, the strictest
+/// of the backends.
+pub fn Rules.gvfs_bridge(folder: [u8]) -> Rules {
+    for i in 0..folder.len() { if folder[i] == ':' { return Rules.gvfs(folder[..i]) } }
+    let r = Rules.gvfs("mtp")
+    r.limit.folder_bytes = SAMBA_FOLDER
+    r.learns = true
+    r
+}
+
+/// Only the encoding, which every name that is there already has: for giving an item its own name back.
+pub fn Rules.encoding_only(r: Rules) -> Rules { Rules { encoding: r.encoding, folds: r.folds } }
+
+pub fn Rules.stricter(r: Rules, strict: u8) -> Rules {
+    let within: fn(u64) -> u64 = { limit => if limit == 0 { 255 } else { std.num.min(limit, 255) } }
+    let out = r
+    if strict & STRICT_UTF8 != 0 && out.encoding == .Any { out.encoding = .Utf8 }
+    if strict & STRICT_CHARACTERS != 0 { out.windows = true }
+    if strict & STRICT_DOTS != 0 && out.strip == .None { out.strip = .Trailing }
+    if strict & STRICT_DEVICES != 0 { out.reserved = .Full }
+    if strict & STRICT_LENGTH != 0 {
+        out.limit.bytes = within(out.limit.bytes)
+        out.limit.units = within(out.limit.units)
+    }
+    out
+}
+pub fn Rules.taught(r: Rules, strict: u8) -> Rules { if r.learns { r.stricter(strict) } else { r } }
+pub fn Rules.changes_characters(r: Rules) -> bool {
+    r.windows || r.strip != .None || r.reserved != .None || r.encoding != .Any || r.mapped != .None
+}
+
+/// One character of a name, or the bytes of a broken one.
+@derive(Copy)
+pub struct Piece { pub len: u64, pub c: u32, pub ok: bool }
+
+pub fn piece_at(d: [u8], at: u64) -> Piece {
+    let b = d[at].to_u32()
+    if b < 0x80 { return Piece { len: 1, c: b, ok: true } }
+    let more: u64 = if b >= 0xc2 && b < 0xe0 { 1 } else if b >= 0xe0 && b < 0xf0 { 2 } else if b >= 0xf0 && b < 0xf5 { 3 } else { 0 }
+    if more == 0 { return Piece { len: 1, c: 0, ok: false } }
+    let c = b & (if more == 1 { 0x1f } else if more == 2 { 0x0f } else { 7 })
+    for i in 1..=more {
+        let low: u32 = if i > 1 { 0x80 } else if b == 0xe0 { 0xa0 } else if b == 0xf0 { 0x90 } else { 0x80 }
+        let high: u32 = if i > 1 { 0xbf } else if b == 0xed { 0x9f } else if b == 0xf4 { 0x8f } else { 0xbf }
+        let n = if at + i < d.len() { d[at + i].to_u32() } else { 0 }
+        if n < low || n > high { return Piece { len: i, c: 0, ok: false } }
+        c = (c << 6) | (n & 0x3f)
+    }
+    Piece { len: more + 1, c, ok: true }
+}
+
+/// The length in UTF-16 units. A byte that belongs to no character counts as one.
+pub fn units(name: [u8]) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let p = piece_at(name, at)
+        n += if !p.ok { p.len } else if p.c > 0xffff { 2 } else { 1 }
+        at += p.len
+    }
+    n
+}
+
+/// A limit for a file or a folder; `folder_bytes` is worked in.
+pub fn Limit.of(l: Limit, folder: bool) -> Limit {
+    if !folder || l.folder_bytes == 0 { return Limit { bytes: l.bytes, units: l.units } }
+    Limit { bytes: if l.bytes == 0 { l.folder_bytes } else { std.num.min(l.bytes, l.folder_bytes) }, units: l.units }
+}
+priv fn Limit.holds(l: Limit, bytes: u64, units: u64) -> bool { (l.bytes == 0 || bytes <= l.bytes) && (l.units == 0 || units <= l.units) }
+priv fn Limit.fits(l: Limit, name: [u8]) -> bool { l.holds(name.len(), if l.units == 0 || name.len() <= l.units { 0 } else { units(name) }) }
+
+priv fn is_upper(d: [u8], word: str) -> bool {
+    let w: [u8] = word
+    if d.len() != w.len() { return false }
+    for i in 0..w.len() { if std.text.ascii_upper(d[i]) != w[i] { return false } }
+    true
+}
+
+priv fn is_device(word: [u8]) -> bool {
+    for d in ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$"] { if is_upper(word, d) { return true } }
+    if word.len() < 4 || !(is_upper(word[..3], "COM") || is_upper(word[..3], "LPT")) { return false }
+    let n = word[3..]
+    // Superscript 1, 2 and 3 count as digits.
+    if n.len() == 1 { return n[0] >= '0' && n[0] <= '9' }
+    n.len() == 2 && n[0] == 0xc2 && (n[1] == 0xb9 || n[1] == 0xb2 || n[1] == 0xb3)
+}
+
+/// Where the device name that `name` stands for ends, or 0.
+priv fn reserved_word(name: [u8], reserved: Reserved) -> u64 {
+    if reserved == .None { return 0 }
+    let base: u64 = 0
+    while base < name.len() && name[base] != '.' { base += 1 }
+    let end = base
+    while end > 0 && name[end - 1] == ' ' { end -= 1 }
+    let word = name[..end]
+    if !is_device(word) { return 0 }
+    if reserved == .Full || base == name.len() || is_upper(word, "NUL") { end } else { 0 }
+}
+
+priv fn Rules.refuses(r: Rules, c: u32) -> bool {
+    if r.encoding == .Bmp && c > 0xffff { return true }
+    if r.encoding == .Ascii && c > 0x7f { return true }
+    if r.windows && c < 0x80 {
+        if c >= 1 && c < 0x20 { return true }
+        for bad in b"<>:\"\\|?*" { if bad.to_u32() == c { return true } }
+    }
+    match r.mapped {
+        .None => false
+        .Sfm => c >= 0xf001 && c <= 0xf029 && c != 0xf026
+        .Sfu => c == 0xf02a || c == 0xf03a || c == 0xf03c || c == 0xf03e || c == 0xf03f || c == 0xf07c
+    }
+}
+
+/// With `_` for what can't be stored.
+priv fn storable(name: [u8], r: Rules) -> Vec<u8> {
+    if !r.windows && r.encoding == .Any && r.mapped == .None { return name.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(name.len())
+    let at: u64 = 0
+    while at < name.len() {
+        let p = piece_at(name, at)
+        if if p.ok { r.refuses(p.c) } else { r.encoding != .Any } { out.push('_') } else { add(mut out, name[at..at + p.len]) }
+        at += p.len
+    }
+    out
+}
+
+priv fn trimmed(name: [u8], strip: Strip) -> [u8] {
+    if strip == .None { return name }
+    let end = name.len()
+    while end > 0 && (name[end - 1] == '.' || name[end - 1] == ' ') { end -= 1 }
+    let start: u64 = 0
+    if strip == .Ends {
+        while start < end && name[start] == ' ' { start += 1 }
+        // " .hidden" would become hidden.
+        if start < end && name[start] == '.' { start = 0 }
+    }
+    if start == end { return b"_" }
+    name[start..end]
+}
+
+priv fn tidied(name: [u8], r: Rules) -> Vec<u8> {
+    let t = trimmed(name, r.strip)
+    let word = reserved_word(t, r.reserved)
+    let out: Vec<u8> = Vec.with_capacity(t.len() + 1)
+    add(mut out, t[..word])
+    if word > 0 { out.push('_') }
+    add(mut out, t[word..])
+    out
+}
+
+/// What `name` becomes under these rules. Fixing a fixed name changes nothing.
+pub fn fix_name(name: [u8], r: Rules, folder: bool) -> Fixed {
+    let limit = r.limit.of(folder)
+    let fixed = tidied(storable(name, r), r)
+    if limit.fits(fixed) { return Fixed { cause: if name.eq(fixed) { .None } else { .Invalid }, name: fixed } }
+    fixed = tidied(cut(fixed, fixed.len(), b"", limit, folder), r)
+    if !limit.fits(fixed) {
+        fixed = trimmed(cut(fixed, fixed.len(), b"", limit, folder), r.strip).to_vec()
+        let word = reserved_word(fixed, r.reserved)
+        if word > 0 {
+            // There is no room for one more character, so the last one gives way.
+            let last = word - 1
+            while last > 0 && fixed[last] & 0xc0 == 0x80 { last -= 1 }
+            let out = fixed[..last].to_vec()
+            out.push('_')
+            add(mut out, fixed[word..])
+            fixed = out
+        }
+    }
+    Fixed { name: fixed, cause: .TooLong }
+}
+
+/// Where the extension starts, with its dot: `.tar.gz` is one, a leading dot starts none.
+pub fn extension_at(name: [u8], folder: bool) -> u64 {
+    if folder { return name.len() }
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    if dot == 0 || dot + 1 == name.len() { return name.len() }
+    let packed = name[dot + 1..]
+    if dot <= 4 || packed.len() > 4 || !is_upper(name[dot - 4..dot], ".TAR") { return dot }
+    for c in packed { if !std.text.is_ascii_alnum(c) { return dot } }
+    dot - 4
+}
+
+/// `name` with `tail` put in at `at`, made shorter before it until it fits.
+priv fn cut(name: [u8], at: u64, tail: [u8], limit: Limit, folder: bool) -> Vec<u8> {
+    let ext = extension_at(name, folder)
+    let rest = name[ext..]
+    let half = Limit { bytes: limit.bytes / 2, units: limit.units / 2 }
+    if rest.len() <= std.num.max(half.bytes, if half.bytes == 0 { rest.len() } else { 0 }) && (half.units == 0 || units(rest) <= half.units) {
+        let stem = std.num.min(ext, at)
+        let kept = name[stem..at].to_vec()
+        add(mut kept, tail)
+        add(mut kept, name[at..])
+        if joined(name[..stem], kept, limit) is .Some(v) { return v }
+    }
+    if joined(name, tail, limit) is .Some(v) { return v }
+    let compact = tail
+    while compact.len() > 0 && compact[0] == ' ' { compact = compact[1..] }
+    if joined(name, compact, limit) is .Some(v) { return v }
+    let only = compact[..prefix_end(compact, limit)]
+    if !is_dots(only) { return only.to_vec() }
+    b"_".to_vec()
+}
+priv fn is_dots(d: [u8]) -> bool { d.len() == 0 || d.eq(b".") || d.eq(b"..") }
+
+/// The start of `stem` that leaves room for `kept`, and `kept`.
+priv fn joined(stem: [u8], kept: [u8], limit: Limit) -> Option<Vec<u8>> {
+    if !limit.fits(kept) { return .None }
+    let left = Limit { bytes: limit.bytes - std.num.min(kept.len(), limit.bytes), units: limit.units - std.num.min(units(kept), limit.units) }
+    // A limit that is used up is not "no limit".
+    if stem.len() > 0 && ((limit.bytes != 0 && left.bytes == 0) || (limit.units != 0 && left.units == 0)) { return .None }
+    let end = prefix_end(stem, left)
+    if end == 0 && stem.len() > 0 { return .None }
+    let out = stem[..cluster_start(stem, end)].to_vec()
+    add(mut out, kept)
+    if is_dots(out) { .None } else { .Some(out) }
+}
+priv fn prefix_end(name: [u8], limit: Limit) -> u64 {
+    let at: u64 = 0
+    let u: u64 = 0
+    while at < name.len() {
+        let p = piece_at(name, at)
+        // The bytes of a broken character are cut one by one.
+        let step = if p.ok { p.len } else { 1 }
+        let more: u64 = if p.ok && p.c > 0xffff { 2 } else { 1 }
+        if !limit.holds(at + step, u + more) { break }
+        at += step
+        u += more
+    }
+    at
+}
+
+/// The start of the visible letter that a cut at `end` would split, looked for eight characters back.
+priv fn cluster_start(stem: [u8], end: u64) -> u64 {
+    if end == 0 || end >= stem.len() { return end }
+    let starts: Vec<u64> = []
+    let chars: Vec<u32> = []
+    let at: u64 = 0
+    while at < end {
+        let p = piece_at(stem, at)
+        if !p.ok {
+            // Nothing before a broken character joins what comes after it.
+            starts.clear()
+            chars.clear()
+        }
+        starts.push(at)
+        chars.push(p.c)
+        at += p.len
+    }
+    if at != end { return end }
+    let p = piece_at(stem, end)
+    if !p.ok || starts.len() == 0 { return end }
+    starts.push(end)
+    chars.push(p.c)
+    let breaks: Vec<u64> = []
+    let g = starts[0]
+    while g <= end {
+        breaks.push(g)
+        g = std.text.next_grapheme_bytes(stem, g)
+    }
+    let i = starts.len() - 1
+    for _ in 0..9 {
+        if breaks.contains(starts[i]) && !(i >= 2 && joiner_joins(chars[i - 2], chars[i - 1], chars[i])) { return if starts[i] == 0 { end } else { starts[i] } }
+        if i == 0 { return end }
+        i -= 1
+    }
+    end
+}
+/// Conjuncts spelled with a joiner, such as Sinhala's: the Unicode rules break after the joiner,
+/// which would cut one visible letter in two.
+priv fn joiner_joins(before: u32, middle: u32, after: u32) -> bool {
+    let joiner: fn(u32) -> bool = { c => c == 0x200c || c == 0x200d }
+    let indic: fn(u32) -> bool = { c => c >= 0x900 && c <= 0xdff }
+    if joiner(middle) { return indic(before) || indic(after) }
+    if !joiner(before) { return false }
+    for v in [0x94du32, 0x9cd, 0xa4d, 0xacd, 0xb4d, 0xbcd, 0xc4d, 0xccd, 0xd4d, 0xdca] { if middle == v { return true } }
+    false
+}
+
+/// `stem` and `extension` with `tail` between them, in the limit.
+priv fn fit(stem: [u8], tail: [u8], extension: [u8], limit: Limit, folder: bool) -> Vec<u8> {
+    let all = stem.to_vec()
+    add(mut all, tail)
+    add(mut all, extension)
+    let l = limit.of(folder)
+    if l.fits(all) { return all }
+    let name = stem.to_vec()
+    add(mut name, extension)
+    cut(name, stem.len(), tail, l, folder)
+}
+
+/// Why someone's typed name can't be used.
+pub enum Refusal { Characters(Vec<u32>), LeadingSpace, TrailingDotOrSpace, Reserved(Vec<u8>), TooLong }
+
+/// `.Some` exactly when `fix_name` would change `name`.
+pub fn refusal(name: [u8], r: Rules, folder: bool) -> Option<Refusal> {
+    let bad: Vec<u32> = []
+    let at: u64 = 0
+    while at < name.len() {
+        let p = piece_at(name, at)
+        if p.ok && r.refuses(p.c) && !bad.contains(p.c) { bad.push(p.c) }
+        at += p.len
+    }
+    if bad.len() > 0 { return .Some(.Characters(bad)) }
+    if !trimmed(name, r.strip).eq(name) {
+        let last = name[name.len() - 1]
+        return .Some(if last == '.' || last == ' ' { .TrailingDotOrSpace } else { .LeadingSpace })
+    }
+    let word = reserved_word(name, r.reserved)
+    if word > 0 { return .Some(.Reserved(name[..word].to_vec())) }
+    if r.limit.of(folder).fits(name) { .None } else { .Some(.TooLong) }
+}
+
+/// What tells apart the names that some file system may take for one: without the case, the way
+/// characters are composed, and dots and spaces at the end.
+pub fn collision_key(name: [u8]) -> Vec<u8> {
+    let end = name.len()
+    while end > 0 && (name[end - 1] == '.' || name[end - 1] == ' ') { end -= 1 }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    let at: u64 = 0
+    while at < end {
+        let p = piece_at(name, at)
+        // Bytes that are no text are compared as they are, all of them.
+        if !p.ok { return name.to_vec() }
+        if p.c < 0x80 { out.push(std.text.ascii_lower(p.c.to_u8())) } else { fold_into(mut out, p.c) }
+        at += p.len
+    }
+    out
+}
+priv fn fold_into(mut out: Vec<u8>, c: u32) {
+    // Canonical order of several marks on one letter is not restored: names spell them the usual way.
+    match std.text.decompose(std.text.Char(c)) {
+        .Some(.Pair(a, b)) => {
+            fold_into(mut out, a)
+            fold_into(mut out, b)
+        }
+        .Some(.Single(a)) => fold_into(mut out, a)
+        .None => {
+            // Compatibility forms that turn up in names: ß, ligatures and full-width letters.
+            if c == 0xdf || c == 0x1e9e { add(mut out, b"ss"); return }
+            if c >= 0xfb00 && c <= 0xfb06 { add(mut out, ["ff", "fi", "fl", "ffi", "ffl", "st", "st"][(c - 0xfb00).to_u64()]); return }
+            if c >= 0xff01 && c <= 0xff5e { out.push(std.text.ascii_lower((c - 0xfee0).to_u8())); return }
+            let _ = out.push_scalar(std.text.lower_char(std.text.fold_char(std.text.Char(c))))
+        }
+    }
+}
+
+/// Splits " (3)" off the end of a name's stem. The number is 0 where there is none.
+priv fn copy_suffix(stem: [u8]) -> (u64, u64) {
+    let n = stem.len()
+    if n < 4 || stem[n - 1] != ')' { return (n, 0) }
+    let at = n - 1
+    let value: u64 = 0
+    let scale: u64 = 1
+    while at > 0 && stem[at - 1] >= '0' && stem[at - 1] <= '9' {
+        if n - 1 - at > 17 { return (n, 0) }
+        value += (stem[at - 1] - '0').to_u64() * scale
+        scale *= 10
+        at -= 1
+    }
+    if at == n - 1 || stem[at] == '0' || at < 2 || stem[at - 1] != '(' || stem[at - 2] != ' ' { return (n, 0) }
+    (at - 2, value)
+}
+
+/// Names that lead on from `name`: "photo (1).jpg", "photo (2).jpg" and so on. The number goes before
+/// the last extension only, as the original has it; "photo (3).jpg" goes on with 4.
+pub struct Numbered {
+    priv name: Vec<u8>,
+    priv stem: u64,
+    priv dot: u64,
+    priv next: u64,
+    priv start: u64,
+    priv left: u64 = 10_000,
+    priv limit: Limit,
+    priv folder: bool,
+}
+pub fn numbered(name: [u8], folder: bool, limit: Limit) -> Numbered {
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    if folder || dot == 0 || dot + 1 == name.len() { dot = name.len() }
+    let (stem, number) = copy_suffix(name[..dot])
+    Numbered { name: name.to_vec(), stem, dot, next: number + 1, start: number + 1, limit, folder }
+}
+/// Fails with `Exists` after ten thousand, so that a broken file system can't make this go on for ever.
+pub fn Numbered.take(mut n: Numbered) -> Vec<u8> fails { Fault } {
+    if n.left == 0 { fail Fault.Exists }
+    n.left -= 1
+    let number = n.next
+    n.next += 1
+    fit(n.name[..n.stem], " ($number)", n.name[n.dot..], n.limit, n.folder)
+}
+/// The name with a number of the caller's.
+pub fn with_number(name: [u8], number: u64, folder: bool, limit: Limit) -> Vec<u8> {
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    if folder || dot == 0 || dot + 1 == name.len() { dot = name.len() }
+    fit(name[..dot], " ($number)", name[dot..], limit, folder)
+}
+
+pub struct Stricter { pub strict: u8, pub name: Vec<u8>, pub cause: Cause }
+
+/// The names to try when a mount that hasn't said what it refuses refuses `name`: each set of rules
+/// that changes it, the least change first.
+pub fn stricter_names(name: [u8], r: Rules, folder: bool) -> Vec<Stricter> {
+    let own = fix_name(name, r, folder).name
+    let changing: Vec<u8> = []
+    for i in 0..5 {
+        let bit: u8 = 1u8 << i.to_u8()
+        if !fix_name(name, r.stricter(bit), folder).name.view_of().eq(own) { changing.push(bit) }
+    }
+    let out: Vec<Stricter> = []
+    for size in 0..=changing.len() {
+        for set in 0..(1u64 << changing.len()) {
+            let strict: u8 = 0
+            let ones: u64 = 0
+            for i in 0..changing.len() { if (set >> i) & 1 != 0 { strict |= changing[i]; ones += 1 } }
+            if ones != size { continue }
+            let f = fix_name(name, r.stricter(strict), folder)
+            if f.cause == .None { continue }
+            let seen = false
+            for o in out { if o.name.view_of().eq(f.name) { seen = true } }
+            if !seen { out.push(Stricter { strict, name: f.name, cause: f.cause }) }
+        }
+    }
+    out
+}
+/// Whether any file system could refuse the name.
+pub fn may_be_refused(name: [u8]) -> bool { fix_name(name, Rules.posix(0).stricter(31), false).cause != .None }
+
+pub struct Planned {
+    pub name: Vec<u8>,
+    pub folder: bool,
+    /// Whether the name may be changed for the file system it goes to.
+    pub fixing: bool,
+    /// Whether another item of the plan may have the same name.
+    pub repeatable: bool = false,
+    pub target: Vec<u8> = Vec.new(),
+    pub cause: Cause = Cause.None,
+}
+
+priv fn text_order(a: [u8], b: [u8]) -> Ordering { a.cmp(b) }
+
+/// Gives every item of one folder a name that the folder can hold and that no other item gets. With
+/// `folded`, new names also stay apart from those that differ only in case.
+pub fn plan_names(mut items: Vec<Planned>, r: Rules, folded: bool) fails { Fault } {
+    let folds = folded && r.folds
+    let numbered_ones: Vec<u64> = []
+    let kept: Vec<u64> = []
+    let repeats = false
+    for i in 0..items.len() {
+        repeats = repeats || items[i].repeatable
+        items[i].target = items[i].name.clone()
+        items[i].cause = .None
+        if !items[i].fixing {
+            if items[i].repeatable { kept.push(i) }
+            continue
+        }
+        let f = fix_name(items[i].name, r, items[i].folder)
+        if f.cause == .None { kept.push(i); continue }
+        items[i].target = f.name
+        items[i].cause = f.cause
+        numbered_ones.push(i)
+    }
+    if numbered_ones.len() == 0 && !repeats && (!folds || kept.len() == 0) { return }
+    let taken: Set<Vec<u8>> = Set.new()
+    let named: Set<Vec<u8>> = Set.new()
+    for i in 0..items.len() {
+        if !items[i].fixing && !items[i].repeatable {
+            let _ = taken.insert(plan_key(items[i].name, folded))
+            let _ = named.insert(items[i].name.clone())
+        }
+    }
+    kept.sort_by { a, b => text_order(items[a].name, items[b].name) }
+    for i in kept {
+        let repeated = !named.insert(items[i].name.clone())
+        if !taken.insert(plan_key(items[i].name, folded)) && (repeated || folds) {
+            items[i].cause = if repeated { .Taken } else { .Alias }
+            numbered_ones.push(i)
+        }
+    }
+    numbered_ones.sort_by { a, b => text_order(items[a].name, items[b].name) }
+    // Many items with one name come one after the other here: the numbers go on where they were.
+    let more = numbered(b"", false, r.limit)
+    let last: Vec<u8> = []
+    for i in numbered_ones {
+        let wanted = items[i].target.clone()
+        if taken.insert(plan_key(wanted, folded)) { continue }
+        if !last.view_of().eq(wanted) || more.folder != items[i].folder { more = numbered(wanted, items[i].folder, r.limit) }
+        last = wanted
+        while true {
+            let next = more.take()?
+            if taken.insert(plan_key(next, folded)) { items[i].target = next; break }
+        }
+    }
+}
+priv fn plan_key(name: [u8], folded: bool) -> Vec<u8> { if folded { collision_key(name) } else { name.to_vec() } }

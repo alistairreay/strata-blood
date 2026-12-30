@@ -1,0 +1,172 @@
+namespace strata.ops
+
+priv fn many(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+priv fn fat() -> Rules { Rules { folds: true, ..Rules.of_windows(.Bare, .Utf8) } }
+priv fn told(f: Fixed) -> (str, Cause) { (shown(f.name), f.cause) }
+
+test "a cut name keeps its extension and whole letters" {
+    let bytes = Rules.posix(255)
+    let bare = Rules.of_windows(.Bare, .Utf8)
+    let flag = "\u{1f1eb}\u{1f1f7}"
+    let cases = [
+        ("abx${many("\u{301}", 600)}.txt", bare, false, "abx${many("\u{301}", 248)}.txt"),
+        (many(flag, 40), bytes, false, many(flag, 31)),
+        ("${many("a", 240)}\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}.txt", bytes, false, "${many("a", 240)}.txt"),
+        ("${many("a", 242)}\u{dc1}\u{dca}\u{200d}\u{dbb}\u{dd3}.txt", bytes, false, "${many("a", 242)}.txt"),
+        ("${many("a", 248)}\u{e01}\u{e33}.txt", bytes, false, "${many("a", 248)}.txt"),
+        ("${many("a", 300)}.tar.gz", bytes, false, "${many("a", 248)}.tar.gz"),
+        ("${many("a", 300)}.txt", bytes, true, many("a", 255)),
+        ("CON${many(" ", 300)}x", bare, false, "CON_"),
+    ]
+    for c in cases {
+        let (name, cause) = told(fix_name(c.0, c.1, c.2))
+        assert name == c.3
+        assert cause == .TooLong
+        assert told(fix_name(name, c.1, c.2)).0 == name
+    }
+}
+
+test "device names and characters that SMB maps" {
+    let bare = Rules.of_windows(.Bare, .Utf8)
+    let full = Rules.of_windows(.Full, .Utf8)
+    for d in ["CON", "NUL", "COM1", "COM\u{b9}"] {
+        assert told(fix_name(d, bare, false)).0 == "${d}_"
+        assert told(fix_name("$d.txt", bare, false)).0 == (if d == "NUL" { "${d}_.txt" } else { "$d.txt" })
+        assert told(fix_name("$d.txt", full, false)).0 == "${d}_.txt"
+    }
+    assert fix_name("COM10", full, false).cause == .None
+    for c in [(Mapped.Sfm, "\u{f022}", "\u{f026}"), (Mapped.Sfu, "\u{f03a}", "\u{f022}")] {
+        let r = Rules { mapped: c.0, ..Rules.smb(255) }
+        assert told(fix_name("x${c.1}y", r, false)).0 == "x_y"
+        assert fix_name("x${c.2}y", r, false).cause == .None
+    }
+}
+
+test "fixing a fixed name changes nothing, whatever the limit" {
+    let limits = [
+        Limit { bytes: 1 }, Limit { bytes: 2 }, Limit { bytes: 3 }, Limit { bytes: 4 }, Limit { bytes: 5 }, Limit { bytes: 6 }, Limit { bytes: 7 },
+        Limit { bytes: 14 }, Limit { units: 1 }, Limit { units: 3 }, Limit { units: 4 }, Limit { bytes: 5, units: 4, folder_bytes: 3 }, Limit { bytes: 64 },
+    ]
+    let long = many("ab :.\u{4e2d}\u{1f600}", 30)
+    let names: Vec<Vec<u8>> = []
+    for n in [
+        "CON", "PRN", "con", "CON.txt", "NUL.txt", "CON.ab", "CONx.aa", "CON ", " CON", "CON  .a", "COM1", "COM\u{b9}", "COM\u{b9}.a", "LPT1.tar.gz",
+        "CONIN$$", "CONOUT$$x.abcdef", "CON\u{301}x", "CON_\u{301}", "\u{1f600}", "\u{1f600}.c", "\u{1f600}abc", "\u{4e2d}.txt", "a\u{301}b", ".a", ".abc",
+        "..a", "..abc", ".\u{1f600}", "...", "   ", long,
+    ] { names.push(raw(n)) }
+    names.push([67, 79, 78, 0xff])
+    names.push([67, 79, 78, 46, 0xff])
+    names.push([0xff, 0xff, 0xff, 0xff])
+    for limit in limits {
+        for base in [Rules {}, Rules.of_windows(.Bare, .Utf8), Rules.of_windows(.Full, .Utf8), Rules { strip: .Ends, ..Rules.of_windows(.Full, .Bmp) }, Rules.of_windows(.Bare, .Ascii)] {
+            let r = Rules { limit, ..base }
+            for folder in [false, true] {
+                for name in names {
+                    let f = fix_name(name, r, folder)
+                    let l = r.limit.of(folder)
+                    assert f.name.len() > 0
+                    assert !f.name.view_of().eq(b".") && !f.name.view_of().eq(b"..")
+                    assert l.bytes == 0 || f.name.len() <= l.bytes
+                    assert l.units == 0 || units(f.name) <= l.units
+                    let again = fix_name(f.name, r, folder)
+                    assert again.cause == .None
+                    assert again.name == f.name
+                    if name.view_of().is_valid_utf8() { assert (refusal(name, r, folder) is .None) == (f.cause == .None) }
+                    if f.name.view_of().is_valid_utf8() { assert refusal(f.name, r, folder) is .None }
+                }
+            }
+        }
+    }
+    assert told(fix_name("CON", Rules { limit: Limit { bytes: 3 }, ..Rules.of_windows(.Full, .Utf8) }, false)).0 == "CO_"
+    assert told(fix_name("CON.ab", Rules { limit: Limit { bytes: 6 }, ..Rules.of_windows(.Full, .Utf8) }, false)).0 == "CO_.ab"
+    assert told(fix_name("COM\u{b9}", Rules { limit: Limit { units: 4 }, ..Rules.of_windows(.Full, .Utf8) }, false)).0 == "COM_"
+}
+
+priv fn first(name: str, folder: bool, limit: Limit) -> str fails { Fault } {
+    let n = numbered(name, folder, limit)
+    shown(n.take()?)
+}
+
+test "copies are numbered before the last extension" {
+    let none = Limit {}
+    assert first("a.tar.gz", false, none)? == "a.tar (1).gz"
+    assert first(".gitignore", false, none)? == ".gitignore (1)"
+    assert first("photo (3).jpg", false, none)? == "photo (4).jpg"
+    assert first("photo (0).jpg", false, none)? == "photo (0) (1).jpg"
+    assert first("folder.d", true, none)? == "folder.d (1)"
+    let bytes = Limit { bytes: 255 }
+    assert first("${many("a", 251)}.txt", false, bytes)? == "${many("a", 247)} (1).txt"
+    assert first("${many("d", 250)}.v2", true, bytes)? == "${many("d", 250)}. (1)"
+    assert first(many("\u{1f600}", 126), false, Limit { units: 255 })? == "${many("\u{1f600}", 125)} (1)"
+    assert first(many("a", 212), true, Rules.smb(255).limit)? == "${many("a", 209)} (1)"
+    assert first("abc.c", false, Limit { bytes: 6 })? == "ab (1)"
+    assert first("abc.c", false, Limit { bytes: 3 })? == "(1)"
+}
+
+priv fn plan(names: [(str, bool)], r: Rules, folded: bool) -> Vec<(str, Cause)> fails { Fault } {
+    let items: Vec<Planned> = []
+    for n in names { items.push(Planned { name: raw(n.0), folder: false, fixing: n.1 }) }
+    plan_names(mut items, r, folded)?
+    let out: Vec<(str, Cause)> = []
+    for i in items { out.push((shown(i.target), i.cause)) }
+    out
+}
+
+test "names of one plan stay apart" {
+    assert plan([("a?b", true), ("a_b (1)", true), ("a:b", true), ("a_b", true)], fat(), true)? == [("a_b (3)", Cause.Invalid), ("a_b (1)", .None), ("a_b (2)", .Invalid), ("a_b", .None)]
+    assert plan([("A:b", true), ("a_b", true)], fat(), false)? == [("A_b", Cause.Invalid), ("a_b", .None)]
+    assert plan([("x:y", false), ("x?y", true)], fat(), true)? == [("x:y", Cause.None), ("x_y", .Invalid)]
+    assert plan([("a_b", true), ("a:b", true), ("A_b", true)], fat(), true)? == [("a_b (2)", Cause.Alias), ("a_b (1)", .Invalid), ("A_b", .None)]
+    assert plan([("A.txt", true), ("a.txt", true)], Rules.of_windows(.Bare, .Utf8), true)? == [("A.txt", Cause.None), ("a.txt", .None)]
+    let items: Vec<Planned> = []
+    for n in ["a:b", "a_b", "x", "X", "x"] { items.push(Planned { name: raw(n), folder: false, fixing: false, repeatable: true }) }
+    plan_names(mut items, fat(), true)?
+    let got: Vec<str> = []
+    for i in items { got.push(shown(i.target)) }
+    assert got == ["a:b", "a_b", "x (1)", "X", "x (2)"]
+}
+
+test "a name taken ten thousand times is given up" {
+    let items: Vec<Planned> = [Planned { name: b"a:b".to_vec(), folder: false, fixing: true }, Planned { name: b"a_b".to_vec(), folder: false, fixing: false }]
+    for i in 1..=10_000 { items.push(Planned { name: raw("a_b ($i)"), folder: false, fixing: false }) }
+    assert (try plan_names(mut items, fat(), false)) is .Err(Fault.Exists)
+}
+
+test "typed names are refused with the reason" {
+    assert refusal("a:b.", Rules.posix(255), false) is .None
+    assert refusal(many("a", 256), Rules.posix(255), false) is .Some(.TooLong)
+    assert if refusal("a:b:c?d.", fat(), false) is .Some(.Characters(c)) { c == [58, 63] } else { false }
+    assert refusal("CON ", fat(), false) is .Some(.TrailingDotOrSpace)
+    assert if refusal("nul.txt", fat(), false) is .Some(.Reserved(w)) { w == b"nul".to_vec() } else { false }
+    assert refusal("aux.c", fat(), false) is .None
+    assert if refusal("a\u{1f600}b", Rules.of_windows(.Full, .Bmp), false) is .Some(.Characters(c)) { c == [0x1f600] } else { false }
+    assert refusal(many("f", 214), Rules.smb(255), true) is .Some(.TooLong)
+    assert refusal(" x", Rules.gvfs("mtp"), false) is .Some(.LeadingSpace)
+}
+
+test "stricter names, the least change first" {
+    let none = Rules.posix(0)
+    let got: fn([u8], Rules) -> Vec<(u8, str)> = { name, r =>
+        let out: Vec<(u8, str)> = []
+        for s in stricter_names(name, r, false) { out.push((s.strict, shown(s.name))) }
+        out
+    }
+    assert got("plain", none) == []
+    assert got(b"x\xffy", none) == [(STRICT_UTF8, "x_y")]
+    assert got("con.txt", none) == [(STRICT_DEVICES, "con_.txt")]
+    assert got(many("a", 300), none) == [(STRICT_LENGTH, many("a", 255))]
+    assert got("a:b.", none) == [(STRICT_CHARACTERS, "a_b."), (STRICT_DOTS, "a:b"), (STRICT_CHARACTERS | STRICT_DOTS, "a_b")]
+    assert got("aux.c.", Rules { learns: true, ..Rules.of_windows(.Bare, .Utf8) }) == [(0, "aux.c"), (STRICT_DEVICES, "aux_.c")]
+}
+
+test "spellings that a file system may take for one have one key" {
+    assert collision_key("Caf\u{e9}.TXT ") == collision_key("cafe\u{301}.txt")
+    assert collision_key("stra\u{df}e") == collision_key("STRASSE")
+    assert collision_key("a.") == collision_key("A")
+    assert collision_key("a") != collision_key("b")
+    assert collision_key(b"A\xff") != collision_key(b"a\xff")
+}
