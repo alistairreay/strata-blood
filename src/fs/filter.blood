@@ -1,0 +1,201 @@
+/// Matching names against what someone typed: parts of names, words with a typo, `*`.
+namespace strata.fs
+
+priv enum Shape {
+    /// Anywhere in the name; or as a word with one letter wrong.
+    Part
+    /// Several words, each somewhere in the name.
+    Words
+    /// With `*`, from the start of the name to its end.
+    Wild
+}
+
+pub struct Filter {
+    /// What was typed, folded.
+    pub query: Vec<u8>,
+    priv shape: Shape,
+    priv words: Vec<Word> = [],
+    priv spare: Vec<u8> = [],
+}
+
+priv struct Word { from: u64, to: u64, typos: bool }
+
+/// Nothing to filter by: an empty text or only spaces.
+pub fn Filter.new(text: str) -> Option<Filter> {
+    let text = std.text.trim(text)
+    if text == "" { return .None }
+    .Some(Filter.folded(fold_search(text)))
+}
+
+/// For a text that is folded already; it may be empty and then matches all.
+pub fn Filter.folded(move query: Vec<u8>) -> Filter {
+    let words: Vec<Word> = []
+    let q = query.view_of()
+    let shape: Shape = .Part
+    if std.bytes.find_byte_opt(q, '*').is_some() {
+        shape = .Wild
+        let from: u64 = 0
+        for i in 0..=q.len() {
+            if i < q.len() && q[i] != '*' { continue }
+            words.push(Word { from, to: i, typos: false })
+            from = i + 1
+        }
+    } else {
+        // The whole is the first; the words follow if there are several.
+        words.push(Word { from: 0, to: q.len(), typos: allows_typos(q) })
+        let i: u64 = 0
+        let from = std.u64.MAX
+        let spaces = false
+        while i <= q.len() {
+            let len: u64 = 1
+            let space = true
+            if i < q.len() {
+                let (c, n) = scalar(q, i)
+                len = n
+                space = std.text.is_whitespace(std.text.Char.check(c) ?? 'x')
+                if space { spaces = true }
+            }
+            if space {
+                if from != std.u64.MAX { words.push(Word { from, to: i, typos: allows_typos(q[from..i]) }) }
+                from = std.u64.MAX
+            } else if from == std.u64.MAX { from = i }
+            i += len
+        }
+        if spaces { shape = .Words }
+    }
+    Filter { query, shape, words }
+}
+
+/// The character at `at` in bytes that are UTF-8, and its length.
+@inline
+priv fn scalar(d: [u8], at: u64) -> (u32, u64) {
+    let b = d[at].to_u32()
+    if b < 0x80 { return (b, 1) }
+    let left = d.len() - at
+    if b >= 0xf0 && left >= 4 { return ((b & 7) << 18 | (d[at + 1].to_u32() & 63) << 12 | (d[at + 2].to_u32() & 63) << 6 | d[at + 3].to_u32() & 63, 4) }
+    if b >= 0xe0 && left >= 3 { return ((b & 15) << 12 | (d[at + 1].to_u32() & 63) << 6 | d[at + 2].to_u32() & 63, 3) }
+    if b >= 0xc0 && left >= 2 { return ((b & 31) << 6 | d[at + 1].to_u32() & 63, 2) }
+    (0xfffd, 1)
+}
+
+priv fn letter(v: u32) -> bool { if v < 0x80 { std.text.is_ascii_alnum(v.to_u8()) } else { std.text.is_alphanumeric(std.text.Char.check(v) ?? ' ') } }
+
+/// At least four letters or digits and nothing else.
+pub fn allows_typos(query: [u8]) -> bool {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < query.len() {
+        let (c, len) = scalar(query, i)
+        if !letter(c) { return false }
+        i += len
+        n += 1
+    }
+    n >= 4
+}
+
+/// If this name passes.
+pub fn Filter.matches(mut f: Filter, name: [u8]) -> bool {
+    f.spare.clear()
+    fold_search_into(mut f.spare, name)
+    f.test(f.spare.view_of())
+}
+
+/// The same for a name that is folded already.
+pub fn Filter.test(f: Filter, name: [u8]) -> bool {
+    if f.shape is .Wild { return f.wild(name) }
+    if contains(name, f.query.view_of()) { return true }
+    if f.words[0].typos { return typo(name, f.query.view_of()) }
+    if !(f.shape is .Words) { return false }
+    for i in 1..f.words.len() { if !f.word_matches(name, i) { return false } }
+    f.words.len() > 1
+}
+
+/// If each word is somewhere in the text, give or take one letter.
+pub fn Filter.words_match(f: Filter, text: [u8]) -> bool {
+    if f.shape is .Wild || f.words.len() < 2 { return false }
+    for i in 1..f.words.len() { if !f.word_matches(text, i) { return false } }
+    true
+}
+
+pub fn Filter.is_wild(f: Filter) -> bool { f.shape is .Wild }
+
+priv fn Filter.word_matches(f: Filter, text: [u8], i: u64) -> bool {
+    let w = f.query.view_range(f.words[i].from, f.words[i].to)
+    contains(text, w) || (f.words[i].typos && typo(text, w))
+}
+
+@inline
+priv fn contains(d: [u8], needle: [u8]) -> bool {
+    if needle.len() > d.len() { return false }
+    if needle.is_empty() { return true }
+    // `find` answers the end when there is none, which can't be a place of a needle that has bytes.
+    std.bytes.find(d, 0, d.len(), needle) != d.len()
+}
+
+priv fn Filter.wild(f: Filter, name: [u8]) -> bool {
+    let last = f.words.len() - 1
+    let first = f.query.view_range(f.words[0].from, f.words[0].to)
+    let end = f.query.view_range(f.words[last].from, f.words[last].to)
+    if first.len() + end.len() > name.len() || !std.bytes.starts_with(name, first) || !std.bytes.ends_with(name, end) { return false }
+    let at = first.len()
+    let stop = name.len() - end.len()
+    for i in 1..last {
+        let part = f.query.view_range(f.words[i].from, f.words[i].to)
+        if part.is_empty() { continue }
+        if at + part.len() > stop { return false }
+        let found = std.bytes.find(name, at, stop, part)
+        if found + part.len() > stop { return false }
+        at = found + part.len()
+    }
+    true
+}
+
+/// If one of the words of `text` is `word` with one letter wrong, missing, added or swapped.
+priv fn typo(text: [u8], word: [u8]) -> bool {
+    let i: u64 = 0
+    let n = text.len()
+    let ascii = text.is_ascii() && word.is_ascii()
+    let wide: Vec<u32> = []
+    if !ascii { push_scalars(mut wide, word) }
+    let part: Vec<u32> = []
+    while i < n {
+        let from = i
+        while i < n {
+            let (c, len) = scalar(text, i)
+            if !letter(c) { break }
+            i += len
+        }
+        if i > from {
+            if ascii { if one_edit(text[from..i], word) { return true } } else {
+                part.clear()
+                push_scalars(mut part, text[from..i])
+                if one_edit(part.view_of(), wide.view_of()) { return true }
+            }
+        }
+        if i < n { let (_, len) = scalar(text, i); i += len }
+    }
+    false
+}
+
+priv fn push_scalars(mut out: Vec<u32>, d: [u8]) {
+    let i: u64 = 0
+    while i < d.len() { let (c, len) = scalar(d, i); out.push(c); i += len }
+}
+
+priv fn one_edit<T: Eq + Copy>(a: [T], b: [T]) -> bool {
+    let (n, m) = (a.len(), b.len())
+    if n > m + 1 || m > n + 1 { return false }
+    let p: u64 = 0
+    while p < n && p < m && a[p] == b[p] { p += 1 }
+    if p == n || p == m { return true }
+    same_tail(a, p + 1, b, p + 1) || same_tail(a, p, b, p + 1) || same_tail(a, p + 1, b, p)
+        || (p + 1 < n && p + 1 < m && a[p] == b[p + 1] && a[p + 1] == b[p] && same_tail(a, p + 2, b, p + 2))
+}
+
+priv fn same_tail<T: Eq + Copy>(a: [T], i: u64, b: [T], j: u64) -> bool {
+    if a.len() - i != b.len() - j { return false }
+    let k = i
+    let l = j
+    while k < a.len() { if a[k] != b[l] { return false }; k += 1; l += 1 }
+    true
+}

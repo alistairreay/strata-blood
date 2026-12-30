@@ -1,0 +1,306 @@
+/// Sorting a whole list. Names become byte strings that compare with plain `<`, eight bytes at a
+/// time, so 100,000 names need no comparisons through pointers.
+namespace strata.fs
+
+@derive(Copy)
+priv struct Slot { word: u64, i: u32 }
+
+/// Appends bytes that compare as `compare_names` does without its last tie, by the raw name.
+/// There is no zero byte among them, so an end compares as less than anything.
+priv fn push_key(mut out: Vec<u8>, name: [u8], order: Order, mut spare: Vec<u8>) {
+    if !order.case_sensitive && !name.is_ascii() {
+        spare.clear()
+        fold_into(mut spare, name)
+        push_key_bytes(mut out, spare.view_of(), order)
+    } else { push_key_bytes(mut out, name, order) }
+}
+
+priv fn push_key_bytes(mut out: Vec<u8>, d: [u8], order: Order) {
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        let b = d[i]
+        if !order.natural || !digit(b) {
+            out.push_byte(if order.case_sensitive { b } else { lower(b) })
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && d[i] == '0' { i += 1 }
+        let zeros = i - start
+        let first = i
+        while i < n && digit(d[i]) { i += 1 }
+        let count = i - first
+        // Any digit's place among other letters, then the length, then the digits in pairs.
+        out.push_byte('0')
+        if count < 250 { out.push_byte((count + 1).to_u8()) } else {
+            out.push_byte(255)
+            out.push_byte((std.num.min(count, 64000) / 254 + 1).to_u8())
+            out.push_byte((count % 254 + 1).to_u8())
+        }
+        let k = first
+        while k + 1 < i { out.push_byte((d[k] - '0') * 10 + (d[k + 1] - '0') + 1); k += 2 }
+        if k < i { out.push_byte(d[k] - '0' + 1) }
+        // Of equal numbers the one with more zeros is first, but "0" is before "00".
+        let zeros = std.num.min(zeros, 250).to_u8()
+        out.push_byte(if count == 0 { zeros + 1 } else { 255 - zeros })
+    }
+}
+
+/// The keys of the names of `ids`, one after the other.
+priv struct Keys { bytes: Vec<u8>, ends: Vec<u32> }
+
+priv fn Keys.build(l: Listing, order: Order, ids: Vec<u32>) -> Keys {
+    let k = Keys { bytes: Vec.with_capacity(ids.len() * 24), ends: Vec.with_capacity(ids.len()) }
+    let spare: Vec<u8> = []
+    for i in ids {
+        push_key(mut k.bytes, l.name(i), order, mut spare)
+        k.ends.push(k.bytes.len().to_u32())
+    }
+    // So that eight bytes can be read anywhere.
+    k.bytes.push_u64_le(0)
+    k
+}
+
+/// Eight bytes of key `i` from `depth`, with zeros behind its end.
+@inline
+priv fn Keys.word(k: Keys, i: u32, depth: u64) -> u64 {
+    let i = i.to_u64()
+    let from = (if i == 0 { 0 } else { k.ends[i - 1].to_u64() }) + depth
+    let end = k.ends[i].to_u64()
+    if from >= end { return 0 }
+    let w = std.bytes.load_u64_be(k.bytes.view_of(), from)
+    let left = end - from
+    if left >= 8 { w } else { w & ~(std.u64.MAX >> (left * 8)) }
+}
+
+/// Sorts `slots[from..to]` by their words, equal ones in the order they were.
+priv fn sort_words(mut slots: Vec<Slot>, mut spare: Vec<Slot>, from: u64, to: u64) {
+    let n = to - from
+    if n < 2 { return }
+    if n <= 32 {
+        for i in from + 1..to {
+            let x = slots[i]
+            let j = i
+            while j > from && slots[j - 1].word > x.word { slots[j] = slots[j - 1]; j -= 1 }
+            slots[j] = x
+        }
+        return
+    }
+    let differ: u64 = 0
+    let first = slots[from].word
+    let sorted = true
+    let last = first
+    for i in from..to {
+        let w = slots[i].word
+        differ |= w ^ first
+        if w < last { sorted = false }
+        last = w
+    }
+    if sorted { return }
+    if n < 512 {
+        let part: [Slot] = slots.slice_mut(from, to)
+        part.sort_by(|a, b| if a.word == b.word { a.i.cmp(b.i) } else { a.word.cmp(b.word) })
+        return
+    }
+    while spare.len() < n { spare.push(Slot { word: 0, i: 0 }) }
+    let swapped = false
+    for lane in 0..8u64 {
+        let shift = lane * 8
+        if (differ >> shift) & 255 == 0 { continue }
+        let count: [u32; 256] = [0; 256]
+        let a: u64 = if swapped { 0 } else { from }
+        for i in a..a + n {
+            let w = if swapped { spare[i].word } else { slots[i].word }
+            count[(w >> shift) & 255] += 1
+        }
+        let sum: u32 = 0
+        for c in 0..256u64 { let v = count[c]; count[c] = sum; sum += v }
+        if swapped {
+            for i in 0..n {
+                let s = spare[i]
+                let c = (s.word >> shift) & 255
+                slots[from + count[c].to_u64()] = s
+                count[c] += 1
+            }
+        } else {
+            for i in from..to {
+                let s = slots[i]
+                let c = (s.word >> shift) & 255
+                spare[count[c].to_u64()] = s
+                count[c] += 1
+            }
+        }
+        swapped = !swapped
+    }
+    if swapped { for i in 0..n { slots[from + i] = spare[i] } }
+}
+
+/// Sorts `slots[from..to]` by name.
+priv fn sort_names(l: Listing, order: Order, types: Types, ids: Vec<u32>, keys: Keys, mut slots: Vec<Slot>, mut spare: Vec<Slot>, from: u64, to: u64) {
+    let flip = order.key is .Name && order.descending
+    let todo: Vec<(u64, u64, u64)> = [(from, to, 0)]
+    while todo.try_pop() is .Some((from, to, depth)) {
+        for i in from..to {
+            let w = keys.word(slots[i].i, depth)
+            slots[i].word = if flip { ~w } else { w }
+        }
+        sort_words(mut slots, mut spare, from, to)
+        let i = from
+        while i < to {
+            let w = slots[i].word
+            let j = i + 1
+            while j < to && slots[j].word == w { j += 1 }
+            if j - i > 1 {
+                // With a zero in it the keys are over, and equal: only the bytes tell them apart.
+                if (if flip { ~w } else { w }) & 255 == 0 {
+                    let part: [Slot] = slots.slice_mut(i, j)
+                    part.sort_by(|a, b| {
+                        let c = compare(l, ids[a.i.to_u64()], ids[b.i.to_u64()], order, types)
+                        if c is .Equal { a.i.cmp(b.i) } else { c }
+                    })
+                } else { todo.push((i, j, depth + 8)) }
+            }
+            i = j
+        }
+    }
+}
+
+/// For each of `ids`, the place of its type or extension among all there are.
+priv fn ranks(l: Listing, order: Order, types: Types, ids: Vec<u32>) -> Vec<u32> {
+    let seen: std.Map<Vec<u8>, u32> = std.Map.new()
+    let words: Vec<(Vec<u8>, u32)> = []
+    let out: Vec<u32> = Vec.with_capacity(ids.len())
+    let last: Vec<u8> = []
+    let last_id: u32 = 0
+    for i in ids {
+        let label = if order.key is .Type { types.label(l.entries[i.to_u64()].kind, l.name(i)) } else { "" }
+        let text: [u8] = label
+        let word: [u8] = if order.key is .Type { text } else { extension(l.name(i)) }
+        if out.len() > 0 && last.view_of().eq(word) { out.push(last_id); continue }
+        last = word.to_vec()
+        if seen.get_view(last) is .Some(id) { last_id = id } else {
+            last_id = words.len().to_u32()
+            words.push((last.clone(), last_id))
+            seen.insert(last.clone(), last_id)
+        }
+        out.push(last_id)
+    }
+    if order.key is .Type { words.sort_by(|a, b| compare_types(std.text.from_utf8_lossy(a.0), std.text.from_utf8_lossy(b.0))) } else { words.sort_by(|a, b| compare_names(a.0, b.0, order)) }
+    let rank = Vec.filled(words.len(), 0u32)
+    for i in 0..words.len() { rank[words[i].1.to_u64()] = i.to_u32() }
+    for id in mut out { id = rank[id.to_u64()] }
+    out
+}
+
+/// Puts the indices of entries in the order to show them. Those that are equal keep theirs.
+pub fn sort(l: Listing, order: Order, types: Types, mut ids: Vec<u32>) {
+    let n = ids.len()
+    if n < 2 || order.key is .Device { return }
+    let slots: Vec<Slot> = Vec.with_capacity(n)
+    let folders: u64 = 0
+    if order.folders_first {
+        for i in 0..n { if l.entries[ids[i].to_u64()].is_folder() { slots.push(Slot { word: 0, i: i.to_u32() }) } }
+        folders = slots.len()
+        for i in 0..n { if !l.entries[ids[i].to_u64()].is_folder() { slots.push(Slot { word: 0, i: i.to_u32() }) } }
+    } else {
+        for i in 0..n { slots.push(Slot { word: 0, i: i.to_u32() }) }
+    }
+    if !(order.key is .Unsorted) {
+        let spare: Vec<Slot> = []
+        let rank = if order.key is .Type | .Extension { ranks(l, order, types, ids) } else { Vec.new() }
+        let keys: Option<Keys> = .None
+        if order.key is .Name { keys = .Some(Keys.build(l, order, ids)) }
+        for (from, to) in [(0u64, folders), (folders, n)] {
+            if order.key is .Name {
+                if keys is .Some(k) { sort_names(l, order, types, ids, k, mut slots, mut spare, from, to) }
+                continue
+            }
+            for s in from..to {
+                let i = slots[s].i.to_u64()
+                slots[s].word = if rank.is_empty() { number(l, l.entries[ids[i].to_u64()], order) }
+                    else if order.descending { ~rank[i].to_u64() } else { rank[i].to_u64() }
+            }
+            sort_words(mut slots, mut spare, from, to)
+            let i = from
+            while i < to {
+                let w = slots[i].word
+                let j = i + 1
+                while j < to && slots[j].word == w { j += 1 }
+                if j - i > 1 {
+                    if keys.is_none() { keys = .Some(Keys.build(l, order, ids)) }
+                    if keys is .Some(k) { sort_names(l, order, types, ids, k, mut slots, mut spare, i, j) }
+                }
+                i = j
+            }
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for s in slots { out.push(ids[s.i.to_u64()]) }
+    ids = out
+}
+
+/// Sorts the entries themselves, so that index 0 is the first to show. For a listing that nobody
+/// holds indices of yet.
+pub fn Listing.sort(mut l: Listing, order: Order, types: Types) {
+    let ids = l.ids()
+    sort(l, order, types, mut ids)
+    let out: Vec<Entry> = Vec.with_capacity(ids.len())
+    for i in ids { out.push(l.entries[i.to_u64()]) }
+    l.entries = out
+    l.gone = 0
+}
+
+/// Where entry `i` belongs in `ids`, which are sorted and don't have it yet.
+pub fn place(l: Listing, order: Order, types: Types, ids: [u32], i: u32) -> u64 { place_in(l, order, types, ids, 0, i) }
+
+priv fn place_in(l: Listing, order: Order, types: Types, ids: [u32], from: u64, i: u32) -> u64 {
+    // In a list as it came, the new one is the last of its kind; elsewhere the first of its equals.
+    let after = order.key is .Unsorted | .Device
+    let lo = from
+    let hi = ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = compare(l, ids[mid], i, order, types)
+        if c is .Less || (after && c is .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Where a run of new rows went, in the list as it is afterwards.
+@derive(Copy, Eq, Show)
+pub struct Run { pub at: u64, pub count: u64 }
+
+/// Puts `fresh` into `ids`; both are sorted. Answers where the new ones are now, first to last.
+pub fn merge(l: Listing, order: Order, types: Types, mut ids: Vec<u32>, fresh: [u32]) -> Vec<Run> {
+    let count = fresh.len()
+    if count == 0 { return [] }
+    let old = ids.len()
+    if old == 0 || order.key is .Device {
+        for i in fresh { ids.push(i) }
+        return [Run { at: old, count }]
+    }
+    let runs: Vec<Run> = []
+    let after = order.key is .Unsorted
+    let out: Vec<u32> = Vec.with_capacity(old + count)
+    let i: u64 = 0
+    // With few new ones a search for each is less work than a look at all.
+    let sparse = count * 32 <= old
+    for e in fresh {
+        let from = i
+        if sparse { i = place_in(l, order, types, ids, i, e) } else {
+            while i < old {
+                let c = compare(l, ids[i], e, order, types)
+                if c is .Less || (after && c is .Equal) { i += 1 } else { break }
+            }
+        }
+        for k in from..i { out.push(ids[k]) }
+        let at = out.len()
+        out.push(e)
+        let n = runs.len()
+        if n > 0 && runs[n - 1].at + runs[n - 1].count == at { runs[n - 1].count += 1 } else { runs.push(Run { at, count: 1 }) }
+    }
+    for k in i..old { out.push(ids[k]) }
+    ids = out
+    runs
+}

@@ -102,44 +102,43 @@ pub struct Extra {
     pub children: u64 = std.u64.MAX,
 }
 
-/// One entry on its own.
-pub struct Item {
-    pub name: Vec<u8>,
-    pub entry: Entry,
-    pub extra: Option<Extra> = .None,
-}
-
-/// The entries of a folder, in the order they are shown.
+/// The entries of a folder. An entry keeps its index as long as the listing lives: one that is
+/// removed leaves a hole, new ones come at the end. The order they are shown in is a list of
+/// indices beside it; see `sort`, `merge` and `place`.
 pub struct Listing {
     /// Entries without a `place` of their own are in here.
     pub folder: Location,
-    pub names: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub names: Vec<u8> = [],
     pub entries: Vec<Entry> = [],
     pub extras: Vec<Extra> = [],
-    /// How `entries` is sorted.
-    pub order: Order = Order {},
+    /// The number of holes.
+    pub gone: u64 = 0,
     /// Bytes of `names` that nothing points to any more.
     priv waste: u64 = 0,
 }
 
-pub fn Listing.new(move folder: Location, order: Order = Order {}) -> Listing { Listing { folder, order } }
+pub fn Listing.new(move folder: Location) -> Listing { Listing { folder } }
 
+/// Indices go up to here, holes included.
 @inline
 pub fn Listing.len(l: Listing) -> u64 { l.entries.len() }
+/// Entries without the holes.
+pub fn Listing.count(l: Listing) -> u64 { l.entries.len() - l.gone }
 
 @inline
 pub fn Listing.name_of(l: Listing, e: Entry) -> [u8] from { l } { l.names.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64()) }
-/// The bytes of the name of entry `i`.
+/// The bytes of the name of entry `i`: the last part of its path, or what a virtual folder shows.
 @inline
-pub fn Listing.name(l: Listing, i: u64) -> [u8] from { l } { l.name_of(l.entries[i]) }
+pub fn Listing.name(l: Listing, i: u32) -> [u8] from { l } { l.name_of(l.entries[i.to_u64()]) }
 /// The name for people.
-pub fn Listing.text(l: Listing, i: u64) -> str { std.text.from_utf8_lossy(l.name(i)) }
-pub fn Listing.extra(l: Listing, i: u64) -> Option<view Extra> from { l } {
-    let n = l.entries[i].extra
+pub fn Listing.text(l: Listing, i: u32) -> str { std.text.from_utf8_lossy(l.name(i)) }
+pub fn Listing.extra(l: Listing, i: u32) -> Option<view Extra> from { l } {
+    let n = l.entries[i.to_u64()].extra
     if n == 0 { .None } else { l.extras.get_view(n.to_u64() - 1) }
 }
 /// Where to write them: `l.extras[l.extra_slot(i)].children = 3`.
-pub fn Listing.extra_slot(mut l: Listing, i: u64) -> u64 {
+pub fn Listing.extra_slot(mut l: Listing, i: u32) -> u64 {
+    let i = i.to_u64()
     if l.entries[i].extra == 0 {
         l.extras.push(Extra {})
         l.entries[i].extra = l.extras.len().to_u32()
@@ -147,12 +146,12 @@ pub fn Listing.extra_slot(mut l: Listing, i: u64) -> u64 {
     l.entries[i].extra.to_u64() - 1
 }
 
-pub fn Listing.location(l: Listing, i: u64) -> Location {
+pub fn Listing.location(l: Listing, i: u32) -> Location {
     if l.extra(i) is .Some(x) { if x.place is .Some(p) { return p.clone() } }
     l.folder.child(l.name(i)) ?? l.folder.clone()
 }
 /// The file on a disk of this machine, if there is one: also of an item in the trash.
-pub fn Listing.path(l: Listing, i: u64) -> Option<Vec<u8>> {
+pub fn Listing.path(l: Listing, i: u32) -> Option<Vec<u8>> {
     if l.extra(i) is .Some(x) {
         if !x.source.is_empty() { return .Some(x.source.clone()) }
         if x.place is .Some(p) { return if p.remote { .None } else { .Some(p.text.clone()) } }
@@ -160,8 +159,9 @@ pub fn Listing.path(l: Listing, i: u64) -> Option<Vec<u8>> {
     if l.folder.remote { .None } else { .Some(join_path(l.folder.text, l.name(i))) }
 }
 
-/// Appends without sorting.
-pub fn Listing.push(mut l: Listing, name: [u8], e: Entry, move extra: Option<Extra> = .None) {
+/// Adds an entry and answers its index. `e` brings what is known of it; its place in the buffer
+/// of names and its extras are set here.
+pub fn Listing.push(mut l: Listing, e: Entry, name: [u8], move extra: Option<Extra> = .None) -> u32 {
     let rec = e
     rec.at = l.names.len().to_u32()
     rec.len = std.num.min(name.len(), 65535).to_u16()
@@ -172,17 +172,83 @@ pub fn Listing.push(mut l: Listing, name: [u8], e: Entry, move extra: Option<Ext
         .None => {},
     }
     l.entries.push(rec)
+    l.entries.len().to_u32() - 1
 }
 
-pub fn Listing.item(l: Listing, i: u64) -> Item {
-    let extra: Option<Extra> = .None
-    if l.extra(i) is .Some(x) { extra = .Some(x.to_owned()) }
-    Item { name: l.name(i).to_vec(), entry: l.entries[i], extra }
+/// Adds all entries of another listing of the same folder. Their indices follow the last one here.
+pub fn Listing.append(mut l: Listing, move more: Listing) {
+    if l.entries.is_empty() {
+        let folder = std.mem.replace(mut l.folder, Location.local(""))
+        l = more
+        l.folder = folder
+        return
+    }
+    let base = l.names.len().to_u32()
+    let extras = l.extras.len().to_u32()
+    l.names.push_bytes(more.names)
+    l.waste += more.waste
+    l.gone += more.gone
+    l.extras.append_move(std.mem.take(mut more.extras))
+    let from = l.entries.len()
+    l.entries.append_copy(more.entries)
+    for i in from..l.entries.len() {
+        l.entries[i].at += base
+        if l.entries[i].extra != 0 { l.entries[i].extra += extras }
+    }
+}
+
+/// If this index is a hole.
+@inline
+pub fn Listing.is_gone(l: Listing, i: u32) -> bool { l.entries[i.to_u64()].len == 0 }
+
+/// Leaves a hole at `i`.
+pub fn Listing.remove(mut l: Listing, i: u32) {
+    let e = l.entries[i.to_u64()]
+    if e.len == 0 { return }
+    l.waste += e.len.to_u64()
+    l.gone += 1
+    if e.extra != 0 { l.extras[e.extra.to_u64() - 1] = Extra {} }
+    l.entries[i.to_u64()] = Entry { at: 0, len: 0, kind: .Other }
+    l.compact()
+}
+
+pub fn Listing.rename(mut l: Listing, i: u32, name: [u8]) {
+    let k = i.to_u64()
+    l.waste += l.entries[k].len.to_u64()
+    l.entries[k].at = l.names.len().to_u32()
+    l.entries[k].len = std.num.min(name.len(), 65535).to_u16()
+    l.names.push_bytes(name)
+    l.compact()
+}
+
+/// Takes over what is known of an entry; its name, index and extras stay.
+pub fn Listing.set(mut l: Listing, i: u32, e: Entry) {
+    let k = i.to_u64()
+    let old = l.entries[k]
+    let rec = e
+    rec.at = old.at
+    rec.len = old.len
+    rec.extra = old.extra
+    l.entries[k] = rec
+}
+
+/// Gives the names of removed entries back when they are more than half.
+priv fn Listing.compact(mut l: Listing) {
+    if l.waste < 65536 || l.waste * 2 < l.names.len() { return }
+    let names: Vec<u8> = Vec.with_capacity(l.names.len() - l.waste)
+    for i in 0..l.entries.len() {
+        if l.entries[i].len == 0 { continue }
+        let at = names.len().to_u32()
+        names.push_bytes(l.name_of(l.entries[i]))
+        l.entries[i].at = at
+    }
+    l.names = names
+    l.waste = 0
 }
 
 /// The first entry with this name. Entries with a place of their own may share a name: use
 /// `find_location` for those.
-pub fn Listing.find(l: Listing, name: [u8]) -> Option<u64> {
+pub fn Listing.find(l: Listing, name: [u8]) -> Option<u32> {
     let n = name.len()
     if n == 0 { return .None }
     let d = l.names.view_of()
@@ -192,16 +258,16 @@ pub fn Listing.find(l: Listing, name: [u8]) -> Option<u64> {
         let e = l.entries[i]
         if e.len.to_u64() != n { continue }
         let at = e.at.to_u64()
-        if d[at] == first && d[at + n - 1] == last && d[at..at + n].eq(name) { return .Some(i) }
+        if d[at] == first && d[at + n - 1] == last && d[at..at + n].eq(name) { return .Some(i.to_u32()) }
     }
     .None
 }
 
-pub fn Listing.find_location(l: Listing, at: Location) -> Option<u64> {
+pub fn Listing.find_location(l: Listing, at: Location) -> Option<u32> {
     if l.extras.len() > 0 {
         for i in 0..l.entries.len() {
             if l.entries[i].extra == 0 { continue }
-            if l.extras[l.entries[i].extra.to_u64() - 1].place is .Some(p) { if p == at { return .Some(i) } }
+            if l.extras[l.entries[i].extra.to_u64() - 1].place is .Some(p) { if p == at { return .Some(i.to_u32()) } }
         }
     }
     let .Some(up) = at.parent() else { return .None }
@@ -212,105 +278,9 @@ pub fn Listing.find_location(l: Listing, at: Location) -> Option<u64> {
     .Some(i)
 }
 
-pub fn Listing.remove(mut l: Listing, i: u64) {
-    l.waste += l.entries[i].len.to_u64()
-    l.entries.copy_within(i, i + 1, l.entries.len() - i - 1)
-    l.entries.truncate(l.entries.len() - 1)
-    if l.entries.is_empty() { l.names.clear(); l.extras.clear(); l.waste = 0 }
-    if l.waste > 65536 && l.waste * 2 > l.names.len() { l.compact() }
-}
-
-/// Drops the names of entries that are gone.
-priv fn Listing.compact(mut l: Listing) {
-    let names = std.bytes.Bytes.with_capacity(l.names.len() - l.waste)
-    for i in 0..l.entries.len() {
-        let at = names.len().to_u32()
-        names.push_bytes(l.name(i))
-        l.entries[i].at = at
-    }
-    l.names = names
-    l.waste = 0
-}
-
-/// Puts an item where it belongs in the order. Answers its place.
-pub fn Listing.insert(mut l: Listing, move item: Item, types: Types) -> u64 {
-    let Item { name, entry, extra } = move item
-    let last = l.len()
-    l.push(name, entry, move extra)
-    let e = l.entries[last]
-    // In a list as it came, the new one is the last of its kind; elsewhere the first of its equals.
-    let after = l.order.key is .Unsorted | .Device
-    let lo: u64 = 0
-    let hi = last
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        let c = compare(l, l.entries[mid], l, e, l.order, types)
-        if c is .Less || (after && c is .Equal) { lo = mid + 1 } else { hi = mid }
-    }
-    if lo < last {
-        l.entries.copy_within(lo + 1, lo, last - lo)
-        l.entries[lo] = e
-    }
-    lo
-}
-
-/// Where a run of new entries went, in the list as it is afterwards.
-@derive(Copy, Eq, Show)
-pub struct Run { pub at: u64, pub count: u64 }
-
-/// Adds a list that is sorted in the same order. Answers where its entries are now, first to last.
-pub fn Listing.merge(mut l: Listing, move more: Listing, types: Types) -> Vec<Run> {
-    let count = more.len()
-    if count == 0 { return [] }
-    let old = l.len()
-    if old == 0 {
-        let folder = std.mem.replace(mut l.folder, Location.local(""))
-        l = more
-        l.folder = folder
-        return [Run { at: 0, count }]
-    }
-    let base = l.names.len().to_u32()
-    let extras = l.extras.len().to_u32()
-    l.names.push_bytes(more.names.view_of())
-    l.waste += more.waste
-    l.extras.append_move(std.mem.take(mut more.extras))
-    let fresh = std.mem.take(mut more.entries)
-    for e in mut fresh {
-        e.at += base
-        if e.extra != 0 { e.extra += extras }
-    }
-    if l.order.key is .Device {
-        l.entries.append_copy(fresh)
-        return [Run { at: old, count }]
-    }
-    let runs: Vec<Run> = []
-    let after = l.order.key is .Unsorted
-    let out: Vec<Entry> = Vec.with_capacity(old + count)
-    let was = std.mem.take(mut l.entries)
-    let i: u64 = 0
-    let sparse = count * 32 <= old
-    for e in fresh {
-        let from = i
-        let hi = old
-        if sparse {
-            while i < hi {
-                let mid = i + (hi - i) / 2
-                let c = compare(l, was[mid], l, e, l.order, types)
-                if c is .Less || (after && c is .Equal) { i = mid + 1 } else { hi = mid }
-            }
-        } else {
-            while i < hi {
-                let c = compare(l, was[i], l, e, l.order, types)
-                if c is .Less || (after && c is .Equal) { i += 1 } else { break }
-            }
-        }
-        for k in from..i { out.push(was[k]) }
-        let at = out.len()
-        out.push(e)
-        let n = runs.len()
-        if n > 0 && runs[n - 1].at + runs[n - 1].count == at { runs[n - 1].count += 1 } else { runs.push(Run { at, count: 1 }) }
-    }
-    for k in i..old { out.push(was[k]) }
-    l.entries = out
-    runs
+/// All indices but the holes, in the order they came.
+pub fn Listing.ids(l: Listing) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(l.count())
+    for i in 0..l.entries.len() { if l.entries[i].len != 0 { out.push(i.to_u32()) } }
+    out
 }
