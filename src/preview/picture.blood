@@ -1,0 +1,103 @@
+/// Pictures, from the formats that Blood code reads by itself.
+namespace strata.preview
+
+/// The original's limits: a file this large, a picture of this many pixels.
+pub const PICTURE_FILE_MOST: u64 = 536_870_912
+pub const PIXELS_MOST: u64 = 67_108_864
+
+/// The size of a `w` x `h` picture that fits `most_w` x `most_h`; never larger than it is.
+pub fn fit(w: u32, h: u32, most_w: u32, most_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || (w <= most_w && h <= most_h) { return (w, h) }
+    let scale = std.num.min(most_w.to_f64() / w.to_f64(), most_h.to_f64() / h.to_f64())
+    (scaled(w, scale, most_w), scaled(h, scale, most_h))
+}
+priv fn scaled(v: u32, by: f64, most: u32) -> u32 { std.num.clamp((v.to_f64() * by + 0.5).to_u32(), 1, std.num.max(most, 1)) }
+
+/// Whether EXIF orientation `turn` exchanges width and height.
+priv fn sideways(turn: u16) -> bool { turn >= 5 && turn <= 8 }
+
+/// Straight RGBA to what the screen takes, turned upright.
+@overflow(wrap)
+pub fn finished(i: image.Image, turn: u16, full: (u32, u32)) -> Picture {
+    let w = i.w.to_u64()
+    let h = i.h.to_u64()
+    let n = w * h
+    let out: Vec<u8> = Vec.filled(n * 4, 0)
+    let src = i.pixels.view_of()
+    let dst = out.view_of_mut()
+    let (ow, oh) = if sideways(turn) { (h, w) } else { (w, h) }
+    // Where the first pixel goes, and how far apart neighbours and rows end up.
+    let last = n - 1
+    let (start, step, row) = match turn {
+        2 => (w - 1, ~0u64, w), // mirrored
+        3 => (last, ~0u64, 0 - w), // upside down
+        4 => (last + 1 - w, 1u64, 0 - w), // mirrored upside down
+        5 => (0u64, ow, 1u64), // mirrored, then a quarter to the left
+        6 => (ow - 1, ow, ~0u64), // a quarter to the right
+        7 => (last, 0 - ow, ~0u64), // mirrored, then a quarter to the right
+        8 => (last + 1 - ow, 0 - ow, 1u64), // a quarter to the left
+        _ => (0u64, 1u64, w),
+    }
+    let s: u64 = 0
+    for y in 0..h {
+        let d = start + y * row
+        for _ in 0..w {
+            let p = std.bytes.load_u32_le(src, s)
+            s += 4
+            let a = p >> 24
+            let v = if a == 255 { (p & 0xff00_ff00) | ((p & 255) << 16) | ((p >> 16) & 255) } else {
+                // Divided by 255, rounded.
+                let rb = (p & 0x00ff_00ff) * a + 0x0080_0080
+                rb = ((rb + ((rb >> 8) & 0x00ff_00ff)) >> 8) & 0x00ff_00ff
+                let g = ((p >> 8) & 255) * a + 128
+                g = (g + (g >> 8)) >> 8
+                (a << 24) | ((rb & 255) << 16) | (g << 8) | (rb >> 16)
+            }
+            std.bytes.store_u32_le_slice(mut dst, d * 4, v)
+            d += step
+        }
+    }
+    Picture { w: ow.to_u32(), h: oh.to_u32(), pixels: move out, full_w: full.0, full_h: full.1 }
+}
+
+/// Makes a decoded picture fit and turns it upright. `full` is its size in the file, as stored.
+pub fn fitted(move i: image.Image, q: Request, turn: u16, full: (u32, u32)) -> Answer {
+    let (most_w, most_h) = if sideways(turn) { (q.height, q.width) } else { (q.width, q.height) }
+    let (w, h) = fit(i.w, i.h, most_w, most_h)
+    let real = if sideways(turn) { (full.1, full.0) } else { full }
+    if w == i.w && h == i.h { return .Picture(finished(i, turn, real)) }
+    match try image.resample(i, w, h, if w > 400 { .Lanczos } else { .Bilinear }) {
+        .Ok(small) => .Picture(finished(small, turn, real)),
+        .Err(e) => .Failed(why(e)),
+    }
+}
+
+priv fn why(e: image.Error) -> Reason { match e { .Malformed => .Damaged, .Unsupported => .Unsupported, .PixelLimit { .. } => .TooLarge } }
+
+/// A JPEG, decoded no larger than needed.
+pub fn from_jpeg(d: [u8], q: Request, turn: u16, full: (u32, u32)) -> Answer {
+    let (w, h) = jpeg_size(d)
+    if w == 0 || h == 0 { return .Failed(.Unsupported) }
+    let (most_w, most_h) = if sideways(turn) { (q.height, q.width) } else { (q.width, q.height) }
+    let (to_w, to_h) = fit(w, h, most_w, most_h)
+    let scale: u32 = 8
+    for s in [1u32, 2, 4] { if (w * s + 7) / 8 >= to_w && (h * s + 7) / 8 >= to_h { scale = s; break } }
+    match try image.jpeg_decode(d, image.Caps { max_pixels: PIXELS_MOST }, scale) {
+        .Ok(i) => fitted(move i, q, turn, full),
+        .Err(e) => .Failed(why(e)),
+    }
+}
+
+/// `Kind.Image` inside the inner cage.
+priv fn picture(j: Job) -> Answer needs { strata.sys.Sys, Kernel } {
+    let size = j.size()
+    if size == 0 { return .Failed(.Damaged) }
+    if size > PICTURE_FILE_MOST { return .Failed(.TooLarge) }
+    let .Some(d) = j.bytes(PICTURE_FILE_MOST) else { return .Failed(.NoFile) }
+    if is_jpeg(d) { return from_jpeg(d, j.request, Exif.of_jpeg(d).turn, jpeg_size(d)) }
+    if is_vector(d) { return if size > DRAWING_MOST { .Failed(.TooLarge) } else { drawing(d, j.request, false) } }
+    match try image.decode(d, image.Caps { max_pixels: PIXELS_MOST, max_chunks: 65536 }) {
+        .Ok(i) => { let full = (i.w, i.h); fitted(move i, j.request, 1, full) },
+        .Err(e) => .Failed(why(e)),
+    }
+}

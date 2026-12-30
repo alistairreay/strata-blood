@@ -1,0 +1,68 @@
+/// Programs of the system that a job starts inside the sandbox.
+namespace strata.preview
+
+pub enum Ran {
+    /// What it printed, and that it said it worked.
+    Done(std.bytes.Bytes),
+    /// It isn't installed.
+    Absent,
+    Failed,
+    /// It printed more than allowed, or took too long.
+    TooMuch,
+}
+
+/// The program's place among the sandbox's folders, or "".
+pub fn find_program(name: str) -> str needs { strata.sys.Sys, std.sys.Env } {
+    for folder in (std.sys.Env.var_non_empty("PATH") ?? "/usr/bin").split(":") {
+        if strata.sys.exists("$folder/$name") { return "$folder/$name" }
+    }
+    ""
+}
+
+priv fn variables() -> Vec<str> needs { strata.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/proc/self/environ", mut b)
+    let out: Vec<str> = []
+    for v in std.text.from_utf8_lossy(b.view_of()).split("\0") { if !v.is_empty() { out.push(v.clone()) } }
+    out
+}
+
+/// Runs a program to its end and takes at most `most` bytes of what it prints, for at most `ms`. It
+/// finds the job's file as its standard input, and under `Job.path`.
+pub fn run(argv: Vec<str>, most: u64, ms: i64 = 12000) -> Ran needs { strata.sys.Sys, Kernel, std.sys.Env } {
+    let program = find_program(argv[0])
+    if program.is_empty() { return .Absent }
+    let ends: [u8; 8] = [0; 8]
+    if sys_first(.Pipe2, mut ends, strata.sys.O_CLOEXEC.to_u64()) != 0 { return .Failed }
+    let from = std.bytes.load_u32_le(ends, 0).to_i32()
+    let to = std.bytes.load_u32_le(ends, 4).to_i32()
+    // A larger pipe than the usual 64 KiB: fewer turns between the two for a picture.
+    let _ = strata.sys.Sys.fcntl(from, 1031, 1_048_576) catch { std.os.Errno { .. } => 0i32 }
+    let nowhere = strata.sys.open_read(strata.sys.AT_FDCWD, "/dev/null", strata.sys.O_RDWR)
+    let args: Vec<str> = [program]
+    for a in argv[1..argv.len()] { args.push(a.clone()) }
+    let pid = launch(args, variables(), [FILE, to, nowhere])
+    shut(to)
+    shut(nowhere)
+    if pid < 0 { shut(from); return .Failed }
+    let out: Vec<u8> = []
+    let until = strata.sys.now_ms() + ms
+    let much = false
+    while true {
+        let left = until - strata.sys.now_ms()
+        if left <= 0 || !strata.sys.wait(from, left.to_i32(), strata.sys.POLLIN) { much = true; break }
+        let at = out.len()
+        out.resize_u8(at + 262_144, 0)
+        let n = strata.sys.get(from, mut out.slice_mut(at, at + 262_144))
+        out.truncate(at + std.num.max(n, 0).to_u64())
+        if n == 0 { break }
+        if n < 0 && n != -(strata.sys.EINTR.to_i64()) { break }
+        if out.len() > most { much = true; break }
+    }
+    shut(from)
+    if much { let _ = strata.sys.Sys.kill(pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+    let code = ended(pid)
+    if much { return .TooMuch }
+    if code != 0 { return .Failed }
+    .Done(std.bytes.Bytes.from_vec(move out))
+}

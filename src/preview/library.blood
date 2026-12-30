@@ -1,0 +1,249 @@
+/// Pictures, from the formats that libraries and programs of the system read: libheif, libjxl,
+/// librsvg, ImageMagick. In the outer cage.
+namespace strata.preview
+
+/// The job's file as memory, without copying it: its address and size.
+priv fn mapped() -> (u64, u64) needs { strata.sys.Sys, Kernel } {
+    let .Some(s) = stat_of(FILE) else { return (0, 0) }
+    if s.size == 0 || s.size > PICTURE_FILE_MOST { return (0, 0) }
+    let at = strata.sys.Sys.mmap(0, s.size, 1, 2, FILE, 0)
+    if at == ~0u64 { (0, 0) } else { (at, s.size) }
+}
+
+/// A library that is loaded. A function that it doesn't have answers 0.
+@derive(Copy)
+pub struct Library { pub at: u64 }
+pub fn Library.call(l: Library, name: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, g: u64 = 0) -> u64 needs { strata.sys.Sys } {
+    let f = strata.sys.function(l.at, name)
+    if f == 0 { 0 } else { strata.sys.call(f, a, b, c, d, e, g) }
+}
+
+/// The word at an address.
+priv fn word_at(at: u64) -> u64 needs { strata.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.Sys.copy_from(mut b, at, strata.sys.WORD)
+    strata.sys.native_at(b, 0)
+}
+priv fn int_at(at: u64) -> u32 needs { strata.sys.Sys } {
+    let b: [u8; 4] = [0; 4]
+    let _ = strata.sys.Sys.copy_from(mut b, at, 4)
+    std.bytes.load_u32_le(b, 0)
+}
+/// The `int` a function answered, out of the word it was answered in.
+priv fn int(v: u64) -> i32 { let w = (v & 0xffff_ffff).to_u32(); if w < 0x8000_0000 { w.to_i32() } else { -((~w).to_i32()) - 1 } }
+
+/// Rows of 3 or 4 bytes a pixel at an address, as a picture.
+priv fn rows(at: u64, w: u32, h: u32, stride: u64, channels: u64) -> image.Image needs { strata.sys.Sys } {
+    let wide = w.to_u64() * 4
+    let out: Vec<u8> = Vec.filled(wide * h.to_u64(), 255)
+    if channels == 4 {
+        for y in 0..h.to_u64() { let _ = strata.sys.Sys.copy_from(mut out.slice_mut(y * wide, (y + 1) * wide), at + y * stride, wide) }
+    } else {
+        let line: Vec<u8> = Vec.filled(w.to_u64() * 3, 0)
+        for y in 0..h.to_u64() {
+            let _ = strata.sys.Sys.copy_from(mut line.view_of_mut(), at + y * stride, w.to_u64() * 3)
+            let o = y * wide
+            for x in 0..w.to_u64() {
+                out[o + x * 4] = line[x * 3]
+                out[o + x * 4 + 1] = line[x * 3 + 1]
+                out[o + x * 4 + 2] = line[x * 3 + 2]
+            }
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+priv fn too_large(w: u32, h: u32) -> bool { w == 0 || h == 0 || w.to_u64() * h.to_u64() > PIXELS_MOST }
+
+/// HEIC and AVIF. libheif turns them upright.
+priv fn heif(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+    let lib = Library { at: strata.sys.library(["libheif.so.1"]) }
+    if lib.at == 0 { return .Failed(.NoProgram) }
+    let (at, size) = mapped()
+    let page = strata.sys.map_pages(4096)
+    if at == 0 || page == 0 { return .Failed(.NoFile) }
+    let ctx = lib.call("heif_context_alloc")
+    if lib.fails(page, "heif_context_read_from_memory_without_copy", ctx, at, size, 0) != 0 { return .Failed(.Damaged) }
+    if lib.fails(page, "heif_context_get_primary_image_handle", ctx, page + 64, 0, 0) != 0 { return .Failed(.Damaged) }
+    let handle = word_at(page + 64)
+    let w = int(lib.call("heif_image_handle_get_width", handle)).to_u32()
+    let h = int(lib.call("heif_image_handle_get_height", handle)).to_u32()
+    // A small picture that the camera put next to it will do when it is large enough.
+    let n = std.num.clamp(int(lib.call("heif_image_handle_get_number_of_thumbnails", handle)), 0, 8)
+    if n > 0 {
+        let _ = lib.call("heif_image_handle_get_list_of_thumbnail_IDs", handle, page + 128, n.to_u64())
+        for i in 0..n.to_u64() {
+            if lib.fails(page, "heif_image_handle_get_thumbnail", handle, int_at(page + 128 + i * 4).to_u64(), page + 72, 0) != 0 { continue }
+            let small = word_at(page + 72)
+            let tw = int(lib.call("heif_image_handle_get_width", small)).to_u32()
+            let th = int(lib.call("heif_image_handle_get_height", small)).to_u32()
+            let (fw, fh) = fit(w, h, q.width, q.height)
+            if tw >= fw && th >= fh { handle = small; break }
+        }
+    }
+    if too_large(int(lib.call("heif_image_handle_get_width", handle)).to_u32(), int(lib.call("heif_image_handle_get_height", handle)).to_u32()) { return .Failed(.TooLarge) }
+    // As interleaved RGBA.
+    if lib.fails(page, "heif_decode_image", handle, page + 80, 1, 11) != 0 { return .Failed(.Damaged) }
+    let img = word_at(page + 80)
+    let iw = int(lib.call("heif_image_get_width", img, 10)).to_u32()
+    let ih = int(lib.call("heif_image_get_height", img, 10)).to_u32()
+    let pixels = lib.call("heif_image_get_plane_readonly", img, 10, page + 88)
+    if pixels == 0 || too_large(iw, ih) { return .Failed(.Damaged) }
+    fitted(rows(pixels, iw, ih, int_at(page + 88).to_u64(), 4), q, 1, (w, h))
+}
+
+/// A function that answers `struct heif_error`: its code. The structure comes back in registers, but on 32-bit
+/// ARM in memory that the caller names first.
+priv fn Library.fails(l: Library, page: u64, name: str, a: u64, b: u64, c: u64, d: u64) -> i32 needs { strata.sys.Sys } {
+    let f = strata.sys.function(l.at, name)
+    if f == 0 { return -1 }
+    if strata.sys.narrow() { let _ = strata.sys.call(f, page, a, b, c, d); return int(int_at(page).to_u64()) }
+    int(strata.sys.call(f, a, b, c, d))
+}
+
+/// JPEG XL. The decoder turns it upright.
+priv fn jxl(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+    let lib = Library { at: strata.sys.library(["libjxl.so.0.12", "libjxl.so.0.11", "libjxl.so.0.10", "libjxl.so.0.9", "libjxl.so.0.8", "libjxl.so.0.7", "libjxl.so.1"]) }
+    if lib.at == 0 { return .Failed(.NoProgram) }
+    let (at, size) = mapped()
+    let page = strata.sys.map_pages(4096)
+    if at == 0 || page == 0 { return .Failed(.NoFile) }
+    let dec = lib.call("JxlDecoderCreate", 0)
+    // The size and the whole picture.
+    let _ = lib.call("JxlDecoderSubscribeEvents", dec, 0x1040)
+    let _ = lib.call("JxlDecoderSetInput", dec, at, size)
+    let _ = lib.call("JxlDecoderCloseInput", dec)
+    // Four channels of 8 bits, packed.
+    let format = std.bytes.Bytes.new()
+    for v in [4u32, 2, 0, 0, 0, 0] { format.push_u32_le(v) }
+    let _ = strata.sys.Sys.copy_to(page + 1024, format.view_of(), 24)
+    let w: u32 = 0
+    let h: u32 = 0
+    let out: u64 = 0
+    for _ in 0..64 {
+        match int(lib.call("JxlDecoderProcessInput", dec)) {
+            0x40 => {
+                if int(lib.call("JxlDecoderGetBasicInfo", dec, page)) != 0 { return .Failed(.Damaged) }
+                w = int_at(page + 4)
+                h = int_at(page + 8)
+                if too_large(w, h) { return .Failed(.TooLarge) }
+            },
+            5 => {
+                if w == 0 { return .Failed(.Damaged) }
+                let bytes = w.to_u64() * h.to_u64() * 4
+                out = strata.sys.map_pages(bytes)
+                if out == 0 || int(lib.call("JxlDecoderSetImageOutBuffer", dec, page + 1024, out, bytes)) != 0 { return .Failed(.TooLarge) }
+            },
+            0x1000 => return if out == 0 { .Failed(.Damaged) } else { fitted(rows(out, w, h, w.to_u64() * 4, 4), q, 1, (w, h)) },
+            _ => return .Failed(.Damaged),
+        }
+    }
+    .Failed(.Damaged)
+}
+
+/// SVG with what our own renderer lacks (text, filters, masks, patterns ...).
+priv fn rsvg(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+    let lib = Library { at: strata.sys.library(["librsvg-2.so.2"]) }
+    if lib.at == 0 { return .Failed(.NoProgram) }
+    pixbuf(lib.call("rsvg_pixbuf_from_file_at_max_size", path_page(), q.width.to_u64(), q.height.to_u64(), 0), q, lib)
+}
+priv fn path_page() -> u64 needs { strata.sys.Sys } {
+    let page = strata.sys.map_pages(4096)
+    if page != 0 { let _ = strata.sys.Sys.copy_to(page, "/proc/self/fd/0\0", 16) }
+    page
+}
+/// A GdkPixbuf's pixels; `lib` is a library that brought gdk-pixbuf along.
+priv fn pixbuf(buf: u64, q: Request, lib: Library) -> Answer needs { strata.sys.Sys } {
+    if buf == 0 { return .Failed(.Damaged) }
+    let w = int(lib.call("gdk_pixbuf_get_width", buf)).to_u32()
+    let h = int(lib.call("gdk_pixbuf_get_height", buf)).to_u32()
+    if too_large(w, h) { return .Failed(.TooLarge) }
+    let i = rows(lib.call("gdk_pixbuf_get_pixels", buf), w, h, int(lib.call("gdk_pixbuf_get_rowstride", buf)).to_u64(), int(lib.call("gdk_pixbuf_get_n_channels", buf)).to_u64())
+    fitted(move i, q, 1, (0, 0))
+}
+
+/// Everything else, by ImageMagick, with the original's limits. It answers the size of the
+/// original and then the reduced picture as PAM, which costs it nothing to write.
+priv fn magick(q: Request) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
+    let size = "${q.width}x${q.height}"
+    for name in ["magick", "convert"] {
+        let argv: Vec<str> = [name.clone(), "-limit", "area", "$PIXELS_MOST", "-limit", "disk", "0", "-define", "jpeg:size=$size", "/proc/self/fd/0[0]",
+            "-format", "%w %h\n", "-write", "info:-", "-auto-orient", "-thumbnail", "$size>", "-colorspace", "sRGB", "-depth", "8", "pam:-"]
+        match run(argv, q.room() + 4096) {
+            .Absent => continue,
+            .Done(d) => {
+                let b = d.view_of()
+                let line = std.bytes.find_byte(b, 0, b.len(), 10)
+                if line >= b.len() { return .Failed(.Damaged) }
+                let size = strata.sys.parse.Fields.of(b[0..line])
+                let full = (strata.sys.parse.to_u64(size.next(b[0..line])).to_u32(), strata.sys.parse.to_u64(size.next(b[0..line])).to_u32())
+                let .Some(i) = pam(b[line + 1..b.len()]) else { return .Failed(.Damaged) }
+                // `full` is as stored: exchanged when turning exchanged the sides.
+                if (full.0 > full.1) != (i.w > i.h) && i.w != i.h { full = (full.1, full.0) }
+                return fitted(move i, q, 1, full)
+            },
+            .TooMuch => return .Failed(.TooLarge),
+            .Failed => return .Failed(.Unsupported),
+        }
+    }
+    .Failed(.NoProgram)
+}
+
+/// PAM with 8 bits a channel: a head in words, then the rows.
+pub fn pam(d: [u8]) -> Option<image.Image> {
+    if !strata.sys.parse.starts(d, "P7\n") { return .None }
+    let w: u64 = 0
+    let h: u64 = 0
+    let channels: u64 = 0
+    let at: u64 = 3
+    while true {
+        let end = std.bytes.find_byte(d, at, d.len(), 10)
+        if end >= d.len() { return .None }
+        let line = d[at..end]
+        at = end + 1
+        if strata.sys.parse.same(line, "ENDHDR") { break }
+        let f = strata.sys.parse.Fields.of(line)
+        let name = std.text.from_utf8_lossy(f.next(line))
+        let v = f.next(line)
+        match name {
+            "WIDTH" => w = strata.sys.parse.to_u64(v),
+            "HEIGHT" => h = strata.sys.parse.to_u64(v),
+            "DEPTH" => channels = strata.sys.parse.to_u64(v),
+            "MAXVAL" => if strata.sys.parse.to_u64(v) != 255 { return .None },
+            _ => {},
+        }
+    }
+    if w == 0 || h == 0 || w > 65535 || h > 65535 || w * h > PIXELS_MOST || channels == 0 || channels > 4 || d.len() - at < w * h * channels { return .None }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    for i in 0..w * h {
+        let s = at + i * channels
+        let o = i * 4
+        if channels < 3 {
+            for c in 0..3u64 { out[o + c] = d[s] }
+            if channels == 2 { out[o + 3] = d[s + 1] }
+        } else {
+            for c in 0..channels { out[o + c] = d[s + c] }
+        }
+    }
+    .Some(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out })
+}
+
+/// `Kind.Image` in the outer cage, for what `picture` could not read.
+priv fn system_picture(j: Job) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
+    let head: Vec<u8> = Vec.filled(4096, 0)
+    let _ = sys(.Lseek, 0, 0, 0)
+    let n = std.num.max(strata.sys.get(FILE, mut head.view_of_mut()), 0).to_u64()
+    let d = head.view_of()
+    let first: Answer = match () {
+        _ if n > 12 && strata.sys.parse.same(d[4..8], "ftyp") => heif(j.request),
+        _ if n > 12 && ((d[0] == 0xff && d[1] == 0x0a) || strata.sys.parse.same(d[4..8], "JXL ")) => jxl(j.request),
+        _ if is_vector(d[0..n]) => rsvg(j.request),
+        _ => Answer.Failed(.Unsupported),
+    }
+    if first is .Picture(_) { return first }
+    let second = magick(j.request)
+    if second is .Picture(_) { return second }
+    // Better a drawing without its text than none.
+    if is_vector(d[0..n]) { if j.bytes(DRAWING_MOST) is .Some(all) { return drawing(all, j.request, true) } }
+    if second is .Failed(.NoProgram) && !(first is .Failed(.Unsupported)) { first } else { second }
+}

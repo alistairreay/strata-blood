@@ -1,0 +1,228 @@
+/// What cameras write into pictures: which way is up, with what it was taken, and where the ready
+/// made JPEGs in a raw file are. Read from the TIFF structure that EXIF, DNG and most raw formats share.
+namespace strata.preview
+
+/// What `Kind.Camera` answers.
+pub struct Shot {
+    pub width: u32 = 0,
+    pub height: u32 = 0,
+    pub make: str = "",
+    pub model: str = "",
+    pub lens: str = "",
+    /// Millimetres, seconds; 0 when unknown.
+    pub focal: f64 = 0.0,
+    pub shutter: f64 = 0.0,
+    pub iso: f64 = 0.0,
+    pub place: Option<(f64, f64)> = .None,
+}
+
+/// A JPEG inside a file.
+@derive(Copy)
+pub struct Inside { pub at: u64, pub len: u64 }
+
+pub struct Exif {
+    /// 1 to 8, as in EXIF.
+    pub turn: u16 = 1,
+    pub shot: Shot = Shot {},
+    pub pictures: Vec<Inside> = [],
+    /// The folders already read, so that a file whose folders point at each other ends.
+    priv seen: Vec<u64> = [],
+}
+
+/// A TIFF structure from `base` to the end of `d`.
+struct Tiff { base: u64, big: bool }
+
+priv fn Tiff.u16(t: Tiff, d: [u8], at: u64) -> u32 {
+    let p = t.base + at
+    if p + 2 > d.len() { return 0 }
+    if t.big { (d[p].to_u32() << 8) | d[p + 1].to_u32() } else { d[p].to_u32() | (d[p + 1].to_u32() << 8) }
+}
+priv fn Tiff.u32(t: Tiff, d: [u8], at: u64) -> u32 {
+    if t.big { (t.u16(d, at) << 16) | t.u16(d, at + 2) } else { t.u16(d, at) | (t.u16(d, at + 2) << 16) }
+}
+
+/// One entry of a TIFF folder.
+@derive(Copy)
+struct Field { tag: u32, kind: u32, count: u64, at: u64 }
+
+priv const WIDTHS: [u64; 14] = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8, 4]
+
+/// Entry `i` of the folder at `folder`; `at` is where its values lie.
+priv fn Tiff.field(t: Tiff, d: [u8], folder: u64, i: u64) -> Option<Field> {
+    let e = folder + 2 + i * 12
+    if t.base + e + 12 > d.len() { return .None }
+    let kind = t.u16(d, e + 2)
+    if kind == 0 || kind > 13 { return .None }
+    let count = t.u32(d, e + 4).to_u64()
+    let bytes = count * WIDTHS[kind.to_u64()]
+    let at = if bytes <= 4 { e + 8 } else { t.u32(d, e + 8).to_u64() }
+    if t.base + at + bytes > d.len() { return .None }
+    .Some(Field { tag: t.u16(d, e), kind, count, at })
+}
+
+/// Value `i` of an entry of whole numbers.
+priv fn Tiff.whole(t: Tiff, d: [u8], f: Field, i: u64) -> u64 {
+    if i >= f.count { return 0 }
+    match f.kind {
+        1 | 7 => d[t.base + f.at + i].to_u64(),
+        3 => t.u16(d, f.at + i * 2).to_u64(),
+        4 | 13 => t.u32(d, f.at + i * 4).to_u64(),
+        _ => 0,
+    }
+}
+priv fn Tiff.ratio(t: Tiff, d: [u8], f: Field, i: u64) -> f64 {
+    if i >= f.count { return 0.0 }
+    if f.kind == 5 || f.kind == 10 {
+        let below = t.u32(d, f.at + i * 8 + 4)
+        return if below == 0 { 0.0 } else { t.u32(d, f.at + i * 8).to_f64() / below.to_f64() }
+    }
+    t.whole(d, f, i).to_f64()
+}
+priv fn Tiff.text(t: Tiff, d: [u8], f: Field) -> str {
+    if f.kind != 2 && f.kind != 7 { return "" }
+    let from = t.base + f.at
+    let end = std.bytes.find_byte(d, from, from + std.num.min(f.count, 256), 0)
+    clean(std.text.from_utf8_lossy(d[from..end]), 256)
+}
+
+/// Text from a file, fit to be shown: no control characters, none that turn the direction of
+/// writing around, no blanks at the ends, at most `most` bytes.
+pub fn clean(s: str, most: u64) -> str {
+    let out = ""
+    for c in s.chars() {
+        let n: u32 = c
+        if n < 32 || (n >= 0x7f && n < 0xa0) || n == 0x61c || n == 0x200e || n == 0x200f || (n >= 0x202a && n <= 0x202e) || (n >= 0x2066 && n <= 0x2069) { continue }
+        if out.len() + 4 > most { break }
+        std.text.push_char(mut out, c)
+    }
+    out.trim().clone()
+}
+
+/// Reads the TIFF structure at `base`.
+pub fn Exif.read(mut x: Exif, d: [u8], base: u64) {
+    if base + 8 > d.len() { return }
+    let big = d[base] == 'M'
+    if d[base] != d[base + 1] || (d[base] != 'M' && d[base] != 'I') { return }
+    let t = Tiff { base, big }
+    // 42, and what Olympus and Panasonic write instead.
+    let next = t.u32(d, 4).to_u64()
+    for _ in 0..16 {
+        if next == 0 { return }
+        next = x.folder(d, t, next, 0)
+    }
+}
+
+/// Reads one folder and those it points to. Answers where the next one is.
+priv fn Exif.folder(mut x: Exif, d: [u8], t: Tiff, at: u64, depth: u32) -> u64 {
+    if depth > 4 || x.seen.len() > 64 || t.base + at + 2 > d.len() || x.seen.contains(at) { return 0 }
+    x.seen.push(at)
+    let n = std.num.min(t.u16(d, at), 1024).to_u64()
+    let jpeg = (0u64, 0u64)
+    let strip = (0u64, 0u64)
+    let packing: u64 = 0
+    let width: u64 = 0
+    let height: u64 = 0
+    let place = (0.0f64, 0.0f64)
+    let known = 0u32
+    let south = false
+    let west = false
+    for i in 0..n {
+        let .Some(f) = t.field(d, at, i) else { continue }
+        match f.tag {
+            0x100 => width = t.whole(d, f, 0),
+            0x101 => height = t.whole(d, f, 0),
+            0x103 => packing = t.whole(d, f, 0),
+            0x111 => if f.count == 1 { strip.0 = t.whole(d, f, 0) },
+            0x117 => if f.count == 1 { strip.1 = t.whole(d, f, 0) },
+            0x112 => if depth == 0 && x.seen.len() == 1 { let v = t.whole(d, f, 0).to_u16(); if v >= 1 && v <= 8 { x.turn = v } },
+            0x201 => jpeg.0 = t.whole(d, f, 0),
+            0x202 => jpeg.1 = t.whole(d, f, 0),
+            // Panasonic keeps the whole JPEG in an entry.
+            0x2e => if f.kind == 7 && f.count > 1000 { x.pictures.push(Inside { at: t.base + f.at, len: f.count }) },
+            0x10f => if x.shot.make.is_empty() { x.shot.make = t.text(d, f) },
+            0x110 => if x.shot.model.is_empty() { x.shot.model = t.text(d, f) },
+            0xa434 | 0xfdea => if x.shot.lens.is_empty() { x.shot.lens = t.text(d, f) },
+            0x829a => x.shot.shutter = t.ratio(d, f, 0),
+            0x8827 => if x.shot.iso == 0.0 { x.shot.iso = t.ratio(d, f, 0) },
+            0x920a => x.shot.focal = t.ratio(d, f, 0),
+            0xa002 => x.shot.width = std.num.min(t.whole(d, f, 0), 1_000_000).to_u32(),
+            0xa003 => x.shot.height = std.num.min(t.whole(d, f, 0), 1_000_000).to_u32(),
+            // DefaultCropSize of a DNG: what the camera means to show.
+            0xc620 => if f.count == 2 {
+                x.shot.width = std.num.clamp(t.ratio(d, f, 0), 0.0, 1e6).to_u32()
+                x.shot.height = std.num.clamp(t.ratio(d, f, 1), 0.0, 1e6).to_u32()
+            },
+            0x14a => for k in 0..std.num.min(f.count, 8) { let _ = x.folder(d, t, t.whole(d, f, k), depth + 1) },
+            0x8769 => { let _ = x.folder(d, t, t.whole(d, f, 0), depth + 1) },
+            0x8825 => {
+                let gps = t.whole(d, f, 0)
+                let m = std.num.min(t.u16(d, gps), 64).to_u64()
+                for k in 0..m {
+                    let .Some(g) = t.field(d, gps, k) else { continue }
+                    let degrees = t.ratio(d, g, 0) + t.ratio(d, g, 1) / 60.0 + t.ratio(d, g, 2) / 3600.0
+                    match g.tag {
+                        1 => south = d[t.base + g.at] == 'S',
+                        3 => west = d[t.base + g.at] == 'W',
+                        2 => if g.count == 3 { place.0 = degrees; known |= 1 },
+                        4 => if g.count == 3 { place.1 = degrees; known |= 2 },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    if known == 3 && place.0 <= 90.0 && place.1 <= 180.0 { x.shot.place = .Some((if south { -place.0 } else { place.0 }, if west { -place.1 } else { place.1 })) }
+    for (from, len) in [jpeg, if packing == 6 || packing == 7 { strip } else { (0u64, 0u64) }] {
+        // The end is often a little beyond the file's.
+        if from != 0 && len > 100 && t.base + from + 100 < d.len() { x.pictures.push(Inside { at: t.base + from, len: std.num.min(len, d.len() - t.base - from) }) }
+    }
+    let end = at + 2 + n * 12
+    if depth == 0 && t.base + end + 4 <= d.len() { t.u32(d, end).to_u64() } else { 0 }
+}
+
+/// The segments of a JPEG: calls `visit` with each marker and where its content lies, up to the
+/// picture data.
+pub fn segments(d: [u8], visit: (u8, u64, u64) -> bool) {
+    let at: u64 = 2
+    while at + 4 <= d.len() {
+        if d[at] != 0xff { return }
+        let mark = d[at + 1]
+        if mark == 0xff { at += 1; continue }
+        if mark == 0xd9 || mark == 0xda { return }
+        let len = (d[at + 2].to_u64() << 8) | d[at + 3].to_u64()
+        if len < 2 || at + 2 + len > d.len() { return }
+        if !visit(mark, at + 4, at + 2 + len) { return }
+        at += 2 + len
+    }
+}
+
+pub fn is_jpeg(d: [u8]) -> bool { d.len() > 4 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff }
+
+/// What a JPEG's own EXIF says.
+pub fn Exif.of_jpeg(d: [u8]) -> Exif {
+    let x = Exif {}
+    let found: u64 = 0
+    segments(d) { mark, from, to =>
+        if mark == 0xe1 && to - from > 14 && d[from] == 'E' && d[from + 1] == 'x' && d[from + 2] == 'i' && d[from + 3] == 'f' { found = from + 6 }
+        found == 0
+    }
+    if found != 0 { x.read(d, found) }
+    x
+}
+
+/// Width and height of a JPEG that a picture decoder can read; (0, 0) for the lossless kind, which
+/// raw files keep the sensor's data in, and for what is none.
+pub fn jpeg_size(d: [u8]) -> (u32, u32) {
+    if !is_jpeg(d) { return (0, 0) }
+    let out = (0u32, 0u32)
+    segments(d) { mark, from, to =>
+        // Start of frame: every number from c0 to cf but the tables c4, c8 and cc.
+        if mark < 0xc0 || mark > 0xcf || mark == 0xc4 || mark == 0xc8 || mark == 0xcc { return true }
+        if mark <= 0xc2 && to - from >= 6 && d[from] == 8 {
+            out = ((d[from + 3].to_u32() << 8) | d[from + 4].to_u32(), (d[from + 1].to_u32() << 8) | d[from + 2].to_u32())
+        }
+        false
+    }
+    out
+}
