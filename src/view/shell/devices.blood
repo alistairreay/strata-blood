@@ -1,0 +1,219 @@
+/// Drives, phones and shares in the sidebar: their rows, and what `strata.remote.Devices` tells and
+/// asks while something is done with them.
+namespace strata.view.shell
+
+/// What people want done with a device; `take` does it.
+enum Work {
+    /// Mounts it, or unlocks it. With `open` it is shown then.
+    Mount { id: str, open: bool }
+    /// Ejects it, unmounts it or switches it off, whatever it can.
+    Release { id: str }
+    Lock { id: str }
+    Disconnect { id: str }
+}
+priv fn Work.id(w: Work) -> str { match w { .Mount { id, .. } | .Release { id } | .Lock { id } | .Disconnect { id } => id.clone() } }
+
+/// What goes on with devices.
+struct Remote {
+    work: Vec<Work> = [],
+    /// Which question of `strata.view.ask` belongs to which operation, and which card.
+    asked: Vec<(u32, u64)> = [],
+    cards: Vec<(u32, u64, bool)> = [],
+    /// The tab that is to show what an operation mounts.
+    opens: Vec<(u32, u64)> = [],
+    /// Tabs that left a device so that it can go.
+    left: Vec<(u32, u64, strata.fs.Location)> = [],
+    seen: bool = false,
+    version: u64 = 0,
+    listed: bool = false,
+}
+
+/// What a device does at the end of its row: a lock, a way to take it out, how full it is.
+priv const BUTTON: f64 = 20.0
+priv const GLYPH: f64 = 14.0
+
+priv fn device_end(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, id: strata.ui.Id, mut c: strata.ui.Box, whole: strata.ui.Box, m: Sizes, cell: f64) needs { strata.ui.Kit } {
+    let d: view strata.remote.Row = app.shell.side.devices[n]
+    let (gap, md, ink) = (ui.look.xxs, ui.look.md, ui.look.icon_accent)
+    if d.pending { ui.spinner(c.cut_right(BUTTON, gap).center(BUTTON, BUTTON), GLYPH, ink); return }
+    let release = release_word(d.release)
+    let todo: Option<Work> = .None
+    // The way out is the last, the lock before it.
+    if !release.is_empty() && !d.system {
+        if end_button(mut ui, id.with("eject"), c.cut_right(BUTTON, gap), "eject", strata.words.t(release)) { todo = .Some(.Release { id: d.id.clone() }) }
+    }
+    if !(d.lock is .None) {
+        let shut = d.lock is .Locked
+        if end_button(mut ui, id.with("lock"), c.cut_right(BUTTON, gap), if shut { "lock" } else { "lock-open" }, strata.words.t(if shut { "Unlock" } else { "Lock" })) {
+            todo = .Some(if shut { .Mount { id: d.id.clone(), open: true } } else { .Lock { id: d.id.clone() } })
+        }
+    }
+    if d.total > 0 {
+        let full = std.num.clamp(d.used.to_f64() / d.total.to_f64(), 0.0, 1.0)
+        let bar = strata.ui.box(whole.x + (cell * 7.0 / 48.0), whole.y + m.row, whole.w - cell * 7.0 / 48.0 - md, 3.0)
+        let r = ui.look.round(1.5)
+        ui.fill(bar, strata.ui.color.fade(ui.look.text_base, 0.14), r)
+        ui.fill(bar.wide(bar.w * full), if full >= 0.95 { ui.look.danger.fg } else if full >= 0.8 { ui.look.warning.fg } else { ui.look.border_active }, r)
+    }
+    if todo is .Some(w) { app.shell.side.remote.work.push(w) }
+}
+
+priv fn end_button(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, icon: str, tip: str) -> bool needs { strata.ui.Kit } {
+    let box = b.center(BUTTON, BUTTON)
+    let t = ui.area(id, box)
+    ui.tip(id, box, tip)
+    ui.say(id, .Button, tip, box)
+    ui.icon(box, icon, strata.ui.color.fade(ui.look.icon_accent, if t.hovered { 1.0 } else { 0.75 }), GLYPH)
+    t.clicked
+}
+
+/// What the button is called that takes a device out; empty when nothing does.
+pub fn release_word(r: strata.remote.Release) -> str {
+    match r { .None => "", .EjectVolume | .EjectMount => "Eject", .PowerOff => "Safely Remove", .Unmount => "Unmount" }
+}
+
+priv fn device_at(app: strata.view.App, id: str) -> Option<strata.remote.Row> {
+    for d in app.shell.side.devices { if d.id == id { return .Some(d.clone()) } }
+    .None
+}
+
+/// Does what was asked for, and takes what has happened. Answers whether anything shown changed.
+fn take_devices(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, std.sys.Threads } {
+    let seen = step(app) != .Hidden
+    if seen != app.shell.side.remote.seen { app.shell.side.remote.seen = seen; app.devices.show(seen, now) }
+    let tab = app.win.tabs[app.win.at].number
+    for w in move std.mem.take(mut app.shell.side.remote.work) {
+        let .Some(d) = device_at(app, w.id()) else { continue }
+        let name = device_name(prefs(app), d)
+        match w {
+            .Mount { open, .. } => { let op = app.devices.mount(d, name, open, now); if op != 0 && open { app.shell.side.remote.opens.push((op, tab)) } },
+            .Release { .. } => { let _ = app.devices.release(d, name, now) },
+            .Lock { .. } => { let _ = app.devices.lock(d, name, now) },
+            .Disconnect { .. } => { let _ = app.devices.disconnect(d, name, now) },
+        }
+    }
+    let i: u64 = 0
+    while i < app.shell.side.remote.asked.len() {
+        let (op, n) = app.shell.side.remote.asked[i]
+        let .Some(a) = app.ask.answer(n) else { i += 1; continue }
+        let _ = app.shell.side.remote.asked.try_remove(i)
+        if a is .Reply(r) { app.devices.reply(op, r, now) } else { app.devices.reply(op, .Abort, now) }
+    }
+    i = 0
+    while i < app.shell.side.remote.cards.len() {
+        let (op, n, safe) = app.shell.side.remote.cards[i]
+        if app.ask.answer(n) is .None { i += 1; continue }
+        let _ = app.shell.side.remote.cards.try_remove(i)
+        if !safe { app.devices.hide(op) }
+    }
+    let changed = false
+    for e in move app.devices.take(now) { changed = true; device_event(mut ui, mut app, e) }
+    if changed || !app.shell.side.remote.listed || app.shell.side.remote.version != app.version {
+        app.shell.side.remote.listed = true
+        app.shell.side.remote.version = app.version
+        let s = prefs(app)
+        app.shell.side.devices = app.devices.rows(strata.remote.Shown { system_disks: s.sidebar_show_system_mounts, hidden: s.sidebar_hidden_system_mounts.clone() })
+    }
+    changed
+}
+
+priv fn device_event(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: strata.remote.Event) needs { strata.ui.Kit, std.sys.Threads } {
+    match move e {
+        .Changed | .Formatted { .. } | .Facts { .. } => {},
+        .Began { op, text } => { if !text.is_empty() { app.shell.busy.push((op, text)) } },
+        .Ended { op } => {
+            app.shell.busy.retain(|b| b.0 != op)
+            app.shell.side.remote.opens.retain(|o| o.0 != op)
+            app.shell.side.remote.left.retain(|o| o.0 != op)
+        },
+        .Ask { op, prompt, .. } => {
+            let had: u64 = 0
+            for (o, n) in app.shell.side.remote.asked { if o == op && app.ask.waits(n) { had = n } }
+            if had != 0 { app.ask.change(had, .Remote(prompt)); return }
+            app.shell.side.remote.asked.retain(|a| a.0 != op)
+            let n = app.ask.ask(0, .Remote(prompt), op.to_u64() + DEVICES)
+            app.shell.side.remote.asked.push((op, n))
+        },
+        .Settled { op } => {
+            for (o, n) in app.shell.side.remote.asked { if o == op { app.ask.withdraw(n) } }
+            app.shell.side.remote.asked.retain(|a| a.0 != op)
+        },
+        .Progress { op, title, name, body } => card(mut app, op, title, name, body, false),
+        .ProgressGone { op } => {
+            for (o, n, safe) in app.shell.side.remote.cards { if o == op && !safe { app.ask.withdraw(n) } }
+            app.shell.side.remote.cards.retain(|c| c.0 != op || c.2)
+        },
+        .SafeToRemove { op, title, body } => card(mut app, op, title, "", body, true),
+        .Leave { op, root } => {
+            for i in 0..app.win.tabs.len() {
+                let .Some(at) = app.win.tabs[i].b.here() else { continue }
+                if !at.within(root) { continue }
+                app.shell.side.remote.left.push((op, app.win.tabs[i].number, at.to_owned()))
+                app.win.tabs[i].b.go_to(app.home.clone())
+            }
+        },
+        .Return { op, .. } => {
+            for (o, number, at) in app.shell.side.remote.left { for i in 0..app.win.tabs.len() {
+                if o == op && app.win.tabs[i].number == number && app.win.tabs[i].b.here() is .Some(l) && l == app.home { app.win.tabs[i].b.go_to(at.clone()) }
+            } }
+        },
+        .Opened { op, row, at, open } => {
+            for i in 0..app.win.tabs.len() { if app.win.tabs[i].b.here() is .Some(l) && l.within(at) { app.win.tabs[i].b.refresh_all() } }
+            if !open { return }
+            let to = app.win.at
+            for (o, number) in app.shell.side.remote.opens { for i in 0..app.win.tabs.len() { if o == op && app.win.tabs[i].number == number { to = i } } }
+            if !row.is_empty() { app.shell.side.lit = "device $row" }
+            app.win.tabs[to].b.go_to(at)
+        },
+        .Failed { title, message, .. } => app.ask.tell(0, strata.view.ask.Trouble { title, text: message }),
+    }
+}
+/// Numbers of operations for questions, unlike those of `strata.ops`.
+priv const DEVICES: u64 = 1 << 40
+
+/// Shows how far something is that takes long, or that a device can be unplugged now.
+priv fn card(mut app: strata.view.App, op: u32, title: str, name: str, body: str, safe: bool) needs { strata.sys.Sys } {
+    let what: strata.view.ask.Question = .Say(strata.view.ask.Say {
+        title: title.clone(), summary: name.clone(), icon: if title == strata.words.t("Unlocking volume") || title == strata.words.t("Locking volume") { "lock" } else { "eject" },
+        busy: if safe { "" } else { title.clone() }, text: [body.clone()], buttons: [strata.view.ask.Button { label: strata.words.t(if safe { "Close" } else { "Hide" }) }], enter: true,
+    })
+    for i in 0..app.shell.side.remote.cards.len() {
+        let (o, n, _) = app.shell.side.remote.cards[i]
+        if o == op { app.ask.change(n, what); app.shell.side.remote.cards[i] = (op, n, safe); return }
+    }
+    if safe { return }
+    let n = app.ask.ask(0, what)
+    app.shell.side.remote.cards.push((op, n, false))
+}
+
+// ---- the trash
+
+/// Whether something is in the trash; asked again when it may have changed.
+struct Trash {
+    full: Option<bool> = .None,
+    id: u64 = 0,
+    again: bool = false,
+    watch: u64 = 0,
+}
+
+/// Looks whether anything is in the trash. The answer comes to `hear`.
+pub fn look_at_trash(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    if app.shell.side.trash.id != 0 { app.shell.side.trash.again = true; return }
+    app.shell.side.trash.again = false
+    app.shell.side.trash.id = app.files.load(strata.fs.Location.uri(strata.fs.TRASH), strata.fs.LoadOptions { most: 1 })
+}
+fn Trash.wants(t: Trash, e: strata.fs.Event) -> bool { let id = e.id(); id != 0 && (id == t.id || id == t.watch) }
+fn hear_trash(mut app: strata.view.App, move e: strata.fs.Event) needs { strata.sys.Sys, std.sys.Threads } {
+    match e {
+        .Done { loaded, .. } => app.shell.side.trash.full = .Some(loaded.count > 0),
+        .Failed { .. } => app.shell.side.trash.full = .None,
+        .Changed { .. } => { look_at_trash(mut app); return },
+        _ => return,
+    }
+    app.shell.side.trash.id = 0
+    if app.shell.side.trash.again { look_at_trash(mut app) }
+}
+fn watch_trash(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    look_at_trash(mut app)
+    app.shell.side.trash.watch = app.files.watch(strata.fs.join_path(strata.fs.home_trash().path, "files"))
+}

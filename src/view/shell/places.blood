@@ -1,4 +1,5 @@
-/// What the sidebar lists: the user's folders, the pinned ones, and which of them is open.
+/// What the sidebar lists: the user's folders, the pinned ones by section, devices, and which of all
+/// is open.
 namespace strata.view.shell
 
 /// One of the places that are always there. Its name goes through `strata.words`.
@@ -10,6 +11,10 @@ struct Place {
     icon: str,
 }
 
+const HOME: u64 = 0
+const TRASH: u64 = 1
+const NETWORK: u64 = 2
+
 priv const USER_DIRS: [(u64, str, str, str); 6] = [
     (4, "DESKTOP", "Desktop", "folder"), (5, "DOCUMENTS", "Documents", "file-text"), (6, "DOWNLOAD", "Downloads", "download"),
     (7, "MUSIC", "Music", "music-2"), (8, "PICTURES", "Pictures", "image"), (9, "VIDEOS", "Videos", "video"),
@@ -19,9 +24,9 @@ priv const USER_DIRS: [(u64, str, str, str); 6] = [
 fn places() -> Vec<Place> needs { strata.sys.Sys } {
     let home = strata.fs.home()
     let out: Vec<Place> = [
-        Place { kind: 0, at: strata.fs.Location.local(home), name: "Home", icon: "house" },
-        Place { kind: 1, at: strata.fs.Location.uri(strata.fs.TRASH), name: "Trash", icon: "trash" },
-        Place { kind: 2, at: strata.fs.Location.uri(strata.fs.NETWORK), name: "Network", icon: "network" },
+        Place { kind: HOME, at: strata.fs.Location.local(home), name: "Home", icon: "house" },
+        Place { kind: TRASH, at: strata.fs.Location.uri(strata.fs.TRASH), name: "Trash", icon: "trash" },
+        Place { kind: NETWORK, at: strata.fs.Location.uri(strata.fs.NETWORK), name: "Network", icon: "network" },
         Place { kind: 3, at: strata.fs.Location.uri(strata.fs.RECENT), name: "Recent", icon: "clock" },
     ]
     for (kind, key, name, icon) in USER_DIRS {
@@ -50,33 +55,166 @@ pub fn place_order(saved: [str]) -> Vec<u64> {
             k -= 1
             for j in 0..out.len() { if out[j] == k { at = j + 1 } }
         }
-        out.insert(at, i) catch { std.NotFound { .. } => () }
+        out.insert(at, i) catch { std.NotFound { .. } => out.push(i) }
     }
     out
 }
 
-/// A row of the sidebar.
+/// What a row stands for: a place by its number in `strata.desktop.SIDEBAR`, a pin by that in
+/// `State.pins`, a device by that in `Side.devices`.
+@derive(Copy, Eq)
+enum Of { Place(u64), Pin(u64), Device(u64) }
+
 struct Row {
-    at: strata.fs.Location,
+    of: Of,
+    /// Stays the same while the row is there.
+    key: str,
+    /// None for a device that isn't mounted.
+    at: Option<strata.fs.Location>,
     name: str,
     icon: str,
-    pin: bool = false,
+    /// The colour people gave the folder, or 0.
+    tint: u32 = 0,
+    tip: str = "",
 }
 
-/// The rows as the settings want them: places first, then pins.
-fn rows(app: strata.view.App) -> Vec<Row> needs { strata.sys.Sys } {
-    let out: Vec<Row> = []
+@derive(Copy, Eq)
+enum Head { Places, Pins, Section(u32), Devices }
+
+struct Group {
+    head: Head,
+    title: str = "",
+    /// Only its heading is shown, and the pin that is open.
+    folded: bool = false,
+    rows: Vec<Row> = [],
+}
+fn Group.has_pins(g: Group) -> bool { g.head is .Pins | .Section(_) }
+
+/// Everything as the settings want it. `current` in `Side` says which row is lit.
+fn groups(app: strata.view.App) -> Vec<Group> needs { strata.sys.Sys } {
     let s = prefs(app)
+    let first = Group { head: .Places }
     for k in place_order(s.sidebar_order) {
         if !s.sidebar_show[k] { continue }
-        for p in app.shell.places { if p.kind == k { out.push(Row { at: p.at.clone(), name: strata.words.t(p.name), icon: p.icon.clone() }) } }
+        for p in app.shell.places { if p.kind == k { first.rows.push(dressed(s, Row { of: .Place(k), key: "place ${strata.desktop.SIDEBAR[k]}", at: .Some(p.at.clone()), name: strata.words.t(p.name), icon: p.icon.clone(), tip: p.at.display() })) } }
     }
-    for p in app.shell.pins {
-        // A pinned folder that is one of the places is listed there.
-        if app.shell.places.any(|x| x.at == p.location) { continue }
-        out.push(Row { at: p.location.clone(), name: p.name.clone(), icon: if p.location.remote { "network" } else { "folder" }, pin: true })
+    let out: Vec<Group> = [first]
+    // A pinned folder that is one of the places is listed there.
+    let uris: Vec<Vec<str>> = []
+    for x in s.sidebar_sections { uris.push(x.pins.clone()) }
+    let listed: Vec<strata.fs.Location> = []
+    for p in app.shell.places { listed.push(p.at.clone()) }
+    let by = strata.fs.group_pins(app.shell.pins, uris, listed)
+    for n in 0..by.len() {
+        let g = if n == 0 { Group { head: .Pins, title: strata.words.t("PINNED"), folded: s.sidebar_pinned_collapsed } }
+            else { let x: view strata.desktop.SidebarSection = s.sidebar_sections[n - 1]; Group { head: .Section(x.id), title: strata.words.upper(x.name), folded: x.collapsed } }
+        for i in by[n] {
+            let p: view strata.fs.Pin = app.shell.pins[i]
+            let uri = p.location.to_uri()
+            let name = alias(s, uri) ?? p.name.clone()
+            g.rows.push(dressed(s, Row { of: .Pin(i), key: "pin $uri", at: .Some(p.location.clone()), name, icon: if p.location.remote { "network" } else { "folder" }, tip: p.location.display() }))
+        }
+        if g.rows.is_empty() { if n == 0 { continue }; g.folded = false }
+        out.push(g)
     }
+    if app.shell.side.devices.is_empty() { return out }
+    let g = Group { head: .Devices, title: strata.words.t("DEVICES"), folded: s.sidebar_devices_collapsed }
+    for i in 0..app.shell.side.devices.len() {
+        let d: view strata.remote.Row = app.shell.side.devices[i]
+        let at: Option<strata.fs.Location> = if d.root is .Some(r) { .Some(r.clone()) } else { .None }
+        g.rows.push(Row { of: .Device(i), key: "device ${d.id}", at, name: device_name(s, d), icon: if d.network { "network" } else { "hard-drive" }, tip: device_tip(d) })
+    }
+    out.push(g)
     out
+}
+
+/// Puts on it what people chose for the folder.
+priv fn dressed(s: strata.desktop.Settings, move r: Row) -> Row {
+    if r.at is .Some(l) { if !l.remote {
+        if s.color_of(l.text) is .Some(c) { r.tint = c }
+        if s.icon_of(l.text) is .Some(i) { r.icon = i }
+    } }
+    r
+}
+
+/// The name people gave a pinned folder.
+priv fn alias(s: strata.desktop.Settings, uri: str) -> Option<str> { named(s.pin_aliases, uri) }
+priv fn named(t: strata.desktop.toml.Table, key: str) -> Option<str> {
+    if key.is_empty() || t.is_empty() { return .None }
+    let name = t.str_of(key) ?? return .None
+    if name.trim().is_empty() || std.text.char_count(name) > 255 || !strata.remote.shows(name) { return .None }
+    .Some(name)
+}
+
+/// What a device is called here.
+fn device_name(s: strata.desktop.Settings, d: strata.remote.Row) -> str { named(s.device_labels, d.label_key) ?? d.name.clone() }
+
+fn device_tip(d: strata.remote.Row) -> str needs { strata.sys.Sys } {
+    if d.pending { return strata.words.t("Writing data to the drive. Do not unplug it.") }
+    if d.total == 0 { return d.place.clone() }
+    let free = strata.words.size(d.total - std.num.min(d.used, d.total))
+    let all = strata.words.size(d.total)
+    if d.place.is_empty() { return strata.words.t2("%{free} free of %{total}", "free", free, "total", all) }
+    strata.words.t3("%{path} — %{free} free of %{total}", "path", d.place, "free", free, "total", all)
+}
+
+/// The key of the row that stands for `open`: the one chosen last if it still does, else the first.
+fn lit_row(all: [Group], last: str, open: strata.fs.Location) -> str {
+    let first = ""
+    for g in all {
+        for r in g.rows {
+            let .Some(at) = r.at else { continue }
+            if at != open { continue }
+            if r.key == last { return last.clone() }
+            if first.is_empty() { first = r.key.clone() }
+        }
+    }
+    first
+}
+
+// ---- where everything is
+
+@derive(Copy, Eq)
+enum Part { Rule, Heading, Line, Row }
+
+/// A part of the list at a height of it. `i` is the row's number in its group.
+@derive(Copy)
+struct Slot { part: Part, g: u64, i: u64 = 0, y: f64, h: f64 }
+
+/// Heights and gaps.
+@derive(Copy)
+struct Sizes { row: f64, gap: f64, heading: f64, pad: f64, sm: f64, usage: f64 }
+
+/// Lays the groups out below each other; answers how high all is as well.
+fn lay(all: [Group], devices: [strata.remote.Row], lit: str, m: Sizes, rail: bool) -> (Vec<Slot>, f64) {
+    let out: Vec<Slot> = []
+    let y = m.pad + m.gap
+    for g in 0..all.len() {
+        let one: view Group = all[g]
+        let last = one.head == .Devices
+        if one.head != .Places {
+            if y > m.pad + m.gap {
+                y += m.sm + m.gap
+                out.push(Slot { part: .Rule, g, y, h: 1.0 })
+                y += 1.0 + m.sm + if last { m.gap } else { 0.0 }
+            }
+            out.push(Slot { part: .Heading, g, y, h: m.heading })
+            y += m.heading
+            if !one.rows.is_empty() && !(last && one.folded) { y += m.gap }
+        }
+        for i in 0..one.rows.len() {
+            if one.folded && (last || one.rows[i].key != lit) { continue }
+            let h = m.row
+            if last && one.rows[i].of is .Device(d) {
+                if i > 0 && devices[d].first { out.push(Slot { part: .Line, g, i, y: y + 4.0, h: 1.0 }); y += 9.0 + m.gap }
+                if devices[d].total > 0 && !devices[d].pending && !rail { h += m.usage }
+            }
+            out.push(Slot { part: .Row, g, i, y, h })
+            // A pin has a gap below it that others can be dropped in; other rows have one between them.
+            y += h + if one.has_pins() || i + 1 < one.rows.len() { m.gap } else { 0.0 }
+        }
+    }
+    (out, y + m.pad)
 }
 
 /// Whether a folder can be pinned, and is. Those that are always there can't be.

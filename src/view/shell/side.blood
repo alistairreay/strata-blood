@@ -1,4 +1,5 @@
-/// The sidebar: places, pinned folders, devices.
+/// The sidebar: places, pinned folders by section, devices. What it lists is in `places.blood`, how
+/// rows are moved in `order.blood`, its menus in `side_menu.blood`.
 namespace strata.view.shell
 
 /// How much of the sidebar is shown: all, only the icons, or nothing.
@@ -7,79 +8,359 @@ pub enum Step { Full, Rail, Hidden }
 
 pub const LEAST_SIDE: f64 = 169.0
 pub const MOST_SIDE: f64 = 480.0
+priv const USUAL_SIDE: f64 = 202.0
+/// The least room that the files keep beside a full sidebar.
+priv const LEAST_FILES: f64 = 300.0
 
+/// What the sidebar remembers between passes.
+struct Side {
+    /// The key of the row that is lit.
+    lit: str = "",
+    hold: Option<Hold> = .None,
+    /// Escape ended the drag of this row, though the button is still down.
+    off: str = "",
+    /// Only icons, because the window is too narrow, and what was said about that last.
+    auto: bool = false,
+    fits: bool = true,
+    /// How wide it was when its edge was taken.
+    was: f64 = 0.0,
+    /// The keyboard is to go to the row that is lit.
+    seek: bool = false,
+    /// What the open menu is about, and the name that is being typed.
+    about: About = .Ground,
+    naming: Option<Naming> = .None,
+    devices: Vec<strata.remote.Row> = [],
+    remote: Remote = Remote {},
+    trash: Trash = Trash {},
+}
+
+/// What people chose.
 pub fn step(app: strata.view.App) -> Step {
     let s = prefs(app)
     if !s.sidebar_expanded { .Hidden } else if s.sidebar_compact { .Rail } else { .Full }
+}
+/// What is shown: in a narrow window only the icons.
+fn shown_step(app: strata.view.App) -> Step { let s = step(app); if s == .Full && app.shell.side.auto { .Rail } else { s } }
+
+/// The next step after the one that is shown.
+pub fn next_step(s: Step) -> Step { match s { .Full => .Rail, .Rail => .Hidden, .Hidden => .Full } }
+fn set_step(mut ui: strata.ui.Ui, mut app: strata.view.App, to: Step) needs { strata.sys.Sys, std.sys.Threads } {
+    app.shell.side.auto = false
+    match to {
+        .Full => { app.saved.now.sidebar_expanded = true; app.saved.now.sidebar_compact = false },
+        .Rail => app.saved.now.sidebar_compact = true,
+        .Hidden => app.saved.now.sidebar_expanded = false,
+    }
+    app.save(mut ui)
+}
+
+/// Shrinks a full sidebar once when the window becomes too narrow for it, and brings it back.
+fn Side.watch(mut s: Side, wide: f64, side: f64, full: bool) {
+    let fits = wide - side >= LEAST_FILES
+    if fits == s.fits { return }
+    s.fits = fits
+    s.auto = !fits && full
 }
 
 /// Icons of rows are drawn in boxes as high as the row, 17 of 24 pixels wide.
 priv fn glyph(cell: f64) -> f64 { (cell * 17.0 / 24.0).round() }
 
-fn side(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
-    let how = step(app)
-    if how == .Hidden { return }
-    let l: view strata.ui.Look = ui.look
-    let (high, gap, pad) = (l.sidebar.row_height, l.sidebar.row_gap, l.sidebar_card.padding)
-    let cell = std.num.min(l.control, high)
-    let rail = cell + 2.0 * pad
-    let id = strata.ui.id("side")
-    let whole = b.cut_left(if how == .Rail { rail + 1.0 } else { app.win.side })
-    ui.fill(whole, ui.look.sidebar_card.fill)
-    ui.fill(strata.ui.box(whole.right() - 1.0, whole.y, 1.0, whole.h), ui.look.sidebar_card.border)
+const LIST: str = "side"
 
-    let rows = rows(app)
-    let pins: u64 = 0
-    for r in rows { if r.pin { pins += 1 } }
-    let places = rows.len() - pins
-    let heading = ui.look.sidebar.heading_height
-    let above = ui.look.sm + gap
-    let tall = pad + gap + places.to_f64() * (high + gap)
-    if pins > 0 { tall += above + 1.0 + ui.look.sm + heading + gap + pins.to_f64() * (high + gap) }
-    let inner = whole
-    let v = ui.scroll(id.with("list"), inner, inner.w, tall + pad)
-    let y = pad + gap
-    let open: Option<strata.fs.Location> = if app.win.tabs[app.win.at].b.here() is .Some(x) { .Some(x.to_owned()) } else { .None }
-    for i in 0..rows.len() {
-        if i == places {
-            y += above
-            if how == .Rail { ui.fill(v.at(pad, y, rail - 2.0 * pad, 1.0), ui.look.sidebar.divider_color) }
-            y += 1.0 + ui.look.sm
-            title(mut ui, how, v.at(pad, y, inner.w - 2.0 * pad, heading), strata.words.t("PINNED"), cell)
-            y += heading + gap
+fn row_id(key: str) -> strata.ui.Id { strata.ui.id(LIST).with(key) }
+
+fn side(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    app.shell.side.watch(b.w, app.win.side, step(app) == .Full)
+    side_menus(mut ui, mut app)
+    let how = shown_step(app)
+    if how == .Hidden { return }
+    let rail = how == .Rail
+    let l: view strata.ui.Look = ui.look
+    let m = Sizes { row: l.sidebar.row_height, gap: l.sidebar.row_gap, heading: l.sidebar.heading_height, pad: l.sidebar_card.padding, sm: l.sm, usage: 3.0 + l.xs }
+    let (card, border) = (l.sidebar_card.fill, l.sidebar_card.border)
+    let cell = std.num.min(l.control, m.row)
+    let id = strata.ui.id(LIST)
+    let whole = b.cut_left(if rail { cell + 2.0 * m.pad + 1.0 } else { app.win.side })
+    ui.fill(whole, card)
+    ui.fill(strata.ui.box(whole.right() - 1.0, whole.y, 1.0, whole.h), border)
+
+    let all = groups(app)
+    if app.win.tabs[app.win.at].b.here() is .Some(open) { app.shell.side.lit = lit_row(all, app.shell.side.lit, open) }
+    let lit = app.shell.side.lit.clone()
+    let (slots, high) = lay(all, app.shell.side.devices, lit, m, rail)
+    let ground = ui.area(id, whole, strata.ui.DROPS)
+    if ground.right { open_side_menu(mut ui, mut app, .Ground, ground.x, ground.y) }
+    let list = id.with("list")
+    let v = ui.scroll(list, whole.trim(right: 1.0), whole.w - 1.0, high)
+    let inner = if rail { cell } else { whole.w - 2.0 * m.pad }
+    if app.shell.side.hold.is_some() { carry(mut ui, mut app, all, slots, m, whole, v) }
+    side_keys(mut ui, mut app, all, slots, list)
+
+    let pitch = m.row + m.gap
+    let raised: Option<Slot> = .None
+    for s in slots {
+        let g: view Group = all[s.g]
+        if s.part == .Row && app.shell.side.hold is .Some(h) { if h.key == g.rows[s.i].key { raised = .Some(s); continue } }
+        let y = s.y
+        if app.shell.side.hold is .Some(h) {
+            let by = h.shift(s.g, if s.part == .Row { s.i } else { 0 }, g.rows.len(), pitch)
+            // A heading stays when only its rows make room.
+            if s.part != .Row && h.other is .Some((og, _)) && og >= s.g { by = 0.0 }
+            if s.part != .Row && h.other is .None { by = 0.0 }
+            y += ui.ease(id.with("shift").at(s.g).at(s.i).at(if s.part == .Row { 1u64 } else { 0u64 }), by, 160.0)
         }
-        let r = v.at(pad, y, inner.w - 2.0 * pad, high)
-        y += high + gap
+        let r = v.at(m.pad, y, inner, s.h)
         if !ui.sees(r) { continue }
-        row(mut ui, mut app, id, rows[i], r, how, cell, open is .Some(x) && x == rows[i].at)
+        match s.part {
+            .Rule => if rail { ui.fill(r, ui.look.sidebar.divider_color) },
+            .Line => ui.fill(r.trim(left: if rail { 2.0 } else { 10.0 }, right: if rail { 2.0 } else { 10.0 }), ui.look.sidebar.divider_color),
+            .Heading => heading(mut ui, mut app, g, r, rail, cell),
+            .Row => side_row(mut ui, mut app, g, s, r, rail, m, cell, lit),
+        }
+    }
+    if raised is .Some(s) && app.shell.side.hold is .Some(h) {
+        let r = v.at(m.pad, std.num.clamp(h.y - h.grab, 0.0, std.num.max(high - m.row, 0.0)), inner, m.row)
+        ui.shadow(r, 12.0, 3.0, ui.look.sidebar.row_radius)
+        ui.fill(r, strata.ui.color.opaque(card), ui.look.sidebar.row_radius)
+        ui.fill(r, ui.look.pressed, ui.look.sidebar.row_radius)
+        side_row(mut ui, mut app, all[s.g], s, r, rail, m, cell, lit)
     }
     ui.scroll_end(v)
-    if how == .Full {
-        let grip = strata.ui.box(whole.right() - ui.look.sm / 2.0, whole.y, ui.look.sm + 1.0, whole.h)
-        app.win.side = std.num.clamp(app.win.side + ui.split(id.with("grip"), grip), LEAST_SIDE, MOST_SIDE)
+    if !rail { width_grip(mut ui, mut app, id.with("grip"), whole) }
+}
+
+/// The edge that makes the sidebar wider; two presses bring back the usual width.
+priv fn width_grip(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, whole: strata.ui.Box) {
+    let wide = ui.look.sm + 1.0
+    let t = ui.area(id, whole.trim(left: whole.w - wide), strata.ui.DRAGS)
+    if t.hovered || t.down {
+        ui.cursor(.Columns)
+        ui.fill(whole.trim(left: whole.w - 1.0), ui.look.border_focus)
+    }
+    if t.pressed && t.count == 2 { app.win.side = USUAL_SIDE } else if t.down && t.dx != 0.0 { app.win.side = std.num.clamp(t.x - t.from_x + app.shell.side.was, LEAST_SIDE, MOST_SIDE) }
+    if t.pressed { app.shell.side.was = app.win.side }
+}
+
+/// A section's name, which folds it.
+priv fn heading(mut ui: strata.ui.Ui, mut app: strata.view.App, g: Group, b: strata.ui.Box, rail: bool, cell: f64) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = head_id(g.head)
+    let t = ui.press(id, b)
+    let l: view strata.ui.Look = ui.look
+    let (md, hover, radius, line) = (l.md, l.sidebar.hover_fill, l.sidebar.row_radius, l.sidebar.divider_color)
+    let ink = strata.ui.color.fade(l.icon_accent, 0.65)
+    if t.hovered { ui.fill(b, hover, radius) }
+    let arrow = if g.folded { "chevron-right" } else { "chevron-down" }
+    let size = ((ui.look.icon_sm + ui.look.icon_md) / 2.0).round()
+    if rail {
+        ui.icon(b, arrow, ink, size)
+        ui.tip(id, b, g.title)
+    } else {
+        let st = ui.look.gtk(0.74, strata.ui.UI_BOLD).in_color(ui.look.text_muted)
+        st.hinted = false
+        let r = b.trim(left: ((cell - glyph(cell)) / 2.0).floor(), right: 2.0)
+        ui.icon(r.cut_right(size, md), arrow, ink, size)
+        if g.folded && !g.rows.is_empty() {
+            let n = strata.words.integer(g.rows.len())
+            let w = ui.text_width(n, st).ceil()
+            let _ = ui.label(r.cut_right(w, md), n, st)
+        }
+        let w = std.num.min(ui.text_width(g.title, st).ceil(), r.w - 2.0 * md)
+        let _ = ui.label(r.cut_left(w, md), g.title, st)
+        ui.fill(strata.ui.box(r.x, (r.y + r.h / 2.0).floor(), r.w, 1.0), line)
+    }
+    ui.say(id, .Heading, g.title, b, if g.folded { 0 } else { strata.ui.EXPANDED }, strata.words.count("items", g.rows.len()))
+    ui.focus_ring(id, b, radius)
+    if t.clicked { fold(mut ui, mut app, g.head, !g.folded) }
+    let asked = ui.own_key(id, "Menu|Shift+F10")
+    if t.right || asked {
+        open_side_menu(mut ui, mut app, .Head(g.head), if asked { b.x } else { t.x }, if asked { b.bottom() } else { t.y })
+    }
+}
+fn head_id(h: Head) -> strata.ui.Id {
+    match h { .Places => row_id("head places"), .Pins => row_id("head pins"), .Section(n) => row_id("head").at(n.to_u64()), .Devices => row_id("head devices") }
+}
+
+priv fn fold(mut ui: strata.ui.Ui, mut app: strata.view.App, h: Head, on: bool) needs { strata.sys.Sys, std.sys.Threads } {
+    match h {
+        .Places => return,
+        .Pins => app.saved.now.sidebar_pinned_collapsed = on,
+        .Devices => app.saved.now.sidebar_devices_collapsed = on,
+        .Section(n) => { let _ = strata.desktop.collapse_section(mut app.saved.now.sidebar_sections, n, on) },
+    }
+    app.save(mut ui)
+}
+
+priv fn side_row(mut ui: strata.ui.Ui, mut app: strata.view.App, g: Group, s: Slot, b: strata.ui.Box, rail: bool, m: Sizes, cell: f64, lit: str) needs { strata.ui.Kit, std.sys.Threads } {
+    let r: view Row = g.rows[s.i]
+    let id = row_id(r.key)
+    let device: Option<u64> = if r.of is .Device(n) { .Some(n) } else { .None }
+    let busy = if device is .Some(n) { app.shell.side.devices[n].pending } else { false }
+    let t = if busy { ui.area(id, b) } else { ui.press(id, b, true) }
+    let held = app.shell.side.hold is .Some(h) && h.key == r.key
+    let l: view strata.ui.Look = ui.look
+    let on = lit == r.key
+    let (radius, md) = (l.sidebar.row_radius, l.md)
+    let ink = if on { l.sidebar.selected_text } else { l.text_base }
+    let face = if r.tint != 0 { r.tint } else if on { l.sidebar.selected_icon } else { l.icon_accent }
+    let fill = if on { l.sidebar.selected_fill } else if t.hovered && !busy && !held { l.sidebar.hover_fill } else { 0 }
+    if fill != 0 { ui.fill(b, fill, radius) }
+    let c = b.wide(b.w)
+    c.h = m.row
+    let had = ui.fade(if busy { 0.5 } else { 1.0 })
+    ui.icon(c.cut_left(cell, md), r.icon, face, glyph(cell))
+    ui.unfade(had)
+    if !rail {
+        c = c.trim(right: md)
+        if device is .Some(n) { device_end(mut ui, mut app, n, id, mut c, b, m, cell) }
+        let dim = ui.fade(if busy { 0.5 } else { 1.0 })
+        let _ = ui.label(c, r.name, ui.look.ui_compact.in_color(ink))
+        ui.unfade(dim)
+        if g.head != .Places { ui.tip(id, b, r.tip) }
+    } else { ui.tip(id, b, if r.tip.is_empty() || g.head == .Places { r.name.clone() } else { "${r.name} — ${r.tip}" }) }
+    ui.say(id, .Link, r.name, b, if on { strata.ui.SELECTED } else { 0 }, r.tip)
+    ui.focus_ring(id, b, radius)
+
+    if t.clicked { open_row(mut ui, mut app, r) }
+    if t.middle && r.at is .Some(at) { app.todo.push(.NewTab { to: at.clone(), behind: true }) }
+    let asked = ui.own_key(id, "Menu|Shift+F10")
+    if t.right || asked {
+        open_side_menu(mut ui, mut app, .Row(r.key.clone(), r.of), if asked { b.x } else { t.x }, if asked { b.bottom() } else { t.y })
+        if r.of == .Place(TRASH) { look_at_trash(mut app) }
+    }
+    if t.pressed { app.shell.side.off = "" }
+    if t.dragging && !t.finger && device is .None && !g.folded && app.shell.side.hold is .None && app.shell.side.off != r.key {
+        app.shell.side.hold = .Some(Hold { key: r.key.clone(), group: s.g, from: s.i, grab: t.from_y - b.y, y: s.y + t.y - b.y })
+        ui.again()
+    }
+    if t.released && held { ui.again() }
+}
+
+/// Goes where a row leads; a device is mounted first.
+fn open_row(mut ui: strata.ui.Ui, mut app: strata.view.App, r: Row) needs { strata.ui.Kit } {
+    app.shell.side.lit = r.key.clone()
+    if r.at is .Some(at) { app.win.tabs[app.win.at].b.go_to(at.clone()) } else if r.of is .Device(n) { app.shell.side.remote.work.push(.Mount { id: app.shell.side.devices[n].id.clone(), open: true }) }
+}
+
+/// Goes on with a drag, and ends it.
+priv fn carry(mut ui: strata.ui.Ui, mut app: strata.view.App, all: [Group], slots: [Slot], m: Sizes, whole: strata.ui.Box, v: strata.ui.View) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(h) = std.mem.replace(mut app.shell.side.hold, .None) else { return }
+    // The rows may have changed meanwhile.
+    if h.group >= all.len() || h.from >= all[h.group].rows.len() || all[h.group].rows[h.from].key != h.key { return }
+    if ui.key("Escape") { app.shell.side.off = h.key.clone(); return }
+    let (px, py) = ui.pointer()
+    let (_, y) = v.of(px, py)
+    h.y = y
+    h.to = .None
+    h.other = .None
+    let pitch = m.row + m.gap
+    if px >= whole.x && px <= whole.right() {
+        let top = 0.0
+        for s in slots { if s.part == .Row && s.g == h.group && s.i == 0 { top = s.y } }
+        h.to = landing((y - top - m.row / 2.0) / pitch, all[h.group].rows.len(), m.row, m.gap)
+        if all[h.group].has_pins() { h.other = other_list(all, slots, h.group, y, pitch); if h.other.is_some() { h.to = .None } }
+    }
+    if ui.holds(row_id(h.key)) { app.shell.side.hold = .Some(h); ui.again_in(200.0); return }
+    drop_row(mut ui, mut app, all, h)
+}
+
+/// The list of pins at a height, if it is another one than `from`, and above which of its rows. A list
+/// reaches from its heading to the next one; a folded one takes everything at its end.
+fn other_list(all: [Group], slots: [Slot], from: u64, y: f64, pitch: f64) -> Option<(u64, u64)> {
+    for n in 0..slots.len() {
+        let s = slots[n]
+        if s.part != .Heading || !all[s.g].has_pins() || y < s.y { continue }
+        let end = s.y + s.h + pitch
+        let above: u64 = 0
+        for k in n + 1..slots.len() {
+            if slots[k].part == .Heading { end = slots[k].y; break }
+            if slots[k].part != .Row { continue }
+            end = slots[k].y + slots[k].h + pitch
+            if slots[k].y + slots[k].h / 2.0 < y { above += 1 }
+        }
+        if y >= end { continue }
+        if s.g == from { return .None }
+        return .Some((s.g, if all[s.g].folded { all[s.g].rows.len() } else { above }))
+    }
+    .None
+}
+
+priv fn drop_row(mut ui: strata.ui.Ui, mut app: strata.view.App, all: [Group], h: Hold) needs { strata.sys.Sys, std.sys.Threads } {
+    let g: view Group = all[h.group]
+    ui.again()
+    if h.other is .Some((og, at)) {
+        let .Some(what) = g.rows[h.from].at else { return }
+        let into: Option<u32> = if all[og].head is .Section(n) { .Some(n) } else { .None }
+        if strata.desktop.assign_pins(mut app.saved.now.sidebar_sections, [what.to_uri()], into) { app.save(mut ui) }
+        let rows: view Vec<Row> = all[og].rows
+        if !rows.is_empty() { move_pin(mut app, what, if at > 0 { rows[at - 1].at.clone() } else { .None }, if at < rows.len() { rows[at].at.clone() } else { .None }) }
+        return
+    }
+    if h.to == .None || h.to.place(h.from, g.rows.len()) == h.from { return }
+    match g.rows[h.from].of {
+        .Place(kind) => {
+            let (i, after) = h.to.beside()
+            let .Place(target) = g.rows[i].of else { return }
+            let order = place_order(app.saved.now.sidebar_order)
+            if !move_next(mut order, kind, target, after) { return }
+            app.saved.now.sidebar_order.clear()
+            for k in order { app.saved.now.sidebar_order.push(strata.desktop.SIDEBAR[k].clone()) }
+            app.save(mut ui)
+        },
+        .Pin(_) => {
+            let .Some(what) = g.rows[h.from].at else { return }
+            match h.to {
+                .On(i, true) => move_pin(mut app, what, g.rows[i].at.clone(), .None),
+                .On(i, false) => move_pin(mut app, what, .None, g.rows[i].at.clone()),
+                .Gap(i) => move_pin(mut app, what, if i > 0 { g.rows[i - 1].at.clone() } else { .None }, if i < g.rows.len() { g.rows[i].at.clone() } else { .None }),
+                .None => {},
+            }
+        },
+        .Device(_) => {},
     }
 }
 
-priv fn title(mut ui: strata.ui.Ui, how: Step, b: strata.ui.Box, s: str, cell: f64) needs { strata.ui.Kit } {
-    if how == .Rail { return }
-    let st = ui.look.gtk(0.74, strata.ui.UI_BOLD).in_color(ui.look.text_muted)
-    let left = ((cell - glyph(cell)) / 2.0).floor()
-    let w = ui.label(b.trim(left: left), s, st)
-    ui.fill(strata.ui.box(b.x + left + w + 8.0, (b.y + b.h / 2.0).floor(), b.w - left - w - 16.0, 1.0), ui.look.sidebar.divider_color)
+priv fn move_pin(mut app: strata.view.App, what: strata.fs.Location, move after: Option<strata.fs.Location>, move before: Option<strata.fs.Location>) needs { strata.sys.Sys, std.sys.Threads } {
+    change_pins(mut app, .Move { location: what.clone(), after, before })
+}
+/// Changes the pinned folders: here at once, and in the file on a thread.
+fn change_pins(mut app: strata.view.App, move e: strata.fs.PinEdit) needs { strata.sys.Sys, std.sys.Threads } {
+    let _ = strata.fs.edit_pins(mut app.shell.pins, e)
+    app.shell.pin_id = app.files.pins(e)
 }
 
-priv fn row(mut ui: strata.ui.Ui, mut app: strata.view.App, root: strata.ui.Id, r: Row, b: strata.ui.Box, how: Step, cell: f64, on: bool) needs { strata.ui.Kit } {
-    let id = root.with(if r.pin { "pin" } else { "place" }).with(r.at.to_uri())
-    let t = ui.press(id, b)
-    let l: view strata.ui.Look = ui.look
-    let (radius, ink, face) = (l.sidebar.row_radius, l.sidebar.selected_text, l.sidebar.selected_icon)
-    let fill = if on { l.sidebar.selected_fill } else if t.hovered { l.sidebar.hover_fill } else { 0 }
-    if fill != 0 { ui.fill(b, fill, radius) }
-    let c = b
-    ui.icon(c.cut_left(cell, ui.look.md), r.icon, face, glyph(cell))
-    if how == .Full { let _ = ui.label(c.trim(right: ui.look.md), r.name, ui.look.ui_compact.in_color(ink)) } else { ui.tip(id, b, r.name) }
-    ui.say(id, .Link, r.name, b)
-    ui.focus_ring(id, b, radius)
-    if t.clicked { app.win.tabs[app.win.at].b.go_to(r.at.clone()) }
-    if t.middle { app.todo.push(.NewTab { to: r.at.clone(), behind: true }) }
+/// The arrows in the sidebar.
+priv fn side_keys(mut ui: strata.ui.Ui, mut app: strata.view.App, all: [Group], slots: [Slot], list: strata.ui.Id) needs { strata.ui.Kit } {
+    let ids: Vec<(strata.ui.Id, f64, f64)> = []
+    let lit: Option<u64> = .None
+    for s in slots {
+        if s.part == .Heading { ids.push((head_id(all[s.g].head), s.y, s.h)) }
+        if s.part == .Row {
+            if all[s.g].rows[s.i].key == app.shell.side.lit { lit = .Some(ids.len()) }
+            ids.push((row_id(all[s.g].rows[s.i].key), s.y, s.h))
+        }
+    }
+    if ids.is_empty() { return }
+    let to: Option<u64> = .None
+    let at: Option<u64> = .None
+    for i in 0..ids.len() { if ui.has_focus(ids[i].0) { at = .Some(i) } }
+    if app.shell.side.seek { app.shell.side.seek = false; to = .Some(lit ?? 0) }
+    else if at is .Some(i) {
+        if ui.key("Down") { to = .Some(std.num.min(i + 1, ids.len() - 1)) }
+        else if ui.key("Up") { if i == 0 { ui.focus(toggle_id(), true); return }; to = .Some(i - 1) }
+        else if ui.key("Home") { to = .Some(0) } else if ui.key("End") { to = .Some(ids.len() - 1) }
+        else if ui.key("Right|Escape") { strata.view.files.focus(mut ui, app); return }
+        else { let _ = ui.key("Left") }
+    } else { return }
+    if to is .Some(n) {
+        ui.focus(ids[n].0, true)
+        ui.reveal(list, strata.ui.box(0.0, ids[n].1, 1.0, ids[n].2), 8.0)
+    }
+}
+/// Whether the keyboard is in the sidebar.
+fn side_has_keys(ui: strata.ui.Ui, app: strata.view.App) -> bool needs { strata.sys.Sys } {
+    for g in groups(app) {
+        if ui.has_focus(head_id(g.head)) { return true }
+        for r in g.rows { if ui.has_focus(row_id(r.key)) { return true } }
+    }
+    false
 }
