@@ -95,6 +95,9 @@ pub linear struct Previews {
     pub o: Options,
     /// Operations that change files say so here, and wait until nobody has them open.
     priv activity: strata.fs.Activity,
+    /// What plays, and how many do.
+    pub voices: strata.preview.media.Voices,
+    pub players: u32,
 }
 
 priv fn event_fd(flags: i32) -> i32 needs { strata.sys.Sys } {
@@ -116,7 +119,7 @@ pub fn Previews.new(move o: Options, move activity: strata.fs.Activity) -> Previ
         bell: event_fd(1), // EFD_SEMAPHORE: one thread wakes for each ring
         fd: event_fd(0),
         next: 1,
-        o, activity,
+        o, activity, voices: strata.preview.media.Voices.new(), players: 0,
     }
 }
 
@@ -222,8 +225,24 @@ pub fn Previews.take(mut p: Previews, now: i64) -> Vec<Event> needs { strata.sys
 pub fn Previews.close(p: Previews, mut f: Film) needs { strata.sys.Sys } {
     if f.line < 0 { return }
     f.drop_it()
-    p.activity.let_go(f.hold)
-    let last = std.sync.Shared.with_mutex(p.desk, { mut d => d.films.retain { x => x.1 != f.hold }; d.films.is_empty() && d.threads == 0 })
+    p.let_go(f.hold)
+}
+/// Ends any other job that goes on.
+pub fn Previews.hang_up(p: Previews, mut l: Live) needs { strata.sys.Sys } {
+    if l.line < 0 { return }
+    l.drop_it()
+    p.let_go(l.hold)
+}
+fn Live.drop_it(mut l: Live) needs { strata.sys.Sys } {
+    shut(l.line)
+    shut(l.memory)
+    if l.helper is .Some(h) { h.stop(); l.helper = .None }
+    l.line = -1
+    l.memory = -1
+}
+priv fn Previews.let_go(p: Previews, hold: u64) needs { strata.sys.Sys } {
+    p.activity.let_go(hold)
+    let last = std.sync.Shared.with_mutex(p.desk, { mut d => d.films.retain { x => x.1 != hold }; d.films.is_empty() && d.threads == 0 })
     if last { std.sync.Shared.with_mutex(p.place, { mut p => p.end() }) }
 }
 
@@ -246,7 +265,8 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
         d.close_lent(0)
     })
     for _ in 0..p.threads.len() { ring(p.bell) }
-    let Previews { seer, desk, place, threads, bell, fd, activity, .. } = move p
+    let Previews { seer, desk, place, threads, bell, fd, activity, voices, .. } = move p
+    voices.stop()
     activity.release()
     std.sync.Shared.release_mutex(move seer)
     // A thread that waits for a disk or a server that doesn't answer is left behind.
@@ -282,9 +302,9 @@ priv fn release(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { strata
 // ---- the threads
 
 /// Those that take much memory or CPU: one processor stays free for the others.
-priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot => false, .Show | .Film | .Members | .Pages | .Png => true } }
+priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot | .Facts => false, _ => true } }
 /// Its answer stays bound to a process: it is no use a second time.
-priv fn Kind.stays(k: Kind) -> bool { k == .Film || k == .Pages }
+priv fn Kind.stays(k: Kind) -> bool { k == .Film || k == .Pages || k.live() }
 
 enum Step { Do(Task), Wait, Leave { last: bool } }
 
@@ -302,6 +322,7 @@ priv fn Desk.forget(mut d: Desk, id: u64) -> Vec<u64> needs { strata.sys.Sys, Ke
     for i in 0..d.done.len() {
         if id != 0 && d.done[i].id != id { continue }
         if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); holds.push(f.hold); d.films.retain { x => x.1 != f.hold } }
+        if d.done[i].answer is .Live(l) { let live = l.clone(); live.drop_it(); holds.push(l.hold); d.films.retain { x => x.1 != l.hold } }
         if d.done[i].answer is .Book(b) {
             for f in d.films { if f.0 == b.id { holds.push(f.1) } }
             d.films.retain { x => x.0 != b.id }
@@ -361,8 +382,9 @@ priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
                 if rung { hush(w.bell) }
                 next = std.sync.Shared.with_mutex(w.desk, { mut d =>
                     d.idle -= 1
-                    // Nobody needed this thread for a while.
-                    if !rung && d.waiting.is_empty() { d.leave() } else { d.step() }
+                    // Nobody needed this thread for a while. But a helper is killed when the thread that started it
+                    // ends (PR_SET_PDEATHSIG), and an animation, a book or a clip with it.
+                    if !rung && d.waiting.is_empty() && d.busy.is_empty() && d.films.is_empty() { d.leave() } else { d.step() }
                 })
             },
         }
@@ -391,14 +413,18 @@ priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } 
     let holds: Vec<u64> = []
     if hold is .Some(h) {
         answer = w.answer(t, mut keep)
-        if answer is .Film(f) { let film = f.clone(); film.hold = h; answer = .Film(film) }
-        else if answer is .Book(_) { held = h }
-        else { w.activity.let_go(h) }
+        match answer {
+            .Film(f) => { let film = f.clone(); film.hold = h; answer = .Film(film) },
+            .Live(l) => { let live = l.clone(); live.hold = h; answer = .Live(live) },
+            .Book(_) => held = h,
+            _ => w.activity.let_go(h),
+        }
     }
     let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
         let gone = d.busy.any { b => b.id == t.id && b.gone }
         if keep is .None || gone { d.busy.retain { b => b.id != t.id } }
         if answer is .Film(f) { d.films.push((t.id, f.hold)) }
+        if answer is .Live(l) { d.films.push((t.id, l.hold)) }
         if answer is .Book(b) {
             d.films.push((t.id, held))
             d.lent.push(Lent { id: t.id, line: b.line, memory: b.memory, room: t.q.room(), helper: b.helper })
@@ -420,7 +446,7 @@ priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } 
 
 /// How much of a file the original reads at most.
 priv fn Kind.input_most(k: Kind) -> u64 {
-    match k { .Image | .Film | .Pages => PICTURE_FILE_MOST, .Show | .Shot | .Members | .Png => std.i64.MAX.to_u64() }
+    match k { .Image | .Film | .Pages => PICTURE_FILE_MOST, _ => std.i64.MAX.to_u64() }
 }
 
 priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer needs { strata.sys.Sys, Kernel } {
@@ -448,6 +474,8 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     // What goes into the shared cache has always the same size.
     if t.shared { q.width = THUMB_EDGE; q.height = THUMB_EDGE }
     let answer = w.make(t.id, q, file)
+    // A job that goes on is nobody else's, and what plays may grow while it does.
+    if answer is .Live(_) { shut(file); return answer }
     // The same file, unchanged, or it isn't this file's picture. Texts may grow while they are read.
     let now = stat_of(file)
     shut(file)
@@ -503,16 +531,16 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
     let until = strata.sys.now_ms() + PATIENCE
     let first: Answer = .Failed(.Unsupported)
     let own: Reason = .Unsupported
-    for inner in [true, false] {
-        if !inner && (q.kind == .Film || q.kind == .Members) { break }
-        if inner && (q.kind == .Pages || q.kind == .Image && q.ext == "pdf") { continue }
+    for inner in q.kind.cages() {
+        if inner && q.kind == .Image && q.ext == "pdf" { continue }
         let again = true
         while true {
             let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
             let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if own == .Unsupported { .Failed(r) } else { .Failed(own) } }
             let answer = w.wait_for(h, id, q, file, inner, once, until)
-            // This one stays with the document.
+            // This one stays with the document, or the player.
             if once && answer is .Some(.Book(b)) { let book = b.clone(); book.helper = .Some(h); return .Book(book) }
+            if once && answer is .Some(.Live(l)) { let live = l.clone(); live.helper = .Some(h); return .Live(live) }
             if once { h.stop() }
             match answer {
                 .Some(.Failed(.Forbidden)) => {
@@ -602,7 +630,7 @@ pub fn below(path: [u8], folder: [u8]) -> bool {
 struct Known { path: Vec<u8>, stat: Stat, q: Request, answer: Answer, at: i64 }
 
 priv fn Answer.size(a: Answer) -> u64 {
-    match a { .Picture(p) => p.words.len() * 4, .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Members(m) => m.all.len() * 32 + m.names.len(), .Png(p) => p.data.len(), .Film(_) | .Book(_) | .Leaf(_) | .Failed(_) => 0 }
+    match a { .Picture(p) => p.words.len() * 4, .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Members(m) => m.all.len() * 32 + m.names.len(), .Facts(_) => 1024, .Png(p) => p.data.len(), .Film(_) | .Book(_) | .Leaf(_) | .Live(_) | .Failed(_) => 0 }
 }
 
 priv fn Desk.recall(mut d: Desk, like: Known) -> Option<Answer> {

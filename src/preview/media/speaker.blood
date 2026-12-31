@@ -1,0 +1,153 @@
+/// Where sound goes out: PulseAudio's library, which PipeWire serves too, or ALSA's. Without either, or without
+/// anyone who answers them, it only takes as long as the sound would. All sound is 48000 times a second two numbers
+/// of 16 bits.
+namespace strata.preview.media
+
+pub const HZ: i64 = 48_000
+/// Bytes of a moment: both sides.
+const BOTH: u64 = 4
+/// So much waits in it: enough for a machine that is busy, and little enough that the volume follows the hand.
+const WAITS_MS: i64 = 200
+
+@derive(Copy, Eq, Show)
+enum Way { Closed, Pulse, Alsa, Nobody }
+
+struct Speaker {
+    way: Way = .Closed,
+    /// The library, what it gave us, and a page for its answers with room for a block after it.
+    lib: u64 = 0,
+    at: u64 = 0,
+    page: u64 = 0,
+    /// Nobody: when it began, in microseconds, and how much it took since.
+    since: i64 = 0,
+    taken: i64 = 0,
+}
+const PAGE: u64 = 4096
+const BLOCK_MOST: u64 = 65536
+
+/// The `int` a function answered, out of the word it was answered in.
+priv fn int(v: u64) -> i64 { let w = v & 0xffff_ffff; if w < 0x8000_0000 { w.to_i64() } else { w.to_i64() - 0x1_0000_0000 } }
+/// A `long`.
+priv fn long(v: u64) -> i64 { if strata.sys.narrow() { int(v) } else { v.to_i64() } }
+
+fn micros_now() -> i64 { (std.perf.now_ns() / 1000).to_i64() }
+
+priv fn Speaker.ask(s: Speaker, name: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0, g: u64 = 0) -> u64 needs { strata.sys.Sys } {
+    let fp = strata.sys.function(s.lib, name)
+    if fp == 0 { ~0u64 } else { strata.sys.call(fp, a, b, c, d, e, f, g) }
+}
+
+fn Speaker.open(mut s: Speaker) needs { strata.sys.Sys } {
+    if s.way != .Closed { return }
+    if s.page == 0 { s.page = strata.sys.map_pages(PAGE + BLOCK_MOST) }
+    if s.page == 0 || !(s.open_pulse() || s.open_alsa()) { s.nobody() }
+}
+fn Speaker.nobody(mut s: Speaker) { s.way = .Nobody; s.since = micros_now(); s.taken = 0 }
+fn Speaker.free(mut s: Speaker) needs { strata.sys.Sys } { if s.page != 0 { let _ = strata.sys.Sys.munmap(s.page, PAGE + BLOCK_MOST); s.page = 0 } }
+
+priv fn Speaker.open_pulse(mut s: Speaker) -> bool needs { strata.sys.Sys } {
+    s.lib = strata.sys.library(["libpulse-simple.so.0"])
+    let new = if s.lib == 0 { 0 } else { strata.sys.function(s.lib, "pa_simple_new") }
+    if new == 0 { return false }
+    let bytes = (HZ * WAITS_MS / 1000).to_u32() * 4
+    let head = std.bytes.Bytes.new()
+    // The name, then what is heard: 16 bits (PA_SAMPLE_S16LE), the rate, two channels.
+    head.push_bytes("Strata\0\0")
+    for v in [3u32, HZ.to_u32(), 2] { head.push_u32_le(v) }
+    // The most it may keep, how much it should, when it begins, how much it asks for at a time.
+    for v in [bytes * 2, bytes, bytes / 2, bytes / 5, 0xffff_ffff] { head.push_u32_le(v) }
+    let _ = strata.sys.Sys.copy_to(s.page, head.view_of(), head.len())
+    s.at = strata.sys.call_nine(new, [0, s.page, 1, 0, s.page, s.page + 8, 0, s.page + 20, s.page + 64])
+    if s.at == 0 { return false }
+    s.way = .Pulse
+    true
+}
+
+priv fn Speaker.open_alsa(mut s: Speaker) -> bool needs { strata.sys.Sys } {
+    s.lib = strata.sys.library(["libasound.so.2"])
+    if s.lib == 0 { return false }
+    let _ = strata.sys.Sys.copy_to(s.page, "default\0", 8)
+    if int(s.ask("snd_pcm_open", s.page + 64, s.page, 0, 0)) != 0 { return false }
+    s.at = strata.preview.word_at(s.page + 64)
+    // Little ends first, 16 bits; the two sides next to each other; resampled if it must be.
+    if s.at == 0 || int(s.ask("snd_pcm_set_params", s.at, 2, 3, 2, HZ.to_u64(), 1, (WAITS_MS * 1000).to_u64())) != 0 {
+        if s.at != 0 { let _ = s.ask("snd_pcm_close", s.at) }
+        return false
+    }
+    s.way = .Alsa
+    true
+}
+
+/// Silent at once; what was waiting in it is lost.
+fn Speaker.close(mut s: Speaker) needs { strata.sys.Sys } {
+    match s.way {
+        .Pulse => { let _ = s.ask("pa_simple_free", s.at) },
+        .Alsa => { let _ = s.ask("snd_pcm_drop", s.at); let _ = s.ask("snd_pcm_close", s.at) },
+        _ => {},
+    }
+    s.way = .Closed
+    s.at = 0
+}
+/// The same, but it stays open for other sound.
+fn Speaker.hush(mut s: Speaker) needs { strata.sys.Sys } {
+    match s.way {
+        .Pulse => { if int(s.ask("pa_simple_flush", s.at, s.page + 64)) < 0 { s.close() } },
+        .Alsa => { let _ = s.ask("snd_pcm_drop", s.at); if int(s.ask("snd_pcm_prepare", s.at)) < 0 { s.close() } },
+        .Nobody => { s.since = micros_now(); s.taken = 0 },
+        .Closed => {},
+    }
+}
+
+/// Takes a block, and waits until there is room for it. False when nothing is there any more that could take it.
+fn Speaker.put(mut s: Speaker, d: [u8]) -> bool needs { strata.sys.Sys } {
+    let n = std.num.min(d.len(), BLOCK_MOST)
+    match s.way {
+        .Pulse => {
+            let _ = strata.sys.Sys.copy_to(s.page + PAGE, d, n)
+            int(s.ask("pa_simple_write", s.at, s.page + PAGE, n, s.page + 64)) >= 0
+        },
+        .Alsa => {
+            let _ = strata.sys.Sys.copy_to(s.page + PAGE, d, n)
+            let done: u64 = 0
+            let tries: u32 = 0
+            while done < n / BOTH {
+                let got = long(s.ask("snd_pcm_writei", s.at, s.page + PAGE + done * BOTH, n / BOTH - done))
+                if got > 0 { done += got.to_u64(); continue }
+                // It had run dry, or the machine was asleep.
+                tries += 1
+                if tries > 3 || int(s.ask("snd_pcm_recover", s.at, (0x1_0000_0000 + got).to_u64(), 1)) < 0 { return false }
+            }
+            true
+        },
+        .Nobody => {
+            s.taken += (n / BOTH).to_i64()
+            let ahead = s.taken * 1000 / HZ - (micros_now() - s.since) / 1000 - WAITS_MS
+            if ahead > 0 { strata.fs.nap(ahead.to_i32()) }
+            true
+        },
+        .Closed => false,
+    }
+}
+
+/// How long it takes until something that is put in now is heard, in microseconds.
+fn Speaker.delay(s: Speaker) -> i64 needs { strata.sys.Sys } {
+    match s.way {
+        .Pulse => { let v = s.ask("pa_simple_get_latency", s.at, s.page + 64); if v > 10_000_000 { 0 } else { v.to_i64() } },
+        .Alsa => {
+            if int(s.ask("snd_pcm_delay", s.at, s.page + 64)) < 0 { return 0 }
+            std.num.clamp(long(strata.preview.word_at(s.page + 64)), 0, HZ * 10) * 1_000_000 / HZ
+        },
+        .Nobody => std.num.max(s.taken * 1_000_000 / HZ - (micros_now() - s.since), 0),
+        .Closed => 0,
+    }
+}
+
+/// Waits until all of it was heard.
+fn Speaker.drain(s: Speaker) needs { strata.sys.Sys } {
+    match s.way {
+        .Pulse => { let _ = s.ask("pa_simple_drain", s.at, s.page + 64) },
+        .Alsa => { let _ = s.ask("snd_pcm_drain", s.at) },
+        .Nobody => strata.fs.nap((s.delay() / 1000).to_i32()),
+        .Closed => {},
+    }
+}

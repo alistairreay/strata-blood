@@ -1,0 +1,326 @@
+/// What is heard of a clip: a thread takes the sound out of ffmpeg's pipe, makes it as loud as was asked for, and
+/// gives it to the speaker. So nothing that the interface does can make it stutter, and it can say at any time
+/// what is heard right now: the pictures follow that.
+namespace strata.preview.media
+
+/// A block is a 25th of a second.
+priv const BLOCK: u64 = 7680
+/// What was put out last, for the levels, and to begin again exactly where it was stopped.
+priv const PAST: u64 = 262_144
+
+/// What the player and the thread tell each other. Places are microseconds in the clip.
+struct Desk {
+    // Told to the thread.
+    stop: bool = false,
+    going: bool = false,
+    /// A new pipe with sound from `at` on, which the thread takes over; -1 for none.
+    fresh: bool = false,
+    pipe: i32 = -1,
+    at: i64 = 0,
+    /// It stopped here: it goes on from here.
+    held: i64 = -1,
+    volume: f64 = 1.0,
+    /// It rises from silence in the first so many microseconds that are heard.
+    rise: i64 = 0,
+
+    // Told by the thread.
+    /// What was heard at the time `stamp`, and how far what the speaker has goes.
+    heard: i64 = 0,
+    stamp: i64 = 0,
+    until: i64 = 0,
+    /// The two above are of the last pipe.
+    runs: bool = false,
+    /// `until` is the end of it.
+    last: bool = false,
+    /// Nobody can hear it.
+    silent: bool = false,
+    past: Vec<u8>,
+    /// How much was put into `past` since the last pipe began.
+    put: u64 = 0,
+    /// Its thread, when it didn't end in time: the speaker didn't answer.
+    left: Vec<std.sys.Thread<()>>,
+}
+
+struct Singer { desk: std.sync.Shared<std.sync.Mutex<Desk>>, bell: i32, ready: i32 }
+
+linear struct Voice {
+    id: u32,
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>,
+    bell: i32,
+    thread: std.sys.Thread<()>,
+}
+
+/// The voices of all players.
+pub linear struct Voices {
+    priv next: u32 = 1,
+    priv all: Vec<Voice>,
+    /// Those that were told to stop.
+    priv old: Vec<Voice>,
+}
+
+/// What a player wants to know of its voice.
+@derive(Copy)
+struct Told { heard: i64 = 0, stamp: i64 = 0, until: i64 = 0, runs: bool = false, last: bool = false, silent: bool = false }
+
+pub fn Voices.new() -> Voices { Voices { all: Vec.new_linear(), old: Vec.new_linear() } }
+
+priv fn bell() -> i32 needs { strata.sys.Sys } {
+    strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+}
+priv fn ring(fd: i32) needs { strata.sys.Sys } { let _ = strata.sys.put(fd, [1u8, 0, 0, 0, 0, 0, 0, 0]) }
+fn hush(fd: i32) needs { strata.sys.Sys } { let b: [u8; 8] = [0; 8]; let _ = strata.sys.get(fd, mut b) }
+
+/// A new one, that has nothing to sing yet: its number, and a descriptor that is readable when the player should
+/// look at it: it began, it is over, it can't be heard. (0, -1) when there can't be one.
+fn Voices.begin(mut v: Voices) -> (u32, i32) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    v.tidy()
+    let desk = std.sync.Shared.new_mutex(Desk { past: Vec.filled(PAST, 0), left: Vec.new_linear() })
+    let (own, ready) = (bell(), bell())
+    let options = std.sys.Thread.Options { name: .Some("sound"), stack_bytes: .Some(262144) }
+    match std.sys.Thread.spawn(Singer { desk: desk.share(), bell: own, ready }, options, { move s => sing(move s) }) {
+        .Ok(t) => {
+            let id = v.next
+            v.next += 1
+            v.all.push_linear(Voice { id, desk: move desk, bell: own, thread: move t })
+            (id, ready)
+        },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Singer { desk: other, .. } = move arg
+            release(move other)
+            release(move desk)
+            strata.preview.shut(own)
+            strata.preview.shut(ready)
+            (0, -1)
+        },
+    }
+}
+
+priv fn release(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move desk, { move d =>
+        let Desk { left, .. } = move d
+        strata.sys.join_left(move left)
+    })
+}
+
+/// Lets `f` at what is told to a voice and by it. Its thread wakes up when `wake` says so.
+priv fn Voices.with(v: Voices, id: u32, wake: bool, f: |mut Desk| -> () from { f }) needs { strata.sys.Sys } {
+    for one in v.all.view_linear() {
+        if one.id != id { continue }
+        std.sync.Shared.with_mutex(one.desk, f)
+        if wake { ring(one.bell) }
+        return
+    }
+}
+
+fn Voices.told(v: Voices, id: u32) -> Told needs { strata.sys.Sys } {
+    let t = Told {}
+    v.with(id, false, { mut d => t = Told { heard: d.heard, stamp: d.stamp, until: d.until, runs: d.runs, last: d.last, silent: d.silent } })
+    t
+}
+/// Other sound, from the place `at` on, out of a pipe that belongs to the voice from now on.
+fn Voices.feed(v: Voices, id: u32, pipe: i32, at: i64) needs { strata.sys.Sys } {
+    let had: i32 = pipe
+    v.with(id, true, { mut d =>
+        had = if d.fresh { d.pipe } else { -1 }
+        d.fresh = true
+        d.pipe = pipe
+        d.at = at
+        d.heard = at
+        d.until = at
+        d.runs = false
+        d.last = false
+        d.held = -1
+    })
+    strata.preview.shut(had)
+}
+/// Goes on, or stands still at the place `held`.
+fn Voices.go(v: Voices, id: u32, on: bool, held: i64) needs { strata.sys.Sys } {
+    v.with(id, true, { mut d =>
+        if d.going == on { return }
+        d.going = on
+        d.runs = false
+        if !on { d.held = held }
+    })
+}
+fn Voices.loud(v: Voices, id: u32, volume: f64, rise: i64) needs { strata.sys.Sys } {
+    v.with(id, false, { mut d => d.volume = std.num.clamp(volume, 0.0, 1.0); d.rise = rise })
+}
+/// Adds to `out` what came out of the pipe since the first `from` moments, both sides together. How many that are now.
+fn Voices.overhear(v: Voices, id: u32, from: u64, mut out: Vec<f32>) -> u64 needs { strata.sys.Sys } {
+    let end = from
+    v.with(id, false, { mut d =>
+        end = d.put / 4
+        let first = std.num.max(from, end - std.num.min(end, PAST / 4))
+        for k in first..std.num.max(end, first) {
+            let o = k * 4 % PAST
+            out.push(((side(d.past, o) + side(d.past, o + 2)).to_f64() / 65536.0).to_f32())
+        }
+    })
+    end
+}
+
+/// It needn't sing any more.
+fn Voices.end(mut v: Voices, id: u32) needs { strata.sys.Sys } {
+    let keep: Vec<Voice> = Vec.new_linear()
+    while !v.all.is_empty_linear() {
+        let one = v.all.pop_linear() catch { std.NotFound => break }
+        if one.id != id { keep.push_linear(move one); continue }
+        std.sync.Shared.with_mutex(one.desk, { mut d => d.stop = true })
+        ring(one.bell)
+        v.old.push_linear(move one)
+    }
+    std.mem.swap(mut v.all, mut keep)
+    keep.drain_with({ move o => o.leave() })
+    v.tidy()
+}
+priv fn Voice.leave(move o: Voice) needs { strata.sys.Sys } {
+    let Voice { desk, thread, .. } = move o
+    if thread.is_finished() { thread.join() } else { std.sync.Shared.with_mutex(desk, { mut d => d.left.push_linear(move thread) }) }
+    release(move desk)
+}
+/// Forgets threads that have ended.
+priv fn Voices.tidy(mut v: Voices) needs { strata.sys.Sys } {
+    let still: Vec<Voice> = Vec.new_linear()
+    while !v.old.is_empty_linear() {
+        let one = v.old.pop_linear() catch { std.NotFound => break }
+        if one.thread.is_finished() { one.leave() } else { still.push_linear(move one) }
+    }
+    std.mem.swap(mut v.old, mut still)
+    still.drain_with({ move o => o.leave() })
+}
+/// At the end of the program. Whoever waits for a speaker that doesn't answer is left behind.
+pub fn Voices.stop(move v: Voices) needs { strata.sys.Sys } {
+    let Voices { all, old, .. } = move v
+    for one in all.view_linear() { std.sync.Shared.with_mutex(one.desk, { mut d => d.stop = true }); ring(one.bell) }
+    let until = strata.sys.now_ms() + 300
+    all.drain_with({ move o => while !o.thread.is_finished() && strata.sys.now_ms() < until { strata.fs.nap(2) }; o.leave() })
+    old.drain_with({ move o => while !o.thread.is_finished() && strata.sys.now_ms() < until { strata.fs.nap(2) }; o.leave() })
+}
+
+// ---- the thread
+
+/// One of the two sides of a moment.
+@inline
+priv fn side(d: [u8], at: u64) -> i32 { let v = d[at].to_u32() | d[at + 1].to_u32() << 8; if v < 0x8000 { v.to_i32() } else { v.to_i32() - 65536 } }
+
+/// As loud as `from` at its beginning and `to` at its end, in 32768ths.
+priv fn louder(mut d: [u8], from: i32, to: i32) {
+    if from == 32768 && to == 32768 { return }
+    let n = (d.len() / 4).to_i32()
+    for i in 0..n {
+        let k = from + (to - from) * i / n
+        for s in 0..2u64 {
+            let at = i.to_u64() * 4 + s * 2
+            let v = (side(d, at) * k >> 15) & 0xffff
+            d[at] = (v & 255).to_u8()
+            d[at + 1] = (v >> 8).to_u8()
+        }
+    }
+}
+
+/// How far the rising has come: slow at first and at the end, and squared for the ear.
+fn risen(part: f64) -> f64 {
+    let p = std.num.clamp(part, 0.0, 1.0)
+    let s = p * p * (3.0 - 2.0 * p)
+    s * s
+}
+
+priv fn time_of(bytes: u64) -> i64 { (bytes / 4).to_i64() * 1_000_000 / HZ }
+
+priv fn sing(move s: Singer) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let Singer { desk, bell, ready } = move s
+    let out = Speaker {}
+    let block: Vec<u8> = Vec.filled(BLOCK, 0)
+    let next: Vec<u8> = Vec.filled(BLOCK, 0)
+    // Of the pipe: how much came out of it, how much of that the speaker has, and how much of the next block is there.
+    let (pipe, at, got, taken, filled) = (-1i32, 0i64, 0u64, 0u64, 0u64)
+    let (dry, sung, was) = (true, true, false)
+    let up: u64 = 0
+    let gain: i32 = -1
+    let lost: u32 = 0
+    while true {
+        let (stop, going, fresh, volume, rise, held) = std.sync.Shared.with_mutex(desk, { mut d =>
+            let fresh = d.fresh
+            if fresh {
+                if pipe >= 0 { strata.preview.shut(pipe) }
+                pipe = d.pipe
+                at = d.at
+                d.pipe = -1
+                d.fresh = false
+                d.put = 0
+            }
+            let held = d.held
+            d.held = -1
+            (d.stop, d.going, fresh, d.volume, d.rise, held)
+        })
+        if stop { break }
+        if fresh { got = 0; taken = 0; filled = 0; dry = false; sung = false; out.hush() }
+        if !going || sung {
+            if !going && was {
+                // Back to what was heard last: the speaker had more.
+                if held >= 0 && !fresh {
+                    let place = (std.num.max(held - at, 0) * HZ / 1_000_000).to_u64() * 4
+                    taken = std.num.clamp(place, got - std.num.min(got, PAST), got)
+                    sung = false
+                }
+                was = false
+            }
+            if !going { out.close() }
+            let _ = strata.sys.wait(bell, -1, strata.sys.POLLIN)
+            hush(bell)
+            continue
+        }
+        was = true
+        if out.way == .Closed {
+            if lost < 3 { out.open() } else { out.nobody() }
+            if out.way == .Nobody { std.sync.Shared.with_mutex(desk, { mut d => d.silent = true }); ring(ready) }
+            gain = -1
+        }
+        let n: u64 = 0
+        if taken < got {
+            n = std.num.min(got - taken, BLOCK)
+            std.sync.Shared.with_mutex(desk, { mut d => for i in 0..n { block[i] = d.past[(taken + i) % PAST] } })
+        } else if !dry {
+            let polls: [strata.sys.PollFd; 2] = [watch(pipe), watch(bell)]
+            let _ = strata.sys.Sys.poll(mut polls, -1) catch { std.os.Errno { .. } => 0i32 }
+            if polls[1].revents != 0 { hush(bell); if polls[0].revents == 0 { continue } }
+            let r = strata.sys.get(pipe, mut next.slice_mut(filled, BLOCK))
+            if r > 0 { filled += r.to_u64() } else if r != -(strata.sys.EINTR.to_i64()) { dry = true }
+            if filled < BLOCK && !dry { continue }
+            n = filled / 4 * 4
+            filled = 0
+            std.mem.swap(mut block, mut next)
+            std.sync.Shared.with_mutex(desk, { mut d => if !d.fresh { for i in 0..n { d.past[(got + i) % PAST] = block[i] }; d.put = got + n } })
+            got += n
+        }
+        if n > 0 {
+            let target = volume * (if rise > 0 { risen(time_of(up + n).to_f64() / rise.to_f64()) } else { 1.0 })
+            up += n
+            let to = (target * 32768.0).round().to_i32()
+            louder(mut block.slice_mut(0, n), if gain >= 0 { gain } else if rise > 0 { 0 } else { to }, to)
+            gain = to
+            if out.put(block.view_of()[0..n]) { lost = 0; taken += n } else { lost += 1; out.close(); continue }
+        }
+        let end = dry && taken == got
+        let delay = out.delay()
+        let news = std.sync.Shared.with_mutex(desk, { mut d =>
+            if d.fresh || !d.going { return false }
+            d.until = at + time_of(taken)
+            d.heard = d.until - delay
+            d.stamp = micros_now()
+            let news = !d.runs || (end && !d.last)
+            d.runs = true
+            d.last = end
+            news
+        })
+        if news { ring(ready) }
+        if end { out.drain(); sung = true }
+    }
+    out.close()
+    out.free()
+    strata.preview.shut(pipe)
+    release(move desk)
+    strata.preview.shut(bell)
+    strata.preview.shut(ready)
+}

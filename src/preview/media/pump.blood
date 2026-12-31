@@ -1,0 +1,274 @@
+/// In a job that plays: it starts ffmpeg for the picture, and for the sound, wherever the player says, and puts each
+/// picture where the player finds it.
+///
+/// The picture comes through a pipe into memory that both sides have, a few ahead of time. When no place is free
+/// nobody reads the pipe, and ffmpeg waits: a clip that stands still costs nothing. The sound goes
+/// straight from ffmpeg into a pipe that the player has made, and the job never sees it.
+namespace strata.preview.media
+
+/// The memory: the head, what the file is, and from here on the pictures.
+const FRAMES_AT: u64 = 262_144
+/// Three of the largest.
+priv const FRAMES_ROOM: u64 = 19_660_800
+/// So many bytes are filled ahead of time, if that is no less than three pictures and no more than eight.
+priv const AHEAD: u64 = 10_000_000
+
+fn slots(bytes: u64) -> u64 { std.num.clamp(AHEAD / std.num.max(bytes, 1), 3, 8) }
+/// The bytes of a picture.
+fn bytes_of(w: u32, h: u32, planes: bool) -> u64 {
+    let all = w.to_u64() * h.to_u64()
+    if planes { all + ((w + 1) / 2).to_u64() * ((h + 1) / 2).to_u64() * 2 } else { all * 4 }
+}
+
+/// The memory that a request takes.
+pub fn room(q: strata.preview.Request) -> u64 {
+    match q.kind { .Play => FRAMES_AT + FRAMES_ROOM, .Peaks => 65536, _ => FRAMES_AT + FRAMES_ROOM }
+}
+
+pub fn work(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    match q.kind {
+        .Facts => match look() { .Ok(f) => .Facts(f), .Err(r) => .Failed(r) },
+        .Play => play(q),
+        _ => .Failed(.Unsupported),
+    }
+}
+
+/// In `Request.flags`: the player knows what is in the file.
+const KNOWN: u32 = 1
+
+// What the two say to each other. The job: eight bytes, with the number that the player gave the start they belong to.
+const SAYS_READY: u8 = 0x10
+/// A picture is in the place `slot`; `count` pictures were before it.
+const SAYS_FRAME: u8 = 0x11
+/// There are no more pictures, or no more sound; `slot` is 1 when that is as it should be.
+const SAYS_LAST_FRAME: u8 = 0x12
+const SAYS_LAST_SOUND: u8 = 0x13
+// The player: one byte for a place that is free again, or an `Order`.
+
+/// Where and how to begin. What was decoded for an earlier one is of no use any more.
+struct Order {
+    /// Its number.
+    turn: u8,
+    /// Only what has to begin anew. The pipe for a new sound comes along.
+    picture: bool,
+    sound: bool,
+    at: i64,
+    w: u32,
+    h: u32,
+    planes: bool,
+    /// How much is left out to be faster, from 0 on.
+    haste: u8,
+    /// From the facts.
+    track: u32,
+    num: u32,
+    den: u32,
+    raw: bool,
+    /// Its pixels may be clear.
+    clear: bool,
+}
+priv const ORDER_BYTES: u64 = 40
+
+fn Order.pack(o: Order) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(o.turn)
+    b.push_byte((if o.picture { 1u8 } else { 0 }) | (if o.sound { 2 } else { 0 }) | (if o.planes { 4 } else { 0 }) | (if o.raw { 8 } else { 0 }) | (if o.clear { 16 } else { 0 }))
+    b.push_byte(o.haste)
+    b.push_byte(0)
+    for v in [o.w, o.h, o.track, o.num, o.den] { strata.preview.put32(mut b, v) }
+    strata.preview.put64(mut b, o.at.to_u64())
+    b.resize(ORDER_BYTES, 0)
+    b
+}
+priv fn order_of(d: [u8]) -> Order {
+    let r = strata.preview.Reader {}
+    let turn = r.u8(d)
+    let bits = r.u8(d)
+    let haste = r.u8(d)
+    let _ = r.u8(d)
+    Order {
+        turn, haste, picture: bits & 1 != 0, sound: bits & 2 != 0, planes: bits & 4 != 0, raw: bits & 8 != 0, clear: bits & 16 != 0,
+        w: r.u32(d), h: r.u32(d), track: r.u32(d), num: r.u32(d), den: r.u32(d), at: r.u64(d).to_i64(),
+    }
+}
+
+fn message(what: u8, turn: u8, slot: u64, count: u64) -> [u8; 8] {
+    let b: [u8; 8] = [what, turn, slot.to_u8(), 0, 0, 0, 0, 0]
+    std.bytes.store_u32_le_slice(mut b, 4, count.to_u32())
+    b
+}
+
+/// The time as ffmpeg takes it.
+fn seconds(us: i64) -> str {
+    let s = "${us / 1_000_000}."
+    std.text.push_u64_pad_start(mut s, (us % 1_000_000).to_u64(), 6, std.text.Char('0'))
+    s
+}
+
+/// A program that decodes: 0 when there is none.
+@derive(Copy)
+struct Child { pid: i32 = 0, watch: i32 = -1 }
+
+/// Starts ffmpeg, which writes into `out`. That is closed here in any case.
+fn begin(move more: Vec<str>, out: i32, nice: i32) -> Child needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let argv: Vec<str> = [strata.preview.find_program("ffmpeg"), "-nostdin", "-v", "quiet", "-max_alloc", "536870912", "-max_pixels", "$PIXELS_MOST", "-threads", "2", "-filter_threads", "1", "-filter_complex_threads", "1"]
+    if argv[0].is_empty() { strata.preview.shut(out); return Child {} }
+    argv.append_move(more)
+    let nowhere = strata.sys.open_read(strata.sys.AT_FDCWD, "/dev/null", strata.sys.O_RDWR)
+    let pid = strata.preview.launch(argv, strata.preview.variables(), [strata.preview.FILE, out, nowhere])
+    strata.preview.shut(out)
+    strata.preview.shut(nowhere)
+    if pid < 0 { return Child {} }
+    if nice != 0 { let _ = strata.sys.Sys.setpriority(0, pid.to_u32(), nice) catch { std.os.Errno { .. } => 0i32 } }
+    Child { pid, watch: strata.preview.sys(.PidfdOpen, pid.to_u64()).to_i32() }
+}
+/// Its exit code once it has ended.
+fn Child.end(mut c: Child, kill: bool) -> i32 needs { strata.sys.Sys, strata.preview.Kernel } {
+    if c.pid == 0 { return 255 }
+    if kill { let _ = strata.sys.Sys.kill(c.pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+    let code = strata.preview.ended(c.pid)
+    strata.preview.shut(c.watch)
+    c = Child {}
+    code
+}
+
+/// What ffmpeg is told for the picture.
+fn picture_line(o: Order) -> Vec<str> {
+    let a: Vec<str> = []
+    // Smoothing the blocks' edges is a fifth of the work of H.264; then every picture that no other needs.
+    if o.haste >= 1 { a.append_move(["-skip_loop_filter", if o.haste == 1 { "nonref" } else { "all" }]) }
+    if o.haste >= 3 { a.append_move(["-skip_frame", "nonref"]) }
+    let seeks = o.at > 0
+    // The picture that covers this place may be from before it: `fps` leaves out all but the last of those.
+    if seeks && !o.raw { a.append_move(["-ss", seconds(o.at), "-noaccurate_seek"]) }
+    a.append_move(["-i", "/proc/self/fd/0"])
+    if seeks && o.raw { a.append_move(["-ss", seconds(o.at)]) }
+    let form = if o.planes { "format=yuv420p|yuvj420p" } else if o.clear { "format=yuv420p,format=bgra" } else { "format=bgra" }
+    a.append_move(["-map", "0:${o.track}", "-an", "-sn", "-dn", "-vf", "fps=${o.den}/${o.num}:start_time=0,scale=${o.w}:${o.h}:flags=fast_bilinear,setsar=1,$form",
+        "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", "pipe:1"])
+    a
+}
+fn sound_line(o: Order) -> Vec<str> {
+    let a: Vec<str> = []
+    if o.at > 0 && !o.raw { a.append_move(["-ss", seconds(o.at)]) }
+    a.append_move(["-i", "/proc/self/fd/0"])
+    if o.at > 0 && o.raw { a.append_move(["-ss", seconds(o.at)]) }
+    a.append_move(["-map", "0:a:0", "-vn", "-sn", "-dn", "-af", "aresample=48000:async=1:first_pts=0", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"])
+    a
+}
+
+fn say(b: [u8; 8]) needs { strata.sys.Sys } { let _ = strata.sys.post(strata.preview.LINE, b) }
+
+/// A job that goes on: says what it has to say at first.
+fn opened(body: [u8]) needs { strata.sys.Sys } {
+    let head = std.bytes.Bytes.new()
+    strata.preview.put_head(mut head, strata.preview.FORM_LIVE, 0, 0, body.len())
+    let _ = strata.preview.write_at(strata.preview.ANSWER, body, strata.preview.ANSWER_HEAD)
+    let _ = strata.preview.write_at(strata.preview.ANSWER, head.view_of(), 0)
+    say(message(SAYS_READY, 0, 0, 0))
+}
+
+/// Both ends of a pipe that holds a picture or a second of sound.
+fn pipe(flags: i32) -> (i32, i32) needs { strata.sys.Sys } {
+    let p = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.pipe2(mut p, strata.sys.O_CLOEXEC | flags) catch { std.os.Errno { .. } => return (-1, -1) }
+    let _ = strata.sys.Sys.fcntl(p.first, 1031, 1_048_576) catch { std.os.Errno { .. } => 0i32 }
+    (p.first, p.second)
+}
+
+struct Pump {
+    picture: Child = Child {},
+    sound: Child = Child {},
+    /// The number of the start that the sound is from; the picture's is the order's.
+    sound_turn: u8 = 0,
+    picture_turn: u8 = 0,
+    from: i32 = -1,
+    /// Where the pictures are.
+    memory: u64,
+    /// The size of one, how many places there are, how many of them are free, and how much of the next picture is there.
+    bytes: u64 = 1,
+    places: u64 = 0,
+    free: u64 = 0,
+    filled: u64 = 0,
+    count: u64 = 0,
+}
+
+priv fn play(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let facts = Facts {}
+    if q.flags & KNOWN == 0 {
+        match look() { .Ok(f) => facts = f, .Err(r) => return .Failed(r) }
+        if !facts.sound && !facts.moving { return .Failed(.Unsupported) }
+    }
+    let memory = strata.sys.Sys.mmap(0, FRAMES_ROOM, 3, 1, strata.preview.ANSWER, FRAMES_AT)
+    if memory == ~0u64 { return .Failed(.TooLarge) }
+    opened(facts.pack().view_of())
+    let p = Pump { memory }
+    while p.turn() {}
+    // The player has gone, and the helper ends this process and all it started.
+    .Failed(.Cancelled)
+}
+
+fn watch(fd: i32) -> strata.sys.PollFd { strata.sys.PollFd { fd, events: strata.sys.POLLIN, revents: 0 } }
+
+/// Waits for something and does it. False when the player is gone.
+priv fn Pump.turn(mut p: Pump) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let polls: [strata.sys.PollFd; 3] = [watch(strata.preview.LINE), watch(if p.free > 0 { p.from } else { -1 }), watch(p.sound.watch)]
+    let _ = strata.sys.Sys.poll(mut polls, -1) catch { std.os.Errno { .. } => return true }
+    if polls[0].revents != 0 {
+        let fds: Vec<i32> = []
+        let .Some(d) = strata.preview.receive_with(strata.preview.LINE, ORDER_BYTES, mut fds) else { return false }
+        if d.len() == ORDER_BYTES { p.obey(order_of(d.view_of()), if fds.is_empty() { -1 } else { fds[0] }) } else { p.free = std.num.min(p.free + 1, p.places) }
+        return true
+    }
+    if polls[2].revents != 0 {
+        let good = p.sound.end(false) == 0
+        say(message(SAYS_LAST_SOUND, p.sound_turn, if good { 1 } else { 0 }, 0))
+    }
+    if polls[1].revents != 0 { p.fill() }
+    true
+}
+
+priv fn Pump.obey(mut p: Pump, o: Order, pipe_in: i32) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    if o.picture {
+        p.stop_picture()
+        p.picture_turn = o.turn
+        p.bytes = bytes_of(o.w, o.h, o.planes)
+        p.places = std.num.min(slots(p.bytes), FRAMES_ROOM / p.bytes)
+        p.free = p.places
+        p.filled = 0
+        p.count = 0
+        let (from, to) = pipe(0)
+        p.from = from
+        p.picture = begin(picture_line(o), to, 0)
+    }
+    if o.sound {
+        let _ = p.sound.end(true)
+        p.sound_turn = o.turn
+        p.sound = begin(sound_line(o), pipe_in, 0)
+        if p.sound.pid == 0 { say(message(SAYS_LAST_SOUND, o.turn, 0, 0)) }
+    } else { strata.preview.shut(pipe_in) }
+}
+
+priv fn Pump.stop_picture(mut p: Pump) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let _ = p.picture.end(true)
+    strata.preview.shut(p.from)
+    p.from = -1
+}
+
+/// Takes what is in the pipe, as much as there is of one picture.
+priv fn Pump.fill(mut p: Pump) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let slot = p.count % p.places
+    let n = strata.preview.sys(.Read, p.from.to_u64(), p.memory + slot * p.bytes + p.filled, p.bytes - p.filled)
+    if n > 0 {
+        p.filled += n.to_u64()
+        if p.filled < p.bytes { return }
+        p.filled = 0
+        p.free -= 1
+        say(message(SAYS_FRAME, p.picture_turn, slot, p.count))
+        p.count += 1
+        return
+    }
+    if n == -(strata.sys.EINTR.to_i64()) { return }
+    let good = p.picture.end(false) == 0 && p.filled == 0 && p.count > 0
+    p.stop_picture()
+    say(message(SAYS_LAST_FRAME, p.picture_turn, if good { 1 } else { 0 }, p.count))
+}

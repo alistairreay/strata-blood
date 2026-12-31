@@ -42,4 +42,114 @@ pub struct Facts {
     pub album: str = "",
     pub track: u32 = 0,
     pub tracks: u32 = 0,
+    /// For the decoders: the number of the moving picture, how its brightness becomes colours, whether only
+    /// reading all of it finds a place (a bare stream has no times), and that each picture stays for `num / den` seconds.
+    pub picture: u32 = 0,
+    pub matrix: Matrix = .Bt709,
+    pub full: bool = false,
+    pub raw: bool = false,
+    pub num: u32 = 1,
+    pub den: u32 = 30,
 }
+
+/// The original's bounds: what is above them isn't believed.
+const LENGTH_MOST: i64 = 143_165_576_500_000
+const PIXELS_MOST: u64 = 50_000_000
+priv const TEXT_MOST: u64 = 200
+priv const CHAPTERS_MOST: u64 = 200
+priv const SUBTITLES_MOST: u64 = 64
+/// More than so many pictures in a second nobody sees.
+priv const FPS_MOST: f64 = 61.0
+
+/// A text out of a file as one line of at most `TEXT_MOST` characters, without anything that could turn what is around it.
+fn plain(s: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    let gap = false
+    for c in s.chars() {
+        if c == 0x61c || c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { continue }
+        if std.text.is_whitespace(c) { gap = true; continue }
+        if c < 32 || (c >= 0x7f && c < 0xa0) { continue }
+        if n + 1 >= TEXT_MOST { return "$out…" }
+        if gap && n > 0 { out.push_byte(' '); n += 1 }
+        gap = false
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out
+}
+
+fn matrix_of(n: u8) -> Matrix { match n { 0 => .Bt601, 2 => .Bt2020, _ => .Bt709 } }
+fn Matrix.number(m: Matrix) -> u8 { match m { .Bt601 => 0, .Bt709 => 1, .Bt2020 => 2 } }
+
+pub fn Facts.pack(f: Facts) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in [f.sound, f.moving, f.cover, f.full, f.raw] { b.push_byte(if v { 1 } else { 0 }) }
+    b.push_byte(f.matrix.number())
+    strata.preview.put64(mut b, f.length.to_u64())
+    strata.preview.put64(mut b, f.rate)
+    strata.preview.put64(mut b, (f.fps * 1000.0).to_u64())
+    for v in [f.stored_w, f.stored_h, f.w, f.h, f.hz, f.channels, f.beside, f.track, f.tracks, f.picture, f.num, f.den] { strata.preview.put32(mut b, v) }
+    strata.preview.put_text(mut b, f.video)
+    strata.preview.put_text(mut b, f.pixels)
+    strata.preview.put_text(mut b, f.transfer)
+    strata.preview.put_text(mut b, f.audio)
+    strata.preview.put_text(mut b, f.layout)
+    strata.preview.put_text(mut b, f.title)
+    strata.preview.put_text(mut b, f.artist)
+    strata.preview.put_text(mut b, f.album)
+    strata.preview.put32(mut b, f.subtitles.len().to_u32())
+    for s in f.subtitles { strata.preview.put_text(mut b, s) }
+    strata.preview.put32(mut b, f.chapters.len().to_u32())
+    for c in f.chapters { strata.preview.put64(mut b, c.at.to_u64()); strata.preview.put_text(mut b, c.title) }
+    b
+}
+
+/// What the job packed. It had read someone's file, so that nothing of it is taken for granted.
+pub fn unpack(d: [u8]) -> Option<Facts> {
+    let r = strata.preview.Reader {}
+    let f = Facts { sound: r.u8(d) == 1, moving: r.u8(d) == 1, cover: r.u8(d) == 1, full: r.u8(d) == 1, raw: r.u8(d) == 1, matrix: matrix_of(r.u8(d)) }
+    f.length = std.num.min(r.u64(d), LENGTH_MOST.to_u64()).to_i64()
+    f.rate = r.u64(d)
+    f.fps = std.num.min(r.u64(d), 1_000_000_000).to_f64() / 1000.0
+    f.stored_w = r.u32(d)
+    f.stored_h = r.u32(d)
+    f.w = r.u32(d)
+    f.h = r.u32(d)
+    f.hz = r.u32(d)
+    f.channels = r.u32(d)
+    f.beside = r.u32(d)
+    f.track = r.u32(d)
+    f.tracks = r.u32(d)
+    f.picture = r.u32(d)
+    f.num = r.u32(d)
+    f.den = r.u32(d)
+    f.video = plain(r.text(d))
+    f.pixels = plain(r.text(d))
+    f.transfer = plain(r.text(d))
+    f.audio = plain(r.text(d))
+    f.layout = plain(r.text(d))
+    f.title = plain(r.text(d))
+    f.artist = plain(r.text(d))
+    f.album = plain(r.text(d))
+    let n = r.u32(d).to_u64()
+    if n > SUBTITLES_MOST { return .None }
+    for _ in 0..n { f.subtitles.push(plain(r.text(d))) }
+    n = r.u32(d).to_u64()
+    if n > CHAPTERS_MOST { return .None }
+    for _ in 0..n { let at = std.num.min(r.u64(d), LENGTH_MOST.to_u64()).to_i64(); f.chapters.push(Chapter { at, title: plain(r.text(d)) }) }
+    let (num, den) = (f.num, f.den)
+    if r.bad || f.picture > 1024 || num == 0 || num > 1_000_000 || den == 0 || den > 100_000_000 || den.to_f64() / num.to_f64() > FPS_MOST { return .None }
+    if f.moving && (f.w == 0 || f.h == 0 || f.w.to_u64() * f.h.to_u64() > PIXELS_MOST * 100) { return .None }
+    .Some(f)
+}
+
+/// How large it is in a place of `w` x `h`: never enlarged, and exactly `w` or `h` when that is what it nearly is.
+fn Facts.fit(f: Facts, w: u32, h: u32) -> (u32, u32) {
+    if f.w == 0 || f.h == 0 { return (0, 0) }
+    let (a, b) = (std.num.clamp(w, 16, EDGE_MOST).to_f64(), std.num.clamp(h, 16, EDGE_MOST).to_f64())
+    let k = std.num.min(std.num.min(a / f.w.to_f64(), b / f.h.to_f64()), 1.0)
+    (near(f.w.to_f64() * k, a), near(f.h.to_f64() * k, b))
+}
+priv fn near(v: f64, most: f64) -> u32 { if (v - most).abs() < 1.0 { most.to_u32() } else { std.num.max(v.floor(), 1.0).to_u32() } }
+const EDGE_MOST: u32 = 1280

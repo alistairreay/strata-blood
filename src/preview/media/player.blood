@@ -30,8 +30,6 @@ pub struct Wish {
     /// Pictures are no larger than this, in pixels of the screen.
     pub w: u32 = 640,
     pub h: u32 = 360,
-    /// It is a sound by its name: a picture in it isn't looked at, unless it is a video after all.
-    pub sound: bool = false,
     pub start: Start = .At(0),
     pub loops: bool = false,
     /// At once, and rising from silence (the original's autoplay). Otherwise its first picture is shown.
@@ -66,10 +64,31 @@ pub enum Trouble {
     NoDecoder,
     /// Four play already. It goes on by itself when one of them ends.
     Busy,
-    /// An operation is changing the file.
+    /// An operation is changing the file. It goes on by itself after that.
     Changing,
     Other(strata.preview.Reason),
 }
+
+/// Players that have decoders at the same time.
+priv const PLAYERS_MOST: u32 = 4
+/// Until the first picture, from anywhere.
+priv const STARTS_MS: i64 = 22_000
+/// Without anything new while it should play.
+priv const STUCK_MS: i64 = 8_000
+/// The sound stands still although there is some.
+priv const DEAF_MS: i64 = 3_000
+/// It begins anew where it was so many times without coming any further.
+priv const TRIES: u32 = 3
+/// So long after it was paused, it gives everything back.
+priv const IDLE_MS: i64 = 30_000
+/// The first of many places that are sought is gone to at once; the last one when there was none for this long,
+/// and not sooner than this after the one before.
+priv const SEEK_REST: i64 = 60
+priv const SEEK_APART: i64 = 200
+priv const SIZE_REST: i64 = 250
+/// Shorter clips aren't eased in.
+priv const RISE_LEAST: i64 = 10_000_000
+priv const AGAIN_MS: i64 = 500
 
 pub struct Player {
     pub facts: Facts = Facts {},
@@ -78,69 +97,192 @@ pub struct Player {
     pub silent: bool = false,
     priv wish: Wish,
     priv state: State = .Loading,
+    /// It goes on as soon as it can.
     priv playing: bool = false,
-    /// Where it was at the time `since`.
-    priv at: i64 = 0,
-    priv since: i64 = 0,
-    priv frame: Option<Frame> = .None,
-    priv shown: i64 = -1,
-}
+    priv hidden: bool = false,
 
-/// How long the picture of a clip whose rate isn't known stays.
-priv const STEP: i64 = 33_333
-priv const MADE_UP: i64 = 30_000_000
+    /// What was asked of the helper, 0 for nothing, and the job when it is there.
+    priv job: u64 = 0,
+    priv live: Option<strata.preview.Live> = .None,
+    /// It counts among the players.
+    priv counted: bool = false,
+    priv known: bool = false,
+    /// Asked for the first or another time not before this.
+    priv not_before: i64 = 0,
+
+    /// Where it is, or should be; while it plays, where it was at the time `since`.
+    priv at: i64,
+    priv since: i64 = 0,
+    /// Since when the clock runs without a sound that says the time; -1 while it doesn't.
+    priv told: Told = Told {},
+    priv voice: u32 = 0,
+    priv ready: i32 = -1,
+
+    /// The number of the last start, where it began, and when it was asked for.
+    priv turn: u8 = 0,
+    priv from: i64 = 0,
+    priv begun: i64 = 0,
+    /// Of the pictures alone, which can begin anew under a sound that goes on.
+    priv picture_turn: u8 = 0,
+    priv picture_from: i64 = 0,
+    priv pictures_end: i64 = 0,
+    priv sound_turn: u8 = 0,
+    /// A place that waits until it is sought.
+    priv sought: bool = false,
+    priv sought_at: i64 = 0,
+    /// The size of the pictures that come, and when to look whether another would be better.
+    priv w: u32 = 0,
+    priv h: u32 = 0,
+    priv resized_at: i64 = std.i64.MAX,
+    /// Pictures that wait: their places, and their numbers since the start.
+    priv waiting: Vec<(u32, u32)> = [],
+    priv no_more_pictures: bool = false,
+    /// Its decoder said that it failed.
+    priv no_sound: bool = false,
+    /// What the voice was told.
+    priv sings: bool = false,
+    priv loud: f64 = -1.0,
+    /// The first picture of this start was handed on.
+    priv seen: bool = false,
+    priv frame: Option<Frame> = .None,
+    /// When something last came or went on, and how often it began anew since it got further than `best`.
+    priv news_at: i64 = 0,
+    priv tries: u32 = 0,
+    priv best: i64 = -1,
+    /// Paused since.
+    priv rests_at: i64 = std.i64.MAX,
+    priv rise: i64 = 0,
+    priv haste: u8 = 0,
+    /// The sound before `past_end` moments after `from`, for whoever asked for it at `asked_at`.
+    priv past: Vec<f32> = [],
+    priv past_end: u64 = 0,
+    priv asked_at: i64 = -2000,
+}
 
 pub fn Player.open(move w: Wish, now: i64) -> Player {
     let playing = w.plays
-    Player { wish: w, playing, since: now }
+    let at = if w.start is .At(t) { std.num.max(t, 0) } else { 0i64 }
+    Player { wish: w, playing, at, since: now, not_before: now }
 }
 
-pub fn Player.fds(p: Player) -> Vec<i32> { [] }
+pub fn Player.fds(p: Player) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if p.live is .Some(l) { out.push(l.line) }
+    if p.ready >= 0 { out.push(p.ready) }
+    out
+}
+
 /// When it wants `take` at the latest.
 pub fn Player.due(p: Player) -> i64 {
-    match p.state {
-        .Loading | .Seeking => p.since,
-        .Playing => p.since + (p.shown + 1) * STEP / 1000 - p.at / 1000 + 1,
-        _ => std.i64.MAX,
+    if p.hidden { return if p.live.is_some() || p.job != 0 { 0 } else { std.i64.MAX } }
+    if p.state == .Ended || p.is_lost() { return std.i64.MAX }
+    if p.live is .None { return if p.job != 0 || (p.is_idle() && !p.sought) { std.i64.MAX } else { p.not_before } }
+    let at = std.num.min(p.resized_at, if p.rests_at < std.i64.MAX { p.rests_at + IDLE_MS } else { std.i64.MAX })
+    if p.sought { at = std.num.min(at, p.seek_time()) }
+    // Something that doesn't come.
+    if p.state == .Seeking || (p.known && !p.is_shown()) { return std.num.min(at, p.begun + STARTS_MS) }
+    if p.state != .Playing { return at }
+    at = std.num.min(at, p.news_at + (if p.has_voice() && p.told.runs && !p.told.last { DEAF_MS } else { STUCK_MS }))
+    // What the voice has said is good until then.
+    if p.has_voice() && p.told.runs && !p.told.last { at = std.num.min(at, p.time_of(p.told.until)) }
+    if !p.waiting.is_empty() { at = std.num.min(at, p.time_of(p.place_of(p.waiting[0].1))) } else if p.is_all() { at = std.num.min(at, p.time_of(p.end())) }
+    std.num.max(at, 0)
+}
+
+/// Whether this answer of the helper is for it.
+pub fn Player.asks(p: Player, id: u64) -> bool {
+    if id == 0 { return false }
+    // An operation wants the file: the helper answers a second time.
+    id == p.job
+}
+
+pub fn Player.land(mut p: Player, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    match move e.answer {
+        .Live(l) => {
+            let live = l
+            if !p.known {
+                let f = unpack(live.body) ?? { helper.hang_up(mut live); p.job = 0; p.fail(mut helper, .Other(.Crashed)); return }
+                if p.wish.start is .Percent(n) { if !f.raw && f.moving { p.at = f.length / 100 * std.num.min(n, 99).to_i64() } }
+                if p.playing && f.sound && (f.length == 0 || f.length >= RISE_LEAST) { p.rise = if f.moving { 1_000_000 } else { 500_000 } }
+                p.facts = f
+                p.known = true
+            }
+            p.sought = false
+            p.live = .Some(live)
+            p.trouble = .None
+            p.start(mut helper, now, true, true)
+        },
+        .Failed(r) => match r {
+            .Changing => { p.free(mut helper); p.trouble = .Some(.Changing); p.not_before = now + AGAIN_MS },
+            .Cancelled => { p.job = 0 },
+            .NoProgram => p.fail(mut helper, .NoProgram),
+            .Damaged | .Unsupported => p.fail(mut helper, .NoDecoder),
+            _ => p.fail(mut helper, .Other(r)),
+        },
+        _ => p.fail(mut helper, .Other(.Crashed)),
     }
 }
-/// Whether this answer of the helper is for it.
-pub fn Player.asks(p: Player, id: u64) -> bool { false }
-pub fn Player.land(mut p: Player, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {}
 
 /// Goes on. Whether anything that can be asked below is different now.
-pub fn Player.take(mut p: Player, mut helper: strata.preview.Previews, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.pretend(now) }
+pub fn Player.take(mut p: Player, mut helper: strata.preview.Previews, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let (state, silent, broken) = (p.state, p.silent, p.trouble.is_some())
+    p.go_on(mut helper, now)
+    p.state != state || p.silent != silent || p.trouble.is_some() != broken || p.frame.is_some()
+}
 
 /// Frees the sound, the memory and the processes.
-pub fn Player.close(mut p: Player, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.state = .Ended }
+pub fn Player.close(mut p: Player, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    p.free(mut helper)
+    p.state = .Ended
+    p.frame = .None
+}
 
 // ---- what it is told
 
 /// After the end it begins again.
 pub fn Player.play(mut p: Player, now: i64) {
-    if p.state == .Ended { p.at = 0; p.shown = -1 }
+    p.rise = 0
+    if p.playing && p.state != .Ended { return }
+    if p.state == .Ended { p.at = 0; p.want(now) }
+    if p.trouble.is_some() { p.trouble = .None; p.tries = 0; p.not_before = now }
     p.playing = true
-    p.since = now
-    if p.state == .Paused || p.state == .Ended { p.state = .Playing }
+    p.rests_at = std.i64.MAX
+    if p.state == .Paused { if p.live is .None { p.want(now) } else { p.state = .Playing; p.news_at = now; p.since = now } }
 }
 pub fn Player.pause(mut p: Player, now: i64) {
+    p.rise = 0
+    if !p.playing { return }
     p.at = p.position(now)
     p.playing = false
+    p.rests_at = now
     if p.state == .Playing { p.state = .Paused }
 }
 /// Many in a row, as while dragging, become a few.
 pub fn Player.seek(mut p: Player, at: i64, now: i64) {
-    p.at = std.num.clamp(at, 0, std.num.max(p.facts.length, 0))
-    p.since = now
-    p.shown = -1
-    if p.state != .Loading { p.state = .Seeking }
+    if !p.can_seek() { return }
+    p.rise = 0
+    p.at = std.num.clamp(at, 0, p.facts.length)
+    p.tries = 0
+    if p.state == .Ended { p.playing = false }
+    p.want(now)
 }
+/// Whether it knows how long the clip is: before it has come to its end, that isn't sure for all.
 pub fn Player.can_seek(p: Player) -> bool { p.facts.length > 0 }
-pub fn Player.resize(mut p: Player, w: u32, h: u32, now: i64) { p.wish.w = w; p.wish.h = h }
+pub fn Player.resize(mut p: Player, w: u32, h: u32, now: i64) {
+    if p.wish.w == w && p.wish.h == h { return }
+    p.wish.w = w
+    p.wish.h = h
+    p.resized_at = now + SIZE_REST
+}
 /// From 0 to 1.
-pub fn Player.set_volume(mut p: Player, volume: f64, muted: bool) { p.wish.volume = volume; p.wish.muted = muted }
+pub fn Player.set_volume(mut p: Player, volume: f64, muted: bool) { p.wish.volume = volume; p.wish.muted = muted; p.rise = 0 }
 /// Nobody sees it: it stands still and gives everything back, and goes on when it is shown again.
-pub fn Player.hide(mut p: Player, on: bool, now: i64) {}
+pub fn Player.hide(mut p: Player, on: bool, now: i64) {
+    if on == p.hidden { return }
+    if on { p.at = p.position(now) } else if p.state != .Ended && p.known { p.want(now) }
+    p.hidden = on
+    p.not_before = now
+}
 
 // ---- what it knows
 
@@ -148,50 +290,291 @@ pub fn Player.state(p: Player) -> State { p.state }
 /// Whether it goes on by itself, also while it is still loading or seeking.
 pub fn Player.plays(p: Player) -> bool { p.playing && p.state != .Ended }
 pub fn Player.position(p: Player, now: i64) -> i64 {
-    if p.state != .Playing { return p.at }
-    std.num.min(p.at + std.num.max(now - p.since, 0) * 1000, if p.facts.length > 0 { p.facts.length } else { std.i64.MAX })
+    if p.state != .Playing || p.hidden { return p.at }
+    let at = p.clock(now)
+    if p.facts.length > 0 { std.num.min(at, p.facts.length) } else { at }
 }
 /// The whole of it; 0 while nobody knows.
 pub fn Player.length(p: Player) -> i64 { p.facts.length }
 /// The picture for now, once.
 pub fn Player.picture(mut p: Player) -> Option<Frame> { std.mem.replace(mut p.frame, .None) }
-/// Fills `out` with what was heard last, 48000 in a second, both sides together, from -1 to 1. False when it is silent.
-pub fn Player.heard(p: Player, now: i64, mut out: [f32]) -> bool {
-    if p.state != .Playing || !p.facts.sound { return false }
-    let from = p.position(now) * 48 / 1000 - out.len().to_i64()
+/// Fills `out` with what was heard last, 48000 in a second, both sides together, from -1 to 1. False when there is nothing.
+pub fn Player.heard(mut p: Player, now: i64, mut out: [f32]) -> bool {
+    p.asked_at = now
+    if p.state != .Playing || !p.has_voice() { return false }
+    let end = std.num.max(p.clock(now) - p.from, 0) * HZ / 1_000_000
+    let first = p.past_end.to_i64() - p.past.len().to_i64()
+    let some = false
     for i in 0..out.len() {
-        let t = (from + i.to_i64()).to_f64() / 48000.0
-        out[i] = ((t * 440.0 * 6.283185307).sin() * 0.5 * (0.6 + 0.4 * (t * 3.0).sin())).to_f32()
+        let k = end - out.len().to_i64() + i.to_i64()
+        if k < first || k >= p.past_end.to_i64() { out[i] = 0.0; continue }
+        out[i] = p.past[(k - first).to_u64()]
+        some = true
     }
-    true
+    some
 }
 
-// ---- a made-up clip, until there is a real one
+// ---- how it does it
 
-priv fn Player.pretend(mut p: Player, now: i64) -> bool {
-    let was = p.state
-    if p.state == .Loading {
-        if now < p.since + 150 { return false }
-        p.facts = Facts {
-            sound: true, moving: !p.wish.sound, length: MADE_UP, rate: 1_500_000, stored_w: 1920, stored_h: 1080, w: 1920, h: 1080, fps: 30.0, video: "h264", pixels: "yuv420p", audio: "aac", hz: 48000, channels: 2, layout: "stereo",
-            chapters: [Chapter { at: 0, title: "One" }, Chapter { at: 12_000_000, title: "Two" }], title: "Made up", artist: "Nobody", album: "Nothing", track: 3, tracks: 12,
+priv fn Player.is_lost(p: Player) -> bool { match p.trouble { .None | .Some(.Busy) | .Some(.Changing) => false, _ => true } }
+/// Paused for so long that all was given back.
+priv fn Player.is_idle(p: Player) -> bool { p.known && !p.playing && p.state == .Paused }
+/// It has a voice that says the time.
+priv fn Player.has_voice(p: Player) -> bool { p.voice != 0 && p.facts.sound }
+/// There is a picture on the screen of where it began, or there are none.
+priv fn Player.is_shown(p: Player) -> bool { p.seen || !p.facts.moving || p.no_more_pictures }
+/// Nothing more will come.
+priv fn Player.is_all(p: Player) -> bool { (!p.facts.moving || p.no_more_pictures) && (!p.has_voice() || p.told.last) }
+
+/// The time by the sound; by the clock where there is none, or where it has ended before the picture.
+priv fn Player.clock(p: Player, now: i64) -> i64 {
+    if !p.has_voice() { return p.at + std.num.max(now - p.since, 0) * 1000 }
+    if !p.told.runs { return p.at }
+    let heard = p.told.heard + std.num.max(now * 1000 - p.told.stamp, 0)
+    // After the sound the pictures go on.
+    let most = if !p.told.last { p.told.until } else if p.facts.moving && !p.no_more_pictures { std.i64.MAX } else { p.end() }
+    std.num.max(std.num.min(heard, most), p.from)
+}
+/// When the clock will be at this place.
+priv fn Player.time_of(p: Player, at: i64) -> i64 {
+    let (then, since) = if !p.has_voice() { (p.at, p.since * 1000) } else if p.told.runs { (p.told.heard, p.told.stamp) } else { return std.i64.MAX }
+    (since + at - then) / 1000 + 1
+}
+priv fn Player.step(p: Player) -> i64 { std.num.max(p.facts.num.to_i64() * 1_000_000 / p.facts.den.to_i64(), 1) }
+priv fn Player.place_of(p: Player, n: u32) -> i64 { p.picture_from + n.to_i64() * p.facts.num.to_i64() * 1_000_000 / p.facts.den.to_i64() }
+/// Where all that came ends.
+priv fn Player.end(p: Player) -> i64 {
+    let pictures = if p.facts.moving && !p.waiting.is_empty() { p.place_of(p.waiting[p.waiting.len() - 1].1 + 1) } else { p.pictures_end }
+    std.num.max(pictures, if p.has_voice() { p.told.until } else { p.from })
+}
+
+/// Goes to the place `at` as soon as it may.
+priv fn Player.want(mut p: Player, now: i64) {
+    if p.state != .Loading { p.state = .Seeking }
+    p.sought = true
+    p.sought_at = now
+    p.not_before = std.num.min(p.not_before, now)
+}
+priv fn Player.seek_time(p: Player) -> i64 {
+    // One on its own needn't wait.
+    if p.sought_at - p.begun >= SEEK_APART { return p.sought_at }
+    std.num.max(p.sought_at + SEEK_REST, p.begun + SEEK_APART)
+}
+
+priv fn Player.fail(mut p: Player, mut helper: strata.preview.Previews, move t: Trouble) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    p.free(mut helper)
+    p.trouble = .Some(t)
+    p.playing = false
+    if p.state == .Playing || p.state == .Seeking { p.state = .Paused }
+}
+
+/// Gives back all that isn't the player itself.
+priv fn Player.free(mut p: Player, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if p.job != 0 { helper.cancel(p.job); p.job = 0 }
+    if std.mem.replace(mut p.live, .None) is .Some(l) { let live = l; helper.hang_up(mut live) }
+    if p.voice != 0 { helper.voices.end(p.voice); p.voice = 0; p.ready = -1; p.sings = false; p.loud = -1.0 }
+    if p.counted { p.counted = false; helper.players -= 1 }
+    p.waiting.clear()
+    p.told = Told {}
+    p.rests_at = std.i64.MAX
+    p.resized_at = std.i64.MAX
+}
+
+/// Sends the decoders to `at`: for both, or for the picture alone while the sound goes on.
+priv fn Player.start(mut p: Player, mut helper: strata.preview.Previews, now: i64, picture: bool, sound: bool) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let .Some(l) = p.live else { return }
+    let line = l.line
+    p.turn = (p.turn + 1) & 0x7f
+    let (w, h) = p.facts.fit(p.wish.w, p.wish.h)
+    let with_sound = sound && p.facts.sound
+    let with_picture = picture && p.facts.moving
+    let pixels = p.facts.pixels
+    let o = Order {
+        turn: p.turn, picture: with_picture, sound: with_sound, at: p.at, w, h, planes: p.wish.planes, haste: p.haste, track: p.facts.picture, num: p.facts.num, den: p.facts.den, raw: p.facts.raw,
+        clear: pixels.starts_with("yuva") || pixels.starts_with("rgba") || pixels.starts_with("bgra") || pixels.starts_with("argb") || pixels.starts_with("abgr") || pixels.starts_with("gbrap") || pixels.starts_with("ya") || pixels == "pal8",
+    }
+    p.begun = now
+    p.news_at = now
+    if with_picture {
+        p.picture_turn = p.turn
+        p.picture_from = p.at
+        p.pictures_end = p.at
+        p.waiting.clear()
+        p.no_more_pictures = false
+        p.w = w
+        p.h = h
+        p.seen = false
+    }
+    let fds: Vec<i32> = []
+    if with_sound {
+        if p.voice == 0 {
+            let (voice, ready) = helper.voices.begin()
+            p.voice = voice
+            p.ready = ready
         }
-        p.at = match p.wish.start { .At(t) => t, .Percent(n) => MADE_UP / 100 * n.to_i64() }
-        p.since = now
-        p.state = if p.playing { .Playing } else { .Paused }
+        let (from, to) = pipe(0)
+        p.sound_turn = p.turn
+        p.no_sound = false
+        p.told = Told {}
+        p.past.clear()
+        p.past_end = 0
+        helper.voices.feed(p.voice, from, p.at)
+        fds.push(to)
     }
-    if p.state == .Seeking && now >= p.since + 80 { p.since = now; p.state = if p.playing { .Playing } else { .Paused } }
-    if p.state == .Playing && p.position(now) >= MADE_UP {
-        if p.wish.loops { p.at = 0; p.since = now } else { p.at = MADE_UP; p.state = .Ended }
-    }
-    let n = p.position(now) / STEP
-    if p.facts.moving && p.state != .Seeking && n != p.shown { p.shown = n; p.frame = .Some(bars(n)); return true }
-    p.state != was
+    if sound { p.from = p.at }
+    let _ = strata.preview.send_with(line, o.pack().view_of(), fds)
+    for fd in fds { strata.preview.shut(fd) }
 }
 
-priv fn bars(n: i64) -> Frame {
-    let f = Frame { w: 320, h: 180, words: Vec.with_capacity(57600) }
-    let colors: [u32; 8] = [0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff101010]
-    for y in 0..180i64 { for x in 0..320i64 { f.words.push(if y > 150 && x == n * 2 % 320 { 0xffffffff } else if y > 150 { 0xff202020 } else { colors[((x + n) / 40 % 8).to_u64()] }) } }
-    f
+priv fn Player.go_on(mut p: Player, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if p.hidden { if p.live.is_some() || p.job != 0 { p.free(mut helper) }; return }
+    if p.is_lost() || p.state == .Ended { return }
+    if p.live is .None {
+        if p.job != 0 || now < p.not_before || (p.is_idle() && !p.sought) { return }
+        if !p.counted {
+            if helper.players >= PLAYERS_MOST { p.trouble = .Some(.Busy); p.not_before = now + AGAIN_MS / 2; return }
+            helper.players += 1
+            p.counted = true
+        }
+        p.sought = false
+        p.begun = now
+        let path = p.wish.path.clone()
+        p.job = helper.ask(path, strata.preview.Request { kind: .Play, ext: strata.preview.extension(path), flags: if p.known { KNOWN } else { 0 } })
+        return
+    }
+    if p.rests_at < std.i64.MAX && now >= p.rests_at + IDLE_MS && p.state == .Paused { p.free(mut helper); return }
+    p.listen(mut helper, now)
+    if p.live is .None { return }
+    if p.sought && now >= p.seek_time() {
+        p.sought = false
+        p.sing(mut helper, false)
+        p.start(mut helper, now, true, true)
+        return
+    }
+    if p.resized_at <= now {
+        p.resized_at = std.i64.MAX
+        let (w, h) = p.facts.fit(p.wish.w, p.wish.h)
+        // Pictures that are smaller than they were are drawn smaller; without a graphics processor that takes longer
+        // than to get them that way.
+        let better = if p.wish.planes { w.to_u64() * 100 >= p.w.to_u64() * 108 } else { w != p.w || h != p.h }
+        if p.facts.moving && better && p.state != .Seeking { p.again(mut helper, now); return }
+    }
+    p.show_next(now)
+    // It begins, or goes on, once the first picture is there.
+    if p.known && p.is_shown() && !p.sought && (p.state == .Loading || p.state == .Seeking) {
+        p.state = if p.playing { .Playing } else { .Paused }
+        p.since = now
+        p.news_at = now
+        if !p.playing && p.rests_at == std.i64.MAX { p.rests_at = now }
+    }
+    p.sing(mut helper, p.state == .Playing)
+    if p.state == .Playing { p.look_after(mut helper, now); return }
+    if (p.state == .Loading || p.state == .Seeking) && now >= p.begun + STARTS_MS { p.stumble(mut helper, now, .Other(.TimedOut)) }
+}
+
+/// Tells the voice what has changed for it.
+priv fn Player.sing(mut p: Player, mut helper: strata.preview.Previews, on: bool) needs { strata.sys.Sys } {
+    if p.voice == 0 { return }
+    let volume = if p.wish.muted { 0.0 } else { p.wish.volume }
+    // With what it rises along, as one number.
+    let loud = volume + p.rise.to_f64()
+    if loud != p.loud { p.loud = loud; helper.voices.loud(p.voice, volume, p.rise) }
+    if on != p.sings { p.sings = on; helper.voices.go(p.voice, on, p.at) }
+}
+
+/// The pictures anew, in another size or with less work, from where it is; the sound goes on.
+priv fn Player.again(mut p: Player, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let at = p.at
+    p.at = p.position(now)
+    p.start(mut helper, now, true, false)
+    if p.has_voice() || p.state != .Playing { p.at = at } else { p.since = now }
+}
+
+/// Hears what the job and the voice have to say.
+priv fn Player.listen(mut p: Player, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let .Some(l) = p.live else { return }
+    let line = l.line
+    let b: [u8; 8] = [0; 8]
+    while strata.sys.wait(line, 0, strata.sys.POLLIN) {
+        // One byte is the helper's: the job is over.
+        if strata.sys.get(line, mut b) != 8 { p.stumble(mut helper, now, .Other(.Crashed)); return }
+        let (what, turn, slot, count) = (b[0], b[1], b[2].to_u32(), std.bytes.load_u32_le(b, 4))
+        match what {
+            SAYS_FRAME if turn == p.picture_turn && p.waiting.len() < 8 => { p.waiting.push((slot, count)); p.pictures_end = p.place_of(count + 1); p.news_at = now },
+            SAYS_LAST_FRAME if turn == p.picture_turn => {
+                p.no_more_pictures = true
+                if slot == 0 && count == 0 { p.stumble(mut helper, now, .NoDecoder); return }
+                // It broke off. What there was is shown, and the sound goes on.
+            },
+            SAYS_LAST_SOUND if turn == p.sound_turn => { p.no_sound = slot == 0 },
+            _ => {},
+        }
+    }
+    if p.voice == 0 { return }
+    hush(p.ready)
+    let t = helper.voices.told(p.voice)
+    if t.runs && !p.told.runs { p.news_at = now }
+    p.told = t
+    p.silent = t.silent
+    if now - p.asked_at > 1000 { p.past.clear(); p.past_end = 0; return }
+    p.past_end = helper.voices.overhear(p.voice, p.past_end, mut p.past)
+    // Half a second is more than the speaker is given ahead of time.
+    if p.past.len() > 48000 { p.past = p.past[p.past.len() - 24000..p.past.len()].to_vec() }
+}
+
+/// It broke. It begins anew where it was, a few times; then it stays broken.
+priv fn Player.stumble(mut p: Player, mut helper: strata.preview.Previews, now: i64, move why: Trouble) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let at = p.position(now)
+    if at > p.best { p.best = at; p.tries = 0 }
+    if p.state == .Loading || p.tries >= TRIES { p.fail(mut helper, why); return }
+    p.tries += 1
+    p.free(mut helper)
+    // A place that was sought and can't be read: back to where it was.
+    p.at = if p.state == .Seeking && p.tries > 1 { std.num.max(p.best, 0) } else { at }
+    p.want(now)
+}
+
+/// The newest picture whose time has come; the ones before it are skipped.
+priv fn Player.show_next(mut p: Player, now: i64) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let n: u64 = 0
+    if !p.seen { if !p.waiting.is_empty() { n = 1 } } else if p.state == .Playing {
+        let at = p.clock(now)
+        while n < p.waiting.len() && p.place_of(p.waiting[n].1) <= at { n += 1 }
+    }
+    if n == 0 { return }
+    let .Some(l) = p.live else { return }
+    let (slot, _) = p.waiting[n - 1]
+    let bytes = bytes_of(p.w, p.h, p.wish.planes)
+    let place = FRAMES_AT + slot.to_u64() * bytes
+    let f = Frame { w: p.w, h: p.h, matrix: p.facts.matrix, full: p.facts.full }
+    let whole = if p.wish.planes {
+        f.planes = Vec.filled(bytes, 0)
+        strata.preview.read_at(l.memory, mut f.planes.view_of_mut(), place) == bytes.to_i64()
+    } else {
+        f.words = strata.preview.words_at(l.memory, place, bytes / 4) ?? []
+        !f.words.is_empty()
+    }
+    for _ in 0..n { let _ = p.waiting.try_remove(0); let _ = strata.sys.post(l.line, [1u8]) }
+    if whole { p.frame = .Some(f); p.seen = true }
+}
+
+/// While it plays: whether it is over, and whether it is stuck.
+priv fn Player.look_after(mut p: Player, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let at = p.clock(now)
+    if at > p.best + 1_000_000 { p.best = at; p.tries = 0 }
+    if p.is_all() && p.waiting.is_empty() && at >= p.end() {
+        if !p.facts.moving && p.no_sound && at <= p.from { p.fail(mut helper, .NoDecoder); return }
+        // Now it is known how long it is.
+        if p.facts.length == 0 { p.facts.length = at }
+        if p.wish.loops && p.facts.length > 0 { p.at = 0; p.best = -1; p.want(now); return }
+        p.free(mut helper)
+        p.at = p.facts.length
+        p.state = .Ended
+        p.playing = false
+        return
+    }
+    // The clock goes by itself while a picture is there; what is stuck is a sound that doesn't get on, or a decoder.
+    let moves = if p.has_voice() && !p.told.last { p.told.runs && now * 1000 - p.told.stamp < 1_000_000 } else { !p.waiting.is_empty() || p.no_more_pictures }
+    if moves { p.news_at = now; return }
+    if now - p.news_at >= (if p.has_voice() && p.told.runs && !p.told.last { DEAF_MS } else { STUCK_MS }) { p.stumble(mut helper, now, .Other(.TimedOut)) }
 }

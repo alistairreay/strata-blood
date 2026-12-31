@@ -1,0 +1,169 @@
+/// In a job: asks ffprobe what is in the file.
+namespace strata.preview.media
+
+priv const PROBE_MOST: u64 = 262_144
+priv const PROBE_MS: i64 = 4000
+priv const ENTRIES: str = "stream=index,codec_type,codec_name,width,height,sample_aspect_ratio,duration,avg_frame_rate,r_frame_rate,sample_rate,channels,channel_layout,pix_fmt,color_transfer,color_space,color_range:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags:format=duration,bit_rate,format_name:format_tags:chapter=start_time,end_time:chapter_tags=title"
+
+/// What the file is, or why there is no telling. With `sound` a picture that moves doesn't matter.
+pub fn look() -> Result<Facts, strata.preview.Reason> needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    match strata.preview.run(["ffprobe", "-v", "error", "-threads", "1", "-show_entries", ENTRIES, "-of", "json=c=1", "/proc/self/fd/0"], PROBE_MOST, PROBE_MS) {
+        .Done(b) => facts_of(b.view_of()),
+        .Absent => .Err(.NoProgram),
+        .TooMuch => .Err(.TimedOut),
+        .Failed => .Err(.Damaged),
+    }
+}
+
+/// A member as text, whether it is written as one or as a number; "" when there is none.
+priv fn word(c: std.json.Cursor, key: str) -> str {
+    let v = (c.opt_field(key) catch { _ => .None }) ?? return ""
+    v.as_str() catch { _ => std.text.from_utf8_lossy(v.raw() catch { _ => return "" }) }
+}
+/// The same where only the letters' case may differ, as in tags.
+priv fn tag(c: std.json.Cursor, key: str) -> str {
+    let tags = (c.opt_field("tags") catch { _ => .None }) ?? return ""
+    while (tags.next_field() catch { _ => .None }) is .Some(f) {
+        if std.text.from_utf8_lossy(f.key_raw).lower() == key { return f.value.as_str() catch { _ => "" } }
+    }
+    ""
+}
+priv fn count(s: str) -> u64 { strata.sys.parse.to_u64(s) }
+priv fn real(s: str) -> f64 { std.num.parse_f64(s) ?? 0.0 }
+/// Seconds as microseconds; 0 for anything that is no time.
+priv fn micros(s: str) -> i64 {
+    let v = real(s) * 1_000_000.0
+    if v > 0.0 && v < LENGTH_MOST.to_f64() { v.ceil().to_i64() } else { 0 }
+}
+priv fn parts(s: str, by: str) -> (u64, u64) {
+    let two = s.split(by)
+    if two.len() == 2 { (count(two[0]), count(two[1])) } else { (0, 0) }
+}
+
+fn facts_of(d: [u8]) -> Result<Facts, strata.preview.Reason> {
+    let all = std.json.Cursor.new(d)
+    let f = Facts {}
+    let found = false
+    let sounds: u32 = 0
+    let longest: i64 = 0
+    let first_sound: Option<std.json.Cursor> = .None
+    let streams = (all.opt_field("streams") catch { _ => return .Err(.Damaged) }) ?? return .Err(.Damaged)
+    while (streams.next_elem() catch { _ => .None }) is .Some(s) {
+        found = true
+        longest = std.num.max(longest, micros(word(s, "duration")))
+        match word(s, "codec_type") {
+            "audio" if !f.sound => {
+                f.sound = true
+                f.audio = word(s, "codec_name")
+                f.hz = std.num.min(count(word(s, "sample_rate")), 10_000_000).to_u32()
+                f.channels = std.num.min(count(word(s, "channels")), 1024).to_u32()
+                f.layout = word(s, "channel_layout")
+                first_sound = .Some(s)
+            },
+            "video" => {
+                let own = (s.opt_field("disposition") catch { _ => .None })
+                let still = if own is .Some(o) { word(o, "attached_pic") == "1" } else { false }
+                if still { f.cover = true; continue }
+                if f.moving { continue }
+                let (w, h) = (count(word(s, "width")), count(word(s, "height")))
+                if w == 0 || h == 0 || w > 65536 || h > 65536 || w * h > PIXELS_MOST { return .Err(.TooLarge) }
+                f.moving = true
+                f.picture = std.num.min(count(word(s, "index")), 1024).to_u32()
+                f.stored_w = w.to_u32()
+                f.stored_h = h.to_u32()
+                let (a, b) = parts(word(s, "sample_aspect_ratio"), ":")
+                let shape = if a > 0 && b > 0 { a.to_f64() / b.to_f64() } else { 1.0 }
+                if shape >= 100.0 { shape = 1.0 }
+                f.w = std.num.max((w.to_f64() * shape).round(), 1.0).to_u32()
+                f.h = h.to_u32()
+                let more = (s.opt_field("side_data_list") catch { _ => .None })
+                if more is .Some(l) {
+                    let list = l
+                    while (list.next_elem() catch { _ => .None }) is .Some(m) {
+                        if count(word(m, "rotation").replace("-", "")) % 180 == 90 { let was = f.w; f.w = f.h; f.h = was }
+                    }
+                }
+                f.video = word(s, "codec_name")
+                f.pixels = word(s, "pix_fmt")
+                f.transfer = word(s, "color_transfer")
+                f.full = f.pixels.starts_with("yuvj") || word(s, "color_range") == "pc"
+                f.matrix = match word(s, "color_space") {
+                    "bt709" => .Bt709,
+                    "bt2020nc" | "bt2020c" => .Bt2020,
+                    "smpte170m" | "bt470bg" | "fcc" | "smpte240m" => .Bt601,
+                    // As everybody guesses it.
+                    _ => if h >= 720 || w >= 1280 { .Bt709 } else { .Bt601 },
+                }
+                let (mean, base) = (parts(word(s, "avg_frame_rate"), "/"), parts(word(s, "r_frame_rate"), "/"))
+                f.fps = rate(mean)
+                if f.fps == 0.0 { f.fps = rate(base) }
+                let (num, den) = pace(mean, base)
+                f.num = num
+                f.den = den
+            },
+            "subtitle" if f.subtitles.len() < SUBTITLES_MOST => {
+                let l = tag(s, "language").lower()
+                let d: [u8] = l
+                let good = l.len() >= 2 && l.len() <= 8 && l != "und" && d.all({ c => c >= 'a' && c <= 'z' })
+                f.subtitles.push(if good { l } else { "" })
+            },
+            _ => {},
+        }
+    }
+    if !found { return .Err(.Damaged) }
+    let whole = (all.opt_field("format") catch { _ => .None })
+    let sources: Vec<std.json.Cursor> = []
+    if whole is .Some(w) {
+        f.length = micros(word(w, "duration"))
+        f.rate = count(word(w, "bit_rate"))
+        f.raw = f.moving && word(w, "format_name").split(",").any({ n => n == "h264" || n == "hevc" })
+        sources.push(w)
+    }
+    if f.length == 0 { f.length = longest }
+    if first_sound is .Some(s) { sources.push(s) }
+    for (key, n) in [("title", 0u32), ("artist", 1), ("album", 2), ("album_artist", 3), ("track", 4), ("tracktotal", 5), ("totaltracks", 5)] {
+        for s in sources {
+            let v = plain(tag(s, key))
+            if v.is_empty() { continue }
+            match n {
+                0 => { if f.title.is_empty() { f.title = v } },
+                1 | 3 => { if f.artist.is_empty() { f.artist = v } },
+                2 => { if f.album.is_empty() { f.album = v } },
+                4 => if f.track == 0 {
+                    let two = v.split("/")
+                    f.track = track(two[0])
+                    if two.len() == 2 { f.tracks = track(two[1]) }
+                },
+                _ => { if f.tracks == 0 { f.tracks = track(v) } },
+            }
+        }
+    }
+    if f.track == 0 || f.tracks < f.track { f.tracks = 0 }
+    let list = (all.opt_field("chapters") catch { _ => .None })
+    if list is .Some(l) {
+        let list = l
+        while (list.next_elem() catch { _ => .None }) is .Some(c) {
+            if f.chapters.len() >= CHAPTERS_MOST { break }
+            let at = micros(word(c, "start_time"))
+            if f.length > 0 && at >= f.length { continue }
+            f.chapters.push(Chapter { at, title: plain(tag(c, "title")) })
+        }
+    }
+    .Ok(f)
+}
+
+priv fn track(s: str) -> u32 { let n = count(s.trim()); if n >= 1 && n <= 9999 { n.to_u32() } else { 0 } }
+priv fn rate(r: (u64, u64)) -> f64 { if r.0 == 0 || r.1 == 0 { 0.0 } else { r.0.to_f64() / r.1.to_f64() } }
+
+/// How long each picture stays when all stay equally long: as in most files. A rate that isn't constant is
+/// evened out, one above what anybody sees is halved, and a show of slides is asked twice in a second.
+fn pace(mean: (u64, u64), base: (u64, u64)) -> (u32, u32) {
+    let (m, b) = (rate(mean), rate(base))
+    let r = if m == 0.0 || (b > 0.0 && (b / m - 1.0).abs() < 0.02) { base } else { mean }
+    let v = rate(r)
+    if v == 0.0 || r.0 > 50_000_000 || r.1 > 1_000_000 { return (1, 30) }
+    let num = r.1
+    while r.0.to_f64() / num.to_f64() > FPS_MOST { num *= 2 }
+    if v < 2.0 || num > 1_000_000 { return if v < 2.0 { (1, 2) } else { (1, 30) } }
+    (num.to_u32(), r.0.to_u32())
+}
