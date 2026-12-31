@@ -1,0 +1,756 @@
+/// One folder of the path: its entries, the rows that are shown of them, and what is selected.
+///
+/// `rows` has the numbers of the shown entries in the order they are shown; hidden files, the
+/// filter, sorting and groups only change this list. Entries keep their numbers while the folder
+/// is shown, so that the cursor and the selection don't care about any of it.
+namespace strata.fs.browser
+
+/// Why a folder can't be shown.
+pub struct Failure {
+    /// For people.
+    pub message: str = "",
+    /// The user may not read it; an administrator may.
+    pub denied: bool = false,
+    /// It is on a server or a device that isn't connected.
+    pub not_mounted: bool = false,
+    /// There is no such folder.
+    pub missing: bool = false,
+}
+
+/// What is known of a folder when its listing is complete.
+@derive(Copy)
+pub struct Ending {
+    /// There is more than what was listed: too many entries, or it took too long.
+    pub truncated: bool = false,
+    pub can_write: strata.fs.Known = .No,
+    pub can_trash: strata.fs.Known = .No,
+    pub can_delete: strata.fs.Known = .No,
+}
+
+pub enum State { Loading, Listed, Failed(Failure) }
+
+/// A heading over the rows from `start` on. `kind` is a number of `strata.fs.Types`.
+@derive(Copy, Eq, Show)
+pub struct Group { pub kind: u32, pub start: u64 }
+
+/// An entry on its way into a listing.
+pub struct Item {
+    pub name: Vec<u8>,
+    pub entry: strata.fs.Entry,
+    pub extra: Option<strata.fs.Extra> = .None,
+}
+
+/// What happened in a folder. Keys are names; see `key_of` for entries that are elsewhere.
+pub enum Change {
+    /// It is new, or something about it is.
+    Upsert(Item),
+    Remove(Vec<u8>),
+    Move(Vec<u8>, Item),
+}
+
+/// Where the cursor goes when a folder is listed. The first key press or click ends the wish.
+pub enum Want {
+    Nothing,
+    First,
+    /// These, by key. All of them get selected, and the cursor goes to the first that is there.
+    These(Vec<Vec<u8>>),
+    /// The one with this key; without it the one at this row, or the first.
+    Near(Vec<u8>, Option<u64>),
+    /// As it was at the last visit.
+    Again(Visit),
+}
+
+pub struct Column {
+    pub list: strata.fs.Listing,
+    /// The request whose answers this column takes.
+    pub id: u64,
+    pub state: State = .Loading,
+    pub ending: Ending = Ending {},
+    pub order: strata.fs.Order,
+    pub show_hidden: bool = false,
+    /// Headings by type are wanted. `groups` has them if there are any.
+    pub grouping: bool = false,
+    pub rows: Vec<u32> = [],
+    pub groups: Vec<Group> = [],
+    /// Goes up when `rows` changes.
+    pub revision: u64 = 0,
+    pub sel: Selection,
+    pub keys: Keys,
+    /// The server doesn't answer any more; what is shown is what it said last.
+    pub not_responding: bool = false,
+    pub disconnected: bool = false,
+    /// How far it is scrolled, and what the view must bring into sight. Views use `scroll`.
+    pub offset: f64 = 0.0,
+    pub look: u32 = NONE,
+    /// A wished entry is a hidden one: the browser shows hidden files then.
+    pub found_hidden: bool = false,
+    /// What was wished for got selected: the keyboard should go there.
+    pub found: bool = false,
+    /// Nothing of what was wished for is listed; the first of it.
+    pub lost: Option<Vec<u8>> = .None,
+    /// Every entry in order, when `rows` is something else.
+    priv all: Vec<u32> = [],
+    priv narrowed: bool = false,
+    priv filter: Option<strata.fs.Filter> = .None,
+    /// Which entries pass the filter, and up to which number that is known.
+    priv hits: Bits,
+    priv tried: u64 = 0,
+    /// The number of the type of each entry, as far as groups needed it.
+    priv kinds: Vec<u32> = [],
+    priv want: Want = .Nothing,
+    /// `sel.revision` as the last wish left it.
+    priv untouched: u64 = 0,
+    /// The folder as it is being read again.
+    priv next: Option<strata.fs.Listing> = .None,
+    /// Changes that came while the folder was read.
+    priv late: Vec<Change> = [],
+    /// The keys of entries whose removal takes the cursor away with it.
+    priv leaving: Vec<Vec<u8>> = [],
+    priv anchor: Anchor = Anchor {},
+}
+
+/// Which row is at the top of the view, so that it can stay there.
+@derive(Copy)
+priv struct Anchor { id: u32 = NONE, dy: f64 = 0.0, revision: u64 = 0, view: u32 = 0 }
+
+/// The order for a folder that has its own.
+pub fn order_in(at: strata.fs.Location, order: strata.fs.Order) -> strata.fs.Order {
+    if at.is_recent_root() { return strata.fs.Order { key: .Used, descending: true, folders_first: false, ..order } }
+    if at.is_camera_root() { return strata.fs.Order { key: .Device, ..order } }
+    order
+}
+
+pub fn Column.new(move at: strata.fs.Location, id: u64, order: strata.fs.Order, show_hidden: bool, grouping: bool, move want: Want) -> Column {
+    Column { list: strata.fs.Listing.new(at), id, order, show_hidden, grouping, sel: Selection.new(), keys: Keys.new(), hits: Bits.new(), want }
+}
+
+pub fn Column.at(c: Column) -> view strata.fs.Location from { c } { c.list.folder }
+pub fn Column.is_empty(c: Column) -> bool { c.state is .Listed && c.list.count() == 0 }
+/// The folder is being read, for the first time or again.
+pub fn Column.busy(c: Column) -> bool { c.state is .Loading || c.next.is_some() }
+pub fn Column.is_filtered(c: Column) -> bool { c.filter.is_some() }
+/// How many entries there would be to see without the filter.
+pub fn Column.unfiltered(c: Column) -> u64 {
+    if c.filter.is_none() { return c.rows.len() }
+    let n: u64 = 0
+    for id in c.all { if c.visible(id) { n += 1 } }
+    n
+}
+
+pub fn Column.row_of(c: Column, id: u32) -> Option<u64> { row_of(c.rows, id) }
+pub fn Column.cursor_row(c: Column) -> Option<u64> { row_of(c.rows, c.sel.cursor) }
+/// The entry the keyboard is on, if it is shown.
+pub fn Column.cursor(c: Column) -> Option<u32> { if c.cursor_row().is_some() { .Some(c.sel.cursor) } else { .None } }
+/// What a command acts on, in the order it is shown.
+pub fn Column.targets(c: Column) -> Vec<u32> { c.sel.targets(c.rows) }
+pub fn Column.locations(c: Column, ids: [u32]) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = Vec.with_capacity(ids.len())
+    for id in ids { out.push(c.list.location(id)) }
+    out
+}
+/// The entry with this location.
+pub fn Column.find(c: Column, at: strata.fs.Location) -> Option<u32> { find_key(c.list, key_in(c.list.folder, at)) }
+
+@inline
+priv fn Column.visible(c: Column, id: u32) -> bool { c.show_hidden || !c.list.entries[id.to_u64()].hidden() }
+/// Whether `id` has a row.
+pub fn Column.shows(c: Column, id: u32) -> bool {
+    id != NONE && !c.list.is_gone(id) && c.visible(id) && (c.filter.is_none() || c.hits.has(id))
+}
+
+/// Whether there are headings: not in Recent, which goes by time, nor over photos that are still
+/// coming or are in the order of the camera.
+pub fn Column.has_groups(c: Column) -> bool {
+    if !c.grouping || c.list.folder.is_recent_root() { return false }
+    !c.list.folder.is_camera_root() || !(c.state is .Loading || c.order.key is .Device)
+}
+/// Where the groups start, for `Layout.groups`.
+pub fn Column.starts(c: Column) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(c.groups.len())
+    for g in c.groups { out.push(g.start) }
+    out
+}
+
+// Rows.
+
+/// Takes the sorted numbers of all entries out, to be given back to `lay_out`.
+priv fn Column.everything(mut c: Column) -> Vec<u32> {
+    if c.narrowed { std.mem.take(mut c.all) } else { std.mem.take(mut c.rows) }
+}
+
+priv fn Column.lay_out(mut c: Column, move all: Vec<u32>, types: strata.fs.Types) {
+    c.revision += 1
+    c.try_names()
+    c.all.clear()
+    let whole = c.filter.is_none()
+    if whole && !c.show_hidden {
+        for id in all { if c.list.entries[id.to_u64()].hidden() { whole = false; break } }
+    }
+    let by_type = c.has_groups()
+    c.narrowed = !whole || (by_type && !(c.order.key is .Type))
+    if c.narrowed {
+        let rows: Vec<u32> = Vec.with_capacity(all.len())
+        if whole { rows.append_copy(all) } else { for id in all { if c.shows(id) { rows.push(id) } } }
+        c.rows = rows
+        c.all = all
+    } else {
+        c.rows = all
+    }
+    c.groups.clear()
+    if by_type { c.group(types) }
+}
+
+/// Filters the entries that came since the last time.
+priv fn Column.try_names(mut c: Column) {
+    let .Some(f) = std.mem.take(mut c.filter) else { return }
+    for i in c.tried..c.list.len() {
+        let id = i.to_u32()
+        if !c.list.is_gone(id) { c.hits.put(id, f.matches(c.list.name(id))) }
+    }
+    c.tried = c.list.len()
+    c.filter = .Some(f)
+}
+
+priv fn Column.kind_of(c: Column, id: u32, types: strata.fs.Types) -> u32 { types.id(c.list.entries[id.to_u64()].kind, c.list.name(id)) }
+
+/// Puts the rows into groups by type. Rows of a group stay in the order they are in.
+priv fn Column.group(mut c: Column, types: strata.fs.Types) {
+    while c.kinds.len() < c.list.len() {
+        let id = c.kinds.len().to_u32()
+        c.kinds.push(if c.list.is_gone(id) { NONE } else { c.kind_of(id, types) })
+    }
+    if c.order.key is .Type {
+        let last = NONE
+        for i in 0..c.rows.len() {
+            let kind = c.kinds[c.rows[i].to_u64()]
+            if kind != last { c.groups.push(Group { kind, start: i }) }
+            last = kind
+        }
+        return
+    }
+    let found: Vec<(u32, u64)> = []
+    // Where the count of a type is in `found`, counted from 1.
+    let place: Vec<u32> = []
+    for id in c.rows {
+        let kind = c.kinds[id.to_u64()].to_u64()
+        while place.len() <= kind { place.push(0) }
+        if place[kind] == 0 {
+            found.push((kind.to_u32(), 0))
+            place[kind] = found.len().to_u32()
+        }
+        found[place[kind].to_u64() - 1].1 += 1
+    }
+    found.sort_by(|a, b| compare_groups(types.text(a.0), types.text(b.0)))
+    let at: Vec<u64> = Vec.filled(place.len(), 0)
+    let n: u64 = 0
+    for (kind, count) in found {
+        c.groups.push(Group { kind, start: n })
+        at[kind.to_u64()] = n
+        n += count
+    }
+    let rows: Vec<u32> = Vec.filled(n, 0)
+    for id in c.rows {
+        let kind = c.kinds[id.to_u64()].to_u64()
+        rows[at[kind]] = id
+        at[kind] += 1
+    }
+    c.rows = rows
+}
+
+/// Folders first, "Other" last, and the types between them by name.
+pub fn compare_groups(a: str, b: str) -> std.Ordering {
+    let ra = group_rank(a)
+    let rb = group_rank(b)
+    if ra != rb { return ra.cmp(rb) }
+    std.text.lower(a).cmp(std.text.lower(b))
+}
+priv fn group_rank(label: str) -> u32 { if label == "" { 0 } else if label == strata.fs.FOLDER_LABEL { 1 } else if label == strata.fs.OTHER_LABEL { 3 } else { 2 } }
+
+/// Sorts by something else. The cursor's entry is looked for if it was in sight or selected.
+pub fn Column.set_order(mut c: Column, order: strata.fs.Order, types: strata.fs.Types) {
+    if c.order == order { return }
+    c.order = order
+    let all = c.everything()
+    // A list as it came can only be had again from the numbers.
+    if order.key is .Unsorted | .Device { all = c.list.ids() }
+    strata.fs.sort(c.list, order, types, mut all)
+    c.lay_out(move all, types)
+    c.anchor.id = NONE
+    c.look = c.sel.cursor
+    c.pursue(false)
+}
+
+/// Shows hidden files or not. A cursor on one that goes away moves to the next that stays.
+pub fn Column.set_hidden(mut c: Column, show: bool, types: strata.fs.Types) {
+    if c.show_hidden == show { return }
+    let next = if show { NONE } else { c.neighbour(c.sel.cursor) { id => !c.list.entries[id.to_u64()].hidden() } }
+    c.show_hidden = show
+    let all = c.everything()
+    c.lay_out(move all, types)
+    if show { return }
+    if next != NONE && next != c.sel.cursor { c.sel.only(next) } else { c.sel.prune(c.rows) }
+}
+
+pub fn Column.set_grouping(mut c: Column, on: bool, types: strata.fs.Types) {
+    if c.grouping == on { return }
+    c.grouping = on
+    if !on { c.kinds = [] }
+    let all = c.everything()
+    c.lay_out(move all, types)
+}
+
+/// Shows only the names that match. An empty text shows all again.
+pub fn Column.set_filter(mut c: Column, text: str, types: strata.fs.Types) {
+    let f = strata.fs.Filter.new(text)
+    if f.is_none() && c.filter.is_none() { return }
+    let all = c.everything()
+    c.filter = f
+    c.hits.clear()
+    c.tried = 0
+    c.lay_out(move all, types)
+}
+
+/// The nearest row that `stays` allows, first after `id` and then before it: `id` itself if it
+/// may stay, `NONE` without a row.
+priv fn Column.neighbour(c: Column, id: u32, stays: (u32) -> bool) -> u32 {
+    let .Some(row) = c.row_of(id) else { return NONE }
+    for i in row..c.rows.len() { if stays(c.rows[i]) { return c.rows[i] } }
+    let i = row
+    while i > 0 {
+        i -= 1
+        if stays(c.rows[i]) { return c.rows[i] }
+    }
+    NONE
+}
+
+// Loading.
+
+/// Some entries came. Those of a folder that is read again wait until all are there.
+pub fn Column.add(mut c: Column, move batch: strata.fs.Listing, types: strata.fs.Types) {
+    if std.mem.take(mut c.next) is .Some(next) {
+        next.append(batch)
+        c.next = .Some(next)
+        return
+    }
+    let from = c.list.len().to_u32()
+    c.list.append(batch)
+    let fresh: Vec<u32> = Vec.with_capacity(c.list.len() - from.to_u64())
+    for i in from..c.list.len().to_u32() { if !c.list.is_gone(i) { fresh.push(i) } }
+    strata.fs.sort(c.list, c.order, types, mut fresh)
+    let all = c.everything()
+    let _ = strata.fs.merge(c.list, c.order, types, mut all, fresh)
+    c.lay_out(move all, types)
+    c.pursue(false)
+}
+
+/// All entries are there. `child` is the key of the folder that is open in the next column.
+pub fn Column.finish(mut c: Column, ending: Ending, child: Option<Vec<u8>>, types: strata.fs.Types) {
+    let again = std.mem.take(mut c.next)
+    c.state = .Listed
+    c.ending = ending
+    c.not_responding = false
+    match move again {
+        .Some(list) => { c.swap(list, child, types) },
+        // Photos get their headings when all are there.
+        .None => { if c.grouping && c.list.folder.is_camera_root() { let all = c.everything(); c.lay_out(move all, types) } },
+    }
+    let late = std.mem.take(mut c.late)
+    if !late.is_empty() { c.change(late, types) }
+    c.pursue(true)
+}
+
+/// The folder can't be read. If it is shown already and `keep` is set, it stays as it is.
+pub fn Column.fail(mut c: Column, move why: Failure, keep: bool, types: strata.fs.Types) {
+    let shown = c.next.is_some()
+    c.next = .None
+    c.want = .Nothing
+    if shown && keep { c.late.clear(); return }
+    c.late.clear()
+    c.state = .Failed(why)
+    c.list = strata.fs.Listing.new(c.list.folder.clone())
+    c.kinds.clear()
+    c.hits.clear()
+    c.tried = 0
+    c.lay_out([], types)
+    c.sel.set([], NONE, NONE, false)
+}
+
+/// The folder will be read again as request `id`. What is shown stays until all of it is there.
+pub fn Column.reload(mut c: Column, id: u64) {
+    c.id = id
+    if c.state is .Listed { c.next = .Some(strata.fs.Listing.new(c.list.folder.clone())); return }
+    c.state = .Loading
+    c.next = .None
+    c.late.clear()
+    c.list = strata.fs.Listing.new(c.list.folder.clone())
+    c.rows.clear()
+    c.all.clear()
+    c.narrowed = false
+    c.groups.clear()
+    c.kinds.clear()
+    c.hits.clear()
+    c.tried = 0
+}
+
+/// What was read again takes the place of what is shown.
+priv fn Column.swap(mut c: Column, move list: strata.fs.Listing, child: Option<Vec<u8>>, types: strata.fs.Types) {
+    let touched = c.sel.revision != c.untouched
+    let row = c.cursor_row()
+    let late = std.mem.take(mut c.late)
+    let last = list
+    if !late.is_empty() {
+        // What was changed meanwhile may be in the list or not.
+        let e = edit(mut last, late, true)
+        for i in 0..last.len() { if e.gone.has(i.to_u32()) { last.remove(i.to_u32()) } }
+    }
+    let was = std.mem.replace(mut c.list, last)
+    let moved: Vec<u32> = [c.sel.cursor, c.sel.anchor, c.anchor.id, c.look]
+    let picked = c.sel.count()
+    for i in 0..was.len() { if picked > 0 && c.sel.has(i.to_u32()) { moved.push(i.to_u32()) } }
+    {
+        let table = Lookup.for_keys(c.list, moved.len())
+        for id in mut moved {
+            if id == NONE || was.is_gone(id) { id = NONE; continue }
+            let key = key_of(was, id)
+            id = table.find(c.list, key) ?? NONE
+        }
+    }
+    c.kinds.clear()
+    c.hits.clear()
+    c.tried = 0
+    let all = c.list.ids()
+    strata.fs.sort(c.list, c.order, types, mut all)
+    c.lay_out(move all, types)
+    let ids: Vec<u32> = []
+    for id in moved[4..moved.len()] { if id != NONE { ids.push(id) } }
+    let cursor = moved[0]
+    let automatic = c.sel.automatic && cursor != NONE
+    if cursor == NONE && !ids.is_empty() {
+        let some = Bits.new()
+        for id in ids { some.put(id, true) }
+        for id in c.rows { if some.has(id) { cursor = id; break } }
+    }
+    if cursor == NONE {
+        if child is .Some(key) {
+            // The cursor goes with the folder that is open.
+            cursor = find_key(c.list, key) ?? NONE
+            if c.shows(cursor) { ids = [cursor] } else { cursor = NONE }
+        } else if row is .Some(r) {
+            if !c.rows.is_empty() { cursor = c.rows[std.num.min(r, c.rows.len() - 1)] }
+        }
+    }
+    c.sel.set(ids, cursor, if moved[1] == NONE { cursor } else { moved[1] }, automatic)
+    c.anchor.id = moved[2]
+    c.look = moved[3]
+    if !touched { c.untouched = c.sel.revision }
+}
+
+/// Another wish, for a folder that is open or being read.
+pub fn Column.wish(mut c: Column, move want: Want) {
+    c.want = want
+    c.untouched = c.sel.revision
+    c.found = false
+    c.lost = .None
+    if c.want is .These(_) && c.state is .Loading { c.sel.set([], NONE, NONE, false); c.untouched = c.sel.revision }
+    c.pursue(!c.busy())
+}
+pub fn Column.wishes(c: Column) -> bool { !(c.want is .Nothing) && c.sel.revision == c.untouched }
+
+/// Does what was wished, as far as the entries for it are there. `all` tells that no more come.
+priv fn Column.pursue(mut c: Column, all: bool) {
+    if c.want is .Nothing { return }
+    if c.next.is_some() { return }
+    if c.sel.revision != c.untouched { c.want = .Nothing; return }
+    let want = std.mem.replace(mut c.want, .Nothing)
+    match move want {
+        .Nothing => {},
+        .First => {
+            if c.rows.is_empty() || (c.has_groups() && !all) { if !all { c.want = .First } } else { c.rest(c.rows[0]) }
+        },
+        .Near(key, row) => {
+            let id = find_key(c.list, key) ?? NONE
+            if c.shows(id) { c.rest(id) }
+            else if !all { c.want = .Near(key, row) }
+            else if !c.rows.is_empty() { c.rest(c.rows[std.num.min(row ?? 0, c.rows.len() - 1)]) }
+        },
+        .These(keys) => {
+            let ids = find_keys(c.list, keys)
+            let missing: u64 = 0
+            for id in ids { if id == NONE { missing += 1 } }
+            ids.retain { id => id != NONE }
+            if ids.is_empty() {
+                if all { c.lost = .Some(keys[0].clone()) } else { c.want = .These(keys) }
+                return
+            }
+            for id in ids { if !c.visible(id) { c.found_hidden = true } }
+            c.sel.set(ids, ids[0], ids[0], false)
+            c.look = ids[0]
+            c.found = true
+            if missing > 0 && !all { c.want = .These(keys) }
+        },
+        .Again(visit) => { if all { c.revisit(visit) } else { c.want = .Again(visit) } },
+    }
+    c.untouched = c.sel.revision
+}
+
+priv fn Column.rest(mut c: Column, id: u32) {
+    c.sel.rest_on(id)
+    c.look = id
+}
+
+/// As it was left. If the cursor's entry is gone, a selected one takes it, or the one in its row.
+priv fn Column.revisit(mut c: Column, move v: Visit) {
+    let keys = v.picked
+    keys.push(v.cursor)
+    keys.push(v.anchor)
+    let ids = find_keys(c.list, keys)
+    let anchor = ids.try_pop() ?? NONE
+    let cursor = ids.try_pop() ?? NONE
+    ids.retain { id => c.shows(id) }
+    c.offset = v.offset
+    c.anchor = Anchor { view: v.view, revision: c.revision }
+    if c.shows(cursor) {
+        c.sel.set(ids, cursor, if c.shows(anchor) { anchor } else { cursor }, v.automatic)
+        return
+    }
+    if !ids.is_empty() && !v.automatic { c.sel.set(ids, ids[0], ids[0], false) }
+    else if !c.rows.is_empty() { c.sel.rest_on(c.rows[std.num.min(v.row, c.rows.len() - 1)]) }
+    c.look = c.sel.cursor
+}
+
+// Changes.
+
+priv fn same_entry(a: strata.fs.Entry, b: strata.fs.Entry) -> bool {
+    a.kind == b.kind && a.size == b.size && a.modified == b.modified && a.created == b.created && a.mode == b.mode && a.flags == b.flags
+}
+
+/// What some changes did to a listing.
+priv struct Edit {
+    changed: bool = false,
+    /// Entries that aren't there any more. Their names still are.
+    gone: Bits,
+    /// Entries that must be put in their place, again or for the first time; and the same in the
+    /// order of the changes, the last time counting.
+    loose: Bits,
+    order: Vec<u32> = [],
+    /// Entries with another name.
+    renamed: Vec<u32> = [],
+    /// Entries that others took the name of.
+    replaced: Vec<(u32, u32)> = [],
+}
+
+priv fn edit(mut l: strata.fs.Listing, move changes: Vec<Change>, by_arrival: bool) -> Edit {
+    let e = Edit { gone: Bits.new(), loose: Bits.new() }
+    let table = Lookup.for_keys(l, changes.len())
+    for change in move changes {
+        match move change {
+            .Remove(key) => {
+                if table.find(l, key) is .Some(id) { e.gone.put(id, true) }
+                // Recent and search results may have a location twice.
+                if !l.extras.is_empty() {
+                    for i in 0..l.len() { if l.entries[i].extra != 0 && key_of(l, i.to_u32()).eq(key) { e.gone.put(i.to_u32(), true) } }
+                }
+            },
+            .Upsert(item) => {
+                if table.find(l, item_key(item)) is .Some(id) {
+                    // It was away for a moment.
+                    if e.gone.put(id, false) && by_arrival { e.loosen(id) }
+                    e.renew(mut l, id, item, by_arrival)
+                } else { e.arrive(mut l, mut table, item) }
+            },
+            .Move(from, item) => {
+                let there = table.find(l, item_key(item))
+                if table.find(l, from) is .Some(id) {
+                    if there is .Some(other) {
+                        if other != id {
+                            e.gone.put(other, true)
+                            e.replaced.push((other, id))
+                            l.remove(other)
+                        }
+                    }
+                    e.gone.put(id, false)
+                    let kept = strata.fs.extension(l.name(id)).eq(strata.fs.extension(item.name))
+                    l.rename(id, item.name)
+                    table.add(l, id)
+                    if !kept { forget_details(mut l, id) }
+                    e.renew(mut l, id, item, false)
+                    e.renamed.push(id)
+                    e.loosen(id)
+                } else if there is .Some(id) {
+                    // It was away for a moment.
+                    if e.gone.put(id, false) && by_arrival { e.loosen(id) }
+                    e.renew(mut l, id, item, by_arrival)
+                } else { e.arrive(mut l, mut table, item) }
+            },
+        }
+    }
+    e.changed = e.changed || e.gone.len() > 0 || e.loose.len() > 0
+    e
+}
+
+priv fn Edit.arrive(mut e: Edit, mut l: strata.fs.Listing, mut table: Lookup, move item: Item) {
+    let id = l.push(item.entry, item.name, item.extra)
+    table.add(l, id)
+    e.loosen(id)
+}
+
+/// Takes over what is known of an entry now. What was read out of the file itself is only still
+/// true if the file wasn't written to.
+priv fn Edit.renew(mut e: Edit, mut l: strata.fs.Listing, id: u32, move item: Item, by_arrival: bool) {
+    let old = l.entries[id.to_u64()]
+    let now = item.entry
+    if same_entry(old, now) && item.extra.is_none() { return }
+    e.changed = true
+    l.set(id, now)
+    if old.kind != now.kind || old.size != now.size || old.modified != now.modified { forget_details(mut l, id) }
+    match move item.extra {
+        .Some(x) => { l.extras[l.extra_slot(id)] = x },
+        .None => {},
+    }
+    if !by_arrival || old.is_folder() != now.is_folder() { e.loosen(id) }
+}
+
+priv fn Edit.loosen(mut e: Edit, id: u32) {
+    e.loose.put(id, true)
+    e.order.push(id)
+}
+
+/// The loose entries that are still there, in the order they changed.
+priv fn Edit.fresh(mut e: Edit) -> Vec<u32> {
+    let out: Vec<u32> = []
+    while e.order.try_pop() is .Some(id) { if e.loose.put(id, false) && !e.gone.has(id) { out.push(id) } }
+    out.reverse()
+    out
+}
+
+priv fn forget_details(mut l: strata.fs.Listing, id: u32) {
+    let n = l.entries[id.to_u64()].extra.to_u64()
+    if n == 0 { return }
+    l.extras[n - 1].width = 0
+    l.extras[n - 1].height = 0
+    l.extras[n - 1].seconds = std.u64.MAX
+    l.extras[n - 1].children = std.u64.MAX
+}
+
+/// The cursor goes away with this entry instead of moving to the next: a file that an operation
+/// takes somewhere else, where it gets selected.
+pub fn Column.expect_gone(mut c: Column, move key: Vec<u8>) { c.leaving.push(key) }
+
+/// Applies what happened in the folder. While it is being read for the first time this waits.
+/// `quiet` moves the cursor of a removed entry without selecting the next. True when something
+/// changed.
+pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.Types, quiet: bool = false) -> bool {
+    if c.state is .Loading { c.late.append_move(changes); return false }
+    if c.state is .Failed(_) { return false }
+    if c.next.is_some() { c.late.append_move(changes.clone()) }
+    let wished = c.sel.revision == c.untouched
+    let e = edit(mut c.list, changes, c.order.key is .Unsorted | .Device)
+    if !e.changed { return false }
+    for (old, new) in e.replaced { c.sel.follow(old, new) }
+    for id in e.renamed {
+        if id.to_u64() < c.kinds.len() { c.kinds[id.to_u64()] = c.kind_of(id, types) }
+        c.retry(id)
+    }
+    let cursor = c.sel.cursor
+    let had = c.cursor_row().is_some()
+    let away = had && (e.gone.has(cursor) || !c.visible(cursor))
+    let next = if away { c.neighbour(cursor) { id => !e.gone.has(id) && c.visible(id) } } else { cursor }
+    if c.anchor.id != NONE { c.anchor.id = c.neighbour(c.anchor.id) { id => !e.gone.has(id) && c.visible(id) } }
+    if e.gone.len() > 0 && !c.leaving.is_empty() {
+        let left = std.mem.take(mut c.leaving)
+        for key in move left {
+            let id = find_key(c.list, key) ?? NONE
+            if !e.gone.has(id) { c.leaving.push(key); continue }
+            if away && id == cursor { next = NONE }
+        }
+    }
+    let all = c.everything()
+    all.retain { id => !e.gone.has(id) && !e.loose.has(id) }
+    if e.gone.len() > 0 {
+        for i in 0..c.list.len() {
+            let id = i.to_u32()
+            if !e.gone.has(id) { continue }
+            c.list.remove(id)
+            c.sel.forget(id)
+        }
+    }
+    let fresh = e.fresh()
+    strata.fs.sort(c.list, c.order, types, mut fresh)
+    let _ = strata.fs.merge(c.list, c.order, types, mut all, fresh)
+    c.lay_out(move all, types)
+    if !c.show_hidden && !e.renamed.is_empty() { c.sel.prune_hidden(c.list) }
+    if away { c.replace_cursor(next, !quiet) }
+    if wished { c.untouched = c.sel.revision }
+    true
+}
+
+/// The cursor's entry is gone and this one takes its place.
+priv fn Column.replace_cursor(mut c: Column, id: u32, fill: bool) {
+    let automatic = c.sel.automatic
+    let ids = c.sel.listed(c.rows)
+    if fill && id != NONE { ids.push(id) }
+    let anchor = if c.sel.anchor == c.sel.cursor || c.sel.anchor == NONE { id } else { c.sel.anchor }
+    c.sel.set(ids, id, anchor, automatic && id != NONE)
+}
+
+priv fn item_key(item: Item) -> [u8] from { item } {
+    if item.extra is .Some(x) { if x.place is .Some(p) { return p.text.view_of() } }
+    item.name.view_of()
+}
+
+/// Filters one entry again: it has another name.
+priv fn Column.retry(mut c: Column, id: u32) {
+    if id.to_u64() >= c.tried { return }
+    let .Some(f) = std.mem.take(mut c.filter) else { return }
+    c.hits.put(id, f.matches(c.list.name(id)))
+    c.filter = .Some(f)
+}
+
+/// Something about these entries was found out: numbers of items, sizes of pictures. If the list
+/// is sorted by it, they are put in their place.
+pub fn Column.learned(mut c: Column, ids: [u32], types: strata.fs.Types) {
+    if ids.len() == 0 { return }
+    if !(c.order.key.needs_media() || c.order.key.needs_stat()) { return }
+    let loose = Bits.new()
+    for id in ids { if !c.list.is_gone(id) { loose.put(id, true) } }
+    let all = c.everything()
+    all.retain { id => !loose.has(id) }
+    let fresh: Vec<u32> = []
+    for id in ids { if loose.put(id, false) { fresh.push(id) } }
+    strata.fs.sort(c.list, c.order, types, mut fresh)
+    let _ = strata.fs.merge(c.list, c.order, types, mut all, fresh)
+    c.lay_out(move all, types)
+}
+
+// Scrolling.
+
+/// Where the view is scrolled to in this frame. The view changes `offset` for the wheel and the
+/// scrollbar and then calls this, before it draws. When rows came or went, the one at the top
+/// stays where it is; when the cursor went somewhere, it comes into sight. `view` is a number for
+/// the kind of view: another kind has other lines, and begins with the cursor in sight.
+pub fn Column.scroll(mut c: Column, view: u32, l: Layout) -> f64 {
+    if view != c.anchor.view {
+        if c.anchor.view != 0 && c.look == NONE { c.look = c.sel.cursor }
+        if c.anchor.view != 0 { c.offset = 0.0 }
+        c.anchor = Anchor { view, revision: c.revision }
+    } else if c.revision != c.anchor.revision && c.offset > 0.0 {
+        if c.row_of(c.anchor.id) is .Some(row) { c.offset = l.line_top(l.line_of(row)) + c.anchor.dy }
+    }
+    if c.look != NONE {
+        if c.row_of(c.look) is .Some(row) { c.offset = l.reveal(c.offset, row); c.look = NONE }
+        else if !c.busy() { c.look = NONE }
+    }
+    c.offset = l.clamped(c.offset)
+    c.anchor.revision = c.revision
+    c.anchor.id = NONE
+    if c.offset > 0.0 {
+        let (first, last) = l.seen(c.offset)
+        for line in first..last {
+            if l.line_at(line) is .Entries(from, _) {
+                if from < c.rows.len() { c.anchor.id = c.rows[from]; c.anchor.dy = c.offset - l.line_top(line) }
+                break
+            }
+        }
+    }
+    c.offset
+}

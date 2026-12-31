@@ -1,0 +1,405 @@
+namespace strata.fs.browser
+
+/// `name/` is a folder, `.name` is hidden, `name=5` has that size.
+priv fn item(text: str) -> Item {
+    let name = text
+    let e = strata.fs.Entry { at: 0, len: 0, kind: .File }
+    let at = std.text.find(name, "=") ?? name.len
+    if at < name.len {
+        e.set_size(std.text.parse_u64(name[at + 1..name.len]) ?? 0)
+        name = name[0..at]
+    }
+    if name.ends_with("/") { e.kind = .Folder; name = name[0..name.len - 1] }
+    e.set_hidden(name.starts_with("."))
+    Item { name: std.bytes.of_str(name), entry: e }
+}
+
+priv fn listing(folder: str, names: [str]) -> strata.fs.Listing {
+    let l = strata.fs.Listing.new(strata.fs.Location.from_text(folder))
+    for n in names { let i = item(n); l.push(i.entry, i.name) }
+    l
+}
+
+priv fn types() -> strata.fs.Types { strata.fs.Types.none() }
+
+priv fn column(names: [str]) -> Column { column_with(names, .Nothing) }
+priv fn column_with(names: [str], move want: Want) -> Column {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, want)
+    c.add(listing("/f", names), types())
+    c.finish(Ending {}, .None, types())
+    c
+}
+
+priv fn names_of(c: Column, ids: [u32]) -> str {
+    let out = ""
+    for id in ids {
+        if out != "" { out.push(" ") }
+        out.push(c.list.text(id))
+    }
+    out
+}
+priv fn shown(c: Column) -> str { names_of(c, c.rows) }
+priv fn picked(c: Column) -> str { names_of(c, c.sel.listed(c.rows)) }
+priv fn on(c: Column) -> str { if c.cursor() is .Some(id) { c.list.text(id) } else { "-" } }
+priv fn id_of(c: Column, name: str) -> u32 { find_key(c.list, name) ?? NONE }
+priv fn removed(name: str) -> Change { .Remove(std.bytes.of_str(name)) }
+priv fn renamed(from: str, to: str) -> Change { .Move(std.bytes.of_str(from), item(to)) }
+priv fn keys(names: [str]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for n in names { out.push(std.bytes.of_str(n)) }
+    out
+}
+
+test "rows are sorted and hidden files are left out" {
+    let c = column(["b", "a", ".h", "z/"])
+    assert shown(c) == "z a b"
+    c.set_hidden(true, types())
+    assert shown(c) == "z .h a b"
+    c.set_order(strata.fs.Order { descending: true }, types())
+    assert shown(c) == "z b a .h"
+    c.set_order(strata.fs.Order { key: .Unsorted, folders_first: false }, types())
+    assert shown(c) == "b a .h z"
+}
+
+test "batches merge into the rows" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, .First)
+    assert c.busy() && !c.is_empty()
+    c.add(listing("/f", ["m", "k", ".x"]), types())
+    assert shown(c) == "k m" && on(c) == "k" && c.sel.automatic
+    c.add(listing("/f", ["l", "a", "z"]), types())
+    assert shown(c) == "a k l m z" && on(c) == "k" && picked(c) == "k"
+    c.finish(Ending { truncated: true }, .None, types())
+    assert c.ending.truncated && !c.busy()
+}
+
+test "a filter hides rows and keeps what is selected" {
+    let c = column(["alpha", "beta", "gamma", "alphabet"])
+    c.sel.only(id_of(c, "beta"))
+    c.set_filter("alph", types())
+    assert shown(c) == "alpha alphabet" && on(c) == "-" && c.unfiltered() == 4
+    c.sel.all(c.rows)
+    assert picked(c) == "alpha alphabet"
+    c.change([.Upsert(item("alphonse")), .Upsert(item("zeta")), renamed("gamma", "alphagamma")], types())
+    assert shown(c) == "alpha alphabet alphagamma alphonse"
+    c.set_filter("  ", types())
+    assert shown(c) == "alpha alphabet alphagamma alphonse beta zeta" && picked(c) == "alpha alphabet"
+}
+
+test "a cursor on a hidden file moves to the next one that stays" {
+    let c = column(["a", "c"])
+    c.set_hidden(true, types())
+    c.change([.Upsert(item(".b")), .Upsert(item(".z"))], types())
+    c.sel.only(id_of(c, ".b"))
+    c.set_hidden(false, types())
+    assert on(c) == "a" && picked(c) == "a"
+    c.set_hidden(true, types())
+    c.sel.all(c.rows)
+    c.set_hidden(false, types())
+    assert picked(c) == "a c"
+}
+
+test "groups by type" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order { folders_first: false }, false, true, .First)
+    c.add(listing("/f", ["b", "a", "d/"]), types())
+    // The first of the first group is only known at the end.
+    assert on(c) == "-"
+    c.add(listing("/f", ["c/"]), types())
+    c.finish(Ending {}, .None, types())
+    assert shown(c) == "c d a b" && on(c) == "c"
+    assert c.groups == [Group { kind: 0, start: 0 }, Group { kind: 2, start: 2 }] && c.starts() == [0, 2]
+    c.set_grouping(false, types())
+    assert shown(c) == "a b c d" && c.groups.is_empty()
+    assert compare_groups("Folder", "Audio") is .Less && compare_groups("Other", "zip") is .Greater && compare_groups("audio", "Zip") is .Less
+}
+
+test "no groups in Recent" {
+    let c = Column.new(strata.fs.Location.uri("recent:///"), 1, order_in(strata.fs.Location.uri("recent:///"), strata.fs.Order {}), false, true, .First)
+    c.add(listing("recent:///", ["b/", "a"]), types())
+    c.finish(Ending {}, .None, types())
+    assert !c.has_groups() && on(c) == "a" && c.order.key is .Used
+}
+
+test "what is wished for is selected when it comes" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, .Near(std.bytes.of_str("b2"), .None))
+    c.add(listing("/f", ["a1"]), types())
+    assert on(c) == "-"
+    c.add(listing("/f", ["b2", "c3"]), types())
+    assert on(c) == "b2" && picked(c) == "b2" && c.sel.automatic
+    let cases: Vec<(str, Option<u64>, str)> = [("nothing", .None, "a1"), ("nothing", .Some(2), "c3"), ("nothing", .Some(9), "c3"), (".b2", .None, "a1")]
+    for (near, row, expected) in cases {
+        let d = column_with([".b2", "a1", "b3", "c3"], .Near(std.bytes.of_str(near), row))
+        assert on(d) == expected && picked(d) == expected
+    }
+}
+
+test "several are revealed, and a missing one doesn't matter" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, .These(keys(["z", "gone", "b"])))
+    c.add(listing("/f", ["b", "c"]), types())
+    assert on(c) == "b" && picked(c) == "b" && c.found && !c.sel.automatic
+    c.add(listing("/f", ["z"]), types())
+    assert on(c) == "z" && picked(c) == "b z"
+    c.finish(Ending {}, .None, types())
+    assert c.lost.is_none() && !c.found_hidden
+    let d = column_with(["b"], .These(keys(["gone"])))
+    assert on(d) == "-" && d.lost == .Some(std.bytes.of_str("gone")) && !d.found
+    let e = column_with(["b", ".h"], .These(keys([".h"])))
+    assert e.found_hidden && e.found
+}
+
+test "a click ends the wish" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, .These(keys(["b", "z"])))
+    c.add(listing("/f", ["b", "c"]), types())
+    c.sel.only(id_of(c, "c"))
+    c.add(listing("/f", ["z"]), types())
+    c.finish(Ending {}, .None, types())
+    assert on(c) == "c" && picked(c) == "c"
+}
+
+test "reading again keeps the selection by name" {
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.set([0, 1], 2, 2, false)
+    c.reload(2)
+    assert shown(c) == "alpha bravo charlie" && c.busy()
+    c.add(listing("/f", ["charlie", "bravo", "alpha"]), types())
+    assert c.list.text(0) == "alpha"
+    c.finish(Ending {}, .None, types())
+    assert picked(c) == "alpha bravo" && on(c) == "charlie" && !c.busy()
+    c.reload(3)
+    c.add(listing("/f", ["bravo", "alpha"]), types())
+    c.finish(Ending {}, .None, types())
+    assert picked(c) == "alpha bravo" && on(c) == "alpha"
+}
+
+test "reading again without the cursor's entry" {
+    let all = ["alpha", "bravo", "charlie"]
+    let cases: Vec<(u32, Vec<str>, str)> = [(2, ["alpha", "bravo"], "bravo"), (1, ["alpha", "charlie"], "charlie"), (0, [], "-")]
+    for (at, left, expected) in cases {
+        let c = column(all)
+        c.sel.only(at)
+        c.reload(2)
+        c.add(listing("/f", left), types())
+        c.finish(Ending {}, .None, types())
+        assert on(c) == expected && picked(c) == ""
+    }
+    // With a folder open beside it, there is no other entry to go to.
+    let c = column(all)
+    c.sel.only(1)
+    c.reload(2)
+    c.add(listing("/f", ["alpha", "charlie"]), types())
+    c.finish(Ending {}, .Some(std.bytes.of_str("bravo")), types())
+    assert on(c) == "-"
+    c.reload(3)
+    c.add(listing("/f", all), types())
+    c.finish(Ending {}, .Some(std.bytes.of_str("bravo")), types())
+    assert on(c) == "bravo"
+}
+
+test "changes while a folder is read again" {
+    let c = column(["old", "x"])
+    c.sel.only(id_of(c, "old"))
+    c.reload(2)
+    c.change([renamed("old", "new"), removed("x"), .Upsert(item("y"))], types())
+    assert shown(c) == "new y" && on(c) == "new"
+    // The new list was read partly before that and partly after.
+    c.add(listing("/f", ["old", "x"]), types())
+    c.finish(Ending {}, .None, types())
+    assert shown(c) == "new y" && on(c) == "new" && picked(c) == "new"
+}
+
+test "changes while a folder is read for the first time" {
+    let c = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order {}, false, false, .First)
+    c.add(listing("/f", ["b", "c"]), types())
+    assert !c.change([removed("b"), .Upsert(item("a"))], types())
+    c.finish(Ending {}, .None, types())
+    assert shown(c) == "a c" && on(c) == "c" && c.sel.automatic
+}
+
+test "a folder that can't be read" {
+    let c = column(["a", "b"])
+    c.sel.only(0)
+    c.reload(2)
+    c.add(listing("/f", ["a"]), types())
+    c.fail(Failure { message: "no" }, true, types())
+    assert shown(c) == "a b" && on(c) == "a" && c.state is .Listed && !c.busy()
+    c.reload(3)
+    c.fail(Failure { message: "no", denied: true }, false, types())
+    assert c.rows.is_empty() && c.sel.count() == 0 && c.state is .Failed(_)
+    c.reload(4)
+    assert c.state is .Loading
+    c.add(listing("/f", ["c"]), types())
+    c.finish(Ending {}, .None, types())
+    assert shown(c) == "c"
+}
+
+test "entries come, change and go" {
+    let c = column(["alpha", "charlie"])
+    assert c.change([.Upsert(item("bravo"))], types())
+    assert shown(c) == "alpha bravo charlie"
+    assert !c.change([.Upsert(item("bravo")), removed("nothing")], types())
+    let id = id_of(c, "bravo")
+    assert c.change([.Upsert(item("bravo=99"))], types()) && c.list.entries[id.to_u64()].size == 99
+    c.sel.only(id)
+    assert c.change([removed("bravo")], types())
+    assert on(c) == "charlie" && picked(c) == "charlie"
+    c.change([removed("charlie")], types())
+    assert on(c) == "alpha"
+    c.change([removed("alpha")], types())
+    assert on(c) == "-" && c.sel.count() == 0 && c.is_empty()
+}
+
+test "the cursor of a removed entry" {
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.only(1)
+    c.change([removed("bravo")], types(), true)
+    assert on(c) == "charlie" && picked(c) == ""
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.only(1)
+    c.expect_gone(std.bytes.of_str("bravo"))
+    c.change([removed("bravo")], types())
+    assert on(c) == "-" && picked(c) == ""
+    // It was taken away and is back in the same moment.
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.only(1)
+    c.expect_gone(std.bytes.of_str("bravo"))
+    c.change([removed("bravo"), .Upsert(item("bravo=1"))], types())
+    assert on(c) == "bravo" && picked(c) == "bravo"
+    // Something else going away isn't the cursor's business.
+    let was = c.sel.revision
+    c.change([removed("alpha")], types())
+    assert on(c) == "bravo" && c.sel.revision == was
+}
+
+test "a rename takes the selection along" {
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.set([0, 1], 1, 0, false)
+    c.change([renamed("bravo", "zulu"), renamed("alpha", "yankee")], types())
+    assert shown(c) == "charlie yankee zulu" && picked(c) == "yankee zulu" && on(c) == "zulu"
+    // Over another file.
+    c.change([renamed("zulu", "charlie")], types())
+    assert shown(c) == "charlie yankee" && picked(c) == "charlie yankee" && on(c) == "charlie" && c.list.count() == 2
+    c.sel.only(id_of(c, "yankee"))
+    c.change([renamed("charlie", "yankee"), .Upsert(item("yankee=3"))], types())
+    assert shown(c) == "yankee" && on(c) == "yankee" && picked(c) == "yankee"
+}
+
+test "a rename to a hidden name is a removal to see" {
+    let c = column(["alpha", "bravo", "charlie"])
+    c.sel.only(1)
+    c.change([renamed("bravo", ".bravo")], types())
+    assert shown(c) == "alpha charlie" && on(c) == "charlie" && picked(c) == "charlie"
+    c.set_hidden(true, types())
+    assert picked(c) == "charlie"
+}
+
+test "a renamed picture keeps its size unless it was written to" {
+    for (to, kept) in [("new.png=5", true), ("new.png=6", false), ("new.mp4=5", false)] {
+        let c = column(["old.png=5"])
+        c.list.extras[c.list.extra_slot(0)].width = 20
+        c.change([renamed("old.png", to)], types())
+        assert (c.list.extras[c.list.extra_slot(0)].width == 20) == kept
+    }
+}
+
+test "photos stay in the order of the camera" {
+    let at = strata.fs.Location.uri("gphoto2://camera/")
+    let c = Column.new(at.clone(), 1, order_in(at, strata.fs.Order {}), false, false, .Nothing)
+    c.add(listing("gphoto2://camera/", ["z", "m"]), types())
+    c.finish(Ending {}, .None, types())
+    c.sel.only(1)
+    c.change([.Upsert(item("a")), .Upsert(item("m=99"))], types())
+    assert shown(c) == "z m a" && on(c) == "m"
+    c.change([removed("z")], types())
+    assert shown(c) == "m a" && c.list.entries[1].size == 99
+}
+
+priv struct Dice { x: u64 }
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 {
+    d.x ^= d.x << 13
+    d.x ^= d.x >> 7
+    d.x ^= d.x << 17
+    d.x % n
+}
+priv fn numbered(i: u64, size: u64) -> str { "${if i % 11 == 5 { "." } else { "" }}entry-${100 + i}=${size}" }
+priv fn state_of(c: Column) -> str {
+    let out = "${shown(c)} | ${picked(c)} | ${on(c)} |"
+    for id in c.rows { out.push(" ${c.list.entries[id.to_u64()].size}") }
+    out
+}
+
+test "changes in one batch and one at a time come to the same" {
+    let orders: [strata.fs.SortKey; 4] = [.Name, .Size, .Unsorted, .Device]
+    for key in orders {
+        for seed in 1..60 {
+            for names in [12u64, 300] {
+                let d = Dice { x: seed * 7919 + names }
+                let start: Vec<str> = []
+                for i in 0..names { if i % 3 != 0 { start.push(numbered(i, i % 4)) } }
+                let single = Column.new(strata.fs.Location.local("/f"), 1, strata.fs.Order { key }, d.below(2) == 0, false, .Nothing)
+                single.add(listing("/f", start), types())
+                single.finish(Ending {}, .None, types())
+                if d.below(2) == 0 { single.sel.all(single.rows) } else { single.sel.only(single.rows[d.below(names / 2)]) }
+                let batched = single.clone()
+                let changes: Vec<Change> = []
+                for _ in 0..1 + d.below(12) {
+                    let to = item(numbered(d.below(names), d.below(4)))
+                    let from = item(numbered(d.below(names), 0)).name
+                    let kind = d.below(3)
+                    // Which neighbour replaces a cursor may depend on when its removal is seen.
+                    let cursor = if single.cursor() is .Some(id) { single.list.name(id) } else { [] }
+                    if kind == 1 && to.name == cursor { continue }
+                    if kind == 2 && from == cursor && to.entry.hidden() { continue }
+                    let ch: Change = if kind == 0 { .Upsert(to) } else if kind == 1 { .Remove(to.name) } else { .Move(from, to) }
+                    changes.push(ch.clone())
+                    single.change([ch], types())
+                }
+                batched.change(changes, types())
+                assert state_of(batched) == state_of(single)
+            }
+        }
+    }
+}
+
+test "the first row stays where it is when rows come above it" {
+    let names: Vec<str> = []
+    for i in 100..200 { names.push("f${i}") }
+    let c = column(names)
+    let l = list_layout(c.rows.len(), 20.0, 300.0, 200.0)
+    c.offset = 405.0
+    assert c.scroll(1, l) == 405.0
+    c.change([.Upsert(item("a")), .Upsert(item("b")), removed("f101")], types())
+    assert c.scroll(1, list_layout(c.rows.len(), 20.0, 300.0, 200.0)) == 425.0
+    // The row at the top went away: the next one takes its place.
+    c.change([removed("f120")], types())
+    assert c.scroll(1, list_layout(c.rows.len(), 20.0, 300.0, 200.0)) == 425.0
+    c.reload(2)
+    names.push("aa")
+    c.add(listing("/f", names), types())
+    c.finish(Ending {}, .None, types())
+    assert c.scroll(1, list_layout(c.rows.len(), 20.0, 300.0, 200.0)) == 445.0
+    // Another view begins with the cursor in sight.
+    c.sel.only(c.rows[90])
+    assert c.scroll(2, list_layout(c.rows.len(), 10.0, 300.0, 200.0)) == 710.0
+    c.offset = 5000.0
+    assert c.scroll(2, list_layout(c.rows.len(), 10.0, 300.0, 200.0)) == 810.0
+    // At the top, new rows push the others down.
+    c.offset = 0.0
+    c.scroll(2, list_layout(c.rows.len(), 10.0, 300.0, 200.0))
+    c.change([.Upsert(item("a0"))], types())
+    assert c.scroll(2, list_layout(c.rows.len(), 10.0, 300.0, 200.0)) == 0.0
+}
+
+test "a folder looks as it was left" {
+    let c = column(["a", "b", "c", "d"])
+    c.sel.set([1, 2], 2, 1, false)
+    let v = c.visit() ?? Visit {}
+    let d = column_with(["d", "c", "b", "a", "0"], .Again(v.clone()))
+    assert picked(d) == "b c" && on(d) == "c" && d.list.text(d.sel.anchor) == "b"
+    let d = column_with(["d", "b", "a"], .Again(v.clone()))
+    assert picked(d) == "b" && on(d) == "b"
+    let d = column_with(["d", "a"], .Again(v))
+    assert on(d) == "d" && d.sel.automatic
+    let all = Visits.new()
+    for i in 0..200 { all.put(strata.fs.Location.local("/${i}"), Visit { row: i }) }
+    assert all.take(strata.fs.Location.local("/3")).is_none()
+    assert (all.take(strata.fs.Location.local("/199")) ?? Visit {}).row == 199 && all.take(strata.fs.Location.local("/199")).is_none()
+}
