@@ -184,6 +184,8 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [x] Keys within the bars: Tab from the files to the line at the bottom and around, the arrows, Home and End
 - [~] A click on a button of the bars, or a drag of a pinned folder, leaves the keyboard with the files; in the original the button gets it, the files' selection pales, and an arrow goes from there
 - [~] Submenus lie beside their menu, not over its edge as the original's
+- [~] Small things: text in the footer is up to 1 px off; the row of a device isn't marked while its password is asked for; a tab under the pointer is lit from the start, not from the first movement; after Return into a column that is open already the title names that folder, the original's (1.5.1) the one before
+- [ ] Devices are only tried with a stand-in for UDisks2, not with real ones; there Lock in a device's menu ended with "Could not identify the drive's block device"
 - [x] The notice of a new version at the foot of the sidebar; it opens the page Updates of the settings
 
 ### What is done with files (src/view/act)
