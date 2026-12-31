@@ -6,7 +6,7 @@ The first build is the file manager with previews of images and text. These wait
 written of them is on the branch named:
 
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
-- `[>]` Previews of Markdown as a page, office documents, sheets, 3D models and routes (`later-documents`)
+- `[>]` Previews of office documents, sheets, 3D models and routes (`later-documents`)
 - `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW (`later-media`)
 
 <!-- Each owner keeps the section of their folder. One line per feature, as a user would name it. -->
@@ -170,7 +170,12 @@ Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
 - [x] PDF: all pages one below the other, the bar with the page's number, going to a page, zoom with the keys, Ctrl and the wheel, two fingers and a double tap (sharp after a moment, the old picture until then), selecting over pages, copying, searching the whole document with counts and marks. Drawn by poppler-glib in the helper when it is installed, else the preview names the package. Tried with 500 and 10,000 pages, pictures of 6000 by 6000, locked, cut and lying files, and on 32-bit ARM under qemu (without a window). Never compared with the original beside it, which shows no previews in the container
 - [~] PDF: a damaged one says that the preview couldn't be completed, not what is wrong with it, and has "Open", which the original leaves out there. More than the original: files on servers up to 64 MiB, zoom with two fingers and with plus and minus. As in the original there are no links, no turning and no table of contents
 - [x] Pictures of PDF files in the lists; Diagnostics tries one
-- [>] Office documents, sheets, 3D models, routes; Markdown and HTML as a page (they are shown as text)
+- [x] Markdown and HTML as a page or as they are written, with a button and the setting; each keeps its place. Headings, lists, tasks, quotes, code in colours with a button to copy it, tables, links, pictures out of the document's own folder (16 at most, never from the network), and what was left out is said on top. Compared with the original by `tools/pair`; documents of 1 MB open at once and scroll with 60 pictures a second on x86-64 without a graphics processor, not measured on an iPad
+- [x] In a page: selecting with pointer, keys and fingers over all blocks, copying as plain text and cells of tables as rows, searching with marks and counts, larger text with two fingers, plus and minus (more than the original; Ctrl and the wheel are for the text of the whole window, as there), Tab and Enter for links, columns and code, http and https links only. Aloud: headings, texts, cells and links (looked at in tests, not with Orca)
+- [x] Tables of a page: sorted by a click on a column or with Shift by several, columns made wider, sideways scrolling, a head that stays in sight while its rows do. Unlike the original they align columns as the document says, are searched too and have no window of their own to scroll in
+- [~] Formulas and diagrams (Mermaid) of a page are shown as they are written; the original draws them
+- [~] RTF as a page: paragraphs, bold, italic, underlined and struck text, as in the original; quotation marks and dashes with names, which it leaves out. Never compared side by side
+- [>] Office documents, sheets, 3D models, routes
 - [>] Pictures of videos, documents, folders and AppImages in the lists; pictures of camera files from GVfs
 
 ## Plugins
@@ -203,7 +208,7 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [x] Lists, tables with headings that are sorted, moved and resized, grids that fill the width
 - [x] Text of many lines, coloured, with numbers, finding, wrapping and editing; files of megabytes
 - [x] A screen reader is told what is in the window, what changes and what has the keyboard, and can press (AT-SPI; tried with the registry and a program that lists the tree, not with Orca)
-- [>] Blocks of formatted text, sheets, player and charts for previews
+- [>] Sheets, player and charts for previews
 - [~] X11: a touchpad's fine steps and touch are written but were never tried
 
 ## The file manager (src/view)
@@ -304,7 +309,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] Diagnostics: only what this program relies on is checked. Running and copying the report compared. The text can't be selected
 - [~] About: no row for the commit and no mark for previews; the links lead to this port
 - [~] Thumbnails of encrypted volumes are removed from the system disk; never tried with a real volume
-- [>] Rows for plugins, documents, sound and video, units: hidden, their values stay
+- [>] Rows for plugins, sound and video, units: hidden, their values stay
 
 ### Dialogs (src/view/ask)
 
