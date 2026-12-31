@@ -54,4 +54,8 @@ sideways itself.
 **Writing.** A field that gets the focus asks for the keyboard on the screen (`text-input-v3`), and what is written stays in sight when
 that takes half of the window. What Enter and Escape do has buttons.
 
+**Choosing files.** The name and the buttons stand at the top of the file chooser instead of the bottom, since a window that floats isn't
+always made smaller by the keyboard. The options stay at the bottom and are away while a name is written in a low window. "Select" ticks
+several folders, as a tap goes into one; "more" has what the header of a column has for a mouse.
+
 **Speed.** A pass and its painting on the iPad take under 16 ms; nothing that is thrown waits for a picture, a name or a file.
