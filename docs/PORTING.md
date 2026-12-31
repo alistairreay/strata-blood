@@ -60,6 +60,7 @@ nothing from `omacam-blood`: it is GPL, this program is MIT.
     blood check                       # the whole package, seconds
     blood test src/fs                 # tests of a folder or file; -k NAME for some
     tools/test-as-user src/fs         # the same as uid 1001: GitHub and users are not root
+    tools/test-armv7 src/fs           # the same on 32-bit ARM under qemu: once for all that calls C
     tools/build                       # release build into out/strata
     tools/build armv7                 # the same for ARMv7, and a smoke test under qemu
 

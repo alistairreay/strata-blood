@@ -1,0 +1,265 @@
+#!/usr/bin/python3
+"""Runs tests on 32-bit ARM, under qemu: `blood test` can't, so this makes a program out of them, which does one test each
+time it is started.
+
+    tools/test-armv7 [TARGET...] [-k TEXT] [--list]        for example: tools/test-armv7 src/ops
+
+TARGET is a folder or a file; without one, all tests are run. A mistake in the size of a C type compiles without a word
+and reads or writes at the wrong place, so what calls C should be tested here once. Tests that can't be made part of a
+program are named at the end. Many tests do nothing where a library or a program is missing: GLib and GVfs for ARM are
+fetched from Ubuntu once, for the rest look at what they need. The programs that tests start are those of this machine.
+
+JOBS (2), OPT (0) and TEST_TIMEOUT (in seconds, 120) can be set. What it needs is kept in ~/.cache/strata-armv7-tests.
+"""
+import concurrent.futures
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+
+TOP = os.path.realpath(os.path.join(os.path.dirname(__file__), ".."))
+KEEP = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "strata-armv7-tests")
+AT = os.path.join(KEEP, os.path.basename(TOP))
+TREE, PROGRAM = os.path.join(AT, "tree"), os.path.join(AT, "tests")
+JOBS = int(os.environ.get("JOBS", "2"))
+LIMIT = int(os.environ.get("TEST_TIMEOUT", "120"))
+ENV = dict(os.environ, BLOOD_TOOLCHAIN="local", BLOOD_CC="/opt/blood/armbin/armv7-unknown-linux-gnueabihf-clang",
+           BLOOD_CACHE_DIR=os.path.join(KEEP, "blood"))
+BLOOD = "/opt/blood/armv7/blood"
+PACKAGES = """libc6 libgcc-s1 libstdc++6 libglib2.0-0t64 libffi8 libpcre2-8-0 zlib1g libmount1 libblkid1 libselinux1 gvfs
+    gvfs-libs gvfs-common libudev1 libsystemd0 libcap2 liblz4-1 liblzma5 libzstd1 libgcrypt20 libgpg-error0 libdbus-1-3
+    libsecret-1-0""".split()
+KEYS = "signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+SOURCES = "".join(f"deb [arch=armhf {KEYS}] http://ports.ubuntu.com/ubuntu-ports {s} main universe\n" for s in ("noble", "noble-updates"))
+# Older ones than 9.2 have no `openat2`, with which src/ops opens folders.
+QEMU_SOURCES = f"deb [arch=amd64 {KEYS}] http://archive.ubuntu.com/ubuntu resolute universe\n"
+HEAD = re.compile(r'^test "((?:[^"\\]|\\.)*)"\s*(?:\(([^)]*)\))?\s*\{', re.M)
+# So many times a test with a seed is run.
+SEEDS = 4
+# What qemu itself gets wrong.
+NO_MOUNT = "qemu's statx says that it has the number of the mount, and leaves it 0"
+CANT = {"strata.ops." + t: NO_MOUNT for t in ("the mount is known from /proc too", "a disk without a trash is left as it was",
+                                              "other disks have their own trash, shared or not, if they may")}
+
+
+def fetch(name, sources, machine, packages):
+    """Unpacks packages of Ubuntu into a folder of their own, once: nothing is installed. apt checks the signatures."""
+    at = os.path.join(KEEP, name)
+    done = os.path.join(at, "done")
+    if os.path.exists(done):
+        return f"{at}/root"
+    shutil.rmtree(at, ignore_errors=True)
+    for d in ("state/lists/partial", "cache/archives/partial", "debs", "root/usr/lib"):
+        os.makedirs(os.path.join(at, d))
+    os.symlink("usr/lib", f"{at}/root/lib")
+    with open(f"{at}/sources.list", "w") as f:
+        f.write(sources)
+    options = [f"Dir::State={at}/state", f"Dir::Cache={at}/cache", f"Dir::Etc::sourcelist={at}/sources.list",
+               "Dir::Etc::sourceparts=/dev/null", "Dir::State::status=/dev/null", f"APT::Architecture={machine}",
+               f"APT::Architectures={machine}", "APT::Sandbox::User="]
+    apt = ["apt-get", "-q"] + [x for o in options for x in ("-o", o)]
+    try:
+        for what in (["update"], ["download"] + packages):
+            subprocess.run(apt + what, cwd=f"{at}/debs", check=True, stdout=subprocess.DEVNULL)
+        for deb in sorted(os.listdir(f"{at}/debs")):
+            subprocess.run(["dpkg-deb", "-x", f"{at}/debs/{deb}", f"{at}/root"], check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        print(f"{name} can't be fetched: {e}", file=sys.stderr)
+        return None
+    for d in ("state", "cache", "debs"):
+        shutil.rmtree(os.path.join(at, d))
+    open(done, "w").close()
+    return f"{at}/root"
+
+
+def runner():
+    """The command before the program. Not with `-L`: qemu then takes all paths for ones in that folder, `/` too."""
+    new = fetch("qemu", QEMU_SOURCES, "amd64", ["qemu-user"])
+    libs = fetch("libs", SOURCES, "armhf", PACKAGES)
+    qemu = [f"{new}/usr/bin/qemu-arm" if new else "qemu-arm", "-cpu", "cortex-a9"]
+    if not libs:
+        print("Tests that need GLib do nothing.", file=sys.stderr)
+        libs, at = "", "/usr/arm-linux-gnueabihf/lib"
+    else:
+        at = f"{libs}/usr/lib/arm-linux-gnueabihf"
+    return qemu + [f"{at}/ld-linux-armhf.so.3", "--library-path", f"{at}:{at}/gvfs"], {"GIO_MODULE_DIR": f"{at}/gio/modules"} if libs else {}
+
+
+def end_of(text, at):
+    """Where the test ends whose `{` is before `at`: tests end with a `}` at the start of a line, or on their own."""
+    line = text.index("\n", at)
+    if text[at:line].rstrip().endswith("}") and text[at:line].count("{") < text[at:line].count("}"):
+        return line
+    return text.index("\n", text.index("\n}", at) + 1)
+
+
+def value(kind, dice):
+    kind = kind.strip()
+    if m := re.fullmatch(r"\[u8; (\d+)\]", kind):
+        return "[" + ", ".join(str(dice.randrange(256)) for _ in range(int(m[1]))) + "]"
+    if m := re.fullmatch(r"([ui])(8|16|32|64)", kind):
+        return str(dice.randrange(1 << (int(m[2]) - (m[1] == "i"))))
+    return None
+
+
+def wanted(path, targets):
+    return not targets or any(path == t or path.startswith(t + "/") for t in targets)
+
+
+def convert(targets, refused, raising):
+    """Copies the package, with a function for each test. They are exports, as only those may open `std.Unsafe` like tests."""
+    shutil.rmtree(TREE, ignore_errors=True)
+    os.makedirs(TREE)
+    for f in os.listdir(AT):
+        if f.endswith(".log"):
+            os.unlink(os.path.join(AT, f))
+    for f in ("package.blood", "package.lock"):
+        shutil.copy(os.path.join(TOP, f), TREE)
+    shutil.copytree(os.path.join(TOP, "src"), f"{TREE}/src")
+    tests = []
+    for folder, _, files in sorted(os.walk(f"{TREE}/src")):
+        for name in sorted(files):
+            path = os.path.join(folder, name)
+            if not name.endswith(".blood"):
+                continue
+            with open(path) as f:
+                text = f.read()
+            place = os.path.relpath(path, TREE)
+            space = (re.search(r"^namespace ([\w.]+)", text, re.M) or ["", "strata"])[1]
+            out, at = [], 0
+            for m in HEAD.finditer(text):
+                end = end_of(text, m.end())
+                # What is written about a test has nothing to be about when the test isn't there.
+                out.append(re.sub(r"(?:^///.*\n)+\Z", lambda d: d[0].replace("///", "//"), text[at:m.start()], flags=re.M))
+                at = end
+                if not wanted(place, targets):
+                    out.append("\n" * text.count("\n", m.start(), end))
+                    continue
+                n = len(tests)
+                call, why = [f"{space}.armv7_test_{n}()"], refused.get(n) or CANT.get(f"{space}.{m[1]}", "")
+                body = text[m.end():end]
+                if n in raising:
+                    # What a test raises ends it; an export may raise nothing.
+                    body = f" try {{{body.rstrip()[:-1]}}} catch {{ _ => {{ assert false }} }} }}"
+                if m[2]:
+                    dice = random.Random(m[1])
+                    kinds = [p.split(":", 1)[1] for p in re.split(r",(?![^\[]*\])", m[2])]
+                    sets = [[value(k, dice) for k in kinds] for _ in range(SEEDS)]
+                    if None in sets[0]:
+                        why = f"can't make up {m[2]}"
+                    # An export takes no arrays, so there is a function for each set of values.
+                    inner = [f"@export(\"armv7_test_{n}_{i}\") pub fn armv7_test_{n}_{i}() {{ "
+                             + " ".join(f"let {p.split(':', 1)[0].strip()}: {k.strip()} = {v};" for p, k, v in
+                                        zip(re.split(r",(?![^\[]*\])", m[2]), kinds, s)) + body for i, s in enumerate(sets)]
+                    call = [f"{space}.armv7_test_{n}_{i}()" for i in range(SEEDS)]
+                else:
+                    inner = [f'@export("armv7_test_{n}") pub fn armv7_test_{n}() {{{body}']
+                tests.append({"name": f"{space}.{m[1]}", "file": place, "calls": call, "why": why})
+                out.append("\n" * text.count("\n", m.start(), end) if why else "\n".join(inner))
+            out.append(text[at:])
+            # `blood build` leaves files with tests out, which it knows by their name.
+            os.unlink(path)
+            with open(re.sub(r"_tests\.blood$", "_armv7.blood", path), "w") as f:
+                f.write("".join(out))
+    with open(f"{TREE}/package.blood") as f:
+        package = f.read()
+    exports = "".join(f'"{c.split(".")[-1][:-2]}", ' for t in tests if not t["why"] for c in t["calls"])
+    with open(f"{TREE}/package.blood", "w") as f:
+        f.write(package.replace("symbols: [", "symbols: [" + exports, 1))
+    with open(f"{TREE}/src/main.blood") as f:
+        version = re.search(r"^pub const VERSION.*$", f.read(), re.M)[0]
+    cases = "\n".join(f'            "{n}" => {{ {"; ".join(t["calls"])} }},' for n, t in enumerate(tests) if not t["why"])
+    with open(f"{TREE}/src/main.blood", "w") as f:
+        f.write(f"namespace strata\n{version}\npub fn main() -> u8 {{\n    provide {{ std.Unsafe }} {{ provide {{ std.sys.SystemEnv }} {{\n"
+                f'        let args = std.os.args()\n        match if args.len() == 1 {{ args[0].clone() }} else {{ "" }} {{\n{cases}\n'
+                f"            _ => return 3,\n        }}\n    }} }}\n    0\n}}\n")
+    return tests
+
+
+def make(targets, args):
+    """Makes the program, without the tests that a program can't have; answers all tests."""
+    refused, raising = {}, set()
+    for _ in range(6):
+        tests = convert(targets, refused, raising)
+        r = subprocess.run([BLOOD] + args, cwd=TREE, env=ENV, capture_output=True, text=True)
+        said = r.stdout + r.stderr
+        if r.returncode == 0:
+            return tests
+        new = {}
+        more = set()
+        for part in re.split(r"\n(?=\[)", "\n" + said):
+            if m := re.search(r"armv7_test_(\d+)", part):
+                if "unhandled_failure" in part and int(m[1]) not in raising:
+                    more.add(int(m[1]))
+                else:
+                    new.setdefault(int(m[1]), part.strip().split("\n")[0][:160])
+        if not more and not new.keys() - refused.keys():
+            break
+        raising |= more
+        refused.update(new)
+    print(said[-4000:], file=sys.stderr)
+    sys.exit("The tests can't be made into a program for ARM.")
+
+
+def run(n, command, more):
+    env = dict(os.environ, **more)
+    log = os.path.join(AT, f"{n}.log")
+    with open(log, "wb") as f:
+        # Not a pipe: programs that a failed test leaves behind would keep it open.
+        p = subprocess.Popen(command + [PROGRAM, str(n)], cwd=TOP, env=env, stdout=f,
+                             stderr=f, stdin=subprocess.DEVNULL)
+        try:
+            code = p.wait(LIMIT)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            code = f"nothing after {LIMIT} s"
+    with open(log, errors="replace") as f:
+        return code, f.read()
+
+
+def main():
+    args, targets, text, listing = sys.argv[1:], [], "", False
+    while args:
+        a = args.pop(0)
+        if a == "-k":
+            text = args.pop(0)
+        elif a == "--list":
+            listing = True
+        elif a.startswith("-"):
+            sys.exit(__doc__)
+        else:
+            t = os.path.relpath(os.path.realpath(a), TOP)
+            if not os.path.exists(os.path.join(TOP, t)):
+                sys.exit(f"{a} isn't there")
+            targets += [] if t == "." else [t]
+    os.makedirs(ENV["BLOOD_CACHE_DIR"] + "/v1", exist_ok=True)
+    pkgs = os.path.join(os.environ.get("BLOOD_CACHE_DIR") or os.path.expanduser("~/.cache/blood"), "v1/pkgs")
+    if os.path.isdir(pkgs) and not os.path.isdir(ENV["BLOOD_CACHE_DIR"] + "/v1/pkgs"):
+        shutil.copytree(pkgs, ENV["BLOOD_CACHE_DIR"] + "/v1/pkgs")
+    build = ["build", "--dev", "--target", "linux-armv7", "--cpu", "cortex-a9", "--opt", os.environ.get("OPT", "0"), "--symbols", "-o", PROGRAM]
+    tests = make(targets, ["check"] if listing else build)
+    mine = [n for n, t in enumerate(tests) if text in t["name"]]
+    if listing:
+        for n in mine:
+            print(tests[n]["name"], f"({tests[n]['why']})" if tests[n]["why"] else "")
+        return 0
+    command, more = runner()
+    can = [n for n in mine if not tests[n]["why"]]
+    bad = 0
+    with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
+        for n, (code, said) in zip(can, pool.map(lambda n: run(n, command, more), can)):
+            if code != 0:
+                bad += 1
+                print(f"FAILED {tests[n]['name']} ({tests[n]['file']}): {code}\n" + "\n".join("  " + x for x in said.strip().split("\n")[-20:]))
+    for n in mine:
+        if tests[n]["why"]:
+            print(f"can't run here: {tests[n]['name']}: {tests[n]['why']}")
+    print(f"{'FAILED' if bad else 'ok'} ran={len(can)} passed={len(can) - bad} failed={bad} can't={len(mine) - len(can)}")
+    return 1 if bad or not can else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
