@@ -48,7 +48,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] What an interrupted operation left behind: told once per folder, empty probes removed
 - [x] The rules for new names and which part of a name is selected for renaming; typed paths with completion
 - [x] Results of a filter in place of a folder's entries
-- [~] Tabs of the last time: places that are gone, servers that are asked for a password, what is saved. Tested, but not connected to the start of the program yet
+- [x] Tabs of the last time: places that are gone, servers that are asked for a password, what is saved
 - [-] Reading each folder again when going back: a folder that is still open is kept as it is, since it is watched
 
 ## Starting the program (src/launch, src/run.blood)
@@ -97,5 +97,22 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 ## Window, drawing and controls (src/ui)
 
 ## The file manager (src/view)
+
+### The window's frame (src/view/shell)
+
+- [x] The bar: back, forward and up where the original has them, search, appearance, settings, a sign with a text while devices are busy; buttons of the window as the desktop wants them; it moves and enlarges the window
+- [x] Tabs: opened, closed, brought back where they were, moved with the pointer and with keys, scrolled when they are too many, closed under a resting pointer without moving away from it; middle click; those of the last start come back
+- [x] The path: names that lose their middle, the way scrolled to its end, the menu of the parts, the copied path; typing a place with completion, also of folders on servers that are open
+- [x] The header of the pane in icons and list: back with the list of places behind when it is held, forward, up, order
+- [x] Back, forward and up by keys, by the buttons of a mouse and from menus
+- [x] The sidebar: places and their order, pinned folders in sections that are made, named, moved, folded and removed, drives, phones and shares with what they are full to, the trash and whether it is full; full, only icons or hidden, by itself when the window is narrow; its width; menus and keys; numbers of pins
+- [x] Rows moved within the sidebar and between sections, and dragged out of it to "New tab" and between tabs
+- [~] Files dragged onto folders and the trash in the sidebar, onto tabs, names of the path and "New tab", and folders between the pins; resting opens. Written, but waits for `src/view/files` to tell what is dragged. Folders of other programs are offered a gap before it is known whether they are any
+- [x] The line at the bottom: how many files and folders, how many of them are selected and how large, what a filter leaves, the clipboard, what can be pasted, free space
+- [x] One view for all folders or each folder's own, in all tabs and windows
+- [x] Encrypted volumes: unlocked, locked, and by `--unlock-volume`
+- [~] Keys within the bars: in the tab strip Left and Right show the tab beside; the original only moves the keyboard there
+- [~] Submenus lie beside their menu, not over its edge as the original's
+- [ ] The notice of a new version in the sidebar
 
 ## Packages
