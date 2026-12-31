@@ -1,0 +1,112 @@
+/// The keys of the files: arrows, pages, ranges, Return and Escape. What they mean for a listing is
+/// `strata.fs.browser.Keys`; here is which key means what, and what the view does about it.
+namespace strata.view.files
+
+/// Commands that go somewhere in a listing, or change what is selected. With Shift the first ones
+/// select up to there.
+priv struct Move { key: strata.desktop.keys.Command, to: strata.fs.browser.Command, extends: Option<strata.fs.browser.Target> = .None }
+priv const MOVES: [Move; 12] = [
+    Move { key: .FirstItem, to: .Select(.First), extends: .Some(.First) },
+    Move { key: .LastItem, to: .Select(.Last), extends: .Some(.Last) },
+    Move { key: .PageUp, to: .Select(.PageUp), extends: .Some(.PageUp) },
+    Move { key: .PageDown, to: .Select(.PageDown), extends: .Some(.PageDown) },
+    Move { key: .FirstItemUp, to: .Select(.First) },
+    Move { key: .LastItemDown, to: .Select(.Last) },
+    Move { key: .HalfPageUp, to: .Select(.HalfUp) },
+    Move { key: .HalfPageDown, to: .Select(.HalfDown) },
+    Move { key: .SelectAll, to: .SelectAll },
+    Move { key: .InvertSelection, to: .Invert },
+    Move { key: .VisualSelect, to: .Range(.Add) },
+    Move { key: .VisualUnset, to: .Range(.Remove) },
+]
+
+/// In the 10xer keys the cursor moves without selecting.
+priv fn quietly(c: strata.fs.browser.Command, tenxer: bool) -> strata.fs.browser.Command { if tenxer { if c is .Select(to) { return .Cursor(to) } }; c }
+
+/// What a command from a menu or the palette asks of a listing.
+fn move_of(k: strata.desktop.keys.Keys, c: strata.desktop.keys.Command) -> Option<strata.fs.browser.Command> {
+    for m in MOVES { if m.key == c { return .Some(quietly(m.to, k.map == strata.desktop.keys.Map.Tenxer)) } }
+    .None
+}
+
+/// What a key asks of a listing.
+fn command_of(k: strata.desktop.keys.Keys, p: strata.desktop.keys.Press) -> Option<strata.fs.browser.Command> {
+    let tenxer = k.map == strata.desktop.keys.Map.Tenxer
+    for m in MOVES {
+        if k.is(p, m.key) { return .Some(quietly(m.to, tenxer)) }
+        if m.extends is .Some(to) { if !tenxer && k.is(p, m.key, strata.desktop.keys.Loose { with: strata.desktop.keys.SHIFT }) { return .Some(.Extend(to)) } }
+    }
+    let held = p.modifiers()
+    let s = strata.fs.browser.Stroke {
+        sym: p.key, text: p.text(), shift: held & strata.desktop.keys.SHIFT != 0, ctrl: held & strata.desktop.keys.CTRL != 0,
+        alt: held & strata.desktop.keys.ALT != 0, logo: held & strata.desktop.keys.SUPER != 0,
+    }
+    let c = if tenxer { strata.fs.browser.tenxer_command_of(s) } else { strata.fs.browser.command_of(s, .Pass) } ?? return .None
+    // The commands above have the keys that the user gave them, and no others.
+    if c is .Select(.Step(_)) | .Extend(.Step(_)) | .Cursor(.Step(_)) | .Nudge(_) | .Activate | .Clear | .Toggle | .ToggleAdvance | .Swallow { .Some(c) } else { .None }
+}
+
+/// Reads a key before commands are looked up. True if it was for the files.
+pub fn key(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(c) = command_of(app.keys, p) else { return false }
+    obey(mut ui, mut app, c)
+}
+
+/// The rows of a listing as they were laid out last, with those that came since.
+fn Pane.lay_out(p: Pane, c: strata.fs.browser.Column) -> strata.fs.browser.Layout {
+    let l = p.layout.clone()
+    l.len = c.rows.len()
+    if c.has_groups() { l.groups = c.starts() } else { l.groups.clear() }
+    l
+}
+
+priv fn run_in(mut c: strata.fs.browser.Column, command: strata.fs.browser.Command, l: strata.fs.browser.Layout, rules: strata.fs.browser.KeyRules, held: bool, mut out: Vec<strata.fs.browser.KeyEffect>) -> bool {
+    let keys = std.mem.replace(mut c.keys, strata.fs.browser.Keys.new())
+    let taken = keys.run(command, mut c.sel, c.rows, l, rules, held, mut out)
+    c.keys = keys
+    taken
+}
+
+/// Carries out a command in the column that has the keyboard. False when there was nothing to do.
+fn obey(mut ui: strata.ui.Ui, mut app: strata.view.App, command: strata.fs.browser.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let at = app.win.at
+    let depth = app.win.tabs[at].b.active
+    if depth >= app.win.tabs[at].b.columns.len() { return false }
+    let mode = app.win.tabs[at].mode
+    let columns = mode == .Columns
+    let n = app.list.pane(app.win.tabs[at].b.columns[depth].watch)
+    let l = app.list.panes[n].lay_out(app.win.tabs[at].b.columns[depth])
+    let rules = match mode { .Columns => strata.fs.browser.COLUMN_RULES, .Icons => strata.fs.browser.ICON_RULES, .List => strata.fs.browser.LIST_RULES }
+    let out: Vec<strata.fs.browser.KeyEffect> = []
+    let taken = run_in(mut app.win.tabs[at].b.columns[depth], command, l, rules, app.list.held, mut out)
+    if !taken {
+        // Escape with nothing selected.
+        return command is .Clear && columns && app.win.tabs[at].b.escape()
+    }
+    app.list.by_keys = true
+    app.list.mirror.input(true)
+    strata.view.find.picked(mut app)
+    for e in out {
+        match e {
+            .Show(row) => { app.win.tabs[at].b.columns[depth].look = app.win.tabs[at].b.columns[depth].rows[row] },
+            .Open(id) => if columns { app.win.tabs[at].b.activate(depth, id, true) } else { app.win.tabs[at].b.activate_in_place(depth, id, true) },
+            .Edge(way) => leave(mut ui, mut app, depth, way),
+            .Rested => app.list.mirror.observe(app.win.tabs[at].b, ui.now, true),
+            .Nothing => strata.view.find.flash(mut app, strata.words.t("Nothing to select")),
+            .Focus => {},
+        }
+    }
+    true
+}
+
+/// There is nothing more in that direction.
+priv fn leave(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, way: strata.fs.browser.Direction) needs { strata.ui.Kit, std.sys.Threads } {
+    let at = app.win.at
+    let columns = app.win.tabs[at].mode == .Columns
+    match way {
+        .Up => { let _ = strata.view.find.up_from_first(mut ui, mut app, depth) },
+        .Down => {},
+        .Right => { if columns { app.win.tabs[at].b.enter() } },
+        .Left => { if !(columns && app.win.tabs[at].b.focus_parent()) { let _ = app.run(mut ui, .SidebarFocus) } },
+    }
+}
