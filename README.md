@@ -146,8 +146,7 @@ what each cost, and what drew them.
 Left for a later build:
 
 - plugins in Luau
-- previews of office documents, sheets, 3D models, audio, video and camera
-  RAW; Markdown and HTML are shown as text
+- previews of office documents, sheets, 3D models and camera RAW
 - installing new versions from within the program, which only tells of them
 
 [docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and

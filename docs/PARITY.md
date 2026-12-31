@@ -39,7 +39,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Clicks, double clicks, a click on a selected name to rename it, and what a press may drag; columns that follow the cursor after a moment
 - [x] A glance into a folder without opening it, committed or closed
 - [x] Order and groups: per folder or for all, folders first, headings by type; by size, times and dimensions once they are known; Recent and cameras in orders of their own
-- [~] Order by duration: waits for the lengths of sound and films, which nobody reads in this build
+- [x] Order by duration, and the lengths of sounds and videos in the lists: `ffprobe` reads them for the files in sight, and for all when the order wants them
 - [x] Hidden files, and showing them when one is looked for
 - [x] Reading again and changes from outside: the selection, the cursor and the first row in sight stay; renamed and removed folders on the path; bursts; changes that wait for an operation; answers that come too late
 - [x] Folders that nothing tells about (shares, no inotify watch left): looked at every 3 seconds at most in the tab in front, read when their time moved
@@ -173,17 +173,23 @@ Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
 - [x] The player with fingers (more than the original): a tap shows and hides the controls or plays, two taps on a side go 5 seconds, a swipe goes to the next file, the timeline takes a finger that is beside it; low windows, the screen's keyboard and an upright tablet leave out the record and the spectrum first, never the timeline and the buttons. On a made-up tablet, not on an iPad
 - [~] What the player tells a screen reader (names of buttons, timeline, volume, pictures, what failed) was read in a test for the timeline only, and never heard with Orca
 - [~] What a playing video costs beside its decoding: 5 % of one x86-64 core for 720p at 30 pictures a second, painted by the software, as nothing but the picture's tiles is painted and nothing is laid out; nothing while paused. With a graphics processor the picture is handed over in its own colours; that was compared pixel by pixel in tests, but never timed on a real one or on 32-bit ARM
+- [x] Decoding sound and video with the system's `ffmpeg` in the helper, as in the original: files with one of them or both, of different lengths, without an index, broken off, still being written, turned, mirrored, with odd sizes or pixels that aren't square, and HDR shown as it is. Jumping, also while dragging; stopping costs nothing, and a hidden one gives everything back; four at once. A flash and its beep are 6 ms apart, measured at a PulseAudio server that throws the sound away. At a real sound card nobody has listened
+- [x] What a machine can't decode in time is left out in steps, first what is seen least, and the sound goes on; what it can't do is remembered until the program ends. The original leaves out pictures it has decoded already. Seen with 4K at 60 pictures a second on x86-64; not measured on an iPad
+- [x] Sound through PulseAudio (PipeWire has it too), else ALSA, else a clock and a note that there is none. Both libraries were tried on x86-64 and with 32-bit ARM's own ones under qemu
+- [~] Decoding on graphics processors (VA-API, Vulkan) in a wider cage of its own, with both settings and the exception for AMD's Polaris. Without one here only the way back was tried: a device that is none, after which ffmpeg decodes on the processor
+- [x] Small pictures of videos (`ffmpegthumbnailer`, else ffmpeg) and the covers of sounds in the lists
+- [~] On 32-bit ARM a small video played in the whole cage, 240 of 240 pictures, with a Linux kernel in qemu; starting ffprobe and ffmpeg took about 3 s each there, once per video and per jump. Never tried on an iPad
 - [>] Pictures of cameras in RAW
 - [x] PDF: all pages one below the other, the bar with the page's number, going to a page, zoom with the keys, Ctrl and the wheel, two fingers and a double tap (sharp after a moment, the old picture until then), selecting over pages, copying, searching the whole document with counts and marks. Drawn by poppler-glib in the helper when it is installed, else the preview names the package. Tried with 500 and 10,000 pages, pictures of 6000 by 6000, locked, cut and lying files, and on 32-bit ARM under qemu (without a window). Never compared with the original beside it, which shows no previews in the container
 - [~] PDF: a damaged one says that the preview couldn't be completed, not what is wrong with it, and has "Open", which the original leaves out there. More than the original: files on servers up to 64 MiB, zoom with two fingers and with plus and minus. As in the original there are no links, no turning and no table of contents
-- [x] Pictures of PDF files in the lists; Diagnostics tries one
+- [x] Pictures of PDF files in the lists; Diagnostics tries one, and a small video and a sound
 - [x] Markdown and HTML as a page or as they are written, with a button and the setting; each keeps its place. Unlike in the original, the end of a line in a Markdown file is a space, as Markdown says, and not a new line. Headings, lists, tasks, quotes, code in colours with a button to copy it, tables, links, pictures out of the document's own folder (16 at most, never from the network), and what was left out is said on top. Compared with the original by `tools/pair`; documents of 1 MB open at once and scroll with 60 pictures a second on x86-64 without a graphics processor, not measured on an iPad
 - [x] In a page: selecting with pointer, keys and fingers over all blocks, copying as plain text and cells of tables as rows, searching with marks and counts, larger text with two fingers, plus and minus (more than the original; Ctrl and the wheel are for the text of the whole window, as there), Tab and Enter for links, columns and code, http and https links only. Aloud: headings, texts, cells and links (looked at in tests, not with Orca)
 - [x] Tables of a page: sorted by a click on a column or with Shift by several, columns made wider, sideways scrolling, a head that stays in sight while its rows do. Unlike the original they align columns as the document says, are searched too and have no window of their own to scroll in
 - [~] Formulas and diagrams (Mermaid) of a page are shown as they are written; the original draws them
 - [~] RTF as a page: paragraphs, bold, italic, underlined and struck text, as in the original; quotation marks and dashes with names, which it leaves out. Never compared side by side
 - [>] Office documents, sheets, 3D models, routes
-- [>] Pictures of videos, documents, folders and AppImages in the lists; pictures of camera files from GVfs
+- [>] Pictures of documents, folders and AppImages in the lists; pictures of camera files from GVfs
 
 ## Plugins
 
@@ -318,6 +324,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] Diagnostics: only what this program relies on is checked. Running and copying the report compared. The text can't be selected
 - [~] About: no row for the commit and no mark for previews; the links lead to this port
 - [~] Thumbnails of encrypted volumes are removed from the system disk; never tried with a real volume
+- [x] Rows for sound and video: playing by itself, where a video starts, decoding on a graphics processor and which way. Compared
 - [>] Rows for plugins and units: hidden, their values stay
 
 ### Dialogs (src/view/ask)
@@ -330,7 +337,8 @@ Looked at beside the program 1.5.1 (`tools/pair`) unless a line says otherwise. 
 - [x] Errors with what can be done about them; several failures in one; a dialog over another
 - [x] Properties: of files, folders, several items and the trash, on this machine and on WebDAV, FTP and SSH servers; sizes counted meanwhile; permissions, which are saved at once; the owner and group; what opens it; size and camera of pictures
 - [~] After a permission is saved the keyboard stays on it; in 1.5.1 it sometimes goes to the cross. "Pin" isn't offered for Network, which is in the sidebar already
-- [ ] Details of documents, sound and films in Properties. For PDF files the original has none either
+- [x] Details of sounds and videos in Properties: size, length, rates, codecs, HDR, channels, subtitles, chapters. Never compared side by side
+- [ ] Details of documents in Properties. For PDF files the original has none either
 - [~] Customizing: colours, icons, emoji, back to the default. The colours were compared, the picker for a colour of one's own and that for emoji weren't
 - [x] Compressing: name, format, password, a taken name; the password of an archive that is locked, right and wrong
 - [x] "Connect to server", from the menu of Network: the address, the warning about connections that aren't encrypted, name and password, a wrong one, the key of an SSH server. With real servers on this machine
