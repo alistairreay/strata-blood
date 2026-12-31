@@ -3,15 +3,18 @@
 namespace strata.view.shell
 
 /// What people want done with a device; `take` does it.
-enum Work {
-    /// Mounts it, or unlocks it. With `open` it is shown then, in the tab with that number.
-    Mount { id: str, open: bool, tab: u64 }
+struct Work { what: Do, id: str, tab: u64 }
+@derive(Copy, Eq)
+enum Do {
+    /// Mounts it, or unlocks it, and shows it in the tab.
+    Open,
     /// Ejects it, unmounts it or switches it off, whatever it can.
-    Release { id: str }
-    Lock { id: str }
-    Disconnect { id: str }
+    Release,
+    Lock,
+    Disconnect,
 }
-priv fn Work.id(w: Work) -> str { match w { .Mount { id, .. } | .Release { id } | .Lock { id } | .Disconnect { id } => id.clone() } }
+/// Asks for something in the tab that is shown.
+fn want(mut app: strata.view.App, what: Do, id: str) { app.shell.remote.work.push(Work { what, id: id.clone(), tab: app.win.tabs[app.win.at].number }) }
 
 /// What goes on with devices.
 struct Remote {
@@ -19,8 +22,9 @@ struct Remote {
     /// Which question of `strata.view.ask` belongs to which operation, and which card.
     asked: Vec<(u32, u64)> = [],
     cards: Vec<(u32, u64, bool)> = [],
-    /// The tab that is to show what an operation mounts.
-    opens: Vec<(u32, u64)> = [],
+    /// The tab in which each operation was asked for: its questions belong there. With `true` it is
+    /// to show what is mounted.
+    from: Vec<(u32, u64, bool)> = [],
     /// Tabs that left a device so that it can go.
     left: Vec<(u32, u64, strata.fs.Location)> = [],
     seen: bool = false,
@@ -37,15 +41,15 @@ priv fn device_end(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, id: s
     let (gap, md, ink) = (ui.look.xxs, ui.look.md, ui.look.icon_accent)
     if d.pending { ui.spinner(c.cut_right(BUTTON, gap).center(BUTTON, BUTTON), GLYPH, ink); return }
     let release = release_word(d.release)
-    let todo: Option<Work> = .None
+    let todo: Option<Do> = .None
     // The way out is the last, the lock before it.
     if !release.is_empty() && !d.system {
-        if end_button(mut ui, id.with("eject"), c.cut_right(BUTTON, gap), "eject", strata.words.t(release)) { todo = .Some(.Release { id: d.id.clone() }) }
+        if end_button(mut ui, id.with("eject"), c.cut_right(BUTTON, gap), "eject", strata.words.t(release)) { todo = .Some(.Release) }
     }
     if !(d.lock is .None) {
         let shut = d.lock is .Locked
         if end_button(mut ui, id.with("lock"), c.cut_right(BUTTON, gap), if shut { "lock" } else { "lock-open" }, strata.words.t(if shut { "Unlock" } else { "Lock" })) {
-            todo = .Some(if shut { .Mount { id: d.id.clone(), open: true, tab: app.win.tabs[app.win.at].number } } else { .Lock { id: d.id.clone() } })
+            todo = .Some(if shut { .Open } else { .Lock })
         }
     }
     if d.total > 0 {
@@ -55,7 +59,7 @@ priv fn device_end(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, id: s
         ui.fill(bar, strata.ui.color.fade(ui.look.text_base, 0.14), r)
         ui.fill(bar.wide(bar.w * full), if full >= 0.95 { ui.look.danger.fg } else if full >= 0.8 { ui.look.warning.fg } else { ui.look.border_active }, r)
     }
-    if todo is .Some(w) { app.shell.remote.work.push(w) }
+    if todo is .Some(w) { let id = d.id.clone(); want(mut app, w, id) }
 }
 
 priv fn end_button(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, icon: str, tip: str) -> bool needs { strata.ui.Kit } {
@@ -77,26 +81,32 @@ priv fn device_at(app: strata.view.App, id: str) -> Option<strata.remote.Row> {
     .None
 }
 
-priv fn mount(mut app: strata.view.App, d: strata.remote.Row, open: bool, tab: u64, now: i64) needs { strata.sys.Sys } {
-    let op = app.devices.mount(d, device_name(prefs(app), d), open, now)
-    if op != 0 && open { app.shell.remote.opens.push((op, tab)) }
+priv fn mount(mut app: strata.view.App, d: strata.remote.Row, tab: u64, now: i64) needs { strata.sys.Sys } {
+    let op = app.devices.mount(d, device_name(prefs(app), d), true, now)
+    if op != 0 { app.shell.remote.from.push((op, tab, true)) }
 }
 /// Mounts or unlocks it, and shows it in this tab.
-fn open_device(mut app: strata.view.App, d: strata.remote.Row, now: i64) needs { strata.sys.Sys } { let tab = app.win.tabs[app.win.at].number; mount(mut app, d, true, tab, now) }
+fn open_device(mut app: strata.view.App, d: strata.remote.Row, now: i64) needs { strata.sys.Sys } { let tab = app.win.tabs[app.win.at].number; mount(mut app, d, tab, now) }
+/// The tab that asked for an operation, 0 if no one did.
+priv fn Remote.tab_of(r: Remote, op: u32) -> u64 {
+    for (o, tab, _) in r.from { if o == op { return tab } }
+    0
+}
 
 /// Does what was asked for, and takes what has happened. Answers whether anything shown changed.
 fn take_devices(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, std.sys.Threads } {
     let seen = step(app) != .Hidden
     if seen != app.shell.remote.seen { app.shell.remote.seen = seen; app.devices.show(seen, now) }
     for w in move std.mem.take(mut app.shell.remote.work) {
-        let .Some(d) = device_at(app, w.id()) else { continue }
+        let .Some(d) = device_at(app, w.id) else { continue }
         let name = device_name(prefs(app), d)
-        match w {
-            .Mount { open, tab, .. } => mount(mut app, d, open, tab, now),
-            .Release { .. } => { let _ = app.devices.release(d, name, now) },
-            .Lock { .. } => { let _ = app.devices.lock(d, name, now) },
-            .Disconnect { .. } => { let _ = app.devices.disconnect(d, name, now) },
+        let op = match w.what {
+            .Open => { mount(mut app, d, w.tab, now); continue },
+            .Release => app.devices.release(d, name, now),
+            .Lock => app.devices.lock(d, name, now),
+            .Disconnect => app.devices.disconnect(d, name, now),
         }
+        if op != 0 { app.shell.remote.from.push((op, w.tab, false)) }
     }
     let i: u64 = 0
     while i < app.shell.remote.asked.len() {
@@ -129,7 +139,7 @@ priv fn device_event(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: str
         .Began { op, text } => { if !text.is_empty() { app.shell.busy.push((op, text)) } },
         .Ended { op } => {
             app.shell.busy.retain(|b| b.0 != op)
-            app.shell.remote.opens.retain(|o| o.0 != op)
+            app.shell.remote.from.retain(|o| o.0 != op)
             app.shell.remote.left.retain(|o| o.0 != op)
         },
         .Ask { op, prompt, .. } => {
@@ -137,7 +147,7 @@ priv fn device_event(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: str
             for (o, n) in app.shell.remote.asked { if o == op && app.ask.waits(n) { had = n } }
             if had != 0 { app.ask.change(had, .Remote(prompt)); return }
             app.shell.remote.asked.retain(|a| a.0 != op)
-            let n = app.ask.ask(0, .Remote(prompt), op.to_u64() + DEVICES)
+            let n = app.ask.ask(app.shell.remote.tab_of(op), .Remote(prompt), op.to_u64() + DEVICES)
             app.shell.remote.asked.push((op, n))
         },
         .Settled { op } => {
@@ -171,13 +181,13 @@ priv fn device_event(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: str
                 for i in 0..app.win.tabs.len() { if app.win.tabs[i].b.here() is .Some(l) && l.within(at) { app.win.tabs[i].b.refresh_all() } }
             }
             if !open { return }
-            for (o, number) in app.shell.remote.opens.clone() {
-                if o != op || !app.turn_to_tab(mut ui, number) { continue }
+            for (o, number, shows) in app.shell.remote.from.clone() {
+                if o != op || !shows || !app.turn_to_tab(mut ui, number) { continue }
                 if !row.is_empty() { app.win.shell.side.lit = "device $row" }
                 for i in 0..app.win.tabs.len() { if app.win.tabs[i].number == number { app.win.tabs[i].b.go_to(at.clone()) } }
             }
         },
-        .Failed { title, message, .. } => app.ask.tell(0, strata.view.ask.Trouble { title, text: message }),
+        .Failed { op, title, message, .. } => app.ask.tell(app.shell.remote.tab_of(op), strata.view.ask.Trouble { title, text: message }),
     }
 }
 /// Numbers of operations for questions, unlike those of `strata.ops`.
@@ -194,7 +204,7 @@ priv fn card(mut app: strata.view.App, op: u32, title: str, name: str, body: str
         if o == op { app.ask.change(n, what); app.shell.remote.cards[i] = (op, n, safe); return }
     }
     if safe { return }
-    let n = app.ask.ask(0, what)
+    let n = app.ask.ask(app.shell.remote.tab_of(op), what)
     app.shell.remote.cards.push((op, n, false))
 }
 
