@@ -1,0 +1,135 @@
+/// Names to choose from while one is typed: the files and folders that it could become.
+namespace strata.view.choose
+
+/// How many entries are looked at, and how many are offered.
+priv const LOOKED_AT: u64 = 10_000
+priv const OFFERED: u64 = 50
+
+/// Looks them up. The answer to an older text never comes.
+struct Hunt {
+    id: u64 = 0,
+    list: strata.fs.Listing = strata.fs.Listing.new(strata.fs.Location.local("")),
+    /// The text up to the last slash, and what comes after it.
+    before: str = "",
+    leaf: str = "",
+    /// All of the field when it was asked for, and what of it was asked about.
+    whole: str = "",
+    about: str = "",
+    /// What a path without a slash at its start begins in.
+    base: Option<Vec<u8>> = .None,
+    hidden: bool = false,
+}
+
+fn Hunt.wants(h: Hunt, e: strata.fs.Event) -> bool { h.id != 0 && e.id() == h.id }
+fn Hunt.stop(mut h: Hunt, mut files: strata.fs.Files) {
+    if h.id != 0 { files.cancel(h.id) }
+    h.id = 0
+    h.list = strata.fs.Listing.new(strata.fs.Location.local(""))
+}
+
+/// The part of the name that is completed: what is before the cursor, or before what is marked.
+fn about(ui: strata.ui.Ui, name: str) -> str {
+    let n = std.num.min(ui.selection(field_id()).0, name.len)
+    let d: [u8] = name
+    while n > 0 && n < d.len() && d[n] & 0xc0 == 0x80 { n -= 1 }
+    name[0..n].clone()
+}
+
+/// The folder that is looked in for `text`, and what stands before the names in it.
+fn plan(app: strata.view.App, text: str) -> Option<(Vec<u8>, str)> needs { strata.sys.Sys } {
+    if text.is_empty() || text.contains("://") { return .None }
+    let cut = text.len
+    let d: [u8] = text
+    while cut > 0 && d[cut - 1] != '/' { cut -= 1 }
+    let before = text[0..cut].clone()
+    let shown = here(app)
+    let folder: Vec<u8> = if cut == 0 {
+        if strata.fs.browser.is_path_like(text) { return .None }
+        // As the main button reads it.
+        if app.win.choose.saves() || shown is .None { save_folder(app) ?? return .None } else { shown ?? return .None }
+    } else {
+        match typed(before, shown, app.home.text) { .Path { path, .. } => path, _ => return .None }
+    }
+    if app.win.choose.r.within is .Some(root) && !strata.fs.Location.local(folder).within(root) { return .None }
+    .Some((folder, before))
+}
+
+/// Looks up what could follow the text before the cursor.
+fn look_up(mut app: strata.view.App, text: str) needs { strata.sys.Sys, std.sys.Threads } {
+    app.win.choose.hunt.stop(mut app.files)
+    app.win.choose.hunt.about = text.clone()
+    let .Some((folder, before)) = plan(app, text) else {
+        let _ = app.win.choose.offers.arrive([], text)
+        return
+    }
+    let at = strata.fs.Location.local(folder)
+    let leaf = text[before.len..text.len].clone()
+    app.win.choose.hunt.hidden = app.saved.now.show_hidden || leaf.starts_with(".")
+    app.win.choose.hunt.before = before
+    app.win.choose.hunt.leaf = leaf
+    app.win.choose.hunt.whole = app.win.choose.name.clone()
+    app.win.choose.hunt.base = here(app)
+    app.win.choose.hunt.list = strata.fs.Listing.new(at.clone())
+    app.win.choose.hunt.id = app.files.load(at, strata.fs.LoadOptions { most: LOOKED_AT, budget: 3000 })
+}
+
+fn offers_come(mut app: strata.view.App, move e: strata.fs.Event) needs { strata.sys.Sys, std.sys.Threads } {
+    match move e {
+        .Batch { listing, .. } => { app.win.choose.hunt.list.append(listing); return },
+        .Done { .. } | .Failed { .. } => {},
+        _ => return,
+    }
+    app.win.choose.hunt.id = 0
+    let found = app.win.choose.hunt.matches(app.win.choose.sieve(), app.files.types, app.home.text)
+    let text = app.win.choose.hunt.about.clone()
+    let did = app.win.choose.offers.arrive(found, text)
+    app.win.choose.came = did.text
+    app.win.choose.hunt.list = strata.fs.Listing.new(strata.fs.Location.local(""))
+}
+
+/// The names that go on with the text, in the order of the alphabet. One that would mean something else once it is
+/// in the field isn't offered: quotes in it, or a folder that isn't the one that paths begin in.
+fn Hunt.matches(h: Hunt, sieve: strata.fs.browser.Sieve, types: strata.fs.Types, home: [u8]) -> Vec<strata.fs.browser.Suggestion> needs { strata.sys.Sys } {
+    let want = strata.fs.fold_search(h.leaf)
+    let folder: [u8] = h.list.folder.text
+    let all: Vec<(Vec<u8>, strata.fs.browser.Suggestion)> = []
+    for i in 0..h.list.len() {
+        let id = i.to_u32()
+        if h.list.is_gone(id) { continue }
+        let name = h.list.name(id)
+        let folded = strata.fs.fold_search(name)
+        if !h.hidden && name[0] == '.' || !folded.view_of().starts_with(want) { continue }
+        let is_folder = h.list.entries[i].is_folder()
+        if !is_folder && !sieve.fits(name, types) { continue }
+        // A name that isn't text can't be typed.
+        let shown = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => continue }
+        if is_folder { shown.push("/") }
+        let text = "${h.before}$shown"
+        let lands = match typed(text, h.base, home) { .Name => true, .Path { path, .. } => path == strata.fs.join_path(folder, name), _ => false }
+        if !lands { continue }
+        all.push((folded, strata.fs.browser.Suggestion { matched: strata.fs.browser.same_letters(shown, h.leaf), name: shown, text, hint: "" }))
+    }
+    all.sort_by({ a, b => std.bytes.cmp(a.0, b.0) })
+    let out: Vec<strata.fs.browser.Suggestion> = []
+    for (_, s) in move all { out.push(s) }
+    capped(mut out)
+    if out.len() == 1 && out[0].text == h.whole { return [] }
+    out
+}
+
+/// Takes away those that are too many. The first and the last by their bytes stay, as Tab completes as much as those two
+/// have in common, which is what all have.
+fn capped(mut all: Vec<strata.fs.browser.Suggestion>) {
+    if all.len() <= OFFERED { return }
+    let (low, high): (u64, u64) = (0, 0)
+    for i in 1..all.len() {
+        if std.bytes.cmp(all[i].text, all[low].text) == .Less { low = i }
+        if std.bytes.cmp(all[i].text, all[high].text) == .Greater { high = i }
+    }
+    let out: Vec<strata.fs.browser.Suggestion> = []
+    let left = OFFERED - 2
+    for i in 0..all.len() {
+        if i == low || i == high { out.push(all[i].clone()) } else if left > 0 { left -= 1; out.push(all[i].clone()) }
+    }
+    all = out
+}

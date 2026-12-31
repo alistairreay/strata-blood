@@ -45,6 +45,7 @@ pub struct Window {
     pub act: strata.view.act.Here = strata.view.act.Here {},
     pub settings: strata.view.settings.Here = strata.view.settings.Here {},
     pub peek: strata.view.peek.Here = strata.view.peek.Here {},
+    pub choose: strata.view.choose.Here = strata.view.choose.Here {},
     /// The size that the user gave the window.
     priv size: Option<(u32, u32)> = .None,
 }
@@ -201,10 +202,16 @@ priv const WIDE: u32 = 1200
 priv const HIGH: u32 = 760
 
 /// Makes room for another window, which is `app.win` then. It has no tabs yet.
-priv fn App.begin_window(mut app: App) {
+pub fn App.begin_window(mut app: App) {
     let side = app.win.side
     let had = std.mem.replace(mut app.win, Window { side })
     if had.number != 0 || !had.tabs.is_empty() { app.others.push(move had) }
+}
+
+/// The window that was begun can't be shown: the one before it is shown again.
+pub fn App.end_window(mut app: App) needs { strata.sys.Sys } {
+    for n in 0..app.win.tabs.len() { app.win.tabs[n].feed.close(mut app.files) }
+    app.win = app.others.try_pop() ?? Window {}
 }
 
 /// Turns to another window: `app.win` and the kit speak of that one until the next turn.
@@ -254,7 +261,7 @@ pub fn App.open_window(mut app: App, mut shell: strata.ui.Shell, move asked: str
     let (w, h) = app.saved.now.window_size ?? (WIDE, HIGH)
     if w == 0 || h == 0 { w = WIDE; h = HIGH }
     let number = shell.window(strata.ui.Spec { title: "Strata", app_id: strata.launch.NAME, token, w: w.to_f64(), h: h.to_f64() })
-    if number == 0 { app.win.tabs.clear(); return false }
+    if number == 0 { app.end_window(); return false }
     app.win.number = number
     shell.ui.enter(number)
     if trouble is .Some(text) {
@@ -272,10 +279,11 @@ priv fn App.note_size(mut app: App, ui: strata.ui.Ui) {
 }
 
 /// Closes this window's tabs, and with them the window.
-priv fn App.close_window(mut app: App, mut ui: strata.ui.Ui) needs { strata.sys.Sys, std.sys.Threads } {
+pub fn App.close_window(mut app: App, mut ui: strata.ui.Ui) needs { strata.sys.Sys, std.sys.Threads } {
     for n in 0..app.win.tabs.len() { app.win.tabs[n].feed.close(mut app.files) }
     app.win.tabs.clear()
     let .Some(size) = app.win.size else { return }
+    if strata.view.choose.is_on(app) { if strata.view.choose.note_size(mut app, size) { app.save(mut ui) }; return }
     let (w, h) = app.saved.now.window_size ?? (WIDE, HIGH)
     if size.0 != w || size.1 != h { app.saved.now.window_size = .Some(size); app.save(mut ui) }
 }
@@ -374,8 +382,9 @@ pub fn pressed(k: strata.ui.Stroke) -> strata.desktop.keys.Press {
 /// Carries out a command, from a key, a menu or the palette. The first part that knows it and can
 /// do it now has it; the others aren't asked.
 pub fn App.run(mut app: App, mut ui: strata.ui.Ui, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if strata.view.choose.refuses(app, c) { return false }
     strata.view.ask.run(mut ui, mut app, c) || strata.view.settings.run(mut ui, mut app, c) || strata.view.find.run(mut ui, mut app, c)
-        || strata.view.peek.run(mut ui, mut app, c) || strata.view.act.run(mut ui, mut app, c) || strata.view.files.run(mut ui, mut app, c)
+        || strata.view.peek.run(mut ui, mut app, c) || strata.view.choose.run(mut ui, mut app, c) || strata.view.act.run(mut ui, mut app, c) || strata.view.files.run(mut ui, mut app, c)
         || strata.view.shell.run(mut ui, mut app, c)
 }
 
@@ -389,6 +398,7 @@ pub fn App.fds(app: App) -> Vec<i32> {
     out.append_move(strata.view.ask.fds(app))
     out.append_move(strata.view.find.fds(app))
     out.append_move(strata.view.settings.fds(app))
+    out.append_move(strata.view.choose.fds(app))
     out.push(app.providers.fd)
     out
 }
@@ -418,6 +428,7 @@ pub fn App.take(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { st
         let .Some(left) = move rest else { continue }
         if left is .Mounted { app.devices.mounts_changed(now); strata.view.peek.mounted(mut ui, mut app) }
         if strata.view.files.hear(mut ui, mut app, left) { continue }
+        if strata.view.choose.wants(app, left) { strata.view.choose.hear(mut ui, mut app, left); continue }
         if strata.view.shell.wants(app, left) { strata.view.shell.hear(mut ui, mut app, left); continue }
         if strata.view.ask.hear(mut app, left) is .Some(e) { strata.view.act.hear(mut ui, mut app, e) }
     }
@@ -428,6 +439,7 @@ pub fn App.take(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { st
     if strata.view.ask.take(mut ui, mut app, now) { changed = true }
     if strata.view.find.take(mut ui, mut app, now) { changed = true }
     if strata.view.settings.take(mut ui, mut app, now) { changed = true }
+    if strata.view.choose.take(mut ui, mut app, now) { changed = true }
     if app.hear_providers(mut ui, now) { changed = true }
     if app.carry_all(mut ui) { changed = true }
     for number in app.windows() {
@@ -474,6 +486,7 @@ priv fn App.take_tabs(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool need
         if !rest.is_empty() { strata.view.act.look_up(mut app, app.win.tabs[n].number, rest) }
         for e in move app.win.tabs[n].b.take() {
             changed = true
+            if strata.view.choose.went(mut ui, mut app, e) { continue }
             strata.view.find.went(mut app, n, e)
             strata.view.peek.hear(mut ui, mut app, n, e)
             if !strata.view.files.heard(mut ui, mut app, e) && !strata.view.shell.went(mut ui, mut app, n, e) && !strata.view.ask.went(mut ui, mut app, n, e) { strata.view.act.went(mut ui, mut app, n, e) }
@@ -504,6 +517,10 @@ priv fn App.carry_all(mut app: App, mut ui: strata.ui.Ui) -> bool needs { strata
 }
 
 priv fn App.carry_out(mut app: App, mut ui: strata.ui.Ui, move t: Todo) needs { strata.ui.Kit, std.sys.Threads } {
+    if strata.view.choose.is_on(app) {
+        if t is .NewTab { .. } | .NewWindow { .. } | .CloseTab { .. } { return }
+        if t is .CloseWindow { strata.view.choose.cancel(mut app); return }
+    }
     match move t {
         .Run { command } => { let _ = app.run(mut ui, command) },
         .Go { to } => app.win.tabs[app.win.at].b.go_to(to),

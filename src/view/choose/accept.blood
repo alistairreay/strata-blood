@@ -1,0 +1,318 @@
+/// What is chosen: the entries that are selected, the name that was typed, and what the main button
+/// does with them.
+namespace strata.view.choose
+
+/// An entry that counts as chosen.
+struct Entry { at: strata.fs.Location, name: Vec<u8>, folder: bool }
+
+/// What was selected when it was looked at last: the listing and its revision, and the one entry if
+/// there is just one.
+@derive(Eq)
+struct Seen { watch: u64 = 0, revision: u64 = 0, count: u64 = 0, at: Option<strata.fs.Location> = .None }
+
+/// How long the disk may take to say what is at a place.
+priv const PATIENCE: i64 = 3000
+
+/// What is waited for: what is at these places, and what it is wanted for. The last of them is the
+/// folder that nothing may be outside of, if there is one.
+struct Check { id: u64, until: i64, purpose: Purpose, paths: Vec<Vec<u8>> }
+
+priv fn active(app: strata.view.App) -> Option<view strata.fs.browser.Column> from { app } {
+    let b = app.win.tabs[app.win.at].b
+    if b.active < b.columns.len() { .Some(b.columns[b.active]) } else { .None }
+}
+priv fn entry(c: strata.fs.browser.Column, id: u32) -> Entry {
+    Entry { at: c.list.location(id), name: c.list.name(id).to_vec(), folder: c.list.entries[id.to_u64()].is_folder() }
+}
+
+/// The chosen entries. One that the cursor came to by itself as its folder was opened was not chosen
+/// by anyone: it counts with `by_itself`. The 10xer keys choose what the cursor is on when nothing is
+/// selected.
+fn chosen(app: strata.view.App, by_itself: bool) -> Vec<Entry> {
+    let .Some(c) = active(app) else { return [] }
+    if c.holds_place() { return [] }
+    if c.sel.automatic && !by_itself && c.sel.count() > 0 { return [] }
+    let out: Vec<Entry> = []
+    for id in c.sel.listed(c.rows) { out.push(entry(c, id)) }
+    if out.is_empty() && app.saved.now.tenxer_mode && c.cursor() is .Some(id) { out.push(entry(c, id)) }
+    out
+}
+/// Something was selected by the user.
+priv fn has_choice(app: strata.view.App) -> bool { if active(app) is .Some(c) { !c.sel.automatic && !c.holds_place() && c.sel.count() > 0 } else { false } }
+
+priv fn path_of(l: strata.fs.Location) -> Option<Vec<u8>> { if l.path() is .Some(p) { .Some(p.to_vec()) } else { .None } }
+/// The folder that is shown, if it is on this computer.
+fn here(app: strata.view.App) -> Option<Vec<u8>> { if app.win.tabs[app.win.at].b.here() is .Some(l) { path_of(l) } else { .None } }
+
+/// The folder that a name is saved in: the one that is selected, that of what is selected in Recent,
+/// or the one that is shown.
+fn save_folder(app: strata.view.App) -> Option<Vec<u8>> {
+    let all = chosen(app, false)
+    if all.len() == 1 {
+        if all[0].folder && !app.saved.now.tenxer_mode { return path_of(all[0].at) }
+        if app.win.tabs[app.win.at].b.here() is .Some(l) && l.is_recent_root() { if all[0].at.parent() is .Some(up) { return path_of(up) } }
+    }
+    here(app)
+}
+
+// ---- the name follows what is selected
+
+priv fn seen(app: strata.view.App) -> Seen {
+    let .Some(c) = active(app) else { return Seen {} }
+    let s = Seen { watch: c.watch, revision: c.sel.revision }
+    if c.holds_place() || c.sel.automatic { return s }
+    s.count = c.sel.count()
+    if s.count == 1 { let one = c.sel.listed(c.rows); if one.len() == 1 { s.at = .Some(c.list.location(one[0])) } }
+    s
+}
+
+/// Puts the name of the file that was selected since into the field. True when it changed.
+fn follow(mut app: strata.view.App) -> bool needs { strata.sys.Sys } {
+    if !app.win.choose.has_name() || app.saved.now.tenxer_mode { return false }
+    if active(app) is .Some(c) && c.watch == app.win.choose.seen.watch && c.sel.revision == app.win.choose.seen.revision { return false }
+    let now = seen(app)
+    let same = now.count == app.win.choose.seen.count && now.at == app.win.choose.seen.at && now.count < 2
+    let one = now.count == 1
+    app.win.choose.seen = now
+    if same { return false }
+    let name: Option<Vec<u8>> = .None
+    if one { let all = chosen(app, false); if all.len() == 1 && !all[0].folder && !all[0].at.remote && is_safe(all[0].name) { name = .Some(all[0].name.clone()) } }
+    if name is .Some(n) { app.win.choose.fill(n) } else if app.win.choose.opens() { app.win.choose.empty() } else { return false }
+    app.win.choose.hunt.stop(mut app.files)
+    true
+}
+
+/// The field gets the name of a file.
+fn Here.fill(mut h: Here, name: [u8]) {
+    h.name = std.text.from_utf8_lossy(name)
+    h.source = .Some(name.to_vec())
+    h.typed = false
+    h.wrong = false
+    h.offers.dismiss()
+}
+fn Here.empty(mut h: Here) {
+    h.name = ""
+    h.source = .None
+    h.typed = false
+    h.wrong = false
+    h.offers.dismiss()
+}
+/// The bytes of the name: those of the file whose name it is, as long as nobody changed it.
+fn Here.bytes(h: Here) -> Vec<u8> {
+    if h.source is .Some(s) { if std.text.from_utf8_lossy(s) == h.name { return s.clone() } }
+    std.bytes.of_str(h.name)
+}
+/// The user typed something.
+fn typed_now(mut app: strata.view.App) {
+    app.win.choose.seen = seen(app)
+    app.win.choose.typed = true
+    app.win.choose.wrong = false
+    app.win.choose.trouble = ""
+}
+
+// ---- the main button
+
+/// Nothing can be chosen now: something is asked, looked at or fetched.
+fn is_busy(app: strata.view.App) -> bool { app.win.choose.done || app.win.choose.check is .Some(_) || app.win.choose.replace is .Some(_) || app.win.choose.web is .Some(_) || strata.view.ask.is_asking(app) }
+
+fn say_no(mut app: strata.view.App, why: str) needs { strata.sys.Sys } { app.win.choose.trouble = strata.words.t(why) }
+/// The name can't be used: the keyboard goes there.
+fn say_bad(mut ui: strata.ui.Ui, mut app: strata.view.App, why: str) {
+    app.win.choose.trouble = why.clone()
+    app.win.choose.wrong = true
+    ui.focus(field_id())
+}
+
+/// What the main button does, and Return in the name.
+pub fn accept(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.win.choose.n == 0 || is_busy(app) || app.win.tabs.is_empty() { return }
+    let _ = follow(mut app)
+    app.win.choose.trouble = ""
+    app.win.choose.offers.dismiss()
+    ui.again()
+    match app.win.choose.r.kind {
+        .Open { folders: true, several } => take_folders(mut app, several, ui.now),
+        .Open { folders: false, several } => if app.win.choose.typed && !app.win.choose.name.is_empty() { open_typed(mut app, ui.now) } else { take_files(mut app, several) },
+        .Save { .. } => save_typed(mut ui, mut app),
+        .SaveAll { names } => {
+            let all: Vec<Vec<u8>> = []
+            for n in names { all.push(n.clone()) }
+            if save_folder(app) is .Some(folder) { save_into(mut app, folder, all, ui.now) } else { say_no(mut app, NO_FOLDER) }
+        },
+    }
+}
+
+priv fn take_files(mut app: strata.view.App, several: bool) needs { strata.sys.Sys } {
+    let sieve = app.win.choose.sieve()
+    let out: Vec<strata.fs.Location> = []
+    let elsewhere = false
+    for e in chosen(app, true) {
+        if e.folder || !sieve.fits(e.name, app.files.types) { continue }
+        if e.at.remote { elsewhere = true }
+        out.push(e.at.clone())
+    }
+    if out.is_empty() { say_no(mut app, "Choose a file") } else if out.len() > 1 && !several { say_no(mut app, "Choose one item") }
+    else if elsewhere { say_no(mut app, "Choose local items only") } else { give_places(mut app, out) }
+}
+
+priv fn take_folders(mut app: strata.view.App, several: bool, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let at: Vec<strata.fs.Location> = []
+    for e in chosen(app, false) { if e.folder { at.push(e.at.clone()) } }
+    // Nothing is selected: the folder that is shown.
+    if at.is_empty() { if app.win.tabs[app.win.at].b.here() is .Some(l) { at.push(l.to_owned()) } }
+    if at.is_empty() { say_no(mut app, NO_FOLDER); return }
+    if at.len() > 1 && !several { say_no(mut app, "Choose one item"); return }
+    if at.len() == 1 && app.win.choose.r.remote && at[0].remote && !at[0].is_trash() && !at[0].is_recent() && !at[0].is_network_root() { give_places(mut app, at); return }
+    let paths: Vec<Vec<u8>> = []
+    for l in at { if path_of(l) is .Some(p) { paths.push(p) } else { say_no(mut app, if at.len() > 1 { "Choose local items only" } else { "Choose a local folder" }); return } }
+    look(mut app, .Folder, paths, now)
+}
+
+/// Looks up what is at these places; `settle` goes on.
+fn look(mut app: strata.view.App, purpose: Purpose, move paths: Vec<Vec<u8>>, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    if app.win.choose.r.within is .Some(l) { if path_of(l) is .Some(p) { paths.push(p) } }
+    let id = app.files.stand(paths.clone())
+    app.win.choose.check = .Some(Check { id, until: now + PATIENCE, purpose, paths })
+}
+
+priv fn open_typed(mut app: strata.view.App, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let text = app.win.choose.name.clone()
+    let folder = here(app)
+    match typed(text, folder, app.home.text) {
+        .Address(url) => fetch(mut app, url),
+        .Path { path, folder } => look(mut app, .Open { folder }, [path], now),
+        .Not(why) => app.win.choose.trouble = why,
+        .Name => {
+            strata.fs.browser.check_basename(text) catch { strata.fs.browser.BadName { why } => { say_no(mut app, why); return } }
+            let .Some(f) = (if folder is .Some(_) { folder } else { save_folder(app) }) else { say_no(mut app, NO_FOLDER); return }
+            look(mut app, .Open { folder: false }, [strata.fs.join_path(f, app.win.choose.bytes())], now)
+        },
+    }
+}
+
+priv fn save_typed(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let text = app.win.choose.name.clone()
+    let folder = here(app)
+    match typed(text, folder, app.home.text) {
+        .Address(_) => say_bad(mut ui, mut app, strata.words.t("Remote links are only supported when opening files")),
+        .Not(why) => say_bad(mut ui, mut app, why),
+        .Path { path, folder } => {
+            let up = strata.fs.parent_path(path) ?? path
+            look(mut app, .SaveAt { folder }, [path.clone(), up.to_vec()], ui.now)
+        },
+        .Name => {
+            strata.fs.browser.check_basename(text) catch { strata.fs.browser.BadName { why } => { say_bad(mut ui, mut app, strata.words.t(why)); return } }
+            app.win.choose.wrong = false
+            let name = app.win.choose.bytes()
+            if save_folder(app) is .Some(f) { save_into(mut app, f, [name], ui.now) } else { say_no(mut app, NO_FOLDER) }
+        },
+    }
+}
+
+/// Files with these names are to be made in the folder, once it is known what is there.
+fn save_into(mut app: strata.view.App, folder: [u8], names: [Vec<u8>], now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let paths: Vec<Vec<u8>> = [folder.to_vec()]
+    for n in names { if !is_safe(n) { say_no(mut app, "Enter bounded, safe filenames"); return }; paths.push(strata.fs.join_path(folder, n)) }
+    look(mut app, .Into, paths, now)
+}
+
+/// The disk has said what is there.
+fn settle(mut ui: strata.ui.Ui, mut app: strata.view.App, move found: Vec<strata.fs.Standing>) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(c) = std.mem.replace(mut app.win.choose.check, .None) else { return }
+    if app.win.choose.done || app.win.tabs.is_empty() { return }
+    let within: Option<[u8]> = .None
+    let paths = c.paths
+    let root: Vec<u8> = []
+    if app.win.choose.r.within is .Some(_) && found.len() == paths.len() && !found.is_empty() {
+        // Without a root nothing is inside.
+        root = (found.try_pop() ?? return).real
+        let _ = paths.try_pop()
+        if root.is_empty() { say_no(mut app, NO_FOLDER); return }
+        within = .Some(root)
+    }
+    let sieve = app.win.choose.sieve()
+    let types = app.files.types
+    match judge(c.purpose, paths, found, within, { name => sieve.fits(name, types) }) {
+        .Go(path) => {
+            app.win.tabs[app.win.at].b.go_to(strata.fs.Location.local(path), false)
+            app.win.choose.empty()
+            app.win.choose.seen = Seen {}
+            if app.win.choose.saves() && !app.saved.now.tenxer_mode { ui.focus(field_id()) }
+        },
+        .Take(all) => give_paths(mut app, all),
+        .Replace { paths, there } => ask_replace(mut ui, mut app, paths, there),
+        .Bad(why) => say_bad(mut ui, mut app, why),
+        .No(why) => app.win.choose.trouble = why,
+    }
+}
+
+/// How much of the names of files that are there already is shown.
+priv const NAMED: u64 = 3
+priv const NAME_LONG: u64 = 80
+
+priv fn ask_replace(mut ui: strata.ui.Ui, mut app: strata.view.App, move paths: Vec<Vec<u8>>, there: Vec<Vec<u8>>) needs { strata.ui.Kit, std.sys.Threads } {
+    let names: Vec<str> = []
+    for p in there { if names.len() < NAMED { names.push(strata.view.shell.cut_middle(std.text.from_utf8_lossy(strata.fs.base_name(p)), NAME_LONG)) } }
+    if there.len() > NAMED { names.push("…") }
+    let many = there.len() > 1
+    let say = strata.view.ask.Say {
+        title: strata.words.t(if many { "Replace existing files?" } else { "Replace existing file?" }), summary: strata.words.here().list(names), icon: "copy", danger: true,
+        text: [strata.words.t(if many { "One or more destination files already exist. Continuing may overwrite them." } else { "The destination file already exists. Continuing may overwrite it." })],
+        buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Replace") }], focus: 0,
+    }
+    let question = app.ask.ask(app.win.tabs[app.win.at].number, .Say(say))
+    app.win.choose.replace = .Some(Replacing { question, paths })
+    ui.again()
+}
+
+// ---- a file that is opened in the list
+
+/// Two clicks or Return on a file: it is the answer, or what is saved over.
+fn activate(mut app: strata.view.App, at: strata.fs.Location, by_keys: bool, mut ui: strata.ui.Ui) needs { strata.ui.Kit, std.sys.Threads } {
+    if is_busy(app) { return }
+    ui.again()
+    app.win.choose.trouble = ""
+    match app.win.choose.r.kind {
+        .Open { folders: true, .. } => say_no(mut app, "Choose folders only"),
+        .Open { several, .. } => {
+            // Return with several of them selected takes them all.
+            if several && by_keys && has_choice(app) { accept(mut ui, mut app); return }
+            if at.remote { say_no(mut app, "Choose a local file") } else { give_places(mut app, [at.clone()]) }
+        },
+        .Save { .. } => {
+            let .Some(path) = path_of(at) else { say_no(mut app, "Choose a local file"); return }
+            let name = strata.fs.base_name(path)
+            let .Some(up) = strata.fs.parent_path(path) else { return }
+            if !is_safe(name) { return }
+            app.win.choose.fill(name)
+            app.win.choose.seen = seen(app)
+            save_into(mut app, up, [name.to_vec()], ui.now)
+        },
+        .SaveAll { .. } => {},
+    }
+}
+
+/// Where a chooser goes when there is nothing else.
+priv fn begins_in(app: strata.view.App) -> strata.fs.Location { if app.win.choose.r.within is .Some(l) { l.clone() } else { app.home.clone() } }
+
+/// What the files' own events mean in a chooser. True when nobody else is to hear of it.
+pub fn went(mut ui: strata.ui.Ui, mut app: strata.view.App, e: strata.fs.browser.Event) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if app.win.choose.n == 0 { return false }
+    match e {
+        .Open(at) | .Extract(at) => { activate(mut app, at, ui.by_keys(), mut ui); true },
+        .Astray { at, .. } => {
+            // The folder to begin in is gone: the nearest that is there.
+            if at.parent() is .Some(up) && app.win.tabs[0].b.allows(up) { app.win.tabs[0].b.open_saved(up) } else { app.win.tabs[0].b.go_to(begins_in(app)) }
+            true
+        },
+        .Rejected { why, .. } => {
+            app.win.choose.trouble = why.message.clone()
+            if app.win.tabs[0].b.columns.is_empty() && !app.win.tabs[0].b.is_going() { app.win.tabs[0].b.go_to(begins_in(app)) }
+            true
+        },
+        .Went { .. } => { app.win.choose.offers.dismiss(); app.win.choose.hunt.stop(mut app.files); if !app.win.choose.wrong { app.win.choose.trouble = "" }; false },
+        // Nothing is tidied up from here.
+        .Leftovers(_) | .Sweep { .. } | .Unreachable(_) => true,
+        _ => false,
+    }
+}
