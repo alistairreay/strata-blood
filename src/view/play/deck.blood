@@ -1,0 +1,334 @@
+/// One player as it is shown: what plays, what is drawn of it, and what can be done with it. The view is drawn from
+/// this alone; what concerns others (the next file, the settings, another program) is left in `asks`.
+namespace strata.view.play
+
+@derive(Copy, Eq, Show)
+struct Side { w: u32 = 0, h: u32 = 0 }
+
+/// No picture.
+pub const NONE: u32 = 0xffff_ffff
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Video,
+    Sound,
+    /// A bare stream: nothing is known about it, and all it has is a bar.
+    Raw,
+}
+
+/// What a key, a button or a command does.
+@derive(Copy, Eq, Show)
+pub enum Do { Toggle, Back, Forward, BackPage, ForwardPage, Start, End, Louder, Quieter, Mute, Previous, Next, Open }
+
+/// What only the owner can do.
+@derive(Copy, Eq, Show)
+pub enum Ask {
+    /// The next file of this kind, or the one before.
+    Step(i32),
+    /// Its own program shall go on with it.
+    Open,
+    /// The user has set how loud it is.
+    Loud,
+    /// The keyboard goes back to the files, the menu of the file, the file is dragged away.
+    Leave,
+    Menu,
+    Drag,
+}
+
+/// Everything a new one has to know.
+pub struct Begin {
+    pub path: Vec<u8>,
+    pub name: str,
+    pub kind: Kind,
+    pub start: strata.preview.media.Start = .At(0),
+    /// At once. `eased` when nobody asked for it: then it rises from silence.
+    pub plays: bool = false,
+    pub volume: f64 = 1.0,
+    pub muted: bool = false,
+    /// The pixels there are for its picture, until it is drawn.
+    pub w: u32 = 640,
+    pub h: u32 = 360,
+    pub planes: bool = false,
+}
+
+pub struct Deck {
+    pub path: Vec<u8>,
+    pub name: str,
+    pub kind: Kind,
+    pub player: strata.preview.media.Player,
+    pub volume: f64 = 1.0,
+    pub muted: bool = false,
+    pub asks: Vec<Ask> = [],
+    peaks: Vec<strata.preview.media.Peaks> = [],
+    board: Vec<strata.preview.media.Board> = [],
+    /// Small pictures along it: which and its number. In no order.
+    cells: Vec<(u32, u32)> = [],
+    /// The picture of now, its size, and when the first one came.
+    frame: u32 = NONE,
+    frame_w: i32 = 0,
+    frame_h: i32 = 0,
+    came_at: i64 = std.i64.MAX,
+    /// What was asked for as its size.
+    asked: Side = Side {},
+    /// What stands for it until then.
+    poster: u32 = NONE,
+    /// A sound's cover, square, the one before it, and since when it is there.
+    cover: u32 = NONE,
+    cover_was: u32 = NONE,
+    cover_at: i64 = std.i64.MIN,
+    /// How far the disc looks out from behind the cover, as a part of its side.
+    disc: f64 = TUCKED,
+    disc_at: i64 = 0,
+    levels: Levels = Levels {},
+    analyzer: Vec<Analyzer> = [],
+    bars: Bars = Bars {},
+    glow: Glow = Glow {},
+    halo: [u32; 4] = [NONE; 4],
+    /// Where along it the button or finger is that holds the timeline, and what the volume was before it was dragged.
+    drag: Option<f64> = .None,
+    volume_was: Option<(f64, bool)> = .None,
+    wheel: f64 = 0.0,
+    /// Beside its picture, not below.
+    wide: bool = false,
+    /// With fingers: until when the controls stay, the tap that waits for a second one, and jumps in a row.
+    shown_until: i64 = 0,
+    tap_at: i64 = 0,
+    tap_x: f64 = 0.0,
+    jumps: i32 = 0,
+    jumped_at: i64 = std.i64.MIN,
+    /// Since when a picture is waited for.
+    waits: i64 = 0,
+    /// Whether its picture was drawn in the last pass, and with how many pixels at the most.
+    drawn: bool = false,
+    place_w: f64 = 0.0,
+    place_h: f64 = 0.0,
+}
+
+pub fn Deck.open(move b: Begin, now: i64) -> Deck {
+    let Begin { path, name, kind, start, plays, volume, muted, w, h, planes } = move b
+    let wish = strata.preview.media.Wish { path: path.clone(), w, h, sound: kind == .Sound, start, plays, volume, muted, planes }
+    Deck { path, name, kind, player: strata.preview.media.Player.open(wish, now), volume, muted, asked: Side { w, h } }
+}
+
+/// Stops, and gives everything back.
+pub fn Deck.close(mut d: Deck, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    d.player.close(mut helper)
+    while d.peaks.try_pop() is .Some(p) { let one = p; one.close(mut helper) }
+    while d.board.try_pop() is .Some(b) { let one = b; one.close(mut helper) }
+    for (_, id) in d.cells { all.drop(id) }
+    d.cells.clear()
+    for id in [d.frame, d.poster, d.cover, d.cover_was, d.halo[0], d.halo[1], d.halo[2], d.halo[3]] { if id != NONE { all.drop(id) } }
+    d.frame = NONE
+    d.poster = NONE
+    d.cover = NONE
+    d.cover_was = NONE
+    d.halo = [NONE; 4]
+}
+
+// ---- what goes on by itself
+
+pub fn Deck.fds(d: Deck) -> Vec<i32> {
+    let out = d.player.fds()
+    for p in d.peaks { out.append_move(p.fds()) }
+    for b in d.board { out.append_move(b.fds()) }
+    out
+}
+pub fn Deck.due(d: Deck) -> i64 {
+    let at = d.player.due()
+    for p in d.peaks { at = std.num.min(at, p.due()) }
+    for b in d.board { at = std.num.min(at, b.due()) }
+    at
+}
+pub fn Deck.asks_for(d: Deck, id: u64) -> bool {
+    d.player.asks(id) || d.peaks.any(|p| p.asks(id)) || d.board.any(|b| b.asks(id))
+}
+pub fn Deck.land(mut d: Deck, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if d.player.asks(e.id) { d.player.land(mut helper, now, e); return }
+    for i in 0..d.peaks.len() { if d.peaks[i].asks(e.id) { d.peaks[i].land(mut helper, now, e); return } }
+    for i in 0..d.board.len() { if d.board[i].asks(e.id) { d.board[i].land(mut helper, now, e); return } }
+}
+
+/// What has changed: nothing, only the picture, or something that takes a pass to show.
+@derive(Copy, Eq, Show)
+pub enum News { Nothing, Picture, More }
+
+pub fn Deck.take(mut d: Deck, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures, now: i64) -> News needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let out: News = .Nothing
+    let was = (d.player.state(), d.player.length(), d.player.plays(), d.player.trouble.is_some())
+    let _ = d.player.take(mut helper, now)
+    if (d.player.state(), d.player.length(), d.player.plays(), d.player.trouble.is_some()) != was { out = .More }
+    // It was a video after all.
+    if d.kind == .Sound && d.player.facts.moving { d.kind = .Video; out = .More }
+    if d.player.picture() is .Some(f) {
+        if out == .Nothing { out = .Picture }
+        if d.put(mut all, f, now) { out = .More }
+    }
+    let ready = d.player.trouble is .None && d.player.length() > 0 && d.player.state() != .Loading
+    if ready && d.kind != .Raw && d.peaks.is_empty() && d.player.facts.sound { d.peaks.push(strata.preview.media.Peaks.open(d.path, d.player.length())) }
+    // The first picture comes first.
+    if ready && d.kind == .Video && d.frame != NONE && d.board.is_empty() { d.board.push(strata.preview.media.Board.open(d.path, d.player.length())) }
+    for i in 0..d.peaks.len() {
+        let from = d.peaks[i].done
+        if d.peaks[i].take(mut helper, now) && d.peaks[i].done > from {
+            d.levels.put(strata.preview.media.LEVELS, from, d.peaks[i].levels.view_of()[from..d.peaks[i].done])
+            out = .More
+        }
+    }
+    for i in 0..d.board.len() {
+        if !d.board[i].take(mut helper, now) { continue }
+        while d.board[i].next() is .Some((n, pixels)) { d.cells.push((n, all.add(d.board[i].w.to_i32(), d.board[i].h.to_i32(), pixels))) }
+        // They show where the pointer is, or while a picture is waited for.
+        if d.drag.is_some() || d.player.state() == .Seeking { out = .More }
+    }
+    out
+}
+
+/// A picture of the video. True when it takes a pass to show it: the first one, or one of another size.
+priv fn Deck.put(mut d: Deck, mut all: strata.ui.canvas.Pictures, move f: strata.preview.media.Frame, now: i64) -> bool {
+    let (w, h) = (f.w.to_i32(), f.h.to_i32())
+    let other = d.frame == NONE || w != d.frame_w || h != d.frame_h || d.came_at == std.i64.MAX
+    let lit = d.glow.follow(f, now)
+    let strata.preview.media.Frame { words, .. } = move f
+    if d.frame == NONE { d.frame = all.add(w, h, words) } else { all.replace(d.frame, w, h, words) }
+    if lit { d.shine(mut all) }
+    d.frame_w = w
+    d.frame_h = h
+    d.came_at = std.num.min(d.came_at, now)
+    other
+}
+
+// ---- what it knows
+
+pub fn Deck.playing(d: Deck) -> bool { d.player.trouble is .None && d.player.plays() }
+/// Its length, if that is known.
+fn Deck.length(d: Deck) -> i64 { d.player.length() }
+fn Deck.can_seek(d: Deck) -> bool { d.player.trouble is .None && d.player.can_seek() && d.length() > 0 }
+/// How much of it has been, from 0 to 1.
+fn Deck.part(d: Deck, now: i64) -> f64 { let l = d.length(); if l <= 0 { 0.0 } else { std.num.clamp(d.player.position(now).to_f64() / l.to_f64(), 0.0, 1.0) } }
+fn Deck.at_part(d: Deck, part: f64) -> i64 { (d.length().to_f64() * part).to_i64() }
+/// Width over height of its picture.
+fn Deck.aspect(d: Deck) -> f64 {
+    let f = d.player.facts
+    if f.w > 0 && f.h > 0 { return f.w.to_f64() / f.h.to_f64() }
+    if d.frame_w > 0 && d.frame_h > 0 { return d.frame_w.to_f64() / d.frame_h.to_f64() }
+    16.0 / 9.0
+}
+/// The small picture nearest to a time.
+fn Deck.cell_at(d: Deck, at: i64) -> u32 {
+    if d.board.is_empty() || d.board[0].count == 0 || d.board[0].length <= 0 { return NONE }
+    let n = std.num.clamp(at * d.board[0].count.to_i64() / d.board[0].length, 0, d.board[0].count.to_i64() - 1)
+    let (best, far) = (NONE, std.i64.MAX)
+    for (i, id) in d.cells { let k = (i.to_i64() - n).abs(); if k < far { best = id; far = k } }
+    best
+}
+/// The chapter that a time falls in: its title.
+fn Deck.chapter_at(d: Deck, at: i64) -> str {
+    let out = ""
+    for c in d.player.facts.chapters { if c.at <= at { out = c.title.clone() } }
+    out
+}
+/// Where it is, for whoever opens or shows the same file next: nothing within a second of either end.
+pub fn Deck.leaves_at(d: Deck, now: i64) -> Option<i64> { handed_over(d.player.position(now), if d.length() > 0 { .Some(d.length()) } else { .None }) }
+
+// ---- what is done with it
+
+/// False when it isn't one for this file.
+pub fn Deck.run(mut d: Deck, what: Do, now: i64) -> bool {
+    match what {
+        .Toggle => d.toggle(now),
+        .Back => d.go(d.player.position(now) - SEEK_STEP, now),
+        .Forward => d.go(d.player.position(now) + SEEK_STEP, now),
+        .BackPage => d.go(d.player.position(now) - SEEK_PAGE, now),
+        .ForwardPage => d.go(d.player.position(now) + SEEK_PAGE, now),
+        .Start => d.go(0, now),
+        .End => d.go(std.i64.MAX, now),
+        .Louder => d.step_volume(VOLUME_STEP),
+        .Quieter => d.step_volume(0.0 - VOLUME_STEP),
+        .Mute => { d.muted = !d.muted; d.tell_volume() },
+        .Previous => d.asks.push(.Step(-1)),
+        .Next => d.asks.push(.Step(1)),
+        .Open => { if d.kind != .Video { return false }; d.asks.push(.Open) },
+    }
+    true
+}
+
+fn Deck.toggle(mut d: Deck, now: i64) {
+    if d.player.trouble.is_some() { return }
+    if d.playing() { d.player.pause(now) } else { d.player.play(now) }
+}
+
+/// To a time, no further than the last picture, so that it doesn't end.
+fn Deck.go(mut d: Deck, to: i64, now: i64) { if d.can_seek() { d.player.seek(std.num.clamp(to, 0, last_tick(d.length())), now) } }
+
+/// By steps of a tenth; from silence while it is muted, and reaching 0 mutes.
+fn Deck.step_volume(mut d: Deck, by: f64) { d.set_volume(on_grid((if d.muted { 0.0 } else { d.volume }) + by)) }
+
+/// The user sets it. The last volume that could be heard is kept for unmuting.
+fn Deck.set_volume(mut d: Deck, v: f64) {
+    let to = std.num.clamp(v, 0.0, 1.0)
+    d.muted = to == 0.0
+    if !d.muted || d.volume == 0.0 { d.volume = to }
+    d.tell_volume()
+}
+priv fn Deck.tell_volume(mut d: Deck) {
+    d.player.set_volume(d.volume, d.muted)
+    if d.volume_was is .None && !d.asks.contains(.Loud) { d.asks.push(.Loud) }
+}
+
+/// The slider was let go, or its drag was given up.
+fn Deck.end_volume(mut d: Deck, given_up: bool) {
+    let .Some((v, muted)) = std.mem.replace(mut d.volume_was, .None) else { return }
+    if given_up { d.volume = v; d.muted = muted }
+    d.tell_volume()
+}
+
+/// The wheel over a bare stream's bar: notches of 5 s, and as much of one as a touchpad moves.
+fn Deck.roll(mut d: Deck, notches: f64, whole: bool, now: i64) -> bool {
+    if notches == 0.0 || !d.can_seek() { return false }
+    let n = if whole { if notches > 0.0 { 1.0 } else { -1.0 } } else { std.mem.replace(mut d.wheel, 0.0) + notches }
+    let by = (SEEK_STEP.to_f64() * n).to_i64()
+    if by.abs() < SECOND / TICKS { d.wheel = n; return false }
+    d.go(d.player.position(now) + by, now)
+    true
+}
+
+/// Nobody sees it, or somebody does again. It stands still in between.
+pub fn Deck.hide(mut d: Deck, on: bool, now: i64) { d.player.hide(on, now) }
+
+// ---- covers
+
+/// A sound's own cover, cut to a square from its middle.
+pub fn Deck.set_cover(mut d: Deck, mut all: strata.ui.canvas.Pictures, move p: strata.preview.Picture, now: i64) {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    if w == 0 || h == 0 || p.words.len() < w * h { return }
+    let side = std.num.min(w, h)
+    let (x, y) = ((w - side) / 2, (h - side) / 2)
+    let strata.preview.Picture { words, .. } = move p
+    if w != h {
+        let cut: Vec<u32> = Vec.with_capacity(side * side)
+        for k in 0..side { for v in words.view_of()[(y + k) * w + x..(y + k) * w + x + side] { cut.push(v) } }
+        words = move cut
+    }
+    if d.cover_was != NONE { all.drop(d.cover_was) }
+    d.cover_was = d.cover
+    d.cover = all.add(side.to_i32(), side.to_i32(), words)
+    d.cover_at = now
+}
+/// The cover of the one before, which this one's takes over from.
+pub fn Deck.follow_cover(mut d: Deck, id: u32, now: i64) { d.cover_was = id; d.cover_at = now }
+/// Takes its cover out, for the next one.
+pub fn Deck.take_cover(mut d: Deck) -> u32 { std.mem.replace(mut d.cover, NONE) }
+
+const TUCKED: f64 = 0.06
+priv const SLID_OUT: f64 = 0.3
+
+/// The disc slides out while it plays and goes back when it doesn't. True while it moves by something one can see.
+fn Deck.slide(mut d: Deck, side: f64, still: bool, now: i64) -> bool {
+    let to = if d.playing() { SLID_OUT } else { TUCKED }
+    let past = std.num.clamp(now - d.disc_at, 0, 100).to_f64() / 1000.0
+    d.disc_at = now
+    if d.disc == to { return false }
+    d.disc += (to - d.disc) * (1.0 - (0.0 - (if to > d.disc { 7.0f64 } else { 14.0f64 }) * past).exp())
+    if still || (to - d.disc).abs() * side < 0.5 { d.disc = to; return false }
+    true
+}
