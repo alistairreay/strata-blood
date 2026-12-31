@@ -77,6 +77,9 @@ The pointer moving within one area makes no pass. For a list with thousands of r
                                                 // (what Tab comes to is scrolled into sight)
     ui.focus(id, shown = false)  ui.unfocus()  ui.has_focus(id)  ui.focused()  ui.ring(id)
     ui.key("Ctrl+C") -> bool                    // takes the key if it was pressed and no one took it; "Enter|Space" for several
+    ui.starts_at(id)                            // Tab starts here while nothing has the keyboard
+    let n = ui.reach() ... ui.reach_last(n)     // what was declared since is reached last: bars that are cut off first
+    ui.reach_after(id)                          // a list after the buttons over it
     ui.own_key(id, "Down") -> bool              // the same, only while id has the focus
     ui.stroke()  ui.take_key()                  // the key itself, to look up in a keymap:
                                                 // press(sym: s.raw, held: s.held(), code: s.code, text: s.text, base: s.base)
