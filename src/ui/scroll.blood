@@ -20,6 +20,8 @@ struct Scroll {
     was_x: f64 = 0.0, was_y: f64 = 0.0,
     /// Where the pointer was.
     by_x: f64 = 0.0, by_y: f64 = 0.0,
+    /// Sideways it comes to rest at every so many pixels, if this isn't 0.
+    snap: f64 = 0.0,
     seen: u32 = 0,
 }
 
@@ -161,6 +163,7 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
                 s.rolls = !ui.still && (vx.abs() > 0.1 || vy.abs() > 0.1)
                 s.vx = if s.rolls { vx } else { 0.0 }
                 s.vy = if s.rolls { vy } else { 0.0 }
+                if s.snap > 0.0 { s.rest(if s.rolls { vx } else { 0.0 }) }
             }
         }
         ui.win.wheel = Wheel {}
@@ -184,6 +187,21 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
     ui.win.scrolls[n] = s
     ui.within.push(v)
     v
+}
+
+/// Lets something come to rest sideways only where a multiple of `step` is at its left: columns that
+/// are always seen whole. To be said before each `scroll`; 0 is anywhere.
+pub fn Ui.snap(mut ui: Ui, id: Id, step: f64) { let n = ui.scroll_index(id); ui.win.scrolls[n].snap = step }
+
+/// Fingers let go with that speed: it goes on to the next place where it may rest.
+priv fn Scroll.rest(mut s: Scroll, v: f64) {
+    let at = s.x / s.snap
+    let aim = ((s.x + v * 325.0) / s.snap).round()
+    let to = if v > 0.2 { std.num.max(aim, at.floor() + 1.0) } else if v < -0.2 { std.num.min(aim, at.ceil() - 1.0) } else { at.round() }
+    s.rolls = false
+    s.vx = 0.0
+    s.vy = 0.0
+    s.to_x = std.num.clamp(to * s.snap, 0.0, s.most_x())
 }
 
 /// Moves on to now.
@@ -228,7 +246,51 @@ pub fn thumb(offset: f64, most: f64, shown: f64, track: f64, least: f64) -> (f64
     (if most > 0.0 { (track - len) * std.num.clamp(offset / most, 0.0, 1.0) } else { 0.0 }, len)
 }
 
+/// The thumb that a finger takes hold of to go through something long: how thick it is, how long at
+/// least, how far around it a finger takes it, and from how many pages on.
+priv const GRASP: f64 = 6.0
+priv const GRASP_LONG: f64 = 56.0
+priv const GRASP_WIDE: f64 = 44.0
+priv const GRASP_FROM: f64 = 2.0
+
+/// The bar for fingers: a line that shows while something moves, and in what is long a thumb.
+priv fn Ui.thumb_for_finger(mut ui: Ui, v: View, n: u64, across: bool) {
+    let s = ui.win.scrolls[n]
+    let id = v.id.with(if across { "bar-x" } else { "bar-y" })
+    let held = ui.win.held == id
+    let gone = (ui.now - (if across { s.moved_x } else { s.moved }) - HOLD).to_f64()
+    let alpha = if held || gone <= 0.0 { 1.0 } else if ui.still { 0.0 } else { std.num.max(1.0 - gone / GO, 0.0) }
+    if !held { if gone <= 0.0 { ui.again_in(1.0 - gone) } else if alpha > 0.0 { ui.move_on() } }
+    if alpha <= 0.0 { return }
+    let (most, shown) = if across { (s.most_x(), s.w) } else { (s.most_y(), s.h) }
+    let long = !across && most > shown * GRASP_FROM && shown > 3.0 * GRASP_LONG
+    let track = (if across { v.box.w } else { v.box.h }) - 8.0
+    let (from, len) = thumb(if across { s.x } else { s.y }, most, shown, track, if long { GRASP_LONG } else { 24.0 })
+    if long {
+        let zone = box(v.box.right() - GRASP_WIDE, v.box.y + 4.0 + from - 4.0, GRASP_WIDE, len + 8.0)
+        let t = ui.area(id, zone, DRAGS | HOLDS)
+        if t.pressed || t.down {
+            let place = t.y - v.box.y - 4.0
+            if t.pressed { ui.win.grab = place - from }
+            let to = if track > len { std.num.clamp((place - ui.win.grab) / (track - len), 0.0, 1.0) * most } else { 0.0 }
+            if to != s.y { ui.again = true }
+            s.y = to
+            s.to_y = to
+            s.rolls = false
+            s.moved = ui.now
+            ui.win.scrolls[n] = s
+            from = thumb(to, most, shown, track, GRASP_LONG).0
+        }
+    }
+    let thick = if held { GRASP + 4.0 } else if long { GRASP } else { 3.0 }
+    let place = if across { box(v.box.x + 4.0 + from, v.box.bottom() - thick - 3.0, len, thick) } else { box(v.box.right() - thick - 3.0, v.box.y + 4.0 + from, thick, len) }
+    let had = ui.fade(alpha)
+    ui.c.fill(place, if held { ui.look.bg_accent } else { strata.ui.color.fade(ui.look.text_muted, 0.7) }, thick / 2.0)
+    ui.unfade(had)
+}
+
 priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
+    if ui.look.touch { ui.thumb_for_finger(v, n, across); return }
     let l = ui.look.scroll
     let listing = v.bars == .Listing || v.bars == .Table && !across
     let thick = if listing { l.listing_width } else { l.bar_width }
@@ -347,8 +409,17 @@ priv fn in_sight(at: f64, size: f64, from: f64, to: f64) -> f64 { if from < at |
 
 priv fn Scroll.halt(mut s: Scroll) { s.rolls = false; s.vx = 0.0; s.vy = 0.0; s.to_x = s.x; s.to_y = s.y }
 
-/// Stops something that rolls: a finger was put on it.
-fn Ui.halt(mut ui: Ui, id: Id) { for i in 0..ui.win.scrolls.len() { if ui.win.scrolls[i].id == id && ui.win.scrolls[i].rolls { let s = ui.win.scrolls[i]; s.halt(); ui.win.scrolls[i] = s } } }
+/// Stops something that moves: a finger was put on it. Answers whether it was more than a last bit.
+fn Ui.halt(mut ui: Ui, id: Id) -> bool {
+    for i in 0..ui.win.scrolls.len() {
+        let s = ui.win.scrolls[i]
+        if s.id != id || !s.rolls && s.x == s.to_x && s.y == s.to_y { continue }
+        let fast = if s.rolls { std.num.max(s.vx.abs(), s.vy.abs()) > CREEPS } else { std.num.max((s.to_x - s.x).abs(), (s.to_y - s.y).abs()) > FAR }
+        if s.rolls || fast { s.halt(); ui.win.scrolls[i] = s }
+        return fast
+    }
+    false
+}
 
 /// Page keys and arrows for a part that only scrolls: call it where they are meant for that part.
 pub fn Ui.scroll_keys(mut ui: Ui, id: Id, line: f64 = 40.0) {

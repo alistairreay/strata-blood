@@ -96,6 +96,9 @@ pub struct Touch {
     pub from_y: f64 = 0.0,
     pub mods: u32 = 0,
     pub finger: bool = false,
+    /// With `LIFTS`: a finger has stayed on it until now. When it moves on this is `dragging`, and when
+    /// it leaves without that a menu is asked for (`right`).
+    pub lifted: bool = false,
 }
 
 // What an area may ask for.
@@ -110,7 +113,14 @@ pub const PASSIVE: u32 = 8
 /// Things can be dropped on it.
 pub const DROPS: u32 = 16
 /// It scrolls sideways only, and what goes up or down is for what is around it.
-pub const ACROSS: u32 = 32
+pub const ACROSS: u32 = 256
+/// A finger that sets off sideways on it drags it, whatever else lies there, but for what scrolls that
+/// way itself; and for anything else it isn't there.
+pub const SWIPES: u32 = 32
+/// A finger that stays takes it up, to drag it; the menu comes when it lets go. Else it comes at once.
+pub const LIFTS: u32 = 64
+/// A finger takes hold of it even when it comes down to stop what moves: a thumb that scrolls.
+const HOLDS: u32 = 128
 
 @derive(Copy)
 struct Zone { id: Id, box: Box, layer: u32, flags: u32 }
@@ -198,6 +208,7 @@ struct Win {
     press: bool = false,
     release: bool = false,
     held_long: bool = false,
+    lifting: bool = false,
     /// What a screen reader pressed.
     wished: Id = NOBODY,
     count: u32 = 0,
@@ -266,13 +277,20 @@ struct Win {
 }
 /// What the wheel or the fingers on a touchpad did since the last pass.
 @derive(Copy)
-struct Wheel { x: f64 = 0.0, y: f64 = 0.0, turns: bool = false, stop: bool = false, set: bool = false }
+struct Wheel { x: f64 = 0.0, y: f64 = 0.0, turns: bool = false, stop: bool = false, set: bool = false,
+    /// What a finger scrolls. A wheel's is looked for each time.
+    to: Id = NOBODY }
 
 priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
 
-/// A finger: where it is, whether it scrolls, and how fast.
+/// Which ways a finger moves what it scrolls: it stays with the one that it set off in.
+@derive(Copy, Eq)
+enum Along { Free, Across, Down }
+
+/// A finger: where it is, or where it came down as long as it does neither; and whether it scrolls,
+/// what, and which way, or is what a button is.
 @derive(Copy)
-struct Fingers { on: bool = false, caught: bool = false, since: i64 = 0, scrolls: bool = false, pressed: bool = false, x: f64 = 0.0, y: f64 = 0.0 }
+struct Fingers { on: bool = false, caught: bool = false, since: i64 = 0, scrolls: bool = false, pressed: bool = false, lifted: bool = false, x: f64 = 0.0, y: f64 = 0.0, to: Id = NOBODY, way: Along = .Free }
 
 struct Dragging { kinds: Vec<str>, action: Action, own: bool }
 priv fn nothing() -> (u32, u32) { (0, 0) }
@@ -315,6 +333,8 @@ pub struct Ui {
     pub nodes: Vec<Node> = [],
     /// As what kinds the clipboard can be pasted, and whether it was filled by this program.
     pub clip_kinds: Vec<str> = [],
+    /// Goes up when something else is on it.
+    pub clip_turn: u64 = 0,
     pub clip_own: bool = false,
     tokens: Vec<(Id, str)> = [],
     win: Win,
@@ -459,6 +479,7 @@ pub fn Ui.end(mut ui: Ui) -> bool needs { strata.ui.Kit } {
     ui.win.press = false
     ui.win.release = false
     ui.win.held_long = false
+    ui.win.lifting = false
     ui.win.wished = NOBODY
     ui.win.stroke = .None
     ui.win.text = ""
@@ -499,7 +520,7 @@ priv fn Win.find(w: Win, x: f64, y: f64) -> (Id, u32, u32) {
     for z in w.zones {
         if !z.box.has(x, y) { continue }
         if z.layer > top { top = z.layer; hot = NOBODY; flags = 0 }
-        if z.layer == top && z.flags & PASSIVE == 0 { hot = z.id; flags = z.flags }
+        if z.layer == top && z.flags & (PASSIVE | SWIPES) == 0 { hot = z.id; flags = z.flags }
     }
     (hot, flags, top)
 }
@@ -510,6 +531,7 @@ priv fn Win.locate(mut w: Win) {
     w.hot = hot
     w.hot_flags = flags
     w.cover = top
+    if w.wheel.to != NOBODY { w.wheel_to = w.wheel.to; return }
     // The wheel goes to the innermost part that can still move that way.
     let (dx, dy) = (w.wheel.x, w.wheel.y)
     let to = NOBODY
@@ -530,8 +552,15 @@ priv fn Win.locate(mut w: Win) {
     w.wheel_to = to
 }
 
-priv const FAR: f64 = 8.0
+const FAR: f64 = 8.0
 priv const LONG: i64 = 500
+/// A finger that only passes lights nothing up: it has to stay for so long.
+priv const BLINK: i64 = 70
+/// Within this ratio of both ways a finger that can move something both ways does.
+priv const SLANT: f64 = 1.7
+/// What still moves slower than this, in pixels per ms, or not further than `FAR`, isn't caught but as
+/// good as still: a tap on it is one.
+const CREEPS: f64 = 0.06
 
 /// Takes what is queued until something that a part must answer to by itself.
 priv fn Ui.take(mut ui: Ui, waits: bool) {
@@ -587,11 +616,20 @@ priv fn Ui.take(mut ui: Ui, waits: bool) {
     let f = ui.win.finger
     if f.on && !f.scrolls && !f.pressed && !f.caught {
         if now - f.since >= LONG {
-            ui.win.held_long = true
+            let lifts = ui.win.hot_flags & LIFTS != 0
+            ui.win.held_long = !lifts
+            ui.win.lifting = lifts
             ui.win.held = ui.win.hot
+            ui.win.held_flags = ui.win.hot_flags
             ui.win.held_button = 1
+            ui.win.far = false
+            ui.win.from_x = ui.win.x
+            ui.win.from_y = ui.win.y
+            ui.win.last_x = ui.win.x
+            ui.win.last_y = ui.win.y
             ui.win.finger.pressed = true
-        } else { ui.win.due = std.num.min(ui.win.due, f.since + LONG) }
+            ui.win.finger.lifted = lifts
+        } else { ui.win.due = std.num.min(ui.win.due, f.since + if now - f.since < BLINK { BLINK } else { LONG }) }
     }
 }
 
@@ -639,37 +677,37 @@ priv fn Ui.pushed(mut ui: Ui, n: u32, down: bool) {
     } else if n == ui.win.held_button { ui.win.release = true }
 }
 
-/// One finger is the pointer: a tap clicks, a stay asks for the menu, and a move scrolls what
+/// One finger is the pointer: a tap clicks, a stay asks for the menu or lifts, and a move scrolls what
 /// scrolls, or drags what is dragged. Answers whether the pass must look at it first.
 priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase, time: u32) -> bool {
     match phase {
         .Down => {
             ui.win.go(x, y)
             ui.win.locate()
-            let to = ui.win.wheel_to
             // One that stops what rolls does nothing else.
-            ui.win.finger = Fingers { on: true, caught: ui.is_scrolling(to), since: ui.now, x, y }
-            ui.halt(to)
+            ui.win.finger = Fingers { on: true, caught: ui.catch(), since: ui.now, x, y }
             // What was thrown just before has been caught.
             ui.win.wheel.stop = false
             ui.win.track.begin(time)
+            if ui.win.hot_flags & HOLDS != 0 { ui.win.finger.caught = false }
             if ui.win.hot_flags & DRAGS != 0 && !ui.win.finger.caught { ui.win.finger.pressed = true; ui.pushed(0, true) }
             true
         },
         .Move => {
             let f = ui.win.finger
             if !f.on { return false }
-            if !f.pressed && !f.scrolls && ((x - f.x).abs() > FAR || (y - f.y).abs() > FAR) {
-                if ui.win.wheel_to != NOBODY { ui.win.finger.scrolls = true } else { ui.win.finger.pressed = true; ui.pushed(0, true) }
-            }
+            if !f.pressed && !f.scrolls && ((x - f.x).abs() > FAR || (y - f.y).abs() > FAR) { ui.set_off(x - f.x, y - f.y) }
             if ui.win.finger.scrolls {
                 let w = ui.win.wheel
-                ui.win.track.add(ui.win.finger.x - x, ui.win.finger.y - y, time)
-                ui.win.wheel = Wheel { x: w.x + ui.win.finger.x - x, y: w.y + ui.win.finger.y - y, stop: w.stop, set: true }
+                let g = ui.win.finger
+                let (dx, dy) = (if g.way == .Down { 0.0 } else { g.x - x }, if g.way == .Across { 0.0 } else { g.y - y })
+                ui.win.track.add(dx, dy, time)
+                ui.win.wheel = Wheel { x: w.x + dx, y: w.y + dy, stop: w.stop, set: true, to: g.to }
                 ui.win.finger.x = x
                 ui.win.finger.y = y
                 return false
             }
+            ui.win.track.add(ui.win.x - x, ui.win.y - y, time)
             ui.win.go(x, y)
             false
         },
@@ -677,7 +715,9 @@ priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase, time: u32) -> bool {
             let f = ui.win.finger
             ui.win.finger = Fingers {}
             if !f.on { return false }
-            if f.scrolls { ui.win.track.over(time); ui.win.wheel.stop = true; ui.win.wheel.set = true; ui.win.queue.push(.Leave); return true }
+            ui.win.track.over(time)
+            if f.scrolls { ui.win.wheel.stop = true; ui.win.wheel.set = true; ui.win.wheel.to = f.to; ui.win.queue.push(.Leave); return true }
+            if f.lifted && !ui.win.far { ui.win.held_long = true }
             if f.pressed { ui.win.release = true; ui.win.queue.push(.Leave); return true }
             if f.caught { ui.win.queue.push(.Leave); return true }
             ui.pushed(0, true)
@@ -688,6 +728,65 @@ priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase, time: u32) -> bool {
         .Cancel => { ui.win.finger = Fingers {}; ui.win.held = NOBODY; ui.win.here = false; true },
     }
 }
+
+/// Stops all that moves under a finger that came down. Answers whether that was more than a last bit.
+priv fn Ui.catch(mut ui: Ui) -> bool {
+    let out = false
+    for z in ui.win.zones {
+        if z.layer != ui.win.cover || z.flags & SCROLLS == 0 || !z.box.has(ui.win.x, ui.win.y) { continue }
+        if ui.halt(z.id) { out = true }
+    }
+    out
+}
+
+/// A finger that was still goes by so much, and so it doesn't tap: it scrolls or drags the innermost
+/// thing that can move that way.
+priv fn Ui.set_off(mut ui: Ui, dx: f64, dy: f64) {
+    let (x, y) = (ui.win.finger.x, ui.win.finger.y)
+    let across = dx.abs() > dy.abs()
+    let (own, stuck, other) = (NOBODY, NOBODY, NOBODY)
+    let slants = std.num.max(dx.abs(), dy.abs()) < SLANT * std.num.min(dx.abs(), dy.abs())
+    let i = ui.win.zones.len()
+    while i > 0 {
+        i -= 1
+        let z = ui.win.zones[i]
+        if z.layer != ui.win.cover || !z.box.has(x, y) { continue }
+        if z.flags & SWIPES != 0 && across {
+            ui.win.finger.pressed = true
+            ui.pushed(0, true)
+            ui.win.held = z.id
+            ui.win.held_flags = z.flags
+            return
+        }
+        if z.flags & SCROLLS == 0 { continue }
+        if z.flags & PASSIVE == 0 { if across { if own == NOBODY { own = z.id }; continue }; own = z.id; break }
+        for s in ui.win.scrolls {
+            if s.id != z.id { continue }
+            if if across { s.moves(0.0 - dx, 0.0) } else { s.moves(0.0, 0.0 - dy) } {
+                ui.win.finger.scrolls = true
+                ui.win.finger.to = z.id
+                ui.win.finger.way = if slants && s.most_x() > 0.0 && s.most_y() > 0.0 { .Free } else if across { .Across } else { .Down }
+                return
+            }
+            if stuck == NOBODY && (if across { s.most_x() } else { s.most_y() }) > 0.0 { stuck = z.id }
+            if other == NOBODY && across && s.most_y() > 0.0 { other = z.id }
+        }
+    }
+    // Nothing moves that way: it does nothing, and is no tap either.
+    let to = if own != NOBODY { own } else if stuck != NOBODY { stuck } else if other != NOBODY { other } else { ui.win.wheel_to }
+    if to == NOBODY { ui.win.finger.pressed = true; ui.pushed(0, true); return }
+    ui.win.finger.scrolls = true
+    ui.win.finger.to = to
+}
+
+/// How fast the finger went that has just let go of what it dragged, in pixels per ms.
+pub fn Ui.flick(ui: Ui) -> (f64, f64) {
+    if !ui.win.release || ui.hand != .Finger { return (0.0, 0.0) }
+    let (x, y) = ui.win.track.speed()
+    (0.0 - x, 0.0 - y)
+}
+/// Whether a finger is on the window, or a mouse holds something.
+pub fn Ui.is_touched(ui: Ui) -> bool { ui.win.finger.on || ui.win.held != NOBODY }
 
 // ---- areas
 
@@ -706,12 +805,13 @@ pub fn Ui.area(mut ui: Ui, id: Id, b: Box, flags: u32 = 0) -> Touch {
         return Touch { x, y, from_x: x, from_y: y, count: 1, hovered: true, pressed: true, released: true, clicked: true }
     }
     let mine = w.held == id
-    t.hovered = w.hot == id && (mine || w.held == NOBODY)
+    let f = w.finger
+    t.hovered = w.hot == id && (mine || w.held == NOBODY) && !(f.on && !f.pressed && (f.scrolls || f.caught || ui.now - f.since < BLINK))
     if !mine { return t }
     t.from_x = w.from_x
     t.from_y = w.from_y
     t.count = w.count
-    t.finger = w.finger.on
+    t.finger = ui.hand == .Finger
     if w.held_button == 0 {
         t.pressed = w.press
         t.down = !w.release
@@ -720,9 +820,12 @@ pub fn Ui.area(mut ui: Ui, id: Id, b: Box, flags: u32 = 0) -> Touch {
         t.dragging = w.far
         t.dx = w.x - w.last_x
         t.dy = w.y - w.last_y
-    } else if w.press || w.held_long {
-        t.right = w.held_button == 1
-        t.middle = w.held_button == 2
+    } else {
+        if w.press || w.held_long {
+            t.right = w.held_button == 1
+            t.middle = w.held_button == 2
+        }
+        if f.lifted { t.lifted = w.lifting; t.dragging = w.far; t.dx = w.x - w.last_x; t.dy = w.y - w.last_y }
     }
     t
 }
@@ -1098,7 +1201,7 @@ pub fn Ui.token(mut ui: Ui, id: Id) -> Option<str> {
 }
 
 /// Starts to drag something: call it when a touch is `dragging`, once.
-pub fn Ui.drag(mut ui: Ui, move d: Drag) { ui.win.held = NOBODY; ui.asks.push(.Drag { drag: move d }) }
+pub fn Ui.drag(mut ui: Ui, move d: Drag) { ui.win.held = NOBODY; ui.win.finger = Fingers {}; ui.asks.push(.Drag { drag: move d }) }
 /// Whether something is dragged over the window, and as what kinds.
 pub fn Ui.dragged_over(ui: Ui) -> bool { ui.win.drag.is_some() }
 pub fn Ui.drag_has(ui: Ui, kind: str) -> bool { match ui.win.drag { .Some(d) => d.kinds.contains(kind), .None => false } }
