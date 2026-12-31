@@ -4,17 +4,22 @@ namespace strata.view.choose
 
 /// What is going on: how far a download is, or what is done with the picture that came.
 struct Web {
-    errand: u64,
-    url: str,
+    /// Whether there is anything.
+    on: bool = false,
+    /// Its number, once it was begun: that happens between two passes.
+    errand: u64 = 0,
     step: Doing = .Fetch,
+    url: str = "",
+    /// Where the same was put before.
+    had: Option<Vec<u8>> = .None,
     name: str = "",
     done: u64 = 0,
     total: Option<u64> = .None,
     path: Vec<u8> = [],
-    /// The PNG that is offered in place of the picture.
+    /// What the file is to be called.
     to: Vec<u8> = [],
     format: str = "",
-    /// The question whether it is to be made.
+    /// The question whether a PNG is to be made.
     question: u64 = 0,
     /// The name and the filter that it is for.
     text: str = "",
@@ -23,12 +28,176 @@ struct Web {
 @derive(Copy, Eq)
 enum Doing { Fetch, Rename, Check, Ask, Convert }
 
-fn fetch(mut app: strata.view.App, url: str) needs { strata.sys.Sys, std.sys.Threads } { app.win.choose.trouble = "" }
+/// Whether the picture is being worked on, or asked about.
+priv fn Doing.is_image(d: Doing) -> bool { d is .Check | .Ask | .Convert }
 
-/// The name or the filter changed while a picture was looked at.
-fn stop_stale(mut app: strata.view.App) needs { strata.sys.Sys } {}
+const CHANGED: str = "The name or filter changed. Press Open to try again."
+
+fn fetch(mut app: strata.view.App, url: str) {
+    let had: Option<Vec<u8>> = .None
+    if app.win.choose.fetched is .Some(f) { if f.0 == url { had = .Some(f.1.clone()) } }
+    let name = strata.desktop.portal.name_in(url) ?? ""
+    app.win.choose.web = Web { on: true, url: url.clone(), had, name, text: app.win.choose.name.clone(), filter: app.win.choose.filter }
+}
+
+/// The name changed while something was fetched for it, or the filter while a picture was looked at.
+fn stop_stale(mut app: strata.view.App) needs { strata.sys.Sys } {
+    let w = app.win.choose.web
+    if !w.on || w.text == app.win.choose.name && (w.filter == app.win.choose.filter || !w.step.is_image()) { return }
+    let _ = stop_web(mut app)
+    app.win.choose.trouble = strata.words.t(CHANGED)
+}
 
 /// Escape and Cancel stop a download first. True when there was one.
-fn stop_web(mut app: strata.view.App) -> bool needs { strata.sys.Sys } { false }
+fn stop_web(mut app: strata.view.App) -> bool needs { strata.sys.Sys } {
+    let w = std.mem.replace(mut app.win.choose.web, Web {})
+    if !w.on { return false }
+    if w.errand != 0 { app.errands.stop(w.errand) }
+    if w.question != 0 { app.ask.withdraw(w.question) }
+    true
+}
 
-fn show_web(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {}
+/// Goes on with the next step, between two passes.
+priv fn next(mut app: strata.view.App, step: Doing) { app.win.choose.web.step = step; app.win.choose.web.errand = 0 }
+
+/// Begins what is to be done in this window, and hears whether the picture may be converted.
+fn go_on(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, strata.preview.Kernel, std.sys.Threads } {
+    let w = app.win.choose.web
+    if !w.on { return false }
+    if w.step == .Ask {
+        let .Some(a) = app.ask.answer(w.question) else { return false }
+        if a is .Button(1, _) { next(mut app, .Convert) } else { app.win.choose.web = Web {} }
+        return true
+    }
+    if w.errand != 0 { return false }
+    let id = match w.step {
+        .Fetch => app.errands.fetch(w.url, w.had),
+        .Rename => app.errands.rename(w.path, w.to),
+        .Check => app.errands.check(w.path),
+        _ => app.errands.convert(w.path, w.to),
+    }
+    app.win.choose.web.errand = id
+    true
+}
+/// Whether something is to be begun.
+fn Web.waits(w: Web) -> bool { w.on && w.errand == 0 && w.step != .Ask }
+
+/// What came of an errand of this window.
+fn stepped(mut ui: strata.ui.Ui, mut app: strata.view.App, move s: strata.desktop.portal.Step) needs { strata.ui.Kit, std.sys.Threads } {
+    let was = app.win.choose.web.step
+    match move s {
+        .Fetching { name, done, total } => {
+            if !name.is_empty() { app.win.choose.web.name = name }
+            app.win.choose.web.done = done
+            app.win.choose.web.total = total
+        },
+        .Fetched { path, format } => {
+            app.win.choose.fetched = .Some((app.win.choose.web.url.clone(), path.clone()))
+            let sieve = app.win.choose.sieve()
+            let types = app.files.types
+            let to_do = strata.desktop.portal.settle(path, format, { name, mime => sieve.fits_as(name, mime, types) })
+            app.win.choose.web.path = path.clone()
+            app.win.choose.web.format = if format is .Some(f) { f.label() } else { "" }
+            app.win.choose.web.filter = app.win.choose.filter
+            match move to_do {
+                .Take => take_fetched(mut app, path),
+                .Rename(to) => { app.win.choose.web.to = to; next(mut app, .Rename) },
+                .Convert(to) => { app.win.choose.web.to = to; next(mut app, .Check) },
+                .Refuse(why) => { app.win.choose.web = Web {}; app.win.choose.trouble = why },
+            }
+        },
+        .Good => ask_png(mut ui, mut app),
+        .Done(path) => {
+            if was == .Rename { app.win.choose.fetched = .Some((app.win.choose.web.url.clone(), path.clone())) }
+            take_fetched(mut app, path)
+        },
+        .Failed(why) => { app.win.choose.web = Web {}; app.win.choose.trouble = why },
+    }
+}
+
+/// The file that came is the answer, if the filter takes it.
+priv fn take_fetched(mut app: strata.view.App, path: [u8]) needs { strata.sys.Sys } {
+    app.win.choose.web = Web {}
+    if !app.win.choose.sieve().fits(strata.fs.base_name(path), app.files.types) { app.win.choose.trouble = strata.words.t("The file does not match the selected filter"); return }
+    give_paths(mut app, [path.to_vec()])
+}
+
+priv fn ask_png(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if strata.view.ask.is_asking(app) {
+        app.win.choose.web = Web {}
+        app.win.choose.trouble = strata.words.t("Close the current dialog, then press Open to convert the image.")
+        return
+    }
+    let w = app.win.choose.web
+    let say = strata.view.ask.Say {
+        title: strata.words.t("Convert image to PNG?"), summary: strata.view.shell.cut_middle(std.text.from_utf8_lossy(strata.fs.base_name(w.path)), 80), icon: "image",
+        text: [strata.words.t1("This image is %{value1}, which the selected filter does not accept. Convert it to PNG?", "value1", w.format)],
+        buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Convert to PNG") }], focus: 0,
+    }
+    let question = app.ask.ask(app.win.tabs[app.win.at].number, .Say(say))
+    app.win.choose.web.question = question
+    next(mut app, .Ask)
+    ui.again()
+}
+
+// ---- beside the buttons
+
+/// The circle, of 20 points.
+priv const CIRCLE: f64 = 20.0
+priv const RADIUS: f64 = 8.5
+priv const PIECES: u64 = 48
+
+/// The part of a circle from the top on, as lines.
+fn arc(b: strata.ui.Box, part: f64) -> Vec<f64> {
+    let (x, y) = (b.x + b.w / 2.0, b.y + b.h / 2.0)
+    let n = std.num.max((part * PIECES.to_f64()).ceil().to_u64(), 1)
+    let out: Vec<f64> = []
+    for i in 0..n + 1 {
+        let a = std.f64.TAU * part * i.to_f64() / n.to_f64()
+        out.push(x + RADIUS * a.sin())
+        out.push(y - RADIUS * a.cos())
+    }
+    out
+}
+
+/// How far a download is: from 0 to 1, if the server said how much it is.
+fn Web.part(w: Web) -> Option<f64> {
+    if w.step != .Fetch { return .None }
+    if w.total is .Some(t) { if t > 0 { return .Some(std.num.min(w.done.to_f64() / t.to_f64(), 1.0)) } }
+    .None
+}
+
+/// The icon, the name, the circle and what is said beside it, and the cross that stops it.
+fn show_web(mut ui: strata.ui.Ui, mut app: strata.view.App, move b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let w = app.win.choose.web
+    if !w.on || w.step == .Ask { return }
+    let id = strata.ui.id("choose").with("web")
+    let (gap, accent) = (ui.look.sm, ui.look.icon_accent)
+    let image = w.step.is_image()
+    let part = w.part()
+    let name = if image { strata.words.t("Image") } else if w.name.is_empty() { strata.words.t("Download") } else { w.name.clone() }
+    let text = match w.step {
+        .Check => strata.words.t("Checking image…"),
+        .Convert => strata.words.t("Converting to PNG…"),
+        _ => if part is .Some(p) { strata.words.t1("%{percent} downloaded", "percent", strata.words.percent((p * 100.0).to_u64())) } else if w.done > 0 { strata.words.t1("%{size} downloaded", "size", strata.words.size(w.done)) } else { strata.words.t("Connecting…") },
+    }
+    let cross = std.num.max(24.0, ui.look.target)
+    let st = ui.look.small.in_color(ui.look.text_muted)
+    // Beside a full circle the numbers are for a screen reader only.
+    let says = if part is .Some(_) { 0.0 } else { ui.text_width(text, st).ceil() + gap }
+    ui.icon(b.cut_left(ui.look.icon_sm, gap), "download", accent, ui.look.icon_sm)
+    let bold = ui.look.small_medium.in_color(ui.look.text_base)
+    let room = std.num.max(b.w - CIRCLE - gap - says - cross, 0.0)
+    let _ = ui.label(b.cut_left(std.num.min(ui.text_width(name, bold).ceil(), room), gap), name, bold)
+    let c = b.cut_left(CIRCLE, gap)
+    c = c.center(CIRCLE, CIRCLE)
+    if part is .Some(p) {
+        ui.lines(c, arc(c, 1.0), strata.ui.color.fade(accent, 0.2), 2.0)
+        if p > 0.0 { ui.lines(c, arc(c, p), accent, 2.0) }
+    } else { ui.spinner(c, 16.0, accent) }
+    ui.say(id, .Label, "${strata.words.t("Download progress")}: $text", c)
+    ui.tip(id.with("tip"), c, text)
+    if says > 0.0 { let _ = ui.label(b.cut_left(std.num.min(says - gap, b.w), gap), text, st) }
+    let x = b.cut_left(cross)
+    if ui.icon_button(id.with("stop"), x.center(cross, cross), "x", strata.words.t(if image { "Cancel image processing" } else { "Cancel download" }), strata.ui.IconLook { color: accent }) { let _ = stop_web(mut app); ui.again() }
+}
