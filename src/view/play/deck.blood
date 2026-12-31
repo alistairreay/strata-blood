@@ -41,7 +41,8 @@ pub struct Begin {
     pub plays: bool = false,
     pub volume: f64 = 1.0,
     pub muted: bool = false,
-    /// The pixels there are for its picture, until it is drawn.
+    pub stamp: Stamp = Stamp {},
+    /// The pixels there are for its picture or cover.
     pub w: u32 = 640,
     pub h: u32 = 360,
     pub planes: bool = false,
@@ -57,7 +58,9 @@ pub struct Deck {
     pub asks: Vec<Ask> = [],
     peaks: Vec<strata.preview.media.Peaks> = [],
     board: Vec<strata.preview.media.Board> = [],
+    stamp: Stamp = Stamp {},
     /// Small pictures along it: which and its number. In no order.
+    sheet: Sheet = Sheet {},
     cells: Vec<(u32, u32)> = [],
     /// The picture of now, its size, and when the first one came.
     frame: u32 = NONE,
@@ -66,6 +69,12 @@ pub struct Deck {
     came_at: i64 = std.i64.MAX,
     /// What stands for it until then.
     poster: u32 = NONE,
+    poster_w: i32 = 0,
+    poster_h: i32 = 0,
+    /// How many pixels a cover is to have, the request for it, and what has come.
+    side: u32 = 0,
+    cover_job: Option<u64> = .None,
+    came: Vec<Option<strata.preview.Picture>> = [],
     /// A sound's cover, square, the one before it, and since when it is there.
     cover: u32 = NONE,
     cover_was: u32 = NONE,
@@ -97,14 +106,16 @@ pub struct Deck {
 }
 
 pub fn Deck.open(move b: Begin, now: i64) -> Deck {
-    let Begin { path, name, kind, start, plays, volume, muted, w, h, planes } = move b
+    let Begin { path, name, kind, start, plays, volume, muted, stamp, w, h, planes } = move b
     let wish = strata.preview.media.Wish { path: path.clone(), w, h, start, plays, volume, muted, planes }
-    Deck { path, name, kind, player: strata.preview.media.Player.open(wish, now), volume, muted }
+    Deck { path, name, kind, player: strata.preview.media.Player.open(wish, now), volume, muted, stamp, side: std.num.min(w, h) }
 }
 
 /// Stops, and gives everything back.
 pub fn Deck.close(mut d: Deck, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
     d.player.close(mut helper)
+    if d.cover_job is .Some(id) { if id != 0 { helper.cancel(id) } }
+    d.cover_job = .Some(0)
     while d.peaks.try_pop() is .Some(p) { let one = p; one.close(mut helper) }
     while d.board.try_pop() is .Some(b) { let one = b; one.close(mut helper) }
     for (_, id) in d.cells { all.drop(id) }
@@ -115,6 +126,21 @@ pub fn Deck.close(mut d: Deck, mut helper: strata.preview.Previews, mut all: str
     d.cover = NONE
     d.cover_was = NONE
     d.halo = NONE
+}
+
+/// What is known about its file by now, for the next time. To be asked before it is closed.
+fn Deck.leaves(mut d: Deck) -> Known {
+    let out = Known { path: d.path.clone(), stamp: d.stamp }
+    if d.peaks.is_empty() || d.peaks[0].over { out.levels = d.levels.all() }
+    if d.board.is_empty() || d.board[0].over { out.sheet = d.sheet; out.cells = std.mem.take(mut d.cells) }
+    out
+}
+/// Begins with what was found out before.
+fn Deck.knows(mut d: Deck, move k: Known) {
+    let Known { levels, sheet, cells, .. } = move k
+    if !levels.is_empty() { d.levels.put(levels.len(), 0, levels) }
+    d.sheet = sheet
+    d.cells = cells
 }
 
 // ---- what goes on by itself
@@ -132,10 +158,15 @@ pub fn Deck.due(d: Deck) -> i64 {
     at
 }
 pub fn Deck.asks_for(d: Deck, id: u64) -> bool {
-    d.player.asks(id) || d.peaks.any(|p| p.asks(id)) || d.board.any(|b| b.asks(id))
+    d.player.asks(id) || id != 0 && d.cover_job == .Some(id) || d.peaks.any(|p| p.asks(id)) || d.board.any(|b| b.asks(id))
 }
 pub fn Deck.land(mut d: Deck, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
     if d.player.asks(e.id) { d.player.land(mut helper, now, e); return }
+    if d.cover_job == .Some(e.id) {
+        d.cover_job = .Some(0)
+        d.came.push(match move e.answer { .Picture(p) => .Some(p), _ => .None })
+        return
+    }
     for i in 0..d.peaks.len() { if d.peaks[i].asks(e.id) { d.peaks[i].land(mut helper, now, e); return } }
     for i in 0..d.board.len() { if d.board[i].asks(e.id) { d.board[i].land(mut helper, now, e); return } }
 }
@@ -155,10 +186,16 @@ pub fn Deck.take(mut d: Deck, mut helper: strata.preview.Previews, mut all: stra
         if out == .Nothing { out = .Picture }
         if d.put(mut all, f, now) { out = .More }
     }
+    if d.kind == .Sound && d.cover_job is .None && d.side > 0 { d.cover_job = .Some(helper.ask(d.path, strata.preview.Request { kind: .Cover, ext: strata.preview.extension(d.path), width: d.side, height: d.side })) }
+    while d.came.try_pop() is .Some(p) { d.set_cover(mut all, p, now); out = .More }
     let ready = d.player.trouble is .None && d.player.length() > 0 && d.player.state() != .Loading
-    if ready && d.peaks.is_empty() && d.player.facts.sound { d.peaks.push(strata.preview.media.Peaks.open(d.path, d.player.length())) }
+    if ready && d.peaks.is_empty() && d.levels.is_empty() && d.player.facts.sound { d.peaks.push(strata.preview.media.Peaks.open(d.path, d.player.length())) }
     // The first picture comes first.
-    if ready && d.kind == .Video && d.frame != NONE && d.board.is_empty() { d.board.push(strata.preview.media.Board.open(d.path, d.player.facts)) }
+    if ready && d.kind == .Video && d.frame != NONE && d.board.is_empty() && d.cells.is_empty() {
+        let b = strata.preview.media.Board.open(d.path, d.player.facts)
+        d.sheet = Sheet { w: b.w, h: b.h, count: b.count, length: b.length }
+        d.board.push(b)
+    }
     for i in 0..d.peaks.len() {
         let from = d.peaks[i].done
         if d.peaks[i].take(mut helper, now) && d.peaks[i].done > from {
@@ -211,12 +248,12 @@ fn Deck.aspect(d: Deck) -> f64 {
     let f = d.player.facts
     if f.w > 0 && f.h > 0 { return f.w.to_f64() / f.h.to_f64() }
     if d.frame_w > 0 && d.frame_h > 0 { return d.frame_w.to_f64() / d.frame_h.to_f64() }
+    if d.poster_w > 0 && d.poster_h > 0 { return d.poster_w.to_f64() / d.poster_h.to_f64() }
     16.0 / 9.0
 }
 /// The small picture nearest to a time.
 fn Deck.cell_at(d: Deck, at: i64) -> u32 {
-    if d.board.is_empty() || d.board[0].count == 0 || d.board[0].length <= 0 { return NONE }
-    let n = std.num.clamp(at * d.board[0].count.to_i64() / d.board[0].length, 0, d.board[0].count.to_i64() - 1)
+    let n = d.sheet.at(at)
     let (best, far) = (NONE, std.i64.MAX)
     for (i, id) in d.cells { let k = (i.to_i64() - n).abs(); if k < far { best = id; far = k } }
     best
@@ -289,8 +326,26 @@ fn Deck.hear(mut d: Deck, v: f64, muted: bool) { d.volume = v; d.muted = muted; 
 
 // ---- covers
 
-/// A sound's own cover, cut to a square from its middle.
-pub fn Deck.set_cover(mut d: Deck, mut all: strata.ui.canvas.Pictures, move p: strata.preview.Picture, now: i64) {
+/// What a list has of it stands for the first picture until that is there.
+fn Deck.set_poster(mut d: Deck, mut all: strata.ui.canvas.Pictures, id: u32) {
+    let (w, h) = all.size(id)
+    let pixels = all.pixels(id).to_vec()
+    if w <= 0 || h <= 0 || pixels.is_empty() { return }
+    d.poster = all.add(w, h, pixels)
+    d.poster_w = w
+    d.poster_h = h
+}
+
+/// A sound's own cover, cut to a square from its middle, or that it has none. The one before fades into it.
+pub fn Deck.set_cover(mut d: Deck, mut all: strata.ui.canvas.Pictures, move some: Option<strata.preview.Picture>, now: i64) {
+    let .Some(p) = some else {
+        if d.cover == NONE { return }
+        if d.cover_was != NONE { all.drop(d.cover_was) }
+        d.cover_was = d.cover
+        d.cover = NONE
+        d.cover_at = now
+        return
+    }
     let (w, h) = (p.w.to_u64(), p.h.to_u64())
     if w == 0 || h == 0 || p.words.len() < w * h { return }
     let side = std.num.min(w, h)
@@ -306,8 +361,8 @@ pub fn Deck.set_cover(mut d: Deck, mut all: strata.ui.canvas.Pictures, move p: s
     d.cover = all.add(side.to_i32(), side.to_i32(), words)
     d.cover_at = now
 }
-/// The cover of the one before, which this one's takes over from.
-pub fn Deck.follow_cover(mut d: Deck, id: u32, now: i64) { d.cover_was = id; d.cover_at = now }
+/// The cover of the one before stays until it is known whether this one has its own.
+pub fn Deck.follow_cover(mut d: Deck, id: u32) { d.cover = id }
 /// Takes its cover out, for the next one.
 pub fn Deck.take_cover(mut d: Deck) -> u32 { std.mem.replace(mut d.cover, NONE) }
 
