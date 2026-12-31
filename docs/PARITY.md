@@ -164,18 +164,19 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 
 - [x] The bar: back, forward and up where the original has them, search, appearance, settings, a sign with a text while devices are busy; buttons of the window as the desktop wants them; it moves and enlarges the window
 - [x] Tabs: opened, closed, brought back where they were, moved with the pointer and with keys, scrolled when they are too many, closed under a resting pointer without moving away from it; middle click; those of the last start come back
-- [x] The path: names that lose their middle, the way scrolled to its end, the menu of the parts, the copied path; typing a place with completion, also of folders on servers that are open
+- [x] The path: names that lose their middle, the way scrolled to its end, the menu of the parts, the copied path; typing a place with completion as in a shell (Tab, the arrows, Return), also of folders on servers that are open; places that can't be opened are told in a dialog
 - [x] The header of the pane in icons and list: back with the list of places behind when it is held, forward, up, order
 - [x] Back, forward and up by keys, by the buttons of a mouse and from menus
-- [x] The sidebar: places and their order, pinned folders in sections that are made, named, moved, folded and removed, drives, phones and shares with what they are full to, the trash and whether it is full; full, only icons or hidden, by itself when the window is narrow; its width; menus and keys; numbers of pins
+- [x] The sidebar: places and their order, pinned folders in sections that are made, named, moved, folded and removed, drives, phones and shares with what they are full to, the trash and whether it is full; full, only icons or hidden, by itself when the window is too narrow for it beside the files and a preview; its width; menus and keys; numbers of pins
 - [x] Rows moved within the sidebar and between sections, and dragged out of it to "New tab" and between tabs
 - [x] Files dragged onto folders and the trash in the sidebar, onto tabs, names of the path and "New tab", and folders between the pins; resting opens
 - [~] Folders dragged in from other programs are offered a gap between the pins before it is known whether they are any
 - [x] The line at the bottom: how many files and folders, how many of them are selected and how large, what a filter leaves, the clipboard, what can be pasted, free space
 - [x] One view for all folders or each folder's own, in all tabs and windows
 - [x] Encrypted volumes: unlocked, locked, and by `--unlock-volume`
-- [x] Keys within the bars: Tab, the arrows, Home and End
+- [x] Keys within the bars: Tab from the files to the line at the bottom and around, the arrows, Home and End
+- [~] While a pinned folder is dragged the files keep their colours; the original dims their selection
 - [~] Submenus lie beside their menu, not over its edge as the original's
-- [ ] The notice of a new version in the sidebar
+- [x] The notice of a new version at the foot of the sidebar; it opens the page Updates of the settings
 
 ## Packages
