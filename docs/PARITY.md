@@ -126,7 +126,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] The line at the bottom: how many files and folders, how many of them are selected and how large, what a filter leaves, the clipboard, what can be pasted, free space
 - [x] One view for all folders or each folder's own, in all tabs and windows
 - [x] Encrypted volumes: unlocked, locked, and by `--unlock-volume`
-- [~] Keys within the bars: in the tab strip Left and Right show the tab beside; the original only moves the keyboard there
+- [x] Keys within the bars: Tab, the arrows, Home and End
 - [~] Submenus lie beside their menu, not over its edge as the original's
 - [ ] The notice of a new version in the sidebar
 
