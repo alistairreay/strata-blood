@@ -1,0 +1,71 @@
+/// Files of gzip, of one part or several.
+namespace strata.ops.codec
+
+@derive(Eq, Copy)
+priv enum Gp { Head, Body, Foot, Ended }
+
+pub struct Gunzip { body: Inflate, part: Gp = Gp.Head, first: bool = true, crc: u32 = 0, size: u32 = 0 }
+pub fn Gunzip.new() -> Gunzip { Gunzip { body: Inflate.new(false) } }
+
+/// Where the head ends, or nothing while more is needed.
+priv fn head_end(d: [u8]) -> Option<u64> fails { Bad } {
+    if d.len < 10 { return .None }
+    if d[0] != 0x1f || d[1] != 0x8b || d[2] != 8 || d[3] & 0xe0 != 0 { fail Bad.Damaged }
+    let at: u64 = 10
+    if d[3] & 4 != 0 {
+        if d.len < at + 2 { return .None }
+        at += 2 + std.bytes.load_u16_le(d, at).to_u64()
+    }
+    for bit in [8u8, 16] {
+        if d[3] & bit == 0 { continue }
+        while true {
+            if at >= d.len { return .None }
+            at += 1
+            if d[at - 1] == 0 { break }
+        }
+    }
+    if d[3] & 2 != 0 { at += 2 }
+    if at > d.len { .None } else { .Some(at) }
+}
+
+@overflow(wrap)
+pub fn Gunzip.run(mut g: Gunzip, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    while true {
+        match g.part {
+            .Head => {
+                if !g.first {
+                    // Zeros may fill up the end.
+                    while i.left() > 0 && i.buf[i.at] == 0 { i.at += 1 }
+                    if i.left() == 0 && i.ended { g.part = .Ended; continue }
+                }
+                let end = head_end(i.buf.view_range(std.num.min(i.at, i.buf.len()), i.buf.len()))? ?? 0
+                if end == 0 {
+                    if i.ended || i.left() > 1 << 20 { fail if g.first || i.left() == 0 { Bad.Short } else { Bad.Damaged } }
+                    return .Input
+                }
+                i.at += end
+                g.first = false
+                g.crc = 0
+                g.size = 0
+                g.body.again()
+                g.part = .Body
+            }
+            .Body => {
+                let from = w.pos
+                let want = g.body.run(mut i, mut w, limit)?
+                g.crc = std.hash.crc32_from(g.crc, w.buf.view_range(from, w.pos))
+                g.size += (w.pos - from).to_u32()
+                if want != .Done { return want }
+                g.part = .Foot
+            }
+            .Foot => {
+                if i.left() < 8 { if i.ended { fail Bad.Short }; return .Input }
+                if std.bytes.load_u32_le(i.buf, i.at) != g.crc || std.bytes.load_u32_le(i.buf, i.at + 4) != g.size { fail Bad.Damaged }
+                i.at += 8
+                g.part = .Head
+            }
+            .Ended => return .Done
+        }
+    }
+    .Done
+}

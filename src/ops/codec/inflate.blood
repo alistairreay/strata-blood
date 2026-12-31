@@ -1,0 +1,380 @@
+/// Deflate, and its cousin of the zip format that looks back twice as far.
+namespace strata.ops.codec
+
+// An entry of a table: a symbol with its bits, or where the rest of a long code is looked up.
+//   literal   1 . . . . . . . byte << 16                  | bits
+//   length    0 base << 13                    | extra << 8 | bits
+//   end       0x4000_0000                                  | bits
+//   nothing   0x5000_0000
+//   further   0x6000_0000 | at << 8                        | bits of the second look
+priv const LITERAL: u32 = 0x8000_0000
+priv const END: u32 = 0x4000_0000
+priv const NOTHING: u32 = 0x5000_0000
+priv const FURTHER: u32 = 0x6000_0000
+priv const ROOT: u64 = 10
+
+priv const LENGTHS: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+priv const LENGTH_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+priv const CODE_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+priv fn length_entry(symbol: u64, wide: bool) -> u32 {
+    if symbol < 256 { return LITERAL | (symbol.to_u32() << 16) }
+    if symbol == 256 { return END }
+    if symbol > 285 { return NOTHING }
+    if symbol == 285 && wide { return (3u32 << 13) | (16u32 << 8) }
+    (LENGTHS[symbol - 257].to_u32() << 13) | (LENGTH_BITS[symbol - 257].to_u32() << 8)
+}
+priv fn distance_entry(symbol: u64, wide: bool) -> u32 {
+    if symbol < 4 { return (symbol.to_u32() + 1) << 13 }
+    if symbol > 31 || (symbol > 29 && !wide) { return NOTHING }
+    let extra = symbol / 2 - 1
+    (((((2 + (symbol & 1)) << extra) + 1).to_u32()) << 13) | (extra.to_u32() << 8)
+}
+priv fn code_entry(symbol: u64, wide: bool) -> u32 { symbol.to_u32() << 13 }
+
+/// Fills `table` for codes of these lengths.
+priv fn build(mut table: Vec<u32>, lengths: [u8], wide: bool, entry: fn(u64, bool) -> u32) fails { Bad } {
+    let count: [u64; 16] = [0; 16]
+    let longest: u64 = 0
+    for l in lengths { count[l.to_u64()] += 1; longest = std.num.max(longest, l.to_u64()) }
+    count[0] = 0
+    let next: [u64; 17] = [0; 17]
+    let code: u64 = 0
+    for l in 1..16 {
+        code = (code + count[l - 1]) << 1
+        next[l] = code
+        if code + count[l] > 1u64 << l { fail Bad.Damaged }
+    }
+    table.clear()
+    table.reserve(1 << ROOT)
+    for _ in 0..1u64 << ROOT { table.push(NOTHING) }
+    let more = if longest > ROOT { longest - ROOT } else { 0 }
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l == 0 { continue }
+        let c = next[l]
+        next[l] = c + 1
+        let turned: u64 = 0
+        for i in 0..l { turned |= ((c >> i) & 1) << (l - 1 - i) }
+        let e = entry(s, wide) | l.to_u32()
+        if l <= ROOT {
+            let at = turned
+            while at < 1 << ROOT { table[at] = e; at += 1 << l }
+        } else {
+            let low = turned & ((1 << ROOT) - 1)
+            if table[low] < FURTHER {
+                let at = table.len()
+                for _ in 0..1u64 << more { table.push(NOTHING) }
+                table[low] = FURTHER | (at.to_u32() << 8) | more.to_u32()
+            }
+            let base = ((table[low] >> 8) & 0xffff).to_u64()
+            let at = turned >> ROOT
+            while at < 1 << more { table[base + at] = e; at += 1 << (l - ROOT) }
+        }
+    }
+}
+
+@derive(Eq, Copy)
+priv enum Part { Header, Plain, Codes, Ended }
+
+pub struct Inflate {
+    wide: bool,
+    bits: u64 = 0,
+    count: u64 = 0,
+    part: Part = Part.Header,
+    last: bool = false,
+    /// Of a plain block, or of a repeat that did not fit.
+    left: u64 = 0,
+    back: u64 = 0,
+    lit: Vec<u32> = Vec.new(),
+    dist: Vec<u32> = Vec.new(),
+}
+pub fn Inflate.new(wide: bool) -> Inflate { Inflate { wide } }
+/// As far as either may look back.
+pub fn Inflate.window(wide: bool) -> Window { Window.new(if wide { 65536 } else { 32768 }) }
+
+/// Reads whole bytes until there are `n` bits, with zeros behind the end.
+@inline
+priv fn Inflate.need(mut d: Inflate, mut i: In, n: u64) {
+    while d.count < n {
+        if i.at < i.buf.len() { d.bits |= i.buf[i.at].to_u64() << d.count }
+        i.at += 1
+        d.count += 8
+    }
+}
+@inline
+priv fn Inflate.take(mut d: Inflate, mut i: In, n: u64) -> u64 {
+    d.need(mut i, n)
+    let v = d.bits & ((1u64 << n) - 1)
+    d.bits >>= n
+    d.count -= n
+    v
+}
+/// It went beyond the end.
+priv fn Inflate.beyond(d: Inflate, i: In) -> bool { i.at > i.buf.len() + d.count / 8 }
+
+priv fn Inflate.header(mut d: Inflate, mut i: In) fails { Bad } {
+    d.last = d.take(mut i, 1) == 1
+    let kind = d.take(mut i, 2)
+    if kind == 0 {
+        d.take(mut i, d.count & 7)
+        let n = d.take(mut i, 16)
+        if d.take(mut i, 16) != n ^ 0xffff { fail Bad.Damaged }
+        // Whole bytes that were read ahead go back.
+        i.at -= d.count / 8
+        d.bits = 0
+        d.count = 0
+        d.left = n
+        d.part = .Plain
+        return
+    }
+    if kind == 3 { fail Bad.Damaged }
+    let lengths: [u8; 320] = [0; 320]
+    let lits: u64 = 288
+    let dists: u64 = 32
+    if kind == 1 {
+        for s in 0..288 { lengths[s] = if s < 144 { 8 } else if s < 256 { 9 } else if s < 280 { 7 } else { 8 } }
+        for s in 288..320 { lengths[s] = 5 }
+    } else {
+        lits = d.take(mut i, 5) + 257
+        dists = d.take(mut i, 5) + 1
+        let codes = d.take(mut i, 4) + 4
+        if lits > 286 || (dists > 30 && !d.wide) { fail Bad.Damaged }
+        let first: [u8; 19] = [0; 19]
+        for k in 0..codes { first[CODE_ORDER[k].to_u64()] = d.take(mut i, 3).to_u8() }
+        build(mut d.dist, first, false, code_entry)?
+        let k: u64 = 0
+        while k < lits + dists {
+            d.need(mut i, 15)
+            let e = d.dist[d.bits & 1023]
+            if e >= END { fail Bad.Damaged }
+            d.take(mut i, (e & 15).to_u64())
+            let s = (e >> 13).to_u64()
+            if s < 16 { lengths[k] = s.to_u8(); k += 1; continue }
+            let again: u8 = 0
+            let n: u64 = 0
+            if s == 16 {
+                if k == 0 { fail Bad.Damaged }
+                again = lengths[k - 1]
+                n = d.take(mut i, 2) + 3
+            } else if s == 17 { n = d.take(mut i, 3) + 3 } else { n = d.take(mut i, 7) + 11 }
+            if k + n > lits + dists { fail Bad.Damaged }
+            for _ in 0..n { lengths[k] = again; k += 1 }
+        }
+        if lengths[256] == 0 { fail Bad.Damaged }
+    }
+    build(mut d.lit, lengths[0..lits], d.wide, length_entry)?
+    build(mut d.dist, lengths[lits..lits + dists], d.wide, distance_entry)?
+    d.part = .Codes
+}
+
+@derive(Eq, Copy)
+priv enum Stop { Edge, End, Damaged }
+
+priv struct Quick { at: u64, bits: u64, count: u64, pos: u64 }
+
+/// The common case far from every edge.
+@inline(never)
+@overflow(wrap)
+priv fn quick(input: [u8], lit: [u32], dist: [u32], mut dst: [u8], mut q: Quick, limit: u64, turned: bool) -> Stop {
+    let in_len = input.len()
+    let len = dst.len()
+    let lit_len = lit.len()
+    let dist_len = dist.len()
+    if in_len < 16 || in_len > 1 << 60 || len > 1 << 60 || limit > len || limit < 640 || lit_len < 1024 || dist_len < 1024 { return .Edge }
+    let in_safe = in_len - 16
+    let safe = limit - 640
+    let at = q.at
+    let buf = q.bits
+    let cnt = q.count & 63
+    let p = q.pos
+    let stop = Stop.Edge
+    while at <= in_safe && p <= safe {
+        buf |= std.bytes.load_u64_le(input, at) << (cnt & 63)
+        at += (63 ^ (cnt & 63)) >> 3
+        cnt |= 56
+        let e = lit[buf & 1023]
+        if e >= LITERAL {
+            dst[p] = (e >> 16).to_u8()
+            buf >>= (e & 15).to_u64()
+            cnt -= (e & 15).to_u64()
+            e = lit[buf & 1023]
+            p += 1
+            if e >= LITERAL {
+                dst[p] = (e >> 16).to_u8()
+                buf >>= (e & 15).to_u64()
+                cnt -= (e & 15).to_u64()
+                e = lit[buf & 1023]
+                p += 1
+                if e >= LITERAL {
+                    dst[p] = (e >> 16).to_u8()
+                    buf >>= (e & 15).to_u64()
+                    cnt -= (e & 15).to_u64()
+                    p += 1
+                    continue
+                }
+            }
+            if cnt < 49 { continue }
+        }
+        if e >= END {
+            if e < NOTHING { buf >>= (e & 15).to_u64(); cnt -= (e & 15).to_u64(); stop = .End; break }
+            if e < FURTHER { stop = .Damaged; break }
+            let further = ((e >> 8) & 0xffff).to_u64() + ((buf >> 10) & ((1u64 << (e & 15).to_u64()) - 1))
+            if further >= lit_len { stop = .Damaged; break }
+            e = lit[further]
+            if e >= LITERAL {
+                dst[p] = (e >> 16).to_u8()
+                buf >>= (e & 15).to_u64()
+                cnt -= (e & 15).to_u64()
+                p += 1
+                continue
+            }
+            if e >= END {
+                if e >= NOTHING { stop = .Damaged; break }
+                buf >>= (e & 15).to_u64()
+                cnt -= (e & 15).to_u64()
+                stop = .End
+                break
+            }
+        }
+        let extra = ((e >> 8) & 31).to_u64()
+        // The one length of the wide kind that may be longer than the slack.
+        if extra > 5 { break }
+        let n = (e & 15).to_u64()
+        let length = ((e >> 13).to_u64() + ((buf >> n) & ((1u64 << extra) - 1))) & 511
+        let after = buf >> ((n + extra) & 63)
+        let de = dist[after & 1023]
+        if de >= END {
+            if de < FURTHER { stop = .Damaged; break }
+            let further = ((de >> 8) & 0xffff).to_u64() + ((after >> 10) & ((1u64 << (de & 15).to_u64()) - 1))
+            if further >= dist_len { stop = .Damaged; break }
+            de = dist[further]
+            if de >= END { stop = .Damaged; break }
+        }
+        let dn = (de & 15).to_u64()
+        let dextra = ((de >> 8) & 31).to_u64()
+        let back = (de >> 13).to_u64() + ((after >> dn) & ((1u64 << dextra) - 1))
+        if back > p {
+            // It reaches round the ring, or before the beginning.
+            if turned { break }
+            stop = .Damaged
+            break
+        }
+        buf = after >> ((dn + dextra) & 63)
+        cnt -= n + extra + dn + dextra
+        let end = p + length
+        let from = p - back
+        if back >= 32 {
+            while p < end {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, from), mut dst, p)
+                p += 32
+                from += 32
+            }
+        } else if back == 1 {
+            let lane = std.simd.u8x32.splat(dst[from])
+            while p < end { std.simd.u8x32.store(lane, mut dst, p); p += 32 }
+        } else if back >= 8 {
+            while p < end {
+                std.bytes.store_u64_le_slice(mut dst, p, std.bytes.load_u64_le(dst, from))
+                p += 8
+                from += 8
+            }
+        } else {
+            while p < end { dst[p] = dst[from]; p += 1; from += 1 }
+        }
+        p = end
+    }
+    q.at = at
+    q.bits = if cnt < 64 { buf & ((1u64 << cnt) - 1) } else { buf }
+    q.count = cnt
+    q.pos = p
+    stop
+}
+
+/// One symbol, wherever it stands. True when the block is over.
+priv fn Inflate.symbol(mut d: Inflate, mut i: In, mut w: Window, limit: u64) -> bool fails { Bad } {
+    d.need(mut i, 15)
+    let e = d.lit[d.bits & 1023]
+    if e >= FURTHER && e < LITERAL { e = d.lit[((e >> 8) & 0xffff).to_u64() + ((d.bits >> 10) & ((1u64 << (e & 15).to_u64()) - 1))] }
+    if e >= NOTHING && e < LITERAL { fail Bad.Damaged }
+    d.take(mut i, (e & 15).to_u64())
+    if e >= LITERAL {
+        w.buf[w.pos] = ((e >> 16) & 0xff).to_u8()
+        w.pos += 1
+        return false
+    }
+    if e >= END { return true }
+    let length = (e >> 13).to_u64() + d.take(mut i, ((e >> 8) & 31).to_u64())
+    d.need(mut i, 15)
+    let de = d.dist[d.bits & 1023]
+    if de >= FURTHER { de = d.dist[((de >> 8) & 0xffff).to_u64() + ((d.bits >> 10) & ((1u64 << (de & 15).to_u64()) - 1))] }
+    if de >= END { fail Bad.Damaged }
+    d.take(mut i, (de & 15).to_u64())
+    d.back = (de >> 13).to_u64() + d.take(mut i, ((de >> 8) & 31).to_u64())
+    if !w.reaches(d.back) { fail Bad.Damaged }
+    d.left = w.repeat(d.back, length, limit)
+    false
+}
+
+/// More than the header of a block can take.
+priv const HEADER: u64 = 640
+
+pub fn Inflate.run(mut d: Inflate, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    while true {
+        match d.part {
+            .Header => {
+                if d.last { d.part = .Ended; continue }
+                if i.left() < HEADER && !i.ended { return .Input }
+                d.header(mut i)?
+                if d.beyond(i) { fail Bad.Short }
+            }
+            .Plain => {
+                if d.left == 0 { d.part = .Header; continue }
+                if w.pos == limit { return .Room }
+                let n = std.num.min(std.num.min(d.left, i.left()), limit - w.pos)
+                if n == 0 { if i.ended { fail Bad.Short }; return .Input }
+                w.buf.copy_from_slice(w.pos, i.buf.view_range(i.at, i.at + n), 0, n)
+                w.pos += n
+                i.at += n
+                d.left -= n
+            }
+            .Codes => {
+                if d.left > 0 { d.left = w.repeat(d.back, d.left, limit) }
+                if w.pos == limit { return .Room }
+                let q = Quick { at: i.at, bits: d.bits, count: d.count, pos: w.pos }
+                let stop = quick(i.buf.view_of(), d.lit.view_of(), d.dist.view_of(), mut w.buf.view_of_mut(), mut q, limit, w.turned)
+                i.at = q.at
+                d.bits = q.bits
+                d.count = q.count
+                w.pos = q.pos
+                if stop == .Damaged { fail Bad.Damaged }
+                if stop == .End { d.part = .Header; continue }
+                if i.left() < 32 && !i.ended { return .Input }
+                let done = false
+                // A few by hand, over the edge.
+                for _ in 0..64 {
+                    if w.pos == limit || d.left > 0 || (i.left() < 16 && !i.ended) { break }
+                    done = d.symbol(mut i, mut w, limit)?
+                    if d.beyond(i) { fail Bad.Short }
+                    if done { break }
+                }
+                if done { d.part = .Header }
+            }
+            .Ended => {
+                i.at -= d.count / 8
+                d.bits = 0
+                d.count = 0
+                return .Done
+            }
+        }
+    }
+    .Done
+}
+/// Prepares for another stream behind this one.
+pub fn Inflate.again(mut d: Inflate) {
+    d.bits = 0
+    d.count = 0
+    d.part = .Header
+    d.last = false
+    d.left = 0
+}

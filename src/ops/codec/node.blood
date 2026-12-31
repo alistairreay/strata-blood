@@ -1,0 +1,247 @@
+/// A decoder with what it reads from: another one, several, or a part of a file.
+namespace strata.ops.codec
+
+pub struct Piece { pub fd: i32, pub at: u64, pub left: u64 }
+
+pub enum Coder {
+    File(Piece),
+    /// Bytes that are in memory already.
+    Bytes(Vec<u8>),
+    Inflate(Inflate),
+    Gunzip(Gunzip),
+    Bunzip(Bunzip),
+    Lzma(Lzma),
+    Unxz(Unxz),
+    Zstd(std.compress.zstd.Decoder),
+    Branch(Branch),
+    Fourfold(Fourfold),
+    Chained(Chained),
+    Sealed(Sealed),
+    Weak(Weak),
+}
+
+pub struct Node {
+    coder: Option<Coder>,
+    ins: Vec<In> = Vec.new(),
+    from: Vec<Node> = Vec.new(),
+    pub out: Window,
+    done: bool = false,
+}
+
+/// How far a decoder may look back at most.
+pub fn most_back() -> u64 { if strata.sys.narrow() { 128 << 20 } else { 1 << 30 } }
+
+pub fn Node.file(fd: i32, at: u64, bytes: u64) -> Node { Node { coder: .Some(.File(Piece { fd, at, left: bytes })), out: Window.new(0) } }
+pub fn Node.bytes(move d: Vec<u8>) -> Node { Node { coder: .Some(.Bytes(move d)), out: Window.new(0) } }
+priv fn Node.on(move from: Node, move coder: Coder, back: u64) -> Node fails { Bad } {
+    if back > most_back() { fail Bad.TooLarge }
+    let all: Vec<Node> = Vec.new()
+    all.push(move from)
+    let ins: Vec<In> = Vec.new()
+    ins.push(In { })
+    Node { coder: .Some(move coder), ins, from: move all, out: Window.new(back) }
+}
+pub fn Node.inflate(move from: Node, wide: bool) -> Node fails { Bad } { Node.on(move from, .Inflate(Inflate.new(wide)), if wide { 65536 } else { 32768 })? }
+pub fn Node.gunzip(move from: Node) -> Node fails { Bad } { Node.on(move from, .Gunzip(Gunzip.new()), 32768)? }
+pub fn Node.bunzip(move from: Node) -> Node fails { Bad } { Node.on(move from, .Bunzip(Bunzip.new()), 0)? }
+/// LZMA with its five bytes of settings. `size` is what it makes, if that is known.
+pub fn Node.lzma(move from: Node, settings: [u8], size: Option<u64>) -> Node fails { Bad } {
+    let back = std.num.min(lzma_dictionary(settings)?, std.num.max(size ?? std.u64.MAX, 4096))
+    Node.on(move from, .Lzma(Lzma.new(settings, size)?), back)?
+}
+pub fn Node.lzma2(move from: Node, setting: u8, size: Option<u64>) -> Node fails { Bad } {
+    let back = std.num.min(lzma2_dictionary(setting)?, std.num.max(size ?? std.u64.MAX, 4096))
+    Node.on(move from, .Lzma(Lzma.new2()), back)?
+}
+pub fn Node.unxz(move from: Node) -> Node fails { Bad } { Node.on(move from, .Unxz(Unxz.new(std.num.min(most_back(), 256 << 20))), 0)? }
+pub fn Node.zstd(move from: Node) -> Node fails { Bad } { Node.on(move from, .Zstd(std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(std.u64.MAX, 128 << 20))), 0)? }
+pub fn Node.branch(move from: Node, machine: Machine) -> Node fails { Bad } { Node.on(move from, .Branch(Branch.new(machine, 0)), 0)? }
+pub fn Node.delta(move from: Node, distance: u64) -> Node fails { Bad } { Node.on(move from, .Branch(Branch.delta(distance)), 0)? }
+pub fn Node.fourfold(move from: Vec<Node>, size: u64) -> Node {
+    let ins: Vec<In> = Vec.new()
+    for _ in 0..4 { ins.push(In { }) }
+    Node { coder: .Some(.Fourfold(Fourfold.new(size))), ins, from: move from, out: Window.new(0) }
+}
+pub fn Node.chained(move from: Node, key: [u8], start: [u8]) -> Node fails { Bad } { Node.on(move from, .Chained(Chained.new(key, start, false)), 0)? }
+pub fn Node.sealed(move from: Node, move s: Sealed) -> Node fails { Bad } { Node.on(move from, .Sealed(move s), 0)? }
+pub fn Node.weak(move from: Node, move w: Weak) -> Node fails { Bad } { Node.on(move from, .Weak(move w), 0)? }
+
+/// What was made and not yet taken.
+pub fn Node.view(n: Node) -> [u8] { n.out.buf.view_range(n.out.from, n.out.pos) }
+pub fn Node.take(mut n: Node, bytes: u64) { n.out.from = std.num.min(n.out.from + bytes, n.out.pos) }
+
+/// The next `bytes`, and fewer only where it ends.
+pub fn Node.some(mut n: Node, bytes: u64) -> Vec<u8> needs { strata.ops.Files } fails { Bad } {
+    let out: Vec<u8> = Vec.new()
+    while out.len() < bytes {
+        if !n.more()? { break }
+        let have = std.num.min(n.out.pending(), bytes - out.len())
+        out.push_bytes(n.view()[..have])
+        n.take(have)
+    }
+    out
+}
+pub fn Node.exactly(mut n: Node, bytes: u64) -> Vec<u8> needs { strata.ops.Files } fails { Bad } {
+    let d = n.some(bytes)?
+    if d.len() < bytes { fail Bad.Short }
+    d
+}
+/// Leaves out the next `bytes`, without reading them where they are in a file.
+pub fn Node.skip(mut n: Node, bytes: u64) needs { strata.ops.Files } fails { Bad } {
+    let left = bytes
+    while left > 0 {
+        let have = std.num.min(n.out.pending(), left)
+        n.take(have)
+        left -= have
+        if left == 0 { return }
+        if n.coder.take() is .Some(.File(p)) {
+            if p.left < left { fail Bad.Short }
+            p.at += left
+            p.left -= left
+            n.coder = .Some(.File(p))
+            return
+        }
+        if !n.more()? { fail Bad.Short }
+    }
+}
+
+/// Gives input `k` more to read.
+priv fn Node.feed(mut n: Node, k: u64) needs { strata.ops.Files } fails { Bad } {
+    if n.ins[k].ended { fail Bad.Short }
+    n.ins[k].tidy()
+    if n.from[k].more()? {
+        n.ins[k].buf.push_bytes(n.from[k].view())
+        n.from[k].take(std.u64.MAX - n.from[k].out.pos)
+    } else { n.ins[k].ended = true }
+}
+
+/// Copies what a cipher can take into the window, `unit` bytes at a time, and answers where it is.
+priv fn move_in(mut i: In, mut w: Window, limit: u64, unit: u64) -> u64 fails { Bad } {
+    let n = std.num.min(i.left(), limit - w.pos) / unit * unit
+    if n == 0 && i.ended && i.left() > 0 { fail Bad.Short }
+    w.buf.copy_from_slice(w.pos, i.buf.view_range(i.at, i.at + n), 0, n)
+    i.at += n
+    w.pos += n
+    n
+}
+priv fn after_cipher(i: In, n: u64) -> Want { if n > 0 { .Room } else if i.ended { .Done } else { .Input } }
+
+/// Makes more after all was taken. False when there is no more.
+pub fn Node.more(mut n: Node) -> bool needs { strata.ops.Files } fails { Bad } {
+    if n.out.pending() > 0 { return true }
+    if n.done { return false }
+    let limit = n.out.open()
+    while true {
+        let want: Want = .Done
+        let which: u64 = 0
+        let c = n.coder.take() ?? { return false }
+        match move c {
+            .File(p) => {
+                let bytes = std.num.min(p.left, limit - n.out.pos)
+                if bytes > 0 {
+                    let got: u64 = 0
+                    while true {
+                        got = strata.ops.Files.read_at(p.fd, mut n.out.buf.slice_mut(n.out.pos, n.out.pos + bytes), p.at) catch {
+                            strata.ops.Fault.Io(e) => { if e == strata.ops.INTR { continue }; fail Bad.Unread(e) }
+                            _ => fail Bad.Unread(strata.ops.EIO)
+                        }
+                        break
+                    }
+                    if got == 0 { fail Bad.Short }
+                    p.at += got
+                    p.left -= got
+                    n.out.pos += got
+                    want = .Room
+                }
+                n.coder = .Some(.File(p))
+            }
+            .Bytes(d) => {
+                let bytes = std.num.min(d.len(), limit - n.out.pos)
+                n.out.buf.copy_from_slice(n.out.pos, d.view_range(0, bytes), 0, bytes)
+                n.out.pos += bytes
+                d.consume(bytes)
+                if bytes > 0 { want = .Room }
+                n.coder = .Some(.Bytes(move d))
+            }
+            .Inflate(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Inflate(move d)) }
+            .Gunzip(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Gunzip(move d)) }
+            .Bunzip(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Bunzip(move d)) }
+            .Lzma(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Lzma(move d)) }
+            .Unxz(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Unxz(move d)) }
+            .Branch(d) => { want = d.run(mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Branch(move d)) }
+            .Zstd(d) => { want = unzstd(mut d, mut n.ins[0], mut n.out, limit)?; n.coder = .Some(.Zstd(move d)) }
+            .Fourfold(d) => {
+                which = d.run(mut n.ins, mut n.out, limit)?
+                want = if which == 5 { .Done } else if which == 4 { .Room } else { .Input }
+                n.coder = .Some(.Fourfold(move d))
+            }
+            .Chained(d) => {
+                let bytes = move_in(mut n.ins[0], mut n.out, limit, 16)?
+                d.unlock(mut n.out.buf.slice_mut(n.out.pos - bytes, n.out.pos))
+                want = after_cipher(n.ins[0], bytes)
+                n.coder = .Some(.Chained(move d))
+            }
+            .Sealed(d) => {
+                // The last ten bytes are the seal.
+                let have = n.ins[0].left()
+                let bytes = std.num.min(if have > 10 { have - 10 } else { 0 }, limit - n.out.pos)
+                n.out.buf.copy_from_slice(n.out.pos, n.ins[0].buf.view_range(n.ins[0].at, n.ins[0].at + bytes), 0, bytes)
+                n.ins[0].at += bytes
+                n.out.pos += bytes
+                d.unlock(mut n.out.buf.slice_mut(n.out.pos - bytes, n.out.pos))
+                if bytes == 0 && n.ins[0].ended {
+                    if have != 10 { fail Bad.Short }
+                    let seal = d.seal()
+                    for k in 0..10 { if seal[k] != n.ins[0].buf[n.ins[0].at + k] { fail Bad.Damaged } }
+                }
+                want = after_cipher(n.ins[0], bytes)
+                n.coder = .Some(.Sealed(move d))
+            }
+            .Weak(d) => {
+                let bytes = move_in(mut n.ins[0], mut n.out, limit, 1)?
+                d.unlock(mut n.out.buf.slice_mut(n.out.pos - bytes, n.out.pos))
+                want = after_cipher(n.ins[0], bytes)
+                n.coder = .Some(.Weak(move d))
+            }
+        }
+        match want {
+            .Room => if n.out.pending() > 0 { return true } else { fail Bad.Damaged }
+            .Done => { n.done = true; return n.out.pending() > 0 }
+            .Input => n.feed(which)?
+        }
+    }
+    false
+}
+/// Whether all that it reads from is used up as well, after it came to its end.
+pub fn Node.rest(mut n: Node) -> bool needs { strata.ops.Files } fails { Bad } {
+    for k in 0..n.from.len() {
+        if n.ins[k].left() > 0 { return true }
+        if n.from[k].more()? { return true }
+    }
+    false
+}
+
+priv fn zstd_fault(e: std.compress.zstd.Error) -> Bad {
+    match e { .Truncated => .Short, .WindowTooLarge => .TooLarge, _ => .Damaged }
+}
+priv fn unzstd(mut d: std.compress.zstd.Decoder, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    while true {
+        let have = d.pending(limit - w.pos)
+        if have.len() > 0 {
+            let n = have.len()
+            w.buf.copy_from_slice(w.pos, have, 0, n)
+            w.pos += n
+            let _ = d.consume_pending(n) catch { e => fail zstd_fault(e) }
+            if w.pos == limit { return .Room }
+            continue
+        }
+        if i.left() == 0 {
+            if !i.ended { return if w.pos > w.from { .Room } else { .Input } }
+            let none: Vec<u8> = Vec.new()
+            let _ = d.finish_reuse(mut none) catch { e => fail zstd_fault(e) }
+            return .Done
+        }
+        i.at += d.step(i.buf.view_range(i.at, i.buf.len())) catch { e => fail zstd_fault(e) }
+    }
+    .Done
+}

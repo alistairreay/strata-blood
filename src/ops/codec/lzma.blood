@@ -1,0 +1,408 @@
+/// LZMA and LZMA2, as 7z, xz and zip archives hold them.
+namespace strata.ops.codec
+
+priv const IS_MATCH: u64 = 0
+priv const IS_REP: u64 = 192
+priv const IS_REP0: u64 = 204
+priv const IS_REP1: u64 = 216
+priv const IS_REP2: u64 = 228
+priv const IS_REP0_LONG: u64 = 240
+priv const SLOT: u64 = 432
+priv const SPECIAL: u64 = 688
+priv const ALIGN: u64 = 816
+priv const LENGTH: u64 = 832
+priv const REP_LENGTH: u64 = 1346
+priv const CHARS: u64 = 1860
+priv const HALF: u16 = 1024
+/// The most that one symbol can take, and then some.
+priv const MARGIN: u64 = 32
+pub const TOP: u32 = 16777216
+
+@derive(Copy)
+priv struct Range { range: u32, code: u32, at: u64 }
+
+@inline
+@overflow(wrap)
+priv fn bit(mut r: Range, d: [u8], mut p: [u16], i: u64) -> u32 {
+    if r.range < TOP {
+        r.range <<= 8
+        r.code = (r.code << 8) | (if r.at < d.len() { d[r.at].to_u32() } else { 0 })
+        r.at += 1
+    }
+    let v = p[i].to_u32()
+    let bound = (r.range >> 11) * v
+    if r.code < bound {
+        r.range = bound
+        p[i] = (v + ((2048 - v) >> 5)).to_u16()
+        return 0
+    }
+    r.range -= bound
+    r.code -= bound
+    p[i] = (v - (v >> 5)).to_u16()
+    1
+}
+@inline
+@overflow(wrap)
+priv fn tree(mut r: Range, d: [u8], mut p: [u16], base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..bits { m = (m << 1) | bit(mut r, d, mut p, base + m).to_u64() }
+    m - (1u64 << bits)
+}
+@inline
+@overflow(wrap)
+priv fn length_of(mut r: Range, d: [u8], mut p: [u16], base: u64, place: u64) -> u64 {
+    if bit(mut r, d, mut p, base) == 0 { return tree(mut r, d, mut p, base + 2 + (place << 3), 3) }
+    if bit(mut r, d, mut p, base + 1) == 0 { return 8 + tree(mut r, d, mut p, base + 130 + (place << 3), 3) }
+    16 + tree(mut r, d, mut p, base + 258, 8)
+}
+
+@derive(Eq, Copy)
+priv enum Turn { Edge, Mark, Damaged }
+
+/// The state of the decoder but for its probabilities.
+@derive(Copy)
+priv struct Lz {
+    lc: u64 = 0,
+    lp: u64 = 0,
+    pb: u64 = 0,
+    state: u64 = 0,
+    rep0: u64 = 0,
+    rep1: u64 = 0,
+    rep2: u64 = 0,
+    rep3: u64 = 0,
+    /// Made since the dictionary was empty, which the places of symbols count from.
+    made: u64 = 0,
+    /// Of a repeat that did not fit.
+    left: u64 = 0,
+}
+
+/// Decodes until the input or the room comes to its edge.
+@inline(never)
+@overflow(wrap)
+priv fn symbols(mut z: Lz, mut rc: Range, d: [u8], ended: bool, mut p: [u16], mut dst: [u8], mut pos: u64, limit: u64, size: u64, back: u64) -> Turn {
+    if p.len() < CHARS + 768 || dst.len() < limit + 300 || dst.len() > 1 << 60 { return .Damaged }
+    let r = rc
+    let at = pos
+    let state = z.state
+    let rep0 = z.rep0
+    let made = z.made
+    let place_mask = (1u64 << z.pb) - 1
+    let char_mask = (1u64 << z.lp) - 1
+    let lc = z.lc
+    let turn = Turn.Edge
+    let safe = if ended { std.u64.MAX } else if d.len() > MARGIN { d.len() - MARGIN } else { 0 }
+    while at < limit && r.at < safe {
+        let place = made & place_mask
+        if bit(mut r, d, mut p, IS_MATCH + (state << 4) + place) == 0 {
+            let before = if made == 0 { 0 } else if at > 0 { dst[at - 1] } else { dst[size - 1] }
+            let base = CHARS + 768 * (((made & char_mask) << lc) + (before.to_u64() >> (8 - lc)))
+            let m: u64 = 1
+            if state >= 7 {
+                let same = if rep0 < at { dst[at - rep0 - 1] } else { dst[size + at - rep0 - 1] }
+                let match_bits = same.to_u64() << 1
+                let off: u64 = 0x100
+                while m < 0x100 {
+                    let mb = match_bits & off
+                    match_bits <<= 1
+                    let b = bit(mut r, d, mut p, base + off + mb + m).to_u64()
+                    m = (m << 1) | b
+                    off = if b == 1 { mb } else { off & ~mb }
+                    // Once it differs `off` is 0 and the rest is a plain character.
+                }
+            } else {
+                while m < 0x100 { m = (m << 1) | bit(mut r, d, mut p, base + m).to_u64() }
+            }
+            dst[at] = m.to_u8()
+            at += 1
+            made += 1
+            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
+            continue
+        }
+        let length: u64 = 0
+        if bit(mut r, d, mut p, IS_REP + state) == 0 {
+            z.rep3 = z.rep2
+            z.rep2 = z.rep1
+            z.rep1 = rep0
+            length = length_of(mut r, d, mut p, LENGTH, place)
+            state = if state < 7 { 7 } else { 10 }
+            let slot = tree(mut r, d, mut p, SLOT + (std.num.min(length, 3) << 6), 6)
+            rep0 = slot
+            if slot >= 4 {
+                let direct = (slot >> 1) - 1
+                rep0 = (2 | (slot & 1)) << direct
+                if slot < 14 {
+                    let base = SPECIAL + rep0 - slot
+                    let m: u64 = 1
+                    for i in 0..direct {
+                        let b = bit(mut r, d, mut p, base + m).to_u64()
+                        m = (m << 1) | b
+                        rep0 += b << i
+                    }
+                } else {
+                    let v: u32 = 0
+                    for _ in 0..direct - 4 {
+                        if r.range < TOP {
+                            r.range <<= 8
+                            r.code = (r.code << 8) | (if r.at < d.len() { d[r.at].to_u32() } else { 0 })
+                            r.at += 1
+                        }
+                        r.range >>= 1
+                        r.code -= r.range
+                        let sign = 0 - (r.code >> 31)
+                        r.code += r.range & sign
+                        v = (v << 1) + sign + 1
+                    }
+                    rep0 += v.to_u64() << 4
+                    let m: u64 = 1
+                    for i in 0..4 {
+                        let b = bit(mut r, d, mut p, ALIGN + m).to_u64()
+                        m = (m << 1) | b
+                        rep0 += b << i
+                    }
+                    if rep0 & 0xffff_ffff == 0xffff_ffff { turn = .Mark; break }
+                }
+            }
+        } else {
+            if made == 0 { turn = .Damaged; break }
+            if bit(mut r, d, mut p, IS_REP0 + state) == 0 {
+                if bit(mut r, d, mut p, IS_REP0_LONG + (state << 4) + place) == 0 {
+                    state = if state < 7 { 9 } else { 11 }
+                    if rep0 >= made { turn = .Damaged; break }
+                    dst[at] = if rep0 < at { dst[at - rep0 - 1] } else { dst[size + at - rep0 - 1] }
+                    at += 1
+                    made += 1
+                    continue
+                }
+            } else {
+                let far: u64 = 0
+                if bit(mut r, d, mut p, IS_REP1 + state) == 0 {
+                    far = z.rep1
+                } else {
+                    if bit(mut r, d, mut p, IS_REP2 + state) == 0 { far = z.rep2 } else { far = z.rep3; z.rep3 = z.rep2 }
+                    z.rep2 = z.rep1
+                }
+                z.rep1 = rep0
+                rep0 = far
+            }
+            length = length_of(mut r, d, mut p, REP_LENGTH, place)
+            state = if state < 7 { 8 } else { 11 }
+        }
+        length += 2
+        let distance = rep0 + 1
+        if distance > back || distance > made { turn = .Damaged; break }
+        if distance > at || at + length > limit {
+            z.left = length
+            break
+        }
+        let from = at - distance
+        let end = at + length
+        if distance >= 16 {
+            while at < end {
+                std.simd.u8x16.store(std.simd.u8x16.load(dst, from), mut dst, at)
+                at += 16
+                from += 16
+            }
+        } else {
+            while at < end { dst[at] = dst[from]; at += 1; from += 1 }
+        }
+        at = end
+        made += length
+    }
+    rc = r
+    pos = at
+    z.state = state
+    z.rep0 = rep0
+    z.made = made
+    turn
+}
+
+@derive(Eq, Copy)
+priv enum Lp { Start, Data, Plain, Ended }
+
+pub struct Lzma {
+    z: Lz = Lz { },
+    rc: Range = Range { range: 0, code: 0, at: 0 },
+    probs: Vec<u16> = Vec.new(),
+    part: Lp = Lp.Start,
+    /// What is still to be made: of everything, or of one piece of LZMA2.
+    left: u64,
+    sized: bool,
+    second: bool,
+    /// Bytes of input that belong to the piece.
+    piece: u64 = 0,
+    ready: bool = false,
+    needs_reset: bool = true,
+}
+
+/// The size of the dictionary that LZMA's five bytes of settings ask for.
+pub fn lzma_dictionary(settings: [u8]) -> u64 fails { Bad } {
+    if settings.len < 5 { fail Bad.Damaged }
+    std.num.max(std.bytes.load_u32_le(settings, 1).to_u64(), 4096)
+}
+/// The size of the dictionary that LZMA2's one byte asks for.
+pub fn lzma2_dictionary(b: u8) -> u64 fails { Bad } {
+    if b > 40 { fail Bad.Unsupported }
+    if b == 40 { return 0xffff_ffff }
+    (2 | (b & 1).to_u64()) << (b / 2 + 11).to_u64()
+}
+
+priv fn Lzma.reset(mut l: Lzma) {
+    let n = CHARS + (768u64 << (l.z.lc + l.z.lp))
+    l.probs.clear()
+    l.probs.reserve(n)
+    for _ in 0..n { l.probs.push(HALF) }
+    l.z.state = 0
+    l.z.rep0 = 0
+    l.z.rep1 = 0
+    l.z.rep2 = 0
+    l.z.rep3 = 0
+}
+priv fn Lzma.settings(mut l: Lzma, b: u8) fails { Bad } {
+    if b >= 225 { fail Bad.Damaged }
+    l.z.lc = (b % 9).to_u64()
+    l.z.lp = (b / 9 % 5).to_u64()
+    l.z.pb = (b / 45).to_u64()
+}
+/// A stream of LZMA that makes `size` bytes, or goes on to its end mark.
+pub fn Lzma.new(settings: [u8], size: Option<u64>) -> Lzma fails { Bad } {
+    let l = Lzma { left: size ?? 0, sized: size is .Some(_), second: false }
+    let _ = lzma_dictionary(settings)?
+    l.settings(settings[0])?
+    l.reset()
+    l
+}
+pub fn Lzma.new2() -> Lzma { Lzma { left: 0, sized: true, second: true } }
+
+priv fn Lzma.begin(mut l: Lzma, mut i: In) fails { Bad } {
+    if i.buf[i.at] != 0 { fail Bad.Damaged }
+    l.rc = Range { range: 0xffff_ffff, code: std.bytes.load_u32_be(i.buf, i.at + 1), at: 0 }
+    i.at += 5
+}
+
+priv fn Lzma.next_piece(mut l: Lzma, mut i: In) -> bool fails { Bad } {
+    let d = i.buf.view_range(i.at, i.buf.len())
+    let c = d[0]
+    if c == 0 { i.at += 1; l.part = .Ended; return true }
+    if d.len < 11 && !i.ended { return false }
+    if c == 1 || c == 2 {
+        if d.len < 3 { fail Bad.Short }
+        if c == 1 { l.needs_reset = false; l.z.made = 0 } else if l.needs_reset { fail Bad.Damaged }
+        l.left = std.bytes.load_u16_be(d, 1).to_u64() + 1
+        i.at += 3
+        l.part = .Plain
+        return true
+    }
+    if c < 0x80 { fail Bad.Damaged }
+    if d.len < 6 { fail Bad.Short }
+    let how = (c >> 5) & 3
+    if how == 3 { l.needs_reset = false; l.z.made = 0 }
+    if l.needs_reset { fail Bad.Damaged }
+    l.left = ((c & 31).to_u64() << 16) + std.bytes.load_u16_be(d, 1).to_u64() + 1
+    l.piece = std.bytes.load_u16_be(d, 3).to_u64() + 1
+    i.at += 5
+    if how >= 2 {
+        l.settings(d[5])?
+        if l.z.lc + l.z.lp > 4 { fail Bad.Damaged }
+        i.at += 1
+        l.ready = true
+    }
+    if !l.ready { fail Bad.Damaged }
+    if how >= 1 { l.reset() }
+    if l.piece < 5 { fail Bad.Damaged }
+    l.part = .Data
+    l.rc.range = 0
+    true
+}
+
+pub fn Lzma.run(mut l: Lzma, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    while true {
+        match l.part {
+            .Start => {
+                if l.second {
+                    if i.left() == 0 { if i.ended { fail Bad.Short }; return .Input }
+                    if !l.next_piece(mut i)? { return .Input }
+                    continue
+                }
+                if i.left() < 5 { if i.ended { fail Bad.Short }; return .Input }
+                l.begin(mut i)?
+                l.part = .Data
+            }
+            .Plain => {
+                if l.left == 0 { l.part = .Start; continue }
+                if w.pos == limit { return .Room }
+                let n = std.num.min(std.num.min(l.left, i.left()), limit - w.pos)
+                if n == 0 { if i.ended { fail Bad.Short }; return .Input }
+                w.buf.copy_from_slice(w.pos, i.buf.view_range(i.at, i.at + n), 0, n)
+                w.pos += n
+                i.at += n
+                l.left -= n
+                l.z.made += n
+            }
+            .Data => {
+                if l.second && l.rc.range == 0 {
+                    if i.left() < 5 { if i.ended { fail Bad.Short }; return .Input }
+                    l.begin(mut i)?
+                    l.piece -= 5
+                }
+                if l.sized && l.left == 0 {
+                    if l.second {
+                        l.settle(mut i)
+                        if l.piece != 0 || l.rc.code != 0 { fail Bad.Damaged }
+                        l.part = .Start
+                        continue
+                    }
+                    l.part = .Ended
+                    continue
+                }
+                if w.pos == limit { return .Room }
+                let stop = if l.sized { std.num.min(limit, w.pos + l.left) } else { limit }
+                let before = w.pos
+                if l.z.left > 0 {
+                    l.z.left = w.repeat(l.z.rep0 + 1, l.z.left, stop)
+                    l.z.made += w.pos - before
+                    if l.sized { l.left -= w.pos - before }
+                    if l.z.left > 0 && l.second && l.left == 0 { fail Bad.Damaged }
+                    continue
+                }
+                // The input of a piece of LZMA2 ends with it.
+                let whole = i.at + l.piece
+                let ended = i.ended
+                let to = i.buf.len()
+                if l.second && whole <= to { to = whole; ended = true }
+                l.rc.at = 0
+                let size = w.buf.len() - SLACK
+                let turn = symbols(mut l.z, mut l.rc, i.buf.view_range(i.at, to), ended, mut l.probs.view_of_mut(), mut w.buf.view_of_mut(), mut w.pos, stop, size, w.back)
+                let took = l.rc.at
+                if took > to - i.at { fail Bad.Short }
+                i.at += took
+                if l.second { l.piece -= took }
+                if l.sized { l.left -= w.pos - before }
+                match turn {
+                    .Damaged => fail Bad.Damaged
+                    .Mark => {
+                        if l.second || (l.sized && l.left > 0) { fail Bad.Damaged }
+                        l.part = .Ended
+                    }
+                    .Edge => {
+                        if took == 0 && w.pos == before && l.z.left == 0 {
+                            if ended { fail Bad.Short }
+                            return .Input
+                        }
+                    }
+                }
+            }
+            .Ended => return .Done
+        }
+    }
+    .Done
+}
+/// Takes the byte that the last symbol left to be taken.
+@overflow(wrap)
+priv fn Lzma.settle(mut l: Lzma, mut i: In) {
+    if l.rc.range < TOP && l.piece > 0 && i.left() > 0 {
+        l.rc.range <<= 8
+        l.rc.code = (l.rc.code << 8) | i.buf[i.at].to_u32()
+        i.at += 1
+        l.piece -= 1
+    }
+}

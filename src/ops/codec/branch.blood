@@ -1,0 +1,281 @@
+/// What packers do to programs before they compress them: the targets of jumps written as places in the
+/// file instead of distances, which is undone here. And the differences between neighbouring bytes.
+namespace strata.ops.codec
+
+@derive(Eq, Copy)
+pub enum Machine { X86, Arm, Thumb, Arm64, Ppc, Sparc, Ia64, Riscv, Delta }
+
+pub struct Branch { machine: Machine, ip: u32, mask: u32 = 0, distance: u64 = 1, past: Vec<u8> = Vec.new(), turn: u64 = 0 }
+pub fn Branch.new(machine: Machine, start: u32) -> Branch {
+    Branch { machine, ip: start + (match machine { .X86 => 5, .Arm => 8, .Thumb => 4, _ => 0 }) }
+}
+pub fn Branch.delta(distance: u64) -> Branch { Branch { machine: .Delta, ip: 0, distance, past: std.Vec.zeroed_u8(256) } }
+
+/// Which of the three instructions of a bundle may be jumps.
+priv const SLOTS: [u64; 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 6, 6, 0, 0, 7, 7, 4, 4, 0, 0, 4, 4, 0, 0]
+
+/// Undoes it in as much of `d` as can be told so far, and answers how much that is.
+@overflow(wrap)
+priv fn Branch.undo(mut b: Branch, mut d: [u8]) -> u64 {
+    let n = d.len()
+    if n > 1 << 40 { return 0 }
+    let i: u64 = 0
+    match b.machine {
+        .X86 => return b.undo_x86(mut d)
+        .Delta => {
+            for k in 0..n {
+                let v = d[k] + b.past[(b.distance + b.turn) & 255]
+                d[k] = v
+                b.past[b.turn & 255] = v
+                b.turn -= 1
+            }
+            i = n
+        }
+        .Arm => while i + 4 <= n {
+            if d[i + 3] == 0xeb {
+                let v = std.bytes.load_u24_le(d, i) - ((b.ip + i.to_u32()) >> 2)
+                d[i] = (v & 255).to_u8()
+                d[i + 1] = ((v >> 8) & 255).to_u8()
+                d[i + 2] = ((v >> 16) & 255).to_u8()
+            }
+            i += 4
+        }
+        .Thumb => while i + 4 <= n {
+            if d[i + 1] & 0xf8 == 0xf0 && d[i + 3] & 0xf8 == 0xf8 {
+                let v = ((d[i + 1] & 7).to_u32() << 19) | (d[i].to_u32() << 11) | ((d[i + 3] & 7).to_u32() << 8) | d[i + 2].to_u32()
+                v -= (b.ip + i.to_u32()) >> 1
+                d[i + 1] = (0xf0 | ((v >> 19) & 7)).to_u8()
+                d[i] = ((v >> 11) & 255).to_u8()
+                d[i + 3] = (0xf8 | ((v >> 8) & 7)).to_u8()
+                d[i + 2] = (v & 255).to_u8()
+                i += 2
+            }
+            i += 2
+        }
+        .Arm64 => while i + 4 <= n {
+            let v = std.bytes.load_u32_le(d, i)
+            let ip = b.ip + i.to_u32()
+            if v >> 26 == 0x25 {
+                std.bytes.store_u32_le_slice(mut d, i, ((v - (ip >> 2)) & 0x03ff_ffff) | 0x9400_0000)
+            } else if (v >> 24) & 0x9f == 0x90 {
+                let a = ((v >> 29) & 3) | ((v >> 3) & 0x001f_fffc)
+                if (a + 0x0002_0000) & 0x001c_0000 == 0 {
+                    a -= ip >> 12
+                    std.bytes.store_u32_le_slice(mut d, i, 0x9000_0000 | (v & 31) | ((a & 3) << 29) | ((a & 0x0003_fffc) << 3) | ((0 - (a & 0x0002_0000)) & 0x00e0_0000))
+                }
+            }
+            i += 4
+        }
+        .Ppc => while i + 4 <= n {
+            let v = std.bytes.load_u32_be(d, i)
+            if v & 0xfc00_0003 == 0x4800_0001 {
+                let to = (v & 0x03ff_fffc) - (b.ip + i.to_u32())
+                std.bytes.store_u32_be_slice(mut d, i, 0x4800_0001 | (to & 0x03ff_fffc))
+            }
+            i += 4
+        }
+        .Sparc => while i + 4 <= n {
+            let v = std.bytes.load_u32_be(d, i)
+            if v & 0xffc0_0000 == 0x4000_0000 || v & 0xffc0_0000 == 0x7fc0_0000 {
+                let to = ((v << 2) - (b.ip + i.to_u32())) >> 2
+                std.bytes.store_u32_be_slice(mut d, i, (((0 - ((to >> 22) & 1)) << 22) & 0x3fff_ffff) | (to & 0x003f_ffff) | 0x4000_0000)
+            }
+            i += 4
+        }
+        .Ia64 => while i + 16 <= n {
+            let mask = SLOTS[(d[i] & 31).to_u64()]
+            for slot in 0..3 {
+                if (mask >> slot) & 1 == 0 { continue }
+                let bit = 5 + slot * 41
+                let at = i + bit / 8
+                let shift = bit & 7
+                let whole: u64 = 0
+                for j in 0..6 { whole |= d[at + j].to_u64() << (8 * j) }
+                let v = whole >> shift
+                if (v >> 37) & 15 != 5 || (v >> 9) & 7 != 0 { continue }
+                let to = ((((v >> 13) & 0xf_ffff) | (((v >> 36) & 1) << 20)) << 4).to_u32()
+                to = (to - (b.ip + i.to_u32())) >> 4
+                v = (v & ~(0x8f_ffffu64 << 13)) | ((to & 0xf_ffff).to_u64() << 13) | ((to & 0x10_0000).to_u64() << 16)
+                whole = (whole & ((1u64 << shift) - 1)) | (v << shift)
+                for j in 0..6 { d[at + j] = ((whole >> (8 * j)) & 255).to_u8() }
+            }
+            i += 16
+        }
+        .Riscv => while i + 8 <= n {
+            let v = std.bytes.load_u32_le(d, i)
+            let ip = b.ip + i.to_u32()
+            if v & 255 == 0xef {
+                let b1 = d[i + 1].to_u32()
+                if b1 & 13 != 0 { i += 2; continue }
+                let a = (((b1 & 0xf0) << 13) | (d[i + 2].to_u32() << 9) | (d[i + 3].to_u32() << 1)) - ip
+                d[i + 1] = ((b1 & 15) | ((a >> 8) & 0xf0)).to_u8()
+                d[i + 2] = (((a >> 16) & 15) | ((a >> 7) & 16) | ((a << 4) & 0xe0)).to_u8()
+                d[i + 3] = (((a >> 4) & 0x7f) | ((a >> 13) & 0x80)).to_u8()
+                i += 4
+            } else if v & 0x7f == 0x17 {
+                if v & 0xe80 != 0 {
+                    let second = std.bytes.load_u32_le(d, i + 4)
+                    if ((v << 8) ^ second) & 0xf_8003 != 3 { i += 6; continue }
+                    std.bytes.store_u32_le_slice(mut d, i, 0x117 | (second << 12))
+                    std.bytes.store_u32_le_slice(mut d, i + 4, (v & 0xffff_f000) + (second >> 20))
+                } else {
+                    let r = v >> 27
+                    if (v - 0x3100) & 0x3f80 >= r & 0x1d { i += 4; continue }
+                    let a = std.bytes.load_u32_be(d, i + 4) - ip
+                    std.bytes.store_u32_le_slice(mut d, i, 0x17 | (r << 7) | ((a + 0x800) & 0xffff_f000))
+                    std.bytes.store_u32_le_slice(mut d, i + 4, (v >> 12) | (a << 20))
+                }
+                i += 8
+            } else { i += 2 }
+        }
+    }
+    b.ip += i.to_u32()
+    i
+}
+
+priv const ALLOWED: [bool; 8] = [true, true, true, false, true, false, false, false]
+priv const NUMBER: [u32; 8] = [0, 1, 2, 2, 3, 3, 3, 3]
+priv fn plain(b: u32) -> bool { b == 0 || b == 255 }
+
+@overflow(wrap)
+priv fn Branch.undo_x86(mut b: Branch, mut d: [u8]) -> u64 {
+    let n = d.len()
+    if n < 5 { return 0 }
+    let i: u64 = 0
+    let mask = b.mask
+    // One before the beginning.
+    let last: u64 = 0 - 1u64
+    while i + 5 <= n {
+        if d[i] & 0xfe != 0xe8 { i += 1; continue }
+        let far = i - last
+        last = i
+        if far > 3 { mask = 0 } else {
+            mask = (mask << (far - 1).to_u32()) & 7
+            if mask != 0 && (!ALLOWED[mask.to_u64()] || plain(d[i + 4 - NUMBER[mask.to_u64()].to_u64()].to_u32())) {
+                mask = (mask << 1) | 1
+                i += 1
+                continue
+            }
+        }
+        if !plain(d[i + 4].to_u32()) { mask = (mask << 1) | 1; i += 1; continue }
+        let from = std.bytes.load_u32_le(d, i + 1)
+        let to: u32 = 0
+        while true {
+            to = from - (b.ip + i.to_u32())
+            if mask == 0 { break }
+            let bits = NUMBER[mask.to_u64()] * 8
+            if !plain((to >> (24 - bits)) & 255) { break }
+            from = to ^ ((1u32 << (32 - bits)) - 1)
+        }
+        std.bytes.store_u32_le_slice(mut d, i + 1, (to & 0x01ff_ffff) | (0 - (to & 0x0100_0000)))
+        i += 5
+    }
+    let far = i - last
+    b.mask = if far > 3 { 0 } else { (mask << (far - 1).to_u32()) & 7 }
+    b.ip += i.to_u32()
+    i
+}
+
+pub fn Branch.run(mut b: Branch, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    if i.left() == 0 && i.ended { return .Done }
+    if w.pos == limit { return .Room }
+    let n = std.num.min(i.left(), limit - w.pos)
+    w.buf.copy_from_slice(w.pos, i.buf.view_range(i.at, i.at + n), 0, n)
+    let done = b.undo(mut w.buf.slice_mut(w.pos, w.pos + n))
+    // Too little to tell stays as it is at the very end, and waits for more anywhere else.
+    if done == 0 && i.ended && n == i.left() { done = n }
+    if done == 0 { return if n < i.left() { .Room } else { .Input } }
+    w.pos += done
+    i.at += done
+    if w.pos == limit { .Room } else if i.left() == 0 && !i.ended { .Input } else { .Room }
+}
+
+/// The filter of 7z for x86 that keeps the targets of calls and of jumps in streams of their own.
+pub struct Fourfold { range: u32 = 0, code: u32 = 0, probs: Vec<u16> = Vec.new(), ip: u32 = 0, before: u8 = 0, started: bool = false, owed: u32 = 0, owes: u64 = 0, target: bool = false, left: u64 }
+pub fn Fourfold.new(size: u64) -> Fourfold { Fourfold { probs: std.Vec.filled(258, 1024), left: size } }
+
+/// Goes on, and answers which of its four inputs it wants more of, or 4 when there is no room, 5 at the
+/// end.
+@overflow(wrap)
+pub fn Fourfold.run(mut f: Fourfold, mut ins: Vec<In>, mut w: Window, limit: u64) -> u64 fails { Bad } {
+    if !f.started {
+        if ins[3].left() < 5 { if ins[3].ended { fail Bad.Short }; return 3 }
+        if ins[3].buf[ins[3].at] != 0 { fail Bad.Damaged }
+        f.code = std.bytes.load_u32_be(ins[3].buf, ins[3].at + 1)
+        f.range = 0xffff_ffff
+        ins[3].at += 5
+        f.started = true
+    }
+    while true {
+        while f.owes > 0 && f.left > 0 {
+            if w.pos == limit { return 4 }
+            w.buf[w.pos] = (f.owed & 255).to_u8()
+            f.owed >>= 8
+            f.owes -= 1
+            f.left -= 1
+            w.pos += 1
+        }
+        if f.left == 0 { return 5 }
+        if f.target {
+            let from: u64 = if f.before == 0xe8 { 1 } else { 2 }
+            let v: u32 = 0
+            if from == 1 {
+                if ins[1].left() < 4 { if ins[1].ended { fail Bad.Short }; return 1 }
+                v = std.bytes.load_u32_be(ins[1].buf, ins[1].at)
+                ins[1].at += 4
+            } else {
+                if ins[2].left() < 4 { if ins[2].ended { fail Bad.Short }; return 2 }
+                v = std.bytes.load_u32_be(ins[2].buf, ins[2].at)
+                ins[2].at += 4
+            }
+            f.target = false
+            f.ip += 4
+            f.owed = v - f.ip
+            f.before = (f.owed >> 24).to_u8()
+            f.owes = 4
+            continue
+        }
+        if f.range < TOP {
+            if ins[3].left() == 0 { if ins[3].ended { fail Bad.Short }; return 3 }
+            f.range <<= 8
+            f.code = (f.code << 8) | ins[3].buf[ins[3].at].to_u32()
+            ins[3].at += 1
+        }
+        let n = std.num.min(std.num.min(ins[0].left(), limit - w.pos), f.left)
+        if n == 0 {
+            if w.pos == limit { return 4 }
+            if ins[0].ended { fail Bad.Short }
+            return 0
+        }
+        let before = f.before
+        let jumped = false
+        let k: u64 = 0
+        while k < n && !jumped {
+            let c = ins[0].buf[ins[0].at + k]
+            w.buf[w.pos + k] = c
+            k += 1
+            jumped = c & 0xfe == 0xe8 || (before == 0x0f && c & 0xf0 == 0x80)
+            if jumped { f.before = before }
+            before = c
+        }
+        ins[0].at += k
+        w.pos += k
+        f.left -= k
+        f.ip += k.to_u32()
+        if !jumped { f.before = before; continue }
+        let which = if before == 0xe8 { 2 + f.before.to_u64() } else if before == 0xe9 { 1 } else { 0 }
+        f.before = before
+        let p = f.probs[which].to_u32()
+        let bound = (f.range >> 11) * p
+        if f.code < bound {
+            f.range = bound
+            f.probs[which] = (p + ((2048 - p) >> 5)).to_u16()
+        } else {
+            f.range -= bound
+            f.code -= bound
+            f.probs[which] = (p - (p >> 5)).to_u16()
+            f.target = true
+        }
+    }
+    5
+}

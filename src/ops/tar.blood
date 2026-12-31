@@ -1,0 +1,228 @@
+/// Reading tar: the old format, POSIX with its extended headers, and GNU's.
+namespace strata.ops
+
+pub struct TarItem {
+    pub name: Vec<u8>,
+    /// '0' for a file, '1' for another name of one, '2' for a link, '5' for a folder and so on.
+    pub kind: u8,
+    pub link: Vec<u8>,
+    /// How large it is, and how much of it is stored.
+    pub size: u64,
+    pub stored: u64,
+    pub about: About,
+    /// Of a file with holes: where its data belongs, and how long each piece is.
+    pub parts: Option<Vec<(u64, u64)>> = Option.None,
+}
+pub struct Tar { pub body: strata.ops.codec.Node, left: u64 = 0, pad: u64 = 0 }
+pub fn Tar.new(move body: strata.ops.codec.Node) -> Tar { Tar { body } }
+
+/// The most that a long name or an extended header may take.
+priv const WORDY: u64 = 1048576
+
+priv fn until_nul(d: [u8]) -> [u8] { d[..std.bytes.find_byte(d, 0, d.len(), 0)] }
+/// A number: octal digits, or its bytes after a set highest bit.
+priv fn tar_number(d: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    if d[0] & 0x80 != 0 {
+        // Below zero, which only times before 1970 are.
+        if d[0] & 0x40 != 0 { return .None }
+        for i in 0..d.len() {
+            if v >> 55 != 0 { return .None }
+            v = (v << 8) | (if i == 0 { d[0] & 0x3f } else { d[i] }).to_u64()
+        }
+        return .Some(v)
+    }
+    let any = false
+    for c in d {
+        if c >= '0' && c <= '7' { v = (v << 3) | (c - '0').to_u64(); any = true } else if c == 0 || (c == ' ' && any) { break } else if c != ' ' { return .None }
+    }
+    if any { .Some(v) } else { .None }
+}
+priv fn decimal(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 19 { return .None }
+    let v: u64 = 0
+    for c in d { if c < '0' || c > '9' { return .None }; v = v * 10 + (c - '0').to_u64() }
+    .Some(v)
+}
+/// Seconds with a fraction.
+priv fn precise(d: [u8]) -> Option<Time> {
+    let dot = std.bytes.find_byte(d, 0, d.len(), '.')
+    let sec = decimal(d[..dot]) ?? { return .None }
+    let nsec: u32 = 0
+    for i in 0..9 { nsec = nsec * 10 + (if dot + 1 + i < d.len() && d[dot + 1 + i] >= '0' && d[dot + 1 + i] <= '9' { (d[dot + 1 + i] - '0').to_u32() } else { 0 }) }
+    .Some(Time { sec: sec.to_i64(), nsec })
+}
+
+/// What an extended header says about the item behind it.
+priv struct Wordy {
+    path: Option<Vec<u8>> = Option.None,
+    link: Option<Vec<u8>> = Option.None,
+    size: Option<u64> = Option.None,
+    mtime: Option<Time> = Option.None,
+    /// Of files with holes.
+    holey: bool = false,
+    map_first: bool = false,
+    real: Option<u64> = Option.None,
+    real_name: Option<Vec<u8>> = Option.None,
+    map: Vec<u64> = Vec.new(),
+}
+priv fn Wordy.read(mut w: Wordy, d: [u8]) fails { strata.ops.codec.Bad } {
+    let at: u64 = 0
+    while at < d.len() {
+        let space = std.bytes.find_byte(d, at, d.len(), ' ')
+        let n = decimal(d[at..space]) ?? 0
+        if n < space - at + 3 || n > d.len() - at || d[at + n - 1] != '\n' { fail strata.ops.codec.Bad.Damaged }
+        let line = d[space + 1..at + n - 1]
+        at += n
+        let eq = std.bytes.find_byte(line, 0, line.len(), '=')
+        if eq == line.len() { fail strata.ops.codec.Bad.Damaged }
+        let value = line[eq + 1..]
+        match shown(line[..eq]) {
+            "path" => if value.len() > 0 { w.path = .Some(value.to_vec()) }
+            "linkpath" => if value.len() > 0 { w.link = .Some(value.to_vec()) }
+            "size" => w.size = .Some(decimal(value) ?? { fail strata.ops.codec.Bad.Damaged })
+            "mtime" => w.mtime = precise(value)
+            "GNU.sparse.major" => { w.holey = true; w.map_first = value.eq(b"1") }
+            "GNU.sparse.name" => w.real_name = .Some(value.to_vec())
+            "GNU.sparse.size" => { w.holey = true; w.real = decimal(value) }
+            "GNU.sparse.realsize" => { w.holey = true; w.real = decimal(value) }
+            "GNU.sparse.offset" => w.map.push(decimal(value) ?? { fail strata.ops.codec.Bad.Damaged })
+            "GNU.sparse.numbytes" => w.map.push(decimal(value) ?? { fail strata.ops.codec.Bad.Damaged })
+            "GNU.sparse.map" => {
+                let from: u64 = 0
+                while from < value.len() {
+                    let end = std.bytes.find_byte(value, from, value.len(), ',')
+                    w.map.push(decimal(value[from..end]) ?? { fail strata.ops.codec.Bad.Damaged })
+                    from = end + 1
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Pieces in order that make up what is stored.
+priv fn pieces(map: Vec<u64>, stored: u64, real: u64) -> Vec<(u64, u64)> fails { strata.ops.codec.Bad } {
+    let out: Vec<(u64, u64)> = Vec.new()
+    if map.len() % 2 != 0 { fail strata.ops.codec.Bad.Damaged }
+    let all: u64 = 0
+    let end: u64 = 0
+    for i in 0..map.len() / 2 {
+        let (from, n) = (map[i * 2], map[i * 2 + 1])
+        if from < end || from > real || n > real - from { fail strata.ops.codec.Bad.Damaged }
+        end = from + n
+        all += n
+        if n > 0 { out.push((from, n)) }
+    }
+    if all != stored { fail strata.ops.codec.Bad.Damaged }
+    out
+}
+
+/// Leaves out what is still there of the last item.
+pub fn Tar.pass(mut t: Tar) needs { Files } fails { strata.ops.codec.Bad } {
+    let n = t.left + t.pad
+    t.left = 0
+    t.pad = 0
+    t.body.skip(n)?
+}
+/// The item's data was taken from `body`.
+pub fn Tar.took(mut t: Tar) { t.left = 0 }
+
+/// The next item, or nothing at the end.
+pub fn Tar.next(mut t: Tar) -> Option<TarItem> needs { Files } fails { strata.ops.codec.Bad } {
+    t.pass()?
+    let w = Wordy { }
+    let (long_name, long_link): (Vec<u8>, Vec<u8>) = (Vec.new(), Vec.new())
+    while true {
+        let h = t.body.some(512)?
+        if h.len() == 0 { return .None }
+        if h.len() < 512 { fail strata.ops.codec.Bad.Short }
+        let sum: u64 = 0
+        let zeros = true
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { h[i].to_u64() }; if h[i] != 0 { zeros = false } }
+        if zeros { return .None }
+        if (tar_number(h[148..156]) ?? std.u64.MAX) != sum { fail strata.ops.codec.Bad.Damaged }
+        let stored = tar_number(h[124..136]) ?? { fail strata.ops.codec.Bad.Damaged }
+        let kind = h[156]
+        if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' {
+            if stored > WORDY { fail strata.ops.codec.Bad.Damaged }
+            let d = t.body.exactly(stored)?
+            t.body.skip((512 - stored % 512) % 512)?
+            match kind { 'x' => w.read(d)?, 'L' => long_name = until_nul(d).to_vec(), 'K' => long_link = until_nul(d).to_vec(), _ => () }
+            continue
+        }
+        if w.size is .Some(n) { stored = n }
+        if stored >> 62 != 0 { fail strata.ops.codec.Bad.Damaged }
+        // Only files have data; what the others say of their size means nothing.
+        if kind >= '1' && kind <= '6' && kind != '1' { stored = 0 }
+        t.left = stored
+        t.pad = (512 - stored % 512) % 512
+        let posix = h[257..263].eq(b"ustar\0")
+        let gnu = h[257..265].eq(b"ustar  \0")
+        let name = until_nul(h[0..100]).to_vec()
+        if posix && h[345] != 0 {
+            let front = until_nul(h[345..500]).to_vec()
+            front.push('/')
+            front.push_bytes(name)
+            name = front
+        }
+        if long_name.len() > 0 { name = long_name.clone() }
+        if w.path is .Some(p) { name = p.clone() }
+        let link = if w.link is .Some(l) { l.clone() } else if long_link.len() > 0 { long_link.clone() } else { until_nul(h[157..257]).to_vec() }
+        let real = stored
+        let parts: Option<Vec<(u64, u64)>> = .None
+        if kind == 'S' && gnu {
+            let map: Vec<u64> = Vec.new()
+            for i in 0..4 { if !sparse_pair(h[386 + i * 24..410 + i * 24], mut map)? { break } }
+            real = tar_number(h[483..495]) ?? { fail strata.ops.codec.Bad.Damaged }
+            let more = h[482] != 0
+            while more {
+                let b = t.body.exactly(512)?
+                for i in 0..21 { if !sparse_pair(b[i * 24..i * 24 + 24], mut map)? { break } }
+                more = b[504] != 0
+                if map.len() > 1 << 20 { fail strata.ops.codec.Bad.Damaged }
+            }
+            parts = .Some(pieces(map, stored, real)?)
+            kind = '0'
+        } else if w.holey && (w.map_first || w.map.len() > 0) {
+            if w.map_first {
+                // The map comes before the data, in decimal lines.
+                let numbers: u64 = 1
+                let line: Vec<u8> = Vec.new()
+                let seen_count = false
+                while numbers > 0 {
+                    if t.left < 512 { fail strata.ops.codec.Bad.Damaged }
+                    let b = t.body.exactly(512)?
+                    t.left -= 512
+                    for c in b {
+                        if numbers == 0 { break }
+                        if c != '\n' { line.push(c); continue }
+                        let v = decimal(line) ?? { fail strata.ops.codec.Bad.Damaged }
+                        line.clear()
+                        numbers -= 1
+                        if !seen_count { seen_count = true; if v > 1 << 20 { fail strata.ops.codec.Bad.Damaged }; numbers = v * 2 } else { w.map.push(v) }
+                    }
+                }
+            }
+            real = w.real ?? { fail strata.ops.codec.Bad.Damaged }
+            parts = .Some(pieces(w.map, t.left, real)?)
+            if w.real_name is .Some(n) { name = n.clone() }
+        }
+        // What wrote it is so old that it had no other way to tell a folder.
+        if (kind == '0' || kind == 0) && name.len() > 0 && name[name.len() - 1] == '/' { kind = '5' }
+        let time = w.mtime
+        if time is .None {
+            if tar_number(h[136..148]) is .Some(v) { if v >> 40 == 0 { time = .Some(Time { sec: v.to_i64() }) } }
+        }
+        let mode: Option<u32> = .None
+        if tar_number(h[100..108]) is .Some(m) { mode = .Some((m & 0o7777).to_u32()) }
+        return .Some(TarItem { name, kind, link, size: real, stored: t.left, about: About { mode, mtime: time }, parts })
+    }
+    .None
+}
+priv fn sparse_pair(d: [u8], mut map: Vec<u64>) -> bool fails { strata.ops.codec.Bad } {
+    if d[0] == 0 { return false }
+    map.push(tar_number(d[0..12]) ?? { fail strata.ops.codec.Bad.Damaged })
+    map.push(tar_number(d[12..24]) ?? { fail strata.ops.codec.Bad.Damaged })
+    true
+}

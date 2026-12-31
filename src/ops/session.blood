@@ -1,0 +1,858 @@
+/// Unpacking into a folder: everything goes into a hidden folder first and gets its place at the end.
+namespace strata.ops
+
+/// What an archive tells of an item besides its contents.
+@derive(Copy)
+pub struct About { pub mode: Option<u32> = Option.None, pub mtime: Option<Time> = Option.None }
+
+/// The most that a link's target can have.
+pub const TARGET_MAX: u64 = 4095
+
+pub enum Unmade {
+    Taken,
+    /// The name is to blame.
+    Refused(i32),
+    /// It can't be there at all.
+    Unheld(i32),
+    Failed(Stop),
+}
+
+priv enum Making { Folder, File(u32), Link(Vec<u8>, Option<Time>), Hard(Vec<u8>) }
+
+/// A folder of the archive that was made: where, and a number of its own.
+priv struct Nest { path: Vec<u8>, number: u64 }
+/// A place that was found and filled.
+priv struct Claim { name: Vec<u8>, cause: Cause, fd: i32 = -1, fresh: bool = true }
+
+pub struct Session {
+    pub to: Vec<u8>,
+    pub archive: Vec<u8>,
+    pub report: Report = Report { },
+    dir: i32,
+    stage: i32 = -1,
+    stage_name: Vec<u8> = Vec.new(),
+    rules: Rules,
+    learned: u8 = 0,
+    links: bool = true,
+    umask: u32,
+    written: u64 = 0,
+    room: Option<u64>,
+    has_content: bool = false,
+    roots: Vec<Vec<u8>> = Vec.new(),
+    root_set: Set<Vec<u8>> = Set.new(),
+    /// The folders by their paths in the archive, and the one that was last used, open.
+    folders: Map<Vec<u8>, Nest> = Map.new(),
+    near: u64 = std.u64.MAX,
+    near_fd: i32 = -1,
+    /// Whose names are used, by digest of the folder's number and the name; and those that are used by
+    /// an item of another name, with that.
+    used: Set<u64> = Set.new(),
+    owners: Map<Vec<u8>, Vec<u8>> = Map.new(),
+    /// Where members with another name went, and those that were left out, for the hard links to them.
+    moved: Map<Vec<u8>, Vec<u8>> = Map.new(),
+    left_out: Set<Vec<u8>> = Set.new(),
+    folder_facts: Map<Vec<u8>, About> = Map.new(),
+    renamed: Vec<Renamed> = Vec.new(),
+    skipped: Vec<Vec<u8>> = Vec.new(),
+    /// The new names of what went to the top of the target folder, where they are others.
+    moved_up: Map<Vec<u8>, Vec<u8>> = Map.new(),
+    completed: Vec<Vec<u8>> = Vec.new(),
+    stopped_at: Vec<u8> = Vec.new(),
+    half_there: bool = false,
+    /// Only these are wanted, all from one folder of the archive.
+    chosen: Option<Set<Vec<u8>>> = Option.None,
+    chosen_in: Vec<u8> = Vec.new(),
+}
+
+/// The umask, which only setting it or this file tells.
+pub fn umask_now() -> u32 needs { Files } {
+    let text = Files.text(b"/proc/self/status")
+    let at = found_in(text, b"\nUmask:") ?? { return 0o022 }
+    let v: u32 = 0
+    for c in text[at + 7..] {
+        if c >= '0' && c <= '7' { v = v * 8 + (c - '0').to_u32() } else if c == '\n' { break }
+    }
+    v
+}
+
+pub fn Session.open(to: [u8], name: [u8], only: Option<Vec<Vec<u8>>>) -> Session needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let dir = open_folder(to) catch { f => fail sentence("Could not open extraction destination: %{error}", f) }
+    let m = mount_of(dir)
+    let r = Files.room(dir) catch { f => { let_go(dir); fail sentence("Could not inspect free space at the extraction destination: %{error}", f) } }
+    let s = Session { to: to.to_vec(), archive: name.to_vec(), dir, rules: m.names(), learned: m.strict, links: m.symlinks != .No, umask: umask_now(), room: if r.total == 0 { .None } else { .Some(r.free) } }
+    s.folders.insert(Vec.new(), Nest { path: Vec.new(), number: 0 })
+    if only is .Some(list) {
+        let set: Set<Vec<u8>> = Set.new()
+        for p in list { let _ = set.insert(clamped(p) catch { e => { let_go(dir); fail e } }) }
+        if list.len() > 0 { s.chosen_in = split_below(clamped(list[0]) catch { e => { let_go(dir); fail e } }).0.to_vec() }
+        s.chosen = .Some(set)
+    }
+    s
+}
+
+/// `key` has the place `%{error}`.
+pub fn sentence(key: str, f: Fault) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t1(key, "error", fault_detail(f))) }
+pub fn about_name(key: str, name: [u8]) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t1(key, "name", seen(name))) }
+priv fn both(key: str, place: str, name: [u8], f: Fault) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t2(key, place, seen(name), "error", fault_detail(f))) }
+
+priv fn found_in(d: [u8], needle: [u8]) -> Option<u64> {
+    let i = std.bytes.find(d, 0, d.len(), needle)
+    if i < d.len() { .Some(i) } else { .None }
+}
+priv fn has_nul(d: [u8]) -> bool { !(std.bytes.find_byte_opt(d, 0) is .None) }
+
+/// A member's path without what could lead out of the folder. Empty for the archive's own root.
+pub fn clamped(name: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { Stop } {
+    let out: Vec<u8> = Vec.new()
+    if name.len() == 0 || name[0] == '/' || name[0] == '\\' || has_nul(name) { fail about_name("Refusing unsafe archive path: %{name}", name) }
+    let from: u64 = 0
+    while from <= name.len() {
+        let end = from
+        while end < name.len() && name[end] != '/' && name[end] != '\\' { end += 1 }
+        let part = name[from..end]
+        from = end + 1
+        if part.len() == 0 || part.eq(b".") { continue }
+        if part.eq(b"..") { out = split_below(out).0.to_vec(); continue }
+        if out.len() == 0 {
+            if part.len() >= 2 && part[1] == ':' && ((part[0] | 32) >= 'a' && (part[0] | 32) <= 'z') { fail about_name("Refusing unsafe archive path: %{name}", name) }
+        } else { out.push('/') }
+        out.push_bytes(part)
+    }
+    out
+}
+priv fn names_root(name: [u8]) -> bool {
+    if name.len() == 0 || (name[0] != '.') { return false }
+    for i in 0..name.len() { if name[i] == '.' { if i > 0 && name[i - 1] == '.' { return false } } else if name[i] != '/' && name[i] != '\\' { return false } }
+    true
+}
+
+/// Whether a member is wanted at all.
+pub fn Session.wants(s: Session, name: [u8]) -> bool needs { strata.sys.Sys } {
+    if s.chosen is .None { return true }
+    let path = clamped(name) catch { _ => return true }
+    s.place_of(path) is .Some(_)
+}
+/// Where in the folder a member belongs: with a choice, from the folder on that it was made in.
+priv fn Session.place_of(s: Session, path: [u8]) -> Option<Vec<u8>> {
+    if s.chosen is .Some(set) {
+        let p = path.to_vec()
+        while !set.contains(p) {
+            if p.len() == 0 { return .None }
+            p = split_below(p).0.to_vec()
+        }
+        let skip = if s.chosen_in.len() == 0 { 0 } else { s.chosen_in.len() + 1 }
+        if path.len() <= skip { return .None }
+        return .Some(path[skip..].to_vec())
+    }
+    .Some(path.to_vec())
+}
+
+pub fn Session.remaining(s: Session) -> Option<u64> { match s.room { .Some(r) => .Some(if r > s.written { r - s.written } else { 0 }), .None => .None } }
+/// Refuses at once what says that it is larger than the disk.
+pub fn Session.claims(s: Session, bytes: u64) needs { strata.sys.Sys } fails { Stop } {
+    if !(s.chosen is .None) { return }
+    if s.remaining() is .Some(free) {
+        if bytes > free { fail Stop.Text(strata.words.t2("Archive declared size (%{claimed}) exceeds the free space at the destination (%{available})", "claimed", strata.words.size(bytes), "available", strata.words.size(free))) }
+    }
+}
+
+priv fn staging_fault(f: Fault) -> Stop needs { strata.sys.Sys } { sentence("Could not create the extraction staging folder: %{error}", f) }
+priv fn Session.ready(mut s: Session) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if s.stage >= 0 { return }
+    let parent = Files.stat_fd(s.dir) catch { f => fail staging_fault(f) }
+    for _ in 0..16 {
+        let name = hidden(HIDDEN_EXTRACTION)
+        let e = Files.mkdir(s.dir, name, 0o700)
+        if e == EXIST { continue }
+        if e != 0 { fail staging_fault(.Io(e)) }
+        let made = at(s.dir, name).fresh() catch { f => { let _ = Files.rmdir(s.dir, name); fail staging_fault(f) } }
+        let own = match mount_of(s.dir).family {
+            .Ext | .Xfs | .Btrfs | .F2fs | .Tmpfs | .Bcachefs | .Zfs | .Overlay => made.uid == strata.sys.Sys.geteuid() && made.mode & 0o077 == 0
+            _ => true
+        }
+        if !made.folder() || made.device != parent.device || !own { fail staging_fault(.Changed) }
+        let fd = open_child(s.dir, name) catch { f => { let _ = Files.rmdir(s.dir, name); fail sentence("Could not open the extraction staging folder: %{error}", f) } }
+        let now = Files.stat_fd(fd) catch { f => { let_go(fd); fail staging_fault(f) } }
+        if !made.bare().is(now) { let_go(fd); fail sentence("Could not open the extraction staging folder: %{error}", .Changed) }
+        s.stage = fd
+        s.stage_name = name
+        return
+    }
+    fail staging_fault(.Exists)
+}
+
+priv fn key_of(number: u64, name: [u8]) -> Vec<u8> {
+    let k: Vec<u8> = Vec.new()
+    k.push_u64_le(number)
+    k.push_bytes(name)
+    k
+}
+priv fn name_key(number: u64, name: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(number)
+    h.update(name)
+    h.finish()
+}
+
+/// A folder below the hidden one, which must be one that was made there.
+priv fn nested(stage: i32, path: [u8]) -> i32 needs { Files } fails { Fault } {
+    if path.len() == 0 { return Files.open(stage, b".", RDONLY | folder_flag(), 0, 0)? }
+    open_child(stage, path)?
+}
+priv fn Session.nearby(mut s: Session, n: Nest) -> i32 needs { Files, strata.sys.Sys } fails { Stop } {
+    if s.near == n.number { return s.near_fd }
+    let_go(s.near_fd)
+    s.near = std.u64.MAX
+    s.near_fd = -1
+    let fd = nested(s.stage, n.path) catch { f => fail Stop.Text(fault_text(f)) }
+    s.near = n.number
+    s.near_fd = fd
+    fd
+}
+
+/// Tries one name.
+priv fn attempt(dir: i32, stage: i32, name: [u8], m: Making) -> Result<i32, Unmade> needs { Files, Job, strata.sys.Sys } {
+    let e: i32 = 0
+    let fd: i32 = -1
+    match m {
+        .Folder => e = Files.mkdir(dir, name, 0o777)
+        .File(mode) => fd = Files.open(dir, name, WRONLY | CREAT | EXCL | nofollow(), mode, 0) catch { Fault.Io(c) => { e = c; -1 }, _ => { e = EIO; -1 } }
+        .Link(target, time) => {
+            e = Files.symlink(target, dir, name)
+            if e == 0 && time is .Some(t) {
+                // Through FUSE this would change what the link leads to.
+                if mount_of(dir).family != .Fuse { let _ = Files.set_times_at(dir, name, t, t) }
+            }
+        }
+        .Hard(from) => {
+            let (folder, leaf) = split_below(from)
+            let there = nested(stage, folder) catch { f => return .Err(.Failed(.Text(fault_text(f)))) }
+            e = Files.link(there, leaf, dir, name)
+            let_go(there)
+        }
+    }
+    if e == 0 { return .Ok(fd) }
+    let taken = e == EXIST || (e == ISDIR && m is .File(_)) || at(dir, name).listed()
+    if taken {
+        let there = at(dir, name).stat() catch { _ => return .Err(.Taken) }
+        if there.kind == .File || there.kind == .Folder || there.kind == .Link { return .Err(.Taken) }
+        return .Err(.Failed(about_name("Refusing to extract over special filesystem object: %{name}", name)))
+    }
+    if m is .Link(_, _) && (unsupported(e) || e == PERM) { return .Err(.Unheld(e)) }
+    if m is .Hard(_) && (unsupported(e) || e == PERM || e == MLINK) { return .Err(.Unheld(e)) }
+    if creation_fault(e).refuses_name() { return .Err(.Refused(e)) }
+    .Err(.Failed(.Text(strata.words.error(e))))
+}
+
+/// Finds a name for `name` in a folder: its own as far as the mount can hold it, with a number when
+/// another member has it.
+priv fn Session.claim(mut s: Session, n: Nest, name: [u8], m: Making) -> Result<Claim, Unmade> needs { Files, Job, strata.sys.Sys } {
+    let folder = m is .Folder
+    let dir = s.nearby(n) catch { e => return .Err(.Failed(e)) }
+    let rules = s.rules.taught(s.learned)
+    let first = fix_name(name, rules, folder)
+    let more: Vec<Stricter> = Vec.new()
+    let refused: i32 = 0
+    let next: u64 = 0
+    let base = first.name.clone()
+    let cause = first.cause
+    let strict: u8 = 0
+    while true {
+        let by: Option<Vec<u8>> = .None
+        let turned_down = false
+        for i in 1..10_001 {
+            let candidate = if i == 1 { base.clone() } else { with_number(base, i, folder, rules.limit) }
+            let mine = candidate.view_of().eq(name)
+            let known = s.used.contains(name_key(n.number, candidate))
+            if known {
+                let owner = s.owners.lookup(key_of(n.number, candidate)) ?? candidate.clone()
+                if folder && owner.view_of().eq(name) { return .Ok(Claim { name: candidate, cause: .None, fresh: false }) }
+                if by is .None { by = .Some(owner) }
+                continue
+            }
+            let why = if mine { Cause.None } else if cause != .None { cause } else if by is .Some(o) { if o.view_of().eq(name) { Cause.None } else { Cause.Taken } } else { Cause.Alias }
+            match attempt(dir, s.stage, candidate, m) {
+                .Ok(fd) => {
+                    if strict != 0 {
+                        s.learned |= strict
+                        let known = mount_of(s.dir)
+                        Job.learn(Mount { strict: known.strict | strict, ..known })
+                    }
+                    return .Ok(Claim { name: candidate, cause: why, fd })
+                }
+                .Err(.Taken) => continue
+                .Err(.Refused(e)) => { if refused == 0 { refused = e }; turned_down = true; break }
+                .Err(e) => return .Err(e)
+            }
+        }
+        if !turned_down { break }
+        if next == 0 { more = stricter_names(first.name, rules, folder) }
+        if next >= more.len() { return .Err(.Refused(refused)) }
+        base = more[next].name.clone()
+        strict = more[next].strict
+        cause = if first.cause != .None { first.cause } else { more[next].cause }
+        next += 1
+    }
+    .Err(.Failed(about_name("Could not find an available extraction name for %{name}", name)))
+}
+priv fn Session.took(mut s: Session, n: Nest, name: [u8], c: Claim) {
+    let _ = s.used.insert(name_key(n.number, c.name))
+    if !c.name.view_of().eq(name) { s.owners.insert(key_of(n.number, c.name), name.to_vec()) }
+    if c.cause != .None { s.renamed.push(Renamed { wanted: inner(n.path, name), saved: inner(n.path, c.name), cause: c.cause }) }
+}
+priv fn inner(folder: [u8], name: [u8]) -> Vec<u8> {
+    let out = folder.to_vec()
+    if out.len() > 0 { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+
+priv fn unmade_text(path: [u8], key: str, place: str, move u: Unmade) -> Stop needs { strata.sys.Sys } {
+    match move u {
+        .Refused(e) => both(key, place, path, if e == NAMETOOLONG { .Io(e) } else { .InvalidName })
+        .Unheld(e) => both(key, place, path, .Io(e))
+        .Taken => both(key, place, path, .Exists)
+        .Failed(.Text(t)) => .Text(strata.words.t2(key, place, seen(path), "error", strata.words.detail(t)))
+        .Failed(s) => s
+    }
+}
+priv const UNCREATED: str = "Could not create “%{name}”: %{error}"
+
+/// The folder at a path of the archive, made with all above it where it is not there yet.
+priv fn Session.folder_at(mut s: Session, path: [u8]) -> Nest needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let end = path.len()
+    let missing: Vec<u64> = Vec.new()
+    while !s.folders.contains(path[..end].to_vec()) {
+        missing.push(end)
+        end = std.bytes.rfind_byte(path[..end], '/') ?? 0
+    }
+    let found = s.folders.get_view(path[..end].to_vec()) ?? { fail damaged() }
+    let n = Nest { path: found.path.clone(), number: found.number }
+    while missing.try_pop() is .Some(to) {
+        let member = path[..to]
+        let name = split_below(member).1
+        let c = match s.claim(n, name, .Folder) { .Ok(c) => c, .Err(u) => fail unmade_text(member, UNCREATED, "name", u) }
+        if c.fresh { s.took(n, name, c) }
+        n = Nest { path: inner(n.path, c.name), number: s.folders.len() }
+        s.folders.insert(member.to_vec(), Nest { path: n.path.clone(), number: n.number })
+    }
+    n
+}
+
+/// What comes first with every member: its place among those that are wanted, or nothing.
+priv fn Session.begin(mut s: Session, name: [u8]) -> Option<Vec<u8>> needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let member = clamped(name)?
+    if member.len() == 0 { fail about_name("Refusing empty archive path: %{name}", name) }
+    let place = s.place_of(member) ?? { Job.finished(1); return .None }
+    if Job.cancelled() { s.stopped_at = s.known(place); fail Stop.Cancelled }
+    Job.at_file(split_below(place).1)
+    s.ready()?
+    .Some(place)
+}
+priv fn Session.note(mut s: Session, path: [u8]) {
+    let root = path[..std.bytes.find_byte(path, 0, path.len(), '/')].to_vec()
+    if s.root_set.insert(root.clone()) { s.roots.push(root) }
+}
+priv fn Session.finished(mut s: Session, move path: Vec<u8>) needs { Job } {
+    s.note(path)
+    s.completed.push(path)
+    Job.finished(1)
+}
+priv fn Session.leave_out(mut s: Session, place: [u8]) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let (folder, name) = split_below(place)
+    let n = s.folder_at(folder)?
+    let _ = s.left_out.insert(place.to_vec())
+    if n.path.len() > 0 { s.note(n.path) }
+    s.skipped.push(inner(n.path, name))
+    Job.finished(1)
+}
+priv fn Session.made(mut s: Session, n: Nest, place: [u8], c: Claim) -> Vec<u8> {
+    let name = split_below(place).1
+    s.took(n, name, c)
+    let path = inner(n.path, c.name)
+    if !path.view_of().eq(place) { s.moved.insert(place.to_vec(), path.clone()) }
+    path
+}
+
+pub fn Session.folder(mut s: Session, name: [u8], a: About) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if names_root(name) { return }
+    let place = s.begin(name)? ?? { return }
+    let n = s.folder_at(place)?
+    // A folder that comes again adds to what is known of it.
+    let before = s.folder_facts.lookup(n.path) ?? About { }
+    let facts = About { mode: if a.mode is .Some(_) { a.mode } else { before.mode }, mtime: if a.mtime is .Some(_) { a.mtime } else { before.mtime } }
+    if !(facts.mode is .None && facts.mtime is .None) { s.folder_facts.insert(n.path.clone(), facts) }
+    s.finished(n.path)
+}
+
+pub fn Session.link(mut s: Session, name: [u8], target: [u8], a: About) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let place = s.begin(name)? ?? { return }
+    if target.len() == 0 || target.len() > TARGET_MAX || has_nul(target) { fail about_name("Archive member “%{name}” has an invalid symbolic link target", name) }
+    if !s.links || (s.rules.encoding != .Any && !std.bytes.is_valid_utf8(target)) { s.leave_out(place)?; return }
+    let (folder, leaf) = split_below(place)
+    let n = s.folder_at(folder)?
+    match s.claim(n, leaf, .Link(target.to_vec(), a.mtime)) {
+        .Ok(c) => { s.has_content = true; let path = s.made(n, place, c); s.finished(path) }
+        .Err(.Unheld(e)) => {
+            if unsupported(e) { s.links = false; learn(s.dir, { mut m => m.symlinks = .No }) }
+            s.leave_out(place)?
+        }
+        .Err(.Refused(_)) => s.leave_out(place)?
+        .Err(u) => fail unmade_text(place, "Could not create symbolic link “%{path}”: %{error}", "path", u)
+    }
+}
+
+/// Another name of a member that came before.
+pub fn Session.hard(mut s: Session, name: [u8], target: [u8], a: About) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let place = s.begin(name)? ?? { return }
+    let first = clamped(target) catch { _ => Vec.new() }
+    let from: Vec<u8> = Vec.new()
+    if first.len() > 0 {
+        let wanted = s.place_of(first) ?? { s.leave_out(place)?; return }
+        if s.left_out.contains(wanted) { s.leave_out(place)?; return }
+        if s.moved.lookup(wanted) is .Some(p) { from = p } else {
+            let (folder, leaf) = split_below(wanted)
+            if s.folders.get_view(folder.to_vec()) is .Some(n) { if s.used.contains(name_key(n.number, leaf)) && !s.owners.contains(key_of(n.number, leaf)) { from = inner(n.path, leaf) } }
+        }
+    }
+    if from.len() == 0 || s.folders.contains(first) { fail Stop.Text(strata.words.t2("Archive member “%{name}” is a hard link to “%{target}”, which was not extracted", "name", seen(name), "target", seen(target))) }
+    let (folder, leaf) = split_below(place)
+    let n = s.folder_at(folder)?
+    match s.claim(n, leaf, .Hard(from.clone())) {
+        .Ok(c) => { s.has_content = true; let path = s.made(n, place, c); s.finished(path) }
+        .Err(.Unheld(e)) => {
+            // Without such links it becomes a copy.
+            let at_it = reopened(s.stage, from) catch { f => fail unlinked(place, from, f) }
+            defer let_go(at_it)
+            let size = (Files.stat_fd(at_it) catch { f => fail unlinked(place, from, f) }).size
+            let body = strata.ops.codec.Node.file(at_it, 0, size)
+            s.fill(place, name, mut body, .Some(size), true, false, .None, a)?
+        }
+        .Err(.Failed(.Text(t))) => fail Stop.Text(strata.words.t3("Could not link “%{path}” to “%{target}”: %{error}", "path", seen(place), "target", seen(from), "error", strata.words.detail(t)))
+        .Err(.Failed(e)) => fail e
+        .Err(.Refused(e)) => fail unlinked(place, from, .Io(e))
+        .Err(.Taken) => fail unlinked(place, from, .Exists)
+    }
+}
+priv fn unlinked(path: [u8], target: [u8], f: Fault) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t3("Could not link “%{path}” to “%{target}”: %{error}", "path", seen(path), "target", seen(target), "error", fault_detail(f))) }
+priv fn reopened(stage: i32, path: [u8]) -> i32 needs { Files } fails { Fault } {
+    let fd = Files.open(stage, path, RDONLY | nofollow() | NONBLOCK, 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS)?
+    let there = Files.stat_fd(fd) catch { f => { let_go(fd); fail f } }
+    if there.kind != .File { let_go(fd); fail Fault.NotCopyable }
+    fd
+}
+
+/// A file with what comes out of `body`: `size` bytes if that is known, and with `whole` all there is.
+/// `sum` is the CRC-32 that it must have.
+pub fn Session.file(mut s: Session, name: [u8], mut body: strata.ops.codec.Node, size: Option<u64>, whole: bool, locked: bool, sum: Option<u32>, a: About) -> bool needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let place = s.begin(name)? ?? { return false }
+    s.fill(place, name, mut body, size, whole, locked, sum, a)?
+    true
+}
+priv fn Session.fill(mut s: Session, place: [u8], name: [u8], mut body: strata.ops.codec.Node, size: Option<u64>, whole: bool, locked: bool, sum: Option<u32>, a: About) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let free = s.remaining() ?? std.u64.MAX
+    if size is .Some(n) {
+        if n > free { fail Stop.Text(strata.words.t3("Archive member “%{name}” declared %{declared}, but only %{available} is free at the destination", "name", seen(name), "declared", strata.words.size(n), "available", strata.words.size(free))) }
+    }
+    let (folder, leaf) = split_below(place)
+    let n = s.folder_at(folder)?
+    let mode = match a.mode { .Some(m) => m & 0o777, .None => 0o666 }
+    let c = match s.claim(n, leaf, .File(mode)) { .Ok(c) => c, .Err(u) => fail unmade_text(place, UNCREATED, "name", u) }
+    let r = try pour(mut body, c.fd, name, size, whole, locked, sum, free)
+    if r is .Ok(_) && a.mtime is .Some(t) {
+        // Not every place can keep it, which does no harm.
+        let e = Files.set_times(c.fd, Files.now(), t)
+        if e != 0 && !harmless(e) { r = .Err(both("Could not restore the modification time of “%{path}”: %{error}", "path", name, .Io(e))) }
+    }
+    let closed = Files.close(c.fd)
+    if closed != 0 && r is .Ok(_) { r = .Err(.Text(strata.words.error(closed))) }
+    let path = inner(n.path, c.name)
+    match r {
+        .Ok(bytes) => {
+            s.written += bytes
+            s.has_content = true
+            let made = s.made(n, place, c)
+            s.finished(made)
+        }
+        .Err(e) => {
+            let gone = Files.unlink(s.near_fd, c.name) == 0
+            if !gone { s.has_content = true }
+            if e is .Cancelled { s.stopped_at = path; s.half_there = !gone }
+            fail e
+        }
+    }
+}
+priv fn harmless(e: i32) -> bool { e == PERM || e == OPNOTSUPP || e == INVAL }
+
+priv fn pour(mut body: strata.ops.codec.Node, fd: i32, name: [u8], size: Option<u64>, whole: bool, locked: bool, sum: Option<u32>, free: u64) -> u64 needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let done: u64 = 0
+    let crc: u32 = 0
+    let left = size ?? std.u64.MAX
+    while left > 0 || whole {
+        if Job.cancelled() { fail Stop.Cancelled }
+        if !(body.more() catch { b => fail Stop.of(b, locked) }) { break }
+        let have = body.view()
+        if left == 0 { fail Stop.Text(strata.words.t2("Archive member “%{name}” declared %{declared} but produced more", "name", seen(name), "declared", strata.words.count("bytes", done))) }
+        let n = std.num.min(have.len(), left)
+        if n > free - done { fail Stop.Text(strata.words.t2("Not enough free space at the destination to extract “%{name}” (%{available} available)", "name", seen(name), "available", strata.words.size(free))) }
+        if sum is .Some(_) { crc = std.hash.crc32_from(crc, have[..n]) }
+        write_all(fd, have[..n], done) catch { f => fail Stop.Text(fault_text(f)) }
+        body.take(n)
+        done += n
+        if !(size is .None) { left -= n }
+        Job.moved(n)
+    }
+    if size is .Some(n) {
+        if done != n { fail Stop.Text(strata.words.t3("Archive member “%{name}” declared %{declared} but produced %{actual}", "name", seen(name), "declared", strata.words.count("bytes", n), "actual", strata.words.count("bytes", done))) }
+    }
+    if sum is .Some(want) { if want != crc { fail if locked { Stop.BadPassword } else { damaged() } } }
+    done
+}
+
+/// Where a member that was not reached would be.
+priv fn Session.known(s: Session, place: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let from: u64 = 0
+    while from < place.len() {
+        let end = std.bytes.find_byte(place, from, place.len(), '/')
+        if s.folders.get_view(place[..end].to_vec()) is .Some(n) { out = n.path.clone() } else {
+            out = inner(out, fix_name(place[from..end], s.rules.taught(s.learned), end < place.len()).name)
+        }
+        from = end + 1
+    }
+    out
+}
+
+/// Removes a folder of ours with all that is in it, however deep; without `files` only as long as
+/// nothing but folders is there, and else it answers false. Links are never followed.
+pub fn clear_tree(dir: i32, name: [u8], files: bool) -> bool needs { Files } fails { Fault } {
+    let path: Vec<Vec<u8>> = [name.to_vec()]
+    let pending: Vec<Vec<Vec<u8>>> = Vec.new()
+    let fd = open_child(dir, name)?
+    while true {
+        // `fd` is the folder at `path`, new.
+        let subs: Vec<Vec<u8>> = Vec.new()
+        let emptied = try drain_folder(fd, files, mut subs)
+        let_go(fd)
+        match emptied { .Ok(all) => if !all { return false }, .Err(f) => fail f }
+        if subs.try_pop() is .Some(next) {
+            fd = deep_child(dir, path, next)?
+            path.push(next)
+            pending.push(move subs)
+            continue
+        }
+        // Up until there is another one.
+        while true {
+            let leaf = path.try_pop() ?? { return true }
+            if path.len() == 0 {
+                must(Files.rmdir(dir, leaf))?
+                return true
+            }
+            let up = deep_folder(dir, path)?
+            let e = Files.rmdir(up, leaf)
+            let_go(up)
+            must(e)?
+            let last = pending.len() - 1
+            if pending[last].try_pop() is .Some(next) {
+                fd = deep_child(dir, path, next)?
+                path.push(next)
+                break
+            }
+            let _ = pending.try_pop()
+        }
+    }
+    true
+}
+priv fn drain_folder(fd: i32, files: bool, mut subs: Vec<Vec<u8>>) -> bool needs { Files } fails { Fault } {
+    let names = Files.list(fd)?
+    for i in 0..names.len() {
+        let kind = names.kind(i)
+        if kind == .Unknown { kind = Files.stat(fd, names.name(i), false)?.kind }
+        if kind == .Folder { subs.push(names.name(i).to_vec()); continue }
+        if !files { return false }
+        must(Files.unlink(fd, names.name(i)))?
+    }
+    true
+}
+/// Opens a folder step by step where its path is too long for one call.
+priv fn deep_folder(dir: i32, path: Vec<Vec<u8>>) -> i32 needs { Files } fails { Fault } {
+    let at_fd: i32 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        let part = path[i].clone()
+        i += 1
+        while i < path.len() && part.len() + path[i].len() < 3072 { part.push('/'); part.push_bytes(path[i]); i += 1 }
+        let next = try Files.open(if at_fd < 0 { dir } else { at_fd }, part, RDONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)
+        let_go(at_fd)
+        at_fd = (move next)?
+    }
+    at_fd
+}
+priv fn deep_child(dir: i32, path: Vec<Vec<u8>>, name: [u8]) -> i32 needs { Files } fails { Fault } {
+    let up = deep_folder(dir, path)?
+    defer let_go(up)
+    Files.open(up, name, RDONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)?
+}
+
+priv fn stays_in(folder: [u8]) -> str needs { strata.sys.Sys } { strata.words.t1("Extracted entries remain in “%{folder}”.", "folder", seen(folder)) }
+priv fn stage_stays(s: Session, why: str) -> str needs { strata.sys.Sys } { strata.words.sentences(why, stays_in(s.stage_name)) }
+priv fn unremoved(f: Fault) -> str needs { strata.sys.Sys } { strata.words.t1("Could not remove the extraction staging folder: %{error}", "error", fault_detail(f)) }
+
+/// The hidden folder becomes one with the archive's name.
+priv fn Session.as_folder(mut s: Session) -> Result<Vec<u8>, str> needs { Files, Job, strata.sys.Sys } {
+    let base = stem(s.archive)
+    let mark = (Files.stat_fd(s.stage) catch { f => return .Err(fault_text(f)) }).bare()
+    let rules = s.rules.taught(s.learned)
+    let fixed = fix_name(base, rules, true)
+    for n in 0..10_000 {
+        let name = if n == 0 { fixed.name.clone() } else { with_number(fixed.name, n, true, rules.limit) }
+        let r = try place(at(s.dir, s.stage_name), at(s.dir, name), .None)
+        match r {
+            .Ok(_) => {
+                s.usual_mode(name, mark)
+                if fixed.cause != .None { s.report.renamed.push(Renamed { wanted: join_path(s.to, base), saved: join_path(s.to, name), cause: fixed.cause }) }
+                return .Ok(name)
+            }
+            .Err(.Exists) => continue
+            .Err(f) => return .Err(strata.words.t2("Could not publish the extracted entries as “%{name}”: %{error}", "name", seen(name), "error", fault_detail(f)))
+        }
+    }
+    .Err(strata.words.t("No available extraction folder name"))
+}
+/// The hidden folder was for this program alone; now it gets the mode that a new folder has here.
+priv fn Session.usual_mode(s: Session, name: [u8], m: Mark) needs { Files } {
+    let fd = open_child(s.dir, name) catch { _ => return }
+    defer let_go(fd)
+    let there = Files.stat_fd(fd) catch { _ => return }
+    if !m.is(there) { return }
+    let mode = (there.mode & 0o2000) | (0o777 & ~s.umask)
+    // Defaults of the folder count as well, which only a new one shows.
+    let sample = hidden(HIDDEN_EXTRACTION)
+    if Files.mkdir(fd, sample, 0o777) == 0 {
+        if (try Files.stat(fd, sample, false)) is .Ok(x) { mode = x.mode & 0o2777 }
+        let _ = Files.rmdir(fd, sample)
+    }
+    let _ = Files.chmod(fd, mode)
+}
+/// An item at the top of the hidden folder gets its place, with a number if the name is taken.
+priv fn Session.bring_up(mut s: Session, root: [u8]) -> Result<Vec<u8>, str> needs { Files, Job, strata.sys.Sys } {
+    let folder = (at(s.stage, root).stat() catch { f => return .Err(fault_text(f)) }).folder()
+    for n in 1..10_001 {
+        let name = if n == 1 { root.to_vec() } else { with_number(root, n, folder, s.rules.taught(s.learned).limit) }
+        let r = try place(at(s.stage, root), at(s.dir, name), .None)
+        match r {
+            .Ok(_) => return .Ok(name)
+            .Err(.Exists) => continue
+            .Err(f) => return .Err(strata.words.t2("Could not publish “%{name}”: %{error}", "name", seen(name), "error", fault_detail(f)))
+        }
+    }
+    .Err(about_word("Could not find an available extraction name for %{name}", root))
+}
+priv fn about_word(key: str, name: [u8]) -> str needs { strata.sys.Sys } { strata.words.t1(key, "name", seen(name)) }
+
+/// Removes the hidden folder if nothing is in it, or else keeps it under the archive's name, which it
+/// answers.
+priv fn Session.keep_or_clear(mut s: Session) -> Result<Option<Vec<u8>>, str> needs { Files, Job, strata.sys.Sys } {
+    if s.stage < 0 { return .Ok(.None) }
+    if s.has_content {
+        let e = Files.rmdir(s.dir, s.stage_name)
+        if e == 0 { return .Ok(.None) }
+        if e != NOTEMPTY && e != EXIST { return .Err(stage_stays(s, unremoved(.Io(e)))) }
+    } else {
+        match (try clear_tree(s.dir, s.stage_name, false)) {
+            .Ok(true) => return .Ok(.None)
+            .Ok(false) => ()
+            .Err(f) => return .Err(stage_stays(s, unremoved(f)))
+        }
+    }
+    match s.as_folder() { .Ok(name) => .Ok(.Some(name)), .Err(why) => .Err(stage_stays(s, why)) }
+}
+
+/// Modes and times of folders, the deepest first, as what is made in one changes its time. `under` is
+/// where they are now; with `top`, those at the top and no others.
+priv fn Session.settle(s: Session, dir: i32, top: bool, place_now: fn(Session, Vec<u8>) -> Vec<u8>) -> str needs { Files, strata.sys.Sys } {
+    let list: Vec<(u64, Vec<u8>)> = Vec.new()
+    for p in s.folder_facts.keys_view() {
+        let deep: u64 = 0
+        for c in p { if c == '/' { deep += 1 } }
+        if (deep == 0) == top { list.push((deep, p.clone())) }
+    }
+    list.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } })
+    for i in 0..list.len() {
+        let facts = s.folder_facts.lookup(list[i].1) ?? { continue }
+        let why = settle_one(dir, place_now(s, list[i].1.clone()), facts, s.umask)
+        if why == "" { continue }
+        // Folders that nobody may write to would be hard to remove again.
+        for k in 0..i + 1 {
+            let fd = open_child(dir, place_now(s, list[i - k].1.clone())) catch { _ => continue }
+            let _ = Files.chmod(fd, 0o777 & ~s.umask)
+            let_go(fd)
+        }
+        return why
+    }
+    ""
+}
+priv fn settle_one(dir: i32, path: [u8], a: About, umask: u32) -> str needs { Files, strata.sys.Sys } {
+    let fd = open_child(dir, path) catch { f => return strata.words.t2("Could not open “%{path}”: %{error}", "path", seen(path), "error", fault_detail(f)) }
+    defer let_go(fd)
+    if a.mode is .Some(m) {
+        let e = Files.chmod(fd, m & 0o777 & ~umask)
+        if e != 0 && !harmless(e) { return strata.words.t2("Could not restore permissions on “%{path}”: %{error}", "path", seen(path), "error", fault_detail(.Io(e))) }
+    }
+    if a.mtime is .Some(t) {
+        let e = Files.set_times(fd, Files.now(), t)
+        if e != 0 && !harmless(e) { return strata.words.t2("Could not restore the modification time of “%{path}”: %{error}", "path", seen(path), "error", fault_detail(.Io(e))) }
+    }
+    ""
+}
+
+/// Reports what has another name or was left out, with its place now.
+priv fn Session.tell(mut s: Session, now: fn(Session, Vec<u8>, Vec<u8>) -> Vec<u8>, base: Vec<u8>) {
+    for r in s.renamed.clone() {
+        let wanted = now(s, base.clone(), r.wanted.clone())
+        let saved = now(s, base.clone(), r.saved.clone())
+        s.report.renamed.push(Renamed { wanted, saved, cause: r.cause })
+    }
+    for p in s.skipped.clone() {
+        let path = now(s, base.clone(), p.clone())
+        s.report.skipped.push(Skipped { path, kind: .Link })
+    }
+}
+priv fn just_in(s: Session, base: Vec<u8>, path: Vec<u8>) -> Vec<u8> { join_path(base, path) }
+priv fn same_place(s: Session, path: Vec<u8>) -> Vec<u8> { path.clone() }
+
+priv fn Session.closed(mut s: Session) needs { Files } {
+    let_go(s.near_fd)
+    let_go(s.stage)
+    let_go(s.dir)
+    s.near_fd = -1
+    s.near = std.u64.MAX
+    s.stage = -1
+    s.dir = -1
+}
+
+/// Ends it. `why` is what stopped it, and `rest` the members that were not reached.
+pub fn Session.finish(move s: Session, move why: Option<Stop>, rest: Vec<Vec<u8>>) -> Report needs { Files, Job, strata.sys.Sys } {
+    let_go(s.near_fd)
+    s.near_fd = -1
+    s.near = std.u64.MAX
+    match move why {
+        .None => s.publish()
+        .Some(.Cancelled) => s.stopped(rest)
+        .Some(.NoPassword) => s.locked(.Needed)
+        .Some(.BadPassword) => s.locked(.Wrong)
+        .Some(.Foreign) => { let text = unfit_text(); s.broken(text) }
+        .Some(.Text(text)) => s.broken(text)
+    }
+    s.closed()
+    move s.report
+}
+priv fn unfit_text() -> str needs { strata.sys.Sys } { strata.words.t("This archive uses a compression method or feature that Strata does not support.") }
+
+priv fn Session.broken(mut s: Session, text: str) needs { Files, Job, strata.sys.Sys } {
+    s.report.why = text.clone()
+    match s.keep_or_clear() {
+        .Ok(.Some(folder)) => {
+            let base = join_path(s.to, folder)
+            s.tell(just_in, base.clone())
+            s.report.why = strata.words.sentences(text, stays_in(folder))
+            Job.tell(News.Made(base.clone()))
+            s.report.made.push(base)
+        }
+        .Ok(.None) => ()
+        .Err(more) => s.report.why = strata.words.sentences(text, more)
+    }
+}
+/// Without the right password nothing stays, so that it can be asked for again.
+priv fn Session.locked(mut s: Session, p: Password) needs { Files, Job, strata.sys.Sys } {
+    if s.stage >= 0 {
+        if (try clear_tree(s.dir, s.stage_name, true)) is .Err(f) {
+            s.broken(strata.words.sentences(password_text(p), unremoved(f)))
+            return
+        }
+    }
+    s.report.password = p
+    s.report.why = password_text(p)
+}
+pub fn password_text(p: Password) -> str needs { strata.sys.Sys } {
+    match p { .No => "", .Needed => strata.words.t("Password required"), .Wrong => strata.words.t("maybe bad password") }
+}
+priv fn Session.stopped(mut s: Session, rest: Vec<Vec<u8>>) needs { Files, Job, strata.sys.Sys } {
+    s.report.cancelled = true
+    let there = s.stage >= 0
+    let base = s.to.clone()
+    let kept = false
+    match s.keep_or_clear() {
+        .Ok(.Some(folder)) => {
+            base = join_path(s.to, folder)
+            kept = true
+            s.tell(just_in, base.clone())
+            Job.tell(News.Made(base.clone()))
+            s.report.made.push(base.clone())
+        }
+        .Ok(.None) => ()
+        .Err(why) => { s.report.cancelled = false; s.report.why = why; return }
+    }
+    for p in s.completed { if kept || !there { s.report.done.push(join_path(base, p)) } else { s.report.left.push(join_path(base, p)) } }
+    if s.stopped_at.len() > 0 { if s.half_there { s.report.failed.push(join_path(base, s.stopped_at)) } else { s.report.left.push(join_path(base, s.stopped_at)) } }
+    for name in rest {
+        let path = clamped(name) catch { _ => continue }
+        if path.len() == 0 { continue }
+        let place = s.place_of(path) ?? { continue }
+        s.report.left.push(join_path(base, s.known(place)))
+    }
+}
+
+priv fn Session.publish(mut s: Session) needs { Files, Job, strata.sys.Sys } {
+    if s.stage < 0 { return }
+    let why = s.settle(s.stage, false, same_place)
+    if why != "" { s.broken(why); return }
+    if s.roots.len() == 0 {
+        let base = s.to.clone()
+        s.tell(just_in, base)
+        s.last_look()
+        return
+    }
+    if s.roots.len() > 1 && s.chosen is .None {
+        let folder = match s.as_folder() { .Ok(name) => name, .Err(e) => { s.report.why = stage_stays(s, e); return } }
+        let base = join_path(s.to, folder)
+        s.tell(just_in, base.clone())
+        s.arrived(base.clone())
+        // They are in the folder now, which is still open.
+        let more = s.settle(s.stage, true, same_place)
+        if more != "" { s.report.why = strata.words.sentences(more, stays_in(folder)) }
+        return
+    }
+    for root in s.roots.clone() {
+        match s.bring_up(root) {
+            .Ok(name) => {
+                if !name.view_of().eq(root) { s.moved_up.insert(root.clone(), name.clone()) }
+                s.arrived(join_path(s.to, name))
+            }
+            .Err(e) => { s.report.why = stage_stays(s, e); return }
+        }
+    }
+    let base = s.to.clone()
+    s.tell(brought_up, base)
+    if !s.last_look() { return }
+    let more = s.settle(s.dir, true, { s, p => s.moved_up.lookup(p) ?? p })
+    if more != "" { s.report.why = strata.words.sentences(more, stays_in(split_path(s.report.made[0]).1)) }
+}
+priv fn brought_up(s: Session, base: Vec<u8>, path: Vec<u8>) -> Vec<u8> {
+    let end = std.bytes.find_byte(path, 0, path.len(), '/')
+    let root = path[..end].to_vec()
+    let out = join_path(base, s.moved_up.lookup(root) ?? root.clone())
+    out.push_bytes(path[end..])
+    out
+}
+priv fn Session.arrived(mut s: Session, path: Vec<u8>) needs { Job } {
+    Job.tell(News.Made(path.clone()))
+    s.report.made.push(path.clone())
+    s.report.undo = .Some(Undo { deed: .Copy, made: s.report.made.clone() })
+}
+/// The hidden folder is empty now and goes away.
+priv fn Session.last_look(mut s: Session) -> bool needs { Files, strata.sys.Sys } {
+    let e = Files.rmdir(s.dir, s.stage_name)
+    if e == 0 { return true }
+    s.report.why = if e == NOTEMPTY || e == EXIST { stage_stays(s, strata.words.t("Some extracted entries were not published")) } else { unremoved(.Io(e)) }
+    false
+}

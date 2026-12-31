@@ -1,0 +1,354 @@
+/// Bzip2, block by block.
+namespace strata.ops.codec
+
+priv const BLOCK: u64 = 0x3141_5926_5359
+priv const FOOT: u64 = 0x1772_4538_5090
+
+@derive(Eq, Copy)
+priv enum Bp { Start, Block, Symbols, Out, Ended }
+
+/// The codes of one of a block's tables: short ones at a look, long ones by their limits.
+priv struct Codes { quick: Vec<u16> = Vec.new(), limit: [u32; 22] = [0; 22], base: [u32; 22] = [0; 22], order: Vec<u16> = Vec.new(), shortest: u64 = 20 }
+
+pub struct Bunzip {
+    /// Bits as they are read, the next one highest.
+    bits: u64 = 0,
+    count: u64 = 0,
+    part: Bp = Bp.Start,
+    first: bool = true,
+    most: u64 = 0,
+    words: Vec<u32> = Vec.new(),
+    filled: u64 = 0,
+    origin: u64 = 0,
+    codes: Vec<Codes> = Vec.new(),
+    picks: Vec<u8> = Vec.new(),
+    group: u64 = 0,
+    kinds: u64 = 0,
+    order: [u8; 256] = [0; 256],
+    counts: [u32; 256] = [0; 256],
+    run: u64 = 0,
+    weight: u64 = 1,
+    /// Of what goes out: the place in the block, what is left of it, and equal bytes so far.
+    at: u32 = 0,
+    left: u64 = 0,
+    last: u32 = 256,
+    same: u64 = 0,
+    again: u64 = 0,
+    crc: u32 = 0,
+    block_crc: u32 = 0,
+    all_crc: u32 = 0,
+}
+pub fn Bunzip.new() -> Bunzip { Bunzip { } }
+
+priv const CRC_TABLE: [u32; 256] = crc_table()
+@overflow(wrap)
+priv fn crc_table() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    for i in 0..256 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04c1_1db7 } else { c << 1 } }
+        t[i] = c
+    }
+    t
+}
+
+@inline
+priv fn Bunzip.need(mut b: Bunzip, mut i: In, n: u64) {
+    while b.count < n {
+        if i.at < i.buf.len() { b.bits |= i.buf[i.at].to_u64() << (56 - b.count) }
+        i.at += 1
+        b.count += 8
+    }
+}
+@inline
+priv fn Bunzip.take(mut b: Bunzip, mut i: In, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    b.need(mut i, n)
+    let v = b.bits >> (64 - n)
+    b.bits <<= n
+    b.count -= n
+    v
+}
+priv fn Bunzip.beyond(b: Bunzip, i: In) -> bool { i.at > i.buf.len() + b.count / 8 }
+
+priv fn Codes.of(lengths: [u8]) -> Codes fails { Bad } {
+    let count: [u32; 22] = [0; 22]
+    let c = Codes { }
+    for l in lengths {
+        if l < 1 || l > 20 { fail Bad.Damaged }
+        count[l.to_u64()] += 1
+        c.shortest = std.num.min(c.shortest, l.to_u64())
+    }
+    let code: u32 = 0
+    let seen: u32 = 0
+    for l in 1..21 {
+        code <<= 1
+        c.base[l] = code
+        c.limit[l] = code + count[l]
+        // `order` starts at `seen` for this length.
+        c.base[l] = code + 0x1000 - seen
+        code += count[l]
+        seen += count[l]
+        if code > 1u32 << l.to_u32() { fail Bad.Damaged }
+        for s in 0..lengths.len() { if lengths[s].to_u64() == l { c.order.push(s.to_u16()) } }
+    }
+    c.quick = std.Vec.filled(1024, 0)
+    for l in 1..11 {
+        for v in c.limit[l] - count[l]..c.limit[l] {
+            let s = c.order[(v + 0x1000 - c.base[l]).to_u64()]
+            let from = v.to_u64() << (10 - l)
+            for k in from..from + (1u64 << (10 - l)) { c.quick[k] = (s << 5) | l.to_u16() }
+        }
+    }
+    c
+}
+
+/// Reads what comes before the symbols of a block. False at the end of a stream.
+priv fn Bunzip.header(mut b: Bunzip, mut i: In) -> bool fails { Bad } {
+    let magic = b.take(mut i, 48)
+    b.block_crc = b.take(mut i, 32).to_u32()
+    if magic == FOOT { return false }
+    if magic != BLOCK { fail Bad.Damaged }
+    if b.take(mut i, 1) == 1 { fail Bad.Unsupported }
+    b.origin = b.take(mut i, 24)
+    let used = b.take(mut i, 16)
+    let kinds: u64 = 0
+    for k in 0..16 {
+        if (used >> (15 - k)) & 1 == 0 { continue }
+        let sixteen = b.take(mut i, 16)
+        for j in 0..16 { if (sixteen >> (15 - j)) & 1 == 1 { b.order[kinds] = (k * 16 + j).to_u8(); kinds += 1 } }
+    }
+    if kinds == 0 { fail Bad.Damaged }
+    b.kinds = kinds + 2
+    let tables = b.take(mut i, 3)
+    let picks = b.take(mut i, 15)
+    if tables < 2 || tables > 6 || picks == 0 { fail Bad.Damaged }
+    let front: [u8; 6] = [0, 1, 2, 3, 4, 5]
+    b.picks.clear()
+    for _ in 0..picks {
+        let j: u64 = 0
+        while b.take(mut i, 1) == 1 { j += 1; if j >= tables { fail Bad.Damaged } }
+        let t = front[j]
+        while j > 0 { front[j] = front[j - 1]; j -= 1 }
+        front[0] = t
+        b.picks.push(t)
+        if b.beyond(i) { return true }
+    }
+    b.codes.clear()
+    for _ in 0..tables {
+        let lengths: [u8; 258] = [0; 258]
+        let l = b.take(mut i, 5)
+        for k in 0..b.kinds {
+            while true {
+                if l < 1 || l > 20 { if b.beyond(i) { return true }; fail Bad.Damaged }
+                if b.take(mut i, 1) == 0 { break }
+                l = if b.take(mut i, 1) == 0 { l + 1 } else { l - 1 }
+            }
+            lengths[k] = l.to_u8()
+            if b.beyond(i) { return true }
+        }
+        b.codes.push(Codes.of(lengths[0..b.kinds])?)
+    }
+    b.group = 0
+    b.filled = 0
+    b.run = 0
+    b.weight = 1
+    for c in 0..256 { b.counts[c] = 0 }
+    true
+}
+
+/// Reads the next fifty symbols. True at the end of the block.
+@overflow(wrap)
+priv fn Bunzip.fifty(mut b: Bunzip, mut i: In) -> bool fails { Bad } {
+    if b.group >= b.picks.len() { fail Bad.Damaged }
+    let t = b.picks[b.group].to_u64()
+    b.group += 1
+    let end = b.kinds - 1
+    let filled = b.filled
+    let bits = b.bits
+    let count = b.count
+    let at = i.at
+    let len = i.buf.len()
+    let c = b.codes[t]
+    for _ in 0..50 {
+        if count < 20 {
+            if at + 8 <= len {
+                bits |= std.bytes.load_u64_be(i.buf, at) >> count
+                at += (63 - count) >> 3
+                count |= 56
+            } else {
+                while count < 20 {
+                    if at < len { bits |= i.buf[at].to_u64() << (56 - count) }
+                    at += 1
+                    count += 8
+                }
+            }
+        }
+        let q = c.quick[bits >> 54].to_u64()
+        let s = q >> 5
+        let l = q & 31
+        if l == 0 {
+            l = 11
+            while l < 21 && (bits >> (64 - l)).to_u32() >= c.limit[l] { l += 1 }
+            if l == 21 { fail Bad.Damaged }
+            s = c.order[((bits >> (64 - l)).to_u32() + 0x1000 - c.base[l]).to_u64()].to_u64()
+        }
+        bits <<= l
+        count -= l
+        if s < 2 {
+            b.run += b.weight << s
+            b.weight <<= 1
+            if b.run > 900_000 { fail Bad.Damaged }
+            continue
+        }
+        if b.run > 0 {
+            let v = b.order[0]
+            if filled + b.run > b.most { fail Bad.Damaged }
+            for k in filled..filled + b.run { b.words[k] = v.to_u32() }
+            filled += b.run
+            b.counts[v.to_u64()] += b.run.to_u32()
+            b.run = 0
+            b.weight = 1
+        }
+        if s == end {
+            b.bits = bits
+            b.count = count
+            b.filled = filled
+            i.at = at
+            return true
+        }
+        let n = s - 1
+        let v = b.order[n]
+        while n > 0 { b.order[n] = b.order[n - 1]; n -= 1 }
+        b.order[0] = v
+        if filled >= b.most { fail Bad.Damaged }
+        b.words[filled] = v.to_u32()
+        filled += 1
+        b.counts[v.to_u64()] += 1
+    }
+    b.bits = bits
+    b.count = count
+    b.filled = filled
+    i.at = at
+    false
+}
+
+/// Puts the block back in order: every word gets the place of the one after it.
+priv fn Bunzip.order_back(mut b: Bunzip) fails { Bad } {
+    if b.origin >= b.filled { fail Bad.Damaged }
+    let next: [u32; 256] = [0; 256]
+    let sum: u32 = 0
+    for c in 0..256 { next[c] = sum; sum += b.counts[c] }
+    for k in 0..b.filled {
+        let c = (b.words[k] & 0xff).to_u64()
+        let to = next[c].to_u64()
+        next[c] += 1
+        b.words[to] |= k.to_u32() << 8
+    }
+    b.at = b.words[b.origin] >> 8
+    b.left = b.filled
+    b.last = 256
+    b.same = 0
+    b.again = 0
+    b.crc = 0xffff_ffff
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Bunzip.write(mut b: Bunzip, mut dst: [u8], from: u64, limit: u64) -> u64 {
+    let p = from
+    let words = b.words.view_of()
+    let crc = b.crc
+    let last = b.last
+    let same = b.same
+    let at = b.at
+    while true {
+        while b.again > 0 && p < limit {
+            dst[p] = last.to_u8()
+            crc = (crc << 8) ^ CRC_TABLE[((crc >> 24) ^ last).to_u64() & 255]
+            p += 1
+            b.again -= 1
+        }
+        if b.left == 0 || p == limit { break }
+        let w = words[at.to_u64()]
+        at = w >> 8
+        let c = w & 0xff
+        b.left -= 1
+        if same == 4 {
+            b.again = c.to_u64()
+            same = 0
+            continue
+        }
+        if c == last { same += 1 } else { same = 1; last = c }
+        dst[p] = c.to_u8()
+        crc = (crc << 8) ^ CRC_TABLE[((crc >> 24) ^ c).to_u64() & 255]
+        p += 1
+    }
+    b.crc = crc
+    b.last = last
+    b.same = same
+    b.at = at
+    p
+}
+
+pub fn Bunzip.run(mut b: Bunzip, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    while true {
+        match b.part {
+            .Start => {
+                // Streams may follow one another, each at a whole byte.
+                i.at -= b.count / 8
+                b.bits = 0
+                b.count = 0
+                if i.left() < 4 {
+                    if !i.ended { return .Input }
+                    if i.left() == 0 && !b.first { b.part = .Ended; continue }
+                    fail if b.first { Bad.Short } else { Bad.Damaged }
+                }
+                if i.buf[i.at] != 'B' || i.buf[i.at + 1] != 'Z' || i.buf[i.at + 2] != 'h' { fail Bad.Damaged }
+                let level = i.buf[i.at + 3]
+                if level < '1' || level > '9' { fail Bad.Damaged }
+                i.at += 4
+                b.first = false
+                b.all_crc = 0
+                b.most = (level - '0').to_u64() * 100_000
+                if b.words.len() < b.most { b.words = std.Vec.filled(b.most, 0) }
+                b.part = .Block
+            }
+            .Block => {
+                let (at, bits, count) = (i.at, b.bits, b.count)
+                let more = b.header(mut i) catch { e => { if i.ended || !b.beyond(i) { fail e }; true } }
+                if b.beyond(i) {
+                    if i.ended { fail Bad.Short }
+                    i.at = at
+                    b.bits = bits
+                    b.count = count
+                    if i.left() > 1 << 20 { fail Bad.Damaged }
+                    return .Input
+                }
+                if !more {
+                    if b.all_crc != b.block_crc { fail Bad.Damaged }
+                    b.part = .Start
+                    continue
+                }
+                b.part = .Symbols
+            }
+            .Symbols => {
+                if i.left() < 160 && !i.ended { return .Input }
+                let done = b.fifty(mut i)?
+                if b.beyond(i) { fail Bad.Short }
+                if done { b.order_back()?; b.part = .Out }
+            }
+            .Out => {
+                if w.pos == limit { return .Room }
+                w.pos = b.write(mut w.buf.view_of_mut(), w.pos, limit)
+                if b.left > 0 || b.again > 0 { continue }
+                let crc = ~b.crc
+                if crc != b.block_crc { fail Bad.Damaged }
+                b.all_crc = ((b.all_crc << 1) | (b.all_crc >> 31)) ^ crc
+                b.part = .Block
+            }
+            .Ended => return .Done
+        }
+    }
+    .Done
+}

@@ -1,0 +1,275 @@
+/// What protects archives with a password: AES as 7z and WinZip use it, and the weak old cipher of zip.
+namespace strata.ops.codec
+
+priv fn twice(v: u8) -> u8 { if v & 0x80 != 0 { ((v & 0x7f) << 1) ^ 0x1b } else { v << 1 } }
+priv const BOX: [u8; 256] = box()
+priv const UNBOX: [u8; 256] = unbox()
+priv const FORTH: [u32; 256] = forth()
+priv const BACK: [u32; 256] = back()
+
+@overflow(wrap)
+priv fn box() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    let p: u8 = 1
+    let q: u8 = 1
+    // p runs through all but 0 by threes, and q stays its inverse.
+    for _ in 0..255 {
+        p = p ^ twice(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q & 0x80 != 0 { q = q ^ 9 }
+        let x = q ^ ((q << 1) | (q >> 7)) ^ ((q << 2) | (q >> 6)) ^ ((q << 3) | (q >> 5)) ^ ((q << 4) | (q >> 4))
+        t[p.to_u64()] = x ^ 0x63
+    }
+    t[0] = 0x63
+    t
+}
+priv fn unbox() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    let b = box()
+    for i in 0..256 { t[b[i].to_u64()] = i.to_u8() }
+    t
+}
+priv fn four(a: u8, b: u8, c: u8, d: u8) -> u32 { a.to_u32() | (b.to_u32() << 8) | (c.to_u32() << 16) | (d.to_u32() << 24) }
+priv fn forth() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    let b = box()
+    for i in 0..256 {
+        let s = b[i]
+        t[i] = four(twice(s), s, s, twice(s) ^ s)
+    }
+    t
+}
+priv fn mixed_back(s: u8) -> u32 {
+    let two = twice(s)
+    let eight = twice(twice(two))
+    let nine = eight ^ s
+    four(nine ^ two ^ twice(two) ^ s, nine, nine ^ twice(two), nine ^ two)
+}
+priv fn back() -> [u32; 256] {
+    let t: [u32; 256] = [0; 256]
+    let b = unbox()
+    for i in 0..256 { t[i] = mixed_back(b[i]) }
+    t
+}
+
+@inline
+priv fn left(v: u32, n: u32) -> u32 { (v << n) | (v >> (32 - n)) }
+
+pub struct Aes { keys: Vec<u32>, rounds: u64 }
+
+priv fn boxed(v: u32) -> u32 { four(BOX[(v & 255).to_u64()], BOX[((v >> 8) & 255).to_u64()], BOX[((v >> 16) & 255).to_u64()], BOX[(v >> 24).to_u64()]) }
+
+/// For encrypting, with a key of 16, 24 or 32 bytes.
+pub fn Aes.new(key: [u8]) -> Aes {
+    let n = key.len() / 4
+    let k: Vec<u32> = Vec.new()
+    for i in 0..n { k.push(std.bytes.load_u32_le(key, i * 4)) }
+    let round: u8 = 1
+    let all = 4 * (n + 7)
+    for i in n..all {
+        let v = k[i - 1]
+        if i % n == 0 { v = boxed(left(v, 24)) ^ round.to_u32(); round = twice(round) } else if n > 6 && i % n == 4 { v = boxed(v) }
+        k.push(k[i - n] ^ v)
+    }
+    Aes { keys: k, rounds: n + 6 }
+}
+/// For decrypting.
+pub fn Aes.backwards(key: [u8]) -> Aes {
+    let a = Aes.new(key)
+    let k: Vec<u32> = Vec.new()
+    for r in 0..a.rounds + 1 {
+        for c in 0..4 {
+            let v = a.keys[(a.rounds - r) * 4 + c]
+            if r > 0 && r < a.rounds {
+                v = mixed_back((v & 255).to_u8()) ^ left(mixed_back(((v >> 8) & 255).to_u8()), 8) ^ left(mixed_back(((v >> 16) & 255).to_u8()), 16) ^ left(mixed_back((v >> 24).to_u8()), 24)
+            }
+            k.push(v)
+        }
+    }
+    Aes { keys: k, rounds: a.rounds }
+}
+
+@derive(Copy)
+priv struct Block { a: u32, b: u32, c: u32, d: u32 }
+@inline
+priv fn Block.of(d: [u8], at: u64) -> Block { Block { a: std.bytes.load_u32_le(d, at), b: std.bytes.load_u32_le(d, at + 4), c: std.bytes.load_u32_le(d, at + 8), d: std.bytes.load_u32_le(d, at + 12) } }
+@inline
+priv fn Block.put(s: Block, mut d: [u8], at: u64) {
+    std.bytes.store_u32_le_slice(mut d, at, s.a)
+    std.bytes.store_u32_le_slice(mut d, at + 4, s.b)
+    std.bytes.store_u32_le_slice(mut d, at + 8, s.c)
+    std.bytes.store_u32_le_slice(mut d, at + 12, s.d)
+}
+@inline
+priv fn Block.with(s: Block, o: Block) -> Block { Block { a: s.a ^ o.a, b: s.b ^ o.b, c: s.c ^ o.c, d: s.d ^ o.d } }
+
+@inline
+priv fn one(t: [u32; 256], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    t[(a & 255).to_u64()] ^ left(t[((b >> 8) & 255).to_u64()], 8) ^ left(t[((c >> 16) & 255).to_u64()], 16) ^ left(t[(d >> 24).to_u64()], 24)
+}
+@inline
+priv fn last_one(t: [u8; 256], a: u32, b: u32, c: u32, d: u32) -> u32 {
+    four(t[(a & 255).to_u64()], t[((b >> 8) & 255).to_u64()], t[((c >> 16) & 255).to_u64()], t[(d >> 24).to_u64()])
+}
+@inline
+priv fn Aes.key(a: Aes, r: u64) -> Block { Block { a: a.keys[r * 4], b: a.keys[r * 4 + 1], c: a.keys[r * 4 + 2], d: a.keys[r * 4 + 3] } }
+@inline
+priv fn Aes.lock(a: Aes, s: Block) -> Block {
+    let v = s.with(a.key(0))
+    for r in 1..a.rounds {
+        v = Block { a: one(FORTH, v.a, v.b, v.c, v.d), b: one(FORTH, v.b, v.c, v.d, v.a), c: one(FORTH, v.c, v.d, v.a, v.b), d: one(FORTH, v.d, v.a, v.b, v.c) }.with(a.key(r))
+    }
+    Block { a: last_one(BOX, v.a, v.b, v.c, v.d), b: last_one(BOX, v.b, v.c, v.d, v.a), c: last_one(BOX, v.c, v.d, v.a, v.b), d: last_one(BOX, v.d, v.a, v.b, v.c) }.with(a.key(a.rounds))
+}
+@inline
+priv fn Aes.unlock(a: Aes, s: Block) -> Block {
+    let v = s.with(a.key(0))
+    for r in 1..a.rounds {
+        v = Block { a: one(BACK, v.a, v.d, v.c, v.b), b: one(BACK, v.b, v.a, v.d, v.c), c: one(BACK, v.c, v.b, v.a, v.d), d: one(BACK, v.d, v.c, v.b, v.a) }.with(a.key(r))
+    }
+    Block { a: last_one(UNBOX, v.a, v.d, v.c, v.b), b: last_one(UNBOX, v.b, v.a, v.d, v.c), c: last_one(UNBOX, v.c, v.b, v.a, v.d), d: last_one(UNBOX, v.d, v.c, v.b, v.a) }.with(a.key(a.rounds))
+}
+
+/// AES in the chained form that 7z uses.
+pub struct Chained { aes: Aes, past: Block }
+pub fn Chained.new(key: [u8], start: [u8], locks: bool) -> Chained {
+    let first: [u8; 16] = [0; 16]
+    for i in 0..std.num.min(start.len(), 16) { first[i] = start[i] }
+    Chained { aes: if locks { Aes.new(key) } else { Aes.backwards(key) }, past: Block.of(first, 0) }
+}
+/// Whole blocks, in place.
+@inline(never)
+@overflow(wrap)
+pub fn Chained.lock(mut c: Chained, mut d: [u8]) {
+    let i: u64 = 0
+    let past = c.past
+    while i + 16 <= d.len() { past = c.aes.lock(Block.of(d, i).with(past)); past.put(mut d, i); i += 16 }
+    c.past = past
+}
+@inline(never)
+@overflow(wrap)
+pub fn Chained.unlock(mut c: Chained, mut d: [u8]) {
+    let i: u64 = 0
+    let past = c.past
+    while i + 16 <= d.len() {
+        let s = Block.of(d, i)
+        c.aes.unlock(s).with(past).put(mut d, i)
+        past = s
+        i += 16
+    }
+    c.past = past
+}
+
+/// What 7z makes of a password: a digest of it over and over, `2^rounds` times.
+@overflow(wrap)
+pub fn seven_key(password: [u8], salt: [u8], rounds: u64) -> [u8; 32] fails { Bad } {
+    let text: Vec<u8> = Vec.new()
+    let i: u64 = 0
+    while i < password.len() {
+        let p = strata.ops.piece_at(password, i)
+        i += std.num.max(p.len, 1)
+        if p.c >= 0x1_0000 {
+            let c = p.c - 0x1_0000
+            text.push_u16_le((0xd800 + (c >> 10)).to_u16())
+            text.push_u16_le((0xdc00 + (c & 1023)).to_u16())
+        } else { text.push_u16_le(p.c.to_u16()) }
+    }
+    if rounds == 63 {
+        let k: [u8; 32] = [0; 32]
+        let at: u64 = 0
+        for b in salt { if at < 32 { k[at] = b; at += 1 } }
+        for b in text { if at < 32 { k[at] = b; at += 1 } }
+        return k
+    }
+    if rounds > 24 { fail Bad.Unsupported }
+    let h = std.crypto.Sha256.new()
+    let step = salt.len() + text.len() + 8
+    let many: Vec<u8> = Vec.new()
+    let all = 1u64 << rounds
+    let few = std.num.min(all, 64)
+    for _ in 0..few { many.push_bytes(salt); many.push_bytes(text.view_of()); many.push_u64_le(0) }
+    let n: u64 = 0
+    while n < all {
+        for k in 0..few { many.put_u64_le(k * step + step - 8, n + k) }
+        h.update(many.view_of())
+        n += few
+    }
+    h.finish()
+}
+
+/// The streams that WinZip's AES makes, which are the same both ways, and the seal of what is encrypted.
+pub struct Sealed { aes: Aes, counter: u64 = 0, mask: Vec<u8>, used: u64 = 16, inner: std.crypto.Sha1, outer: std.crypto.Sha1, pub check: [u8; 2] }
+pub fn Sealed.new(password: [u8], salt: [u8], key_bytes: u64) -> Sealed fails { Bad } {
+    let k = std.crypto.pbkdf2_hmac_sha1(password, salt, 1000, key_bytes * 2 + 2) catch { _ => fail Bad.Unsupported }
+    let pad: [u8; 64] = [0x36; 64]
+    let other: [u8; 64] = [0x5c; 64]
+    for i in 0..key_bytes { pad[i] = 0x36 ^ k[key_bytes + i]; other[i] = 0x5c ^ k[key_bytes + i] }
+    let inner = std.crypto.Sha1.new()
+    let outer = std.crypto.Sha1.new()
+    inner.update(pad)
+    outer.update(other)
+    Sealed { aes: Aes.new(k.view_range(0, key_bytes)), mask: std.Vec.zeroed_u8(16), inner, outer, check: [k[key_bytes * 2], k[key_bytes * 2 + 1]] }
+}
+@inline(never)
+@overflow(wrap)
+pub fn Sealed.turn(mut s: Sealed, mut d: [u8]) {
+    let i: u64 = 0
+    while i < d.len() {
+        if s.used == 16 {
+            while i + 16 <= d.len() {
+                s.counter += 1
+                Block.of(d, i).with(s.aes.lock(Block { a: (s.counter & 0xffff_ffff).to_u32(), b: (s.counter >> 32).to_u32(), c: 0, d: 0 })).put(mut d, i)
+                i += 16
+            }
+            if i == d.len() { return }
+            s.counter += 1
+            s.aes.lock(Block { a: (s.counter & 0xffff_ffff).to_u32(), b: (s.counter >> 32).to_u32(), c: 0, d: 0 }).put(mut s.mask.view_of_mut(), 0)
+            s.used = 0
+        }
+        d[i] = d[i] ^ s.mask[s.used]
+        s.used += 1
+        i += 1
+    }
+}
+pub fn Sealed.unlock(mut s: Sealed, mut d: [u8]) { s.inner.update(d); s.turn(mut d) }
+pub fn Sealed.lock(mut s: Sealed, mut d: [u8]) { s.turn(mut d); s.inner.update(d) }
+pub fn Sealed.seal(mut s: Sealed) -> [u8; 10] {
+    s.outer.update(s.inner.finish())
+    let all = s.outer.finish()
+    let ten: [u8; 10] = [0; 10]
+    for i in 0..10 { ten[i] = all[i] }
+    ten
+}
+
+/// The old cipher of zip.
+pub struct Weak { a: u32 = 0x1234_5678, b: u32 = 0x2345_6789, c: u32 = 0x3456_7890, table: [u32; 256] = [0; 256] }
+@overflow(wrap)
+pub fn Weak.new(password: [u8]) -> Weak {
+    let w = Weak { }
+    for i in 0..256 {
+        let c = i.to_u32()
+        for _ in 0..8 { c = if c & 1 == 1 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 } }
+        w.table[i] = c
+    }
+    for b in password { w.feed(b) }
+    w
+}
+@inline
+@overflow(wrap)
+priv fn Weak.feed(mut w: Weak, b: u8) {
+    w.a = (w.a >> 8) ^ w.table[((w.a ^ b.to_u32()) & 255).to_u64()]
+    w.b = (w.b + (w.a & 255)) * 134_775_813 + 1
+    w.c = (w.c >> 8) ^ w.table[((w.c ^ (w.b >> 24)) & 255).to_u64()]
+}
+@inline(never)
+@overflow(wrap)
+pub fn Weak.unlock(mut w: Weak, mut d: [u8]) {
+    for i in 0..d.len() {
+        let t = (w.c | 2) & 0xffff
+        let b = d[i] ^ (((t * (t ^ 1)) >> 8) & 255).to_u8()
+        d[i] = b
+        w.feed(b)
+    }
+}
