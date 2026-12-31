@@ -1,0 +1,322 @@
+/// Where the tab is: the folders on the way there, or a field to type a place in.
+namespace strata.view.shell
+
+struct Path {
+    editing: bool = false,
+    /// The field's id is another one each time, so that nothing of the last text is undone into it.
+    times: u64 = 0,
+    text: str = "",
+    /// What was typed to get here, which is offered again as long as the tab stays.
+    typed: str = "",
+    typed_for: Option<strata.fs.Location> = .None,
+    find: strata.fs.browser.Completer = strata.fs.browser.Completer.new(),
+    offers: Vec<strata.fs.browser.Suggestion> = [],
+    /// The one that the keyboard or the pointer chose.
+    chosen: Option<u64> = .None,
+    /// Tab was pressed before the answer came.
+    waits: bool = false,
+    asked: str = "",
+    /// The place whose end of the way was brought in sight.
+    last: Option<strata.fs.Location> = .None,
+    /// Until when the button says that the path was copied.
+    copied: i64 = 0,
+}
+
+fn Path.begin(mut p: Path, mut ui: strata.ui.Ui, t: strata.view.Tab, home: strata.fs.Location) {
+    p.editing = true
+    p.times += 1
+    p.offers = []
+    p.chosen = .None
+    p.waits = false
+    let at = t.b.here()
+    p.text = if at is .Some(l) { if p.typed_for is .Some(x) && x == l { p.typed.clone() } else { l.display() } } else { "" }
+    p.asked = p.text.clone()
+    let id = strata.ui.id("location").at(p.times)
+    ui.focus(id)
+    ui.select_all(id)
+}
+
+fn Path.end(mut p: Path, mut files: strata.fs.Files) {
+    p.editing = false
+    p.offers = []
+    p.chosen = .None
+    p.find.stop(mut files)
+}
+
+fn Path.arrive(mut p: Path, move found: Vec<strata.fs.browser.Suggestion>) {
+    if !p.editing { return }
+    p.offers = found
+    p.chosen = .None
+    if std.mem.replace(mut p.waits, false) { p.complete() }
+}
+
+/// What Tab adds: as much as all suggestions have in common.
+pub fn common_start(all: [strata.fs.browser.Suggestion]) -> str {
+    if all.is_empty() { return "" }
+    let first: [u8] = all[0].text
+    let n = first.len()
+    for s in all {
+        let d: [u8] = s.text
+        let i: u64 = 0
+        while i < n && i < d.len() && d[i] == first[i] { i += 1 }
+        n = i
+    }
+    // Not in the middle of a character.
+    while n > 0 && n < first.len() && first[n] & 0xc0 == 0x80 { n -= 1 }
+    all[0].text[0..n].clone()
+}
+
+fn Path.complete(mut p: Path) {
+    if p.chosen is .Some(i) { if i < p.offers.len() { p.text = p.offers[i].text.clone() }; return }
+    let s = common_start(p.offers)
+    if s.len > p.text.len { p.text = s }
+}
+
+// ---- names on the way
+
+/// Names longer than this lose their middle.
+priv const LONGEST: u64 = 32
+
+/// Cuts the middle out of a name that is too long.
+pub fn cut_middle(name: str, most: u64 = LONGEST) -> str {
+    let n = std.text.char_count(name)
+    if n <= most { return name.clone() }
+    let keep = most - 1
+    let head = keep / 2
+    let out = ""
+    let i: u64 = 0
+    for c: u32 in name.chars() {
+        if i < head || i >= n - (keep - head) { out.push(strata.ui.character(c)) } else if i == head { out.push("…") }
+        i += 1
+    }
+    out
+}
+
+/// Whether a stroke goes between a name and the next one: the root is one already.
+pub fn joins_next(name: str) -> bool { name != "/" }
+
+fn location(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.shell.path.editing { typing(mut ui, mut app, b) } else { trail_bar(mut ui, mut app, b) }
+}
+
+priv struct Crumb { at: strata.fs.Location, name: str, w: f64 }
+
+priv fn trail_bar(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let n = app.win.at
+    let here: strata.fs.Location = {
+        let t: view strata.view.Tab = app.win.tabs[n]
+        // In columns the last one is where the way ends.
+        if t.mode == .Columns && !t.b.columns.is_empty() { t.b.columns[t.b.columns.len() - 1].list.folder.clone() } else if t.b.here() is .Some(l) { l.to_owned() } else { app.home.clone() }
+    }
+    let l: view strata.ui.Look = ui.look
+    let (high, xl, xs, xxs, sm) = (l.control, l.xl, l.xs, l.xxs, l.sm)
+    let (hover, radius) = (l.hover, l.radius_sm)
+    let (ink, base, accent) = (l.text_muted, l.text_base, l.text_accent)
+    let st = l.ui_compact
+    let bold = st.in_font(strata.ui.UI_BOLD).in_color(accent)
+    let id = strata.ui.id("trail")
+    let row = b.center(b.w, high)
+    let stroke = strata.ui.Style { size: st.size * 1.15, color: ink, font: st.font }
+    let gap = ui.text_width("/", stroke).ceil() + 2.0 * (xxs + 2.0)
+
+    let way: Vec<Crumb> = []
+    let total = 0.0
+    let all = strata.fs.browser.trail_of(here, app.home.text)
+    for i in 0..all.len() {
+        let name = cut_middle(strata.fs.browser.place_name(all[i], app.home.text))
+        let last = i + 1 == all.len()
+        let w = std.num.max(ui.text_width(name, if last { bold } else { st }).ceil(), 16.0) + if last { 10.0 } else { 12.0 }
+        if last { w = std.num.clamp(w, high, std.num.max(high, row.w - high - xl - if i > 0 { xl } else { 0.0 })) }
+        total += w
+        if !last { total += if joins_next(name) { gap } else { xxs } }
+        way.push(Crumb { at: all[i].clone(), name, w })
+    }
+
+    // Beside the names: bare ground that starts typing, or moves the window.
+    let rest = row.trim(left: std.num.min(total + high, row.w))
+    let bare = ui.area(id.with("rest"), rest, strata.ui.DRAGS)
+    if bare.dragging { ui.asks.push(.Move) } else if bare.clicked { app.todo.push(.Run { command: .Location }) } else if bare.right { ui.asks.push(.WindowMenu { x: bare.x, y: bare.y }) }
+    if bare.hovered { ui.cursor(.Text) }
+
+    let room = row.wide(std.num.min(total, row.w - xl))
+    let list = id.with("list")
+    let v = ui.scroll(list, room, total, room.h, .None)
+    let x = 0.0
+    let go: Option<strata.fs.Location> = .None
+    let menu = id.with("menu")
+    for i in 0..way.len() {
+        let last = i + 1 == way.len()
+        let c = v.at(x, 0.0, way[i].w, high)
+        x += way[i].w
+        let me = id.with("crumb").at(i)
+        let t = ui.press(me, c)
+        if t.hovered { ui.fill(c, hover, radius) }
+        let pad = if last { 5.0 } else { sm }
+        let face = if last { bold } else { st.in_color(if t.hovered { base } else { ink }) }
+        let _ = ui.label(c.trim(left: pad, right: pad), way[i].name, face, .Center, last)
+        ui.say(me, .Link, way[i].name, c)
+        if t.clicked { if last { app.todo.push(.Run { command: .Location }) } else { go = .Some(way[i].at.clone()) } }
+        if t.middle { app.todo.push(.NewTab { to: way[i].at.clone(), behind: true }) }
+        if t.right { open_way(mut ui, app, menu, way, i, t.x, b.bottom()) }
+        ui.focus_ring(me, c, radius)
+        if last { continue }
+        if joins_next(way[i].name) {
+            let _ = ui.label(v.at(x, 0.0, gap, high), "/", stroke, .Center)
+            x += gap
+        } else { x += xxs }
+    }
+    ui.scroll_end(v)
+    if ui.scroll_most(list).0 > 0.0 && app.shell.path.shown_at(here) { ui.scroll_to(list, total, 0.0) }
+    if go is .Some(to) { app.win.tabs[n].b.go_above(to) }
+    if ui.menu(menu) is .Some(a) { chose_way(mut app, way, a) }
+
+    let copy = row.trim(left: room.w).wide(high)
+    let copied = app.shell.path.copied > ui.now
+    if ui.over(row.wide(room.w + high)) || copied {
+        let tip = strata.words.t(if copied { "Path copied" } else { "Copy path" })
+        if ui.icon_button(id.with("copy"), copy, if copied { "check" } else { "copy" }, tip, color: ui.look.icon_accent, size: ui.look.icon_sm) {
+            ui.copy_text(here.display())
+            app.shell.path.copied = ui.now + 2000
+        }
+        if copied { ui.again_in((app.shell.path.copied - ui.now).to_f64()) }
+    }
+}
+
+/// Whether this place wasn't the one shown the last time: then the end of the way is brought in sight.
+priv fn Path.shown_at(mut p: Path, at: strata.fs.Location) -> bool {
+    if p.last is .Some(l) && l == at { return false }
+    p.last = .Some(at.clone())
+    true
+}
+
+priv fn open_way(mut ui: strata.ui.Ui, app: strata.view.App, id: strata.ui.Id, way: [Crumb], n: u64, x: f64, y: f64) needs { strata.ui.Kit } {
+    let items: Vec<strata.ui.MenuItem> = [
+        strata.ui.item("tab $n", strata.words.t("Open in New Tab"), icon: "plus"),
+        strata.ui.item("window $n", strata.words.t("Open in New Window"), icon: "app-window"),
+        strata.ui.line(),
+    ]
+    for k in 0..way.len() {
+        let i = way.len() - 1 - k
+        items.push(strata.ui.item("go $i", way[i].name, icon: place_icon(way[i].at, app.home), checked: .Some(k == 0)))
+    }
+    ui.open_menu(id, x, y, items)
+}
+
+priv fn chose_way(mut app: strata.view.App, way: [Crumb], a: str) {
+    let words = a.split(" ")
+    if words.len() != 2 { return }
+    let n = std.text.parse_u64(words[1]) ?? return
+    if n >= way.len() { return }
+    let to = way[n].at.clone()
+    match words[0] {
+        "tab" => app.todo.push(.NewTab { to, behind: true }),
+        "window" => app.todo.push(.NewWindow { to }),
+        _ => if n + 1 < way.len() { app.win.tabs[app.win.at].b.go_above(to) },
+    }
+}
+
+// ---- typing
+
+priv const ROWS: u64 = 8
+
+priv fn typing(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let high = ui.look.control
+    let row = b.center(b.w, high)
+    let id = strata.ui.id("location").at(app.shell.path.times)
+    let no = ui.icon_button(id.with("no"), row.cut_right(high, ui.look.xxs), "x", with_keys(app, "Cancel (%{keys})", "Cancel", .Escape), color: ui.look.icon_accent)
+    let yes = ui.icon_button(id.with("yes"), row.cut_right(high, ui.look.xxs), "check", with_keys(app, "Navigate (%{keys})", "Navigate", .Enter), color: ui.look.icon_accent)
+    let count = app.shell.path.offers.len()
+    if count > 0 {
+        let step: Option<i64> = if ui.key("Down") { .Some(1) } else if ui.key("Up") { .Some(-1) } else if ui.key("Page_Down") { .Some(5) } else if ui.key("Page_Up") { .Some(-5) } else { .None }
+        if step is .Some(by) { app.shell.path.chosen = .Some(stepped(app.shell.path.chosen, by, count)) }
+    }
+    if ui.key("Tab") { if app.shell.path.find.busy() { app.shell.path.waits = true } else { app.shell.path.complete() } }
+    let e = ui.field(id, row, mut app.shell.path.text, strata.words.t("Location"), hint: strata.words.t("Enter a path or URI…"), style: .Some(ui.look.ui_compact), pad: 6.0)
+    let take: Option<u64> = .None
+    if count > 0 { take = offers(mut ui, mut app, id, row) }
+    if e.submitted || yes {
+        ui.take_key()
+        if app.shell.path.chosen is .Some(i) && !yes { take = .Some(i) } else { go_typed(mut ui, mut app); return }
+    }
+    if take is .Some(i) {
+        app.shell.path.text = app.shell.path.offers[i].text.clone()
+        go_typed(mut ui, mut app)
+        return
+    }
+    if e.cancelled || no || e.lost && !ui.over(row) {
+        if e.cancelled { ui.take_key() }
+        app.shell.path.end(mut app.files)
+        return
+    }
+    if app.shell.path.text != app.shell.path.asked {
+        app.shell.path.asked = app.shell.path.text.clone()
+        let text = app.shell.path.text.clone()
+        let found = app.shell.path.find.ask(mut app.files, text, base_of(app.win.tabs[app.win.at]), app.home.text, prefs(app).show_hidden)
+        if found is .Some(f) { app.shell.path.arrive(f) }
+    }
+}
+
+/// What a path without a slash at its start is taken from.
+priv fn base_of(t: strata.view.Tab) -> Option<[u8]> from { t } {
+    if t.b.here() is .Some(l) { if !l.remote { return .Some(l.text) } }
+    .None
+}
+
+/// The row that the keys come to from `at`, or from the field.
+pub fn stepped(at: Option<u64>, by: i64, count: u64) -> u64 {
+    let last = count.to_i64() - 1
+    match at {
+        .Some(i) => std.num.clamp(i.to_i64() + by, 0, last).to_u64(),
+        .None => if by > 0 { 0 } else { last.to_u64() },
+    }
+}
+
+priv fn offers(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, field: strata.ui.Box) -> Option<u64> needs { strata.ui.Kit } {
+    let n = app.shell.path.offers.len()
+    let high = ui.look.row_list
+    let pad = ui.look.xxs
+    let b = strata.ui.box(field.x, field.bottom() + ui.look.xs, field.w, std.num.min(n, ROWS).to_f64() * high + 2.0 * pad)
+    ui.layer(.Popover)
+    ui.shadow(b, 16.0, 4.0, ui.look.radius_md)
+    ui.surface(b, ui.look.surface_raised, ui.look.radius_md)
+    let _ = ui.area(id.with("offers"), b)
+    let list = id.with("list")
+    let rows = ui.list(list, b.inset(pad), n, high)
+    let taken: Option<u64> = .None
+    for i in rows.first..rows.end {
+        let r = rows.row(i)
+        let t = ui.area(id.with("offer").at(i), r)
+        if t.hovered || app.shell.path.chosen == .Some(i) { ui.fill(r, ui.look.hover, ui.look.radius_sm) }
+        if t.clicked { taken = .Some(i) }
+        let s: view strata.fs.browser.Suggestion = app.shell.path.offers[i]
+        let c = r.trim(left: ui.look.sm, right: ui.look.sm)
+        ui.icon(c.cut_left(ui.look.icon_md, ui.look.sm), "folder", ui.look.icon_accent)
+        let small = ui.look.small.in_color(ui.look.text_muted)
+        let _ = ui.label(c.cut_right(std.num.min(ui.text_width(s.hint, small).ceil(), c.w / 2.0), ui.look.sm), s.hint, small, .Right, true)
+        let st = ui.look.ui_compact
+        let head = s.name[0..s.matched].clone()
+        let w = ui.text_width(head, st)
+        let _ = ui.label(c, head, st.in_color(ui.look.text_accent))
+        let _ = ui.label(c.trim(left: w), s.name[s.matched..s.name.len].clone(), st)
+    }
+    ui.list_end(rows)
+    if app.shell.path.chosen is .Some(i) { ui.reveal_row(list, i, high) }
+    ui.layer_end()
+    taken
+}
+
+priv fn go_typed(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let (text, _) = strata.fs.browser.split_secret(app.shell.path.text)
+    app.shell.path.end(mut app.files)
+    let n = app.win.at
+    let p = strata.fs.browser.typed_place(text, base_of(app.win.tabs[n]), app.home.text) catch {
+        strata.fs.browser.BadPlace { why } => {
+            app.shell.path.typed_for = .None
+            ui.toast(why, danger: true)
+            return
+        },
+    }
+    app.shell.path.typed = text
+    app.shell.path.typed_for = .Some(p.at.clone())
+    app.win.tabs[n].b.go_typed(p.at)
+}
