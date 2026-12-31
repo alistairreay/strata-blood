@@ -74,9 +74,11 @@ struct Job {
     from: Vec<strata.fs.Location>,
     /// The number of the question that is open.
     question: u64 = 0,
+    /// It waits for an answer.
+    asks: bool = false,
     /// Its question was closed without an answer.
     called_off: bool = false,
-    /// It does more than look at what there is.
+    /// It does more than look at what there is, or has changed something.
     begun: bool = false,
     stopped: bool = false,
     /// When its card is due.
@@ -130,8 +132,13 @@ fn Desk.new(move bins: strata.ops.Bins) -> Desk needs { strata.sys.Sys } {
     Desk { ready, bins, lines: Vec.new_linear(), out: std.sync.Shared.new_mutex(Outbox { left: Vec.new_linear() }), mounts: std.sync.Shared.new_mutex(strata.ops.Mounts {}) }
 }
 
-/// Whether something runs or waits, in all tabs or in one.
-fn Desk.is_busy(d: Desk, tab: u64 = 0) -> bool { d.jobs.any(|j| !j.order.kind.only_looks() && (tab == 0 || j.order.tab == tab)) || d.waiting.any(|w| tab == 0 || w.1.tab == tab) }
+/// Whether something runs or waits, in all tabs or in one. What asks before it has changed anything
+/// doesn't count, nor what waits for it: that is dropped with its tab, and nothing is done.
+fn Desk.is_busy(d: Desk, tab: u64 = 0) -> bool {
+    d.jobs.any(|j| !j.order.kind.only_looks() && !j.only_asks() && (tab == 0 || j.order.tab == tab))
+        || d.waiting.any(|w| (tab == 0 || w.1.tab == tab) && !d.jobs.any(|j| j.order.tab == w.1.tab && j.only_asks()))
+}
+priv fn Job.only_asks(j: Job) -> bool { j.asks && !j.begun }
 /// Whether the next operation of this tab has to wait.
 fn Desk.in_front(d: Desk, tab: u64) -> bool { d.jobs.any(|j| j.order.tab == tab && j.order.kind.in_front()) }
 /// Whether one of this kind runs, in any tab.
@@ -200,9 +207,10 @@ fn Desk.take(mut d: Desk, now: i64) -> (Vec<News>, bool) needs { strata.sys.Sys 
         for k in 0..d.jobs.len() {
             if d.jobs[k].id != l.id || d.jobs[k].order.kind.only_looks() { continue }
             let (question, news, phase, count, name) = std.sync.Shared.with_mutex(l.board, { mut b => (std.mem.replace(mut b.question, .None), std.mem.take(mut b.news), b.phase, b.count, b.name.clone()) })
-            if !news.is_empty() { out.push(.Went(news)) }
-            if phase != .Preparing { d.jobs[k].begun = true }
-            if question is .Some(q) { out.push(.Asks(l.id, q)) }
+            let changes = !news.is_empty()
+            if changes { out.push(.Went(news)) }
+            if phase != .Preparing || count.items != 0 || changes { d.jobs[k].begun = true }
+            if question is .Some(q) { d.jobs[k].asks = true; out.push(.Asks(l.id, q)) }
             if d.jobs[k].question != 0 { continue }
             if d.jobs[k].shows_at > now { next = std.num.min(next, d.jobs[k].shows_at); continue }
             if !turn { next = std.num.min(next, d.next); continue }
@@ -245,7 +253,7 @@ priv fn Post.finish(move l: Post) needs { strata.sys.Sys } {
 
 /// Tells an operation what was answered. It is waiting for that.
 fn Desk.answer(mut d: Desk, id: u64, a: strata.ops.Answer) needs { strata.sys.Sys } {
-    for k in 0..d.jobs.len() { if d.jobs[k].id == id { d.jobs[k].question = 0 } }
+    for k in 0..d.jobs.len() { if d.jobs[k].id == id { d.jobs[k].question = 0; d.jobs[k].asks = false } }
     d.next = 0
     for l in d.lines.view_linear() { if l.id == id { std.sync.Shared.with_mutex(l.board, { mut b => b.answer = .Some(a) }); strata.fs.ring(l.wake) } }
 }
@@ -253,7 +261,7 @@ fn Desk.answer(mut d: Desk, id: u64, a: strata.ops.Answer) needs { strata.sys.Sy
 /// Stops an operation, soon: what it began with is put back first. True if there is such a one.
 fn Desk.stop(mut d: Desk, id: u64) -> bool needs { strata.sys.Sys } {
     let found = false
-    for k in 0..d.jobs.len() { if d.jobs[k].id == id { d.jobs[k].stopped = true; d.jobs[k].question = 0; found = true } }
+    for k in 0..d.jobs.len() { if d.jobs[k].id == id { d.jobs[k].stopped = true; d.jobs[k].question = 0; d.jobs[k].asks = false; found = true } }
     d.next = 0
     for l in d.lines.view_linear() { if l.id == id { std.sync.Shared.with_mutex(l.board, { mut b => b.cancelled = true }); strata.fs.ring(l.wake) } }
     found
