@@ -73,6 +73,7 @@ nothing from `omacam-blood`: it is GPL, this program is MIT.
     tests/real-servers                # connecting and copying with a real SSH and Samba server, as root
     tools/build                       # release build into out/strata
     tools/build armv7                 # the same for ARMv7, and a smoke test under qemu
+    tools/test-cage-armv7             # before every release: that program with a kernel for ARM: the cage, programs in it, a video
 
 GitHub builds only what is tagged or started by hand, to save its minutes: don't start it, test here.
 

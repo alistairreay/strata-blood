@@ -1,0 +1,160 @@
+#!/usr/bin/python3
+"""Runs the tests of the previews on 32-bit ARM with a Linux kernel of its own, in qemu-system-arm: with bubblewrap,
+Landlock and the filters for system calls, which tools/test-armv7 can't have, and with ffmpeg, poppler and ImageMagick
+for ARM. So it finds what only stops working inside the cage.
+
+    tools/build armv7 && tools/test-cage-armv7 [TARGET...] [-k TEXT]        as root, before every release
+
+Without TARGET it is src/preview, and a small video with sound is played to its end. The program is out/strata-armv7. Everything
+is fetched from Ubuntu once and kept in ~/.cache/strata-armv7-tests (half a GB); nothing is installed. No sound is heard in there,
+and how long something takes there says little about a tablet.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.realpath(__file__))
+loader = importlib.machinery.SourceFileLoader("armv7", f"{HERE}/test-armv7")
+armv7 = importlib.util.module_from_spec(importlib.util.spec_from_loader("armv7", loader))
+loader.exec_module(armv7)
+
+AT = os.path.join(armv7.AT, "cage")
+LIBS = "usr/lib/arm-linux-gnueabihf"
+WANTED = ["ffmpeg", "ffmpegthumbnailer", "imagemagick", "libpoppler-glib8t64", "bubblewrap", "busybox-static"]
+KERNEL = "linux-image-generic-hwe-24.04"
+AMD64 = "".join(f"deb [arch=amd64 {armv7.KEYS}] http://archive.ubuntu.com/ubuntu {s} main universe\n" for s in ("noble", "noble-updates"))
+# These make their videos first, or wait for so many pictures in a second: too much for a processor that is imitated.
+SLOW = "all kinds of files|all kinds of pictures|it is told to stop|files that break off|a whole file at a glance"
+TOOLS = "sh mkfifo truncate mount cat ls chmod ln cp mv rm mkdir sleep timeout kill ps poweroff true tail grep"
+
+
+def needs(name, sources, machine, status, packages):
+    """All packages that these want, but for those that `status` has."""
+    at = os.path.join(armv7.KEEP, f"plan-{name}")
+    for d in ("state/lists/partial", "cache/archives/partial"):
+        os.makedirs(os.path.join(at, d), exist_ok=True)
+    for f, text in (("sources.list", sources), ("none", "")):
+        with open(f"{at}/{f}", "w") as out:
+            out.write(text)
+    options = [f"Dir::State={at}/state", f"Dir::Cache={at}/cache", f"Dir::Etc::sourcelist={at}/sources.list", "Dir::Etc::sourceparts=/dev/null",
+               f"Dir::State::status={status or at + '/none'}", f"APT::Architecture={machine}", f"APT::Architectures={machine}",
+               "APT::Sandbox::User=", "APT::Install-Recommends=false"]
+    more = [x for o in options for x in ("-o", o)]
+    subprocess.run(["apt-get", "-q", *more, "update"], check=True, stdout=subprocess.DEVNULL)
+    said = subprocess.run(["apt-get", "-q", *more, "-s", "install", *packages], check=True, capture_output=True, text=True).stdout
+    found = re.findall(r"^Inst (\S+)", said, re.M)
+    if name == "arm":
+        said = subprocess.run(["apt-cache", *more, "depends", KERNEL], check=True, capture_output=True, text=True).stdout
+        found += re.findall(r"Depends: (linux-image-[0-9]\S*)", said)[:1]
+    return found
+
+
+def things(name, *how):
+    """The folder with these packages in it: fetched once."""
+    done = os.path.join(armv7.KEEP, name, "done")
+    at = f"{armv7.KEEP}/{name}/root" if os.path.exists(done) else armv7.fetch(name, how[0], how[1], needs(name, *how))
+    return at or sys.exit(1)
+
+
+def disk(arm, script):
+    root = f"{AT}/root"
+    shutil.rmtree(root, ignore_errors=True)
+    os.makedirs(AT, exist_ok=True)
+    subprocess.run(["cp", "-al", arm, root], check=True)
+    for d in ("proc", "sys", "dev", "tmp", "run", "root", "var/tmp", "etc"):
+        os.makedirs(f"{root}/{d}", exist_ok=True)
+    shutil.rmtree(f"{root}/boot")
+    busybox = "usr/bin/busybox" if os.path.exists(f"{root}/usr/bin/busybox") else "bin/busybox"
+    if not os.path.lexists(f"{root}/bin"):
+        os.symlink("usr/bin", f"{root}/bin")
+    elif not os.path.islink(f"{root}/bin"):
+        for f in os.listdir(f"{root}/bin"):
+            if not os.path.lexists(f"{root}/usr/bin/{f}"):
+                os.rename(f"{root}/bin/{f}", f"{root}/usr/bin/{f}")
+        shutil.rmtree(f"{root}/bin")
+        os.symlink("usr/bin", f"{root}/bin")
+    for c in TOOLS.split():
+        if not os.path.lexists(f"{root}/usr/bin/{c}"):
+            os.symlink(os.path.basename(busybox), f"{root}/usr/bin/{c}")
+    # What the packages' own scripts would have done.
+    for link, to in ((f"{root}/usr/bin/convert", "convert-im6.q16"), (f"{root}/{LIBS}/libblas.so.3", "blas/libblas.so.3"),
+                     (f"{root}/{LIBS}/liblapack.so.3", "lapack/liblapack.so.3"), (f"{root}/usr/lib/ld-linux-armhf.so.3", "arm-linux-gnueabihf/ld-linux-armhf.so.3")):
+        if not os.path.lexists(link):
+            os.symlink(to, link)
+    shutil.copy(armv7.PROGRAM, f"{root}/usr/bin/tests")
+    shutil.copy(f"{armv7.TOP}/out/strata-armv7", f"{root}/usr/bin/strata")
+    with open(f"{root}/etc/passwd", "w") as f:
+        f.write("root:x:0:0:root:/root:/bin/sh\n")
+    with open(f"{root}/init", "w") as f:
+        f.write(script)
+    os.chmod(f"{root}/init", 0o755)
+    subprocess.run(["mke2fs", "-q", "-F", "-t", "ext4", "-d", root, f"{AT}/disk", "1200M"], check=True)
+    shutil.rmtree(root)
+
+
+def main():
+    if not os.path.exists(f"{armv7.TOP}/out/strata-armv7"):
+        sys.exit("First: tools/build armv7")
+    targets, text = sys.argv[1:], ""
+    if "-k" in targets:
+        i = targets.index("-k")
+        text = targets[i + 1]
+        del targets[i:i + 2]
+    arm = things("arm", armv7.SOURCES, "armhf", None, WANTED)
+    qemu = things("qemu-system", AMD64, "amd64", "/var/lib/dpkg/status", ["qemu-system-arm"])
+    armv7.CANT.clear()
+    tests = armv7.make(targets or ["src/preview"], ["build", "--dev", "--target", "linux-armv7", "--cpu", "cortex-a9", "--opt", "0", "--symbols", "-o", armv7.PROGRAM])
+    mine = [n for n, t in enumerate(tests) if text in t["name"] and not t["why"] and not re.search(SLOW, t["name"])]
+    hand = [n for n, t in enumerate(tests) if t["name"].endswith("a clip by hand")]
+    script = f"""#!/bin/sh
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev 2>/dev/null; mkdir -p /dev/shm
+mount -t tmpfs tmpfs /dev/shm; mount -t tmpfs tmpfs /tmp; chmod 1777 /tmp /dev/shm /var/tmp; ln -s /proc/self/fd /dev/fd
+export PATH=/usr/bin HOME=/root STRATA_TEST_PROGRAM=/usr/bin/strata
+for n in {" ".join(map(str, mine))}; do
+  timeout 120 tests $n > /tmp/log 2>&1 < /dev/null; c=$?
+  echo; echo "RESULT $n $c"; [ $c = 0 ] || tail -12 /tmp/log
+done
+"""
+    if hand and not text:
+        script += f"""ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=320x180:r=25:d=4 -f lavfi -i sine=d=4 -c:v libx264 -preset ultrafast -c:a aac /tmp/a.mp4
+STRATA_TEST_LOG=/tmp/said STRATA_TEST_CLIP=/tmp/a.mp4 STRATA_TEST_MS=30000 STRATA_TEST_PLANES=1 timeout 120 tests {hand[0]} < /dev/null
+echo; while read l; do echo "VIDEO $l"; done < /tmp/said
+"""
+    disk(arm, script + "echo; echo ALL DONE; sleep 1; poweroff -f\n")
+    lib = f"{qemu}/usr/lib/x86_64-linux-gnu"
+    kernel = [f for f in sorted(os.listdir(f"{arm}/boot")) if f.startswith("vmlinuz")][-1]
+    command = [f"{qemu}/usr/bin/qemu-system-arm", "-L", f"{qemu}/usr/share/qemu", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", "2", "-m", "1000",
+               "-nographic", "-no-reboot", "-nic", "none", "-kernel", f"{arm}/boot/{kernel}", "-drive", f"file={AT}/disk,if=none,id=d,format=raw",
+               "-device", "virtio-blk-device,drive=d", "-append", "root=/dev/vda rw init=/init console=ttyAMA0 panic=1 quiet"]
+    with open(f"{AT}/log", "wb") as f:
+        p = subprocess.Popen(command, env=dict(os.environ, LD_LIBRARY_PATH=lib), stdin=subprocess.DEVNULL, stdout=f, stderr=f)
+        try:
+            p.wait(int(os.environ.get("TEST_TIMEOUT", "1500")))
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    os.unlink(f"{AT}/disk")
+    with open(f"{AT}/log", errors="replace") as f:
+        said = f.read().replace("\r", "")
+    ended = {int(m[1]): m for m in re.finditer(r"^RESULT (\d+) (\d+)\n((?:(?!RESULT |VIDEO |ALL DONE).*\n)*)", said, re.M)}
+    bad = [n for n in mine if n not in ended or ended[n][2] != "0"]
+    for n in bad:
+        print(f"FAILED {tests[n]['name']} ({tests[n]['file']}):", f"{ended[n][2]}\n{ended[n][3].strip()}" if n in ended else "never ran")
+    video = "\n".join(re.findall(r"^VIDEO (.*)", said, re.M))
+    played = "State.Ended" in video and "no trouble" in video
+    if hand and not text:
+        print(("ok video: " if played else "FAILED video: ") + (video.split("\n")[-1] if played else video or "nothing"))
+        bad += [] if played else [hand[0]]
+    if "ALL DONE" not in said:
+        print(f"It didn't come to its end: {AT}/log")
+    print(f"{'FAILED' if bad else 'ok'} ran={len(ended)} of={len(mine)} failed={len(bad)} left out as too slow={sum(1 for t in tests if re.search(SLOW, t['name']))}")
+    return 1 if bad or not ended else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
