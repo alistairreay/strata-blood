@@ -1,0 +1,111 @@
+/// Choosing a folder by typing: which folders a text is about, and how they are written in a prompt.
+namespace strata.view.find
+
+/// Folders below `base` with these words. Without words `base` itself is meant first.
+struct Pick { base: Vec<u8>, query: str }
+/// Why a text can't choose a folder, by its key.
+struct NoPick { why: str }
+
+priv const PLACES: [str; 10] = ["smb", "sftp", "ftp", "ftps", "dav", "davs", "trash", "network", "recent", "file"]
+
+priv fn until(s: str, c: u8) -> Option<u64> {
+    let d: [u8] = s
+    let at = std.bytes.find_byte(d, 0, d.len(), c)
+    if at < d.len() { .Some(at) } else { .None }
+}
+priv fn is_scheme(s: str) -> bool {
+    let d: [u8] = s
+    if d.is_empty() || !std.text.is_ascii_alpha(d[0]) { return false }
+    for c in d { if !(std.text.is_ascii_alnum(c) || c == '+' || c == '.' || c == '-') { return false } }
+    true
+}
+priv fn is_place(scheme: str) -> bool { for p in PLACES { if p == scheme { return true } }; false }
+priv fn is_word(s: str) -> bool {
+    for c in s.chars() { if std.text.is_whitespace(c) { return false } }
+    !s.is_empty()
+}
+
+/// Whether it names a place on a server, or tries to.
+fn names_server(text: str) -> bool {
+    if text.starts_with("//") || text.starts_with("\\") { return true }
+    let first = text[0..until(text, '/') ?? text.len].clone()
+    if until(first, ':') is .Some(n) {
+        let scheme = first[0..n].clone()
+        if is_scheme(scheme) && (text[n + 1..text.len].clone().starts_with("//") || is_place(std.text.ascii_lower_str(scheme))) { return true }
+    }
+    let .Some(at) = until(first, '@') else { return false }
+    let rest = first[at + 1..first.len].clone()
+    let .Some(end) = until(rest, ':') else { return false }
+    is_word(first[0..at].clone()) && is_word(rest[0..end].clone())
+}
+
+/// Cuts a path after its last slash. Nothing for a text that is no path but only words.
+priv fn cut_path(text: str) -> Option<(str, str)> {
+    if text == "~" || text == ".." { return .Some((text.clone(), "")) }
+    if !(text.starts_with("/") || text.starts_with("~/") || text.starts_with("./") || text.starts_with("../")) { return .None }
+    let slash = text.len - 1
+    while text.byte(slash) != '/' { slash -= 1 }
+    let last = text[slash + 1..text.len].clone()
+    if last == "." || last == ".." { return .Some((text.clone(), "")) }
+    .Some((text[0..slash + 1].clone(), last))
+}
+
+fn pick_of(text: str, here: [u8], home: [u8]) -> Option<Pick> fails { NoPick } {
+    let s = "${text.trim()}"
+    if s.is_empty() { return .None }
+    if names_server(s) { fail NoPick { why: "Only local folders can be chosen" } }
+    if s.starts_with("~") && s != "~" && !s.starts_with("~/") { fail NoPick { why: "Only ~ and ~/ are supported" } }
+    let .Some((stem, query)) = cut_path(s) else {
+        if here.is_empty() { fail NoPick { why: "Type a full path here" } }
+        return .Some(Pick { base: here.to_vec(), query: s })
+    }
+    let d: [u8] = stem
+    if d[0] != '/' && d[0] != '~' && here.is_empty() { fail NoPick { why: "Type a full path here" } }
+    let full = if d[0] == '/' { d.to_vec() } else if d[0] == '~' { strata.fs.join_path(home, d[std.num.min(d.len(), 2)..d.len()]) } else { strata.fs.join_path(here, d) }
+    .Some(Pick { base: strata.fs.normal_path(full), query: "${query.trim()}" })
+}
+
+/// The folder that a path names by itself, whether there is one or not.
+fn typed_folder(text: str, here: [u8], home: [u8]) -> Option<Vec<u8>> {
+    if cut_path("${text.trim()}") is .None { return .None }
+    let p = pick_of(text, here, home) catch { NoPick { .. } => return .None }
+    let .Some(p) = p else { return .None }
+    .Some(if p.query.is_empty() { p.base } else { strata.fs.normal_path(strata.fs.join_path(p.base, p.query)) })
+}
+
+/// How Tab writes a folder: from the one that is open if it is in there, or from the home folder.
+fn path_to_type(folder: [u8], here: [u8], home: [u8]) -> str {
+    for (from, start) in [(here, "./"), (home, "~/")] {
+        if from.is_empty() || !strata.fs.path_within(folder, from) { continue }
+        if folder.len() <= from.len() { return start.clone() }
+        let rest = std.text.from_utf8_lossy(folder[if from[from.len() - 1] == '/' { from.len() } else { from.len() + 1 }..folder.len()])
+        return "$start$rest/"
+    }
+    let all = std.text.from_utf8_lossy(folder)
+    if all.ends_with("/") { all } else { "$all/" }
+}
+
+/// Hidden folders are looked at when a word is about one.
+fn asks_hidden(query: str) -> bool {
+    let word = ""
+    let start = true
+    for c in query.chars() {
+        if std.text.is_whitespace(c) { word = ""; start = true; continue }
+        if start && (c == '!' || c == '^' || c == '\'') { continue }
+        if c == '.' && (start || word == "/") { return true }
+        start = false
+        word = if c == '/' { "/" } else { "" }
+    }
+    false
+}
+
+/// One that can be chosen.
+struct Choice { path: Vec<u8>, name: str, place: str }
+fn choice_of(path: [u8], home: [u8]) -> Choice {
+    let name = strata.fs.base_name(path)
+    let at = strata.fs.Location.local(path)
+    Choice {
+        path: path.to_vec(), name: std.text.from_utf8_lossy(if name.is_empty() { path } else { name }),
+        place: if at.parent() is .Some(up) { strata.view.act.compact(up, strata.fs.Location.local(home)) } else { "" },
+    }
+}
