@@ -79,7 +79,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out, an item moved onto itself under another address. More than 32 moves on a WebDAV server, where GVfs alone hangs. Tested with real SFTP, SMB, WebDAV and FTP servers, and in the window with a real SSH server from a window to a real server
 - [~] Renaming, new files and folders, deleting and the trash on servers, undo and redo. The same
 - [x] The size of folders, the owner, type and free space of things on servers, for Properties
-- [~] Changing permissions on servers, of one item, not of a link. With real SFTP (GVfs sends only the nine bits for reading, writing and executing) and as administrator; SMB, WebDAV and FTP have none and say so. Properties doesn't ask yet
+- [x] Changing permissions on servers, of one item, not of a link. With real SFTP (GVfs sends only the nine bits for reading, writing and executing) and as administrator; SMB, WebDAV and FTP have none and say so. Properties asks for it and shows what the server then says
 - [x] Files fetched for previews: at most 64 MB (films 256 MB), four at a time, readable for their user only, removed afterwards
 - [x] Administrator access through `admin://`: refused and given. With the real backend of GVfs and a stand-in for polkit
 - [~] Network: the folder, and why it is empty. No other device answered here
