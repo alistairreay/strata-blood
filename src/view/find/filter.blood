@@ -1,0 +1,282 @@
+/// The filter of one folder. Each tab has one.
+///
+/// For a folder on this machine the text is a question to the search, whose answer takes the place
+/// of the entries, the best first. Otherwise, and as long as nothing searches, it only leaves out
+/// entries of what is listed.
+namespace strata.view.find
+
+/// A question is asked when the text stayed the same for so long.
+priv const PAUSE: i64 = 40
+
+pub struct Filter {
+    pub open: bool = false,
+    /// The view, the column and the folder it is open in.
+    pub mode: strata.view.Mode = .Columns,
+    pub depth: u64 = 0,
+    pub folder: strata.fs.Location = strata.fs.Location { remote: false, text: [] },
+    /// Results come from a search.
+    pub searches: bool = false,
+    pub text: str = "",
+    /// Another one for each folder, so that the field forgets what was typed for the last.
+    pub number: u64 = 0,
+    /// The field has the keyboard, as of the last pass; and it should get it.
+    pub focused: bool = false,
+    pub wanted: bool = false,
+    /// The text as it was before the last key.
+    priv typed: str = "",
+    /// What the rows answer.
+    priv answered: Option<str> = .None,
+    priv edited: bool = false,
+    /// A row was chosen since the text changed, so Enter isn't for the first one any more.
+    priv chosen: bool = false,
+    priv chosen_late: bool = false,
+    priv scrolled: bool = false,
+    /// The column had the keyboard since the filter was opened.
+    priv seen: bool = false,
+    priv descent: Option<Descent> = .None,
+    // What is asked of the search.
+    pub ask_at: i64 = std.i64.MAX,
+    /// The number of the question, 0 for none.
+    pub question: u64 = 0,
+    pub waiting: bool = false,
+    pub reading: bool = false,
+    pub partial: Option<str> = .None,
+    /// Hidden files as they were for the last question.
+    pub hidden: bool = false,
+}
+
+pub fn Filter.new() -> Filter { Filter {} }
+
+/// `/` was typed over a text: into the first folder it finds, once that is settled.
+priv struct Descent { generation: u64, query: str }
+
+/// What the caller does after a change.
+@derive(Copy)
+pub struct Next {
+    /// Put the cursor of the field here.
+    pub caret: Option<u64> = .None,
+    /// A question must be cancelled.
+    pub stop: bool = false,
+}
+
+/// If `after` is `before` with a `/` typed into it or over a part of it: where that was.
+pub fn slash_over(before: str, after: str) -> Option<u64> {
+    let (a, z) = (std.bytes.of_str(before), std.bytes.of_str(after))
+    let start: u64 = 0
+    while start < a.len() && start < z.len() && a[start] == z[start] { start += 1 }
+    // Not into the middle of a character.
+    while start > 0 && start < a.len() && a[start] & 0xc0 == 0x80 { start -= 1 }
+    if start >= z.len() || z[start] != '/' { return .None }
+    let tail = z.len() - start - 1
+    if tail > a.len() - start { return .None }
+    let from = a.len() - tail
+    if from < a.len() && a[from] & 0xc0 == 0x80 { return .None }
+    if a[from..a.len()] != z[start + 1..z.len()] { return .None }
+    .Some(from)
+}
+
+/// Opens it in a column. With a text, that is as good as typed.
+pub fn Filter.begin(mut f: Filter, b: strata.fs.browser.Browser, mode: strata.view.Mode, searches: bool, move text: str) {
+    let .Some(at) = b.here() else { return }
+    if !f.open || f.depth != b.active || f.folder != at {
+        let number = f.number + 1
+        f = Filter { open: true, mode, depth: b.active, folder: at.to_owned(), searches: searches && !at.remote, number, hidden: b.options.show_hidden }
+    }
+    f.wanted = true
+    if text != "" { f.text = text }
+}
+
+/// Closes it; the folder is shown as it was.
+pub fn Filter.end(mut f: Filter, mut b: strata.fs.browser.Browser, types: strata.fs.Types) -> Next {
+    let stop = f.question != 0
+    if f.open { f.show_all(mut b, types) }
+    f = Filter { number: f.number }
+    Next { stop }
+}
+
+priv fn Filter.show_all(mut f: Filter, mut b: strata.fs.browser.Browser, types: strata.fs.Types) {
+    if f.searches { if b.finds(f.depth) { b.leave_found() } }
+    else if f.is_here(b) { b.columns[f.depth].set_filter("", types) }
+    f.forget()
+    f.ask_at = std.i64.MAX
+    f.question = 0
+    f.waiting = false
+    f.reading = false
+    f.partial = .None
+    f.descent = .None
+}
+priv fn Filter.forget(mut f: Filter) {
+    f.answered = .None
+    f.edited = false
+    f.chosen = false
+    f.chosen_late = false
+    f.scrolled = false
+}
+
+/// The folder it was opened for is still there.
+pub fn Filter.is_here(f: Filter, b: strata.fs.browser.Browser) -> bool { b.at(f.depth) is .Some(l) && l == f.folder }
+pub fn Filter.is_blank(f: Filter) -> bool { f.text.trim().is_empty() }
+
+/// The text is another one.
+pub fn Filter.change(mut f: Filter, mut b: strata.fs.browser.Browser, types: strata.fs.Types, now: i64) -> Next {
+    if !f.is_here(b) { return Next {} }
+    let before = std.mem.replace(mut f.typed, f.text.clone())
+    if slash_over(before, f.text) is .Some(at) {
+        // The slash goes no further than the key: the field keeps what it was typed over.
+        f.descent = if before.trim().is_empty() { .None } else { .Some(Descent { generation: b.generation, query: before.clone() }) }
+        f.typed = before.clone()
+        f.text = before
+        return Next { caret: .Some(at) }
+    }
+    f.descent = .None
+    f.edited = true
+    f.chosen_late = false
+    if f.is_blank() {
+        let stop = f.question != 0
+        f.show_all(mut b, types)
+        return Next { stop }
+    }
+    if !f.searches {
+        b.columns[f.depth].set_filter(f.text, types)
+        let _ = f.answer(f.text.clone())
+        f.to_top(mut b)
+        return Next {}
+    }
+    if !b.finds(f.depth) { b.show_found(f.depth, strata.fs.Listing.new(f.folder.clone()), true, types) }
+    f.ask_at = now + PAUSE
+    f.waiting = true
+    Next {}
+}
+
+/// The rows are for this text now. True if that is another one, and no row was chosen meanwhile.
+priv fn Filter.answer(mut f: Filter, text: str) -> bool {
+    let edited = std.mem.replace(mut f.edited, false)
+    let late = std.mem.replace(mut f.chosen_late, false)
+    let text = "${text.trim()}"
+    let other = edited || !(f.answered is .Some(t) && t == text)
+    f.answered = .Some(text)
+    if !other || late { return false }
+    f.chosen = false
+    f.scrolled = false
+    true
+}
+
+/// What the search found, for the text it was asked with. `reading` while there may be more.
+pub fn Filter.found(mut f: Filter, mut b: strata.fs.browser.Browser, text: str, move list: strata.fs.Listing, reading: bool, move partial: Option<str>, types: strata.fs.Types) {
+    if !f.open || !f.is_here(b) || f.text.trim() != text.trim() { return }
+    f.waiting = false
+    f.reading = reading
+    f.partial = partial
+    let other = f.answer(text)
+    b.show_found(f.depth, list, other, types)
+    f.to_top(mut b)
+}
+
+/// The first row is in sight as long as Enter is for it.
+priv fn Filter.to_top(f: Filter, mut b: strata.fs.browser.Browser) {
+    if f.focused && !f.scrolled && f.offers_first(b.columns[f.depth]) { b.columns[f.depth].look = b.columns[f.depth].rows[0] }
+}
+priv fn Filter.offers_first(f: Filter, c: strata.fs.browser.Column) -> bool {
+    f.answered.is_some() && !c.rows.is_empty() && !(f.chosen && c.sel.count() > 0)
+}
+
+/// A row was chosen.
+pub fn Filter.choose(mut f: Filter) {
+    if !f.open { return }
+    f.chosen = true
+    if f.edited { f.chosen_late = true }
+}
+
+/// The entry with the outline: what Enter opens while the text is typed.
+pub fn Filter.enter(f: Filter, b: strata.fs.browser.Browser) -> u32 {
+    if !f.open || !f.focused || !f.is_here(b) || !f.offers_first(b.columns[f.depth]) { return strata.fs.browser.NONE }
+    b.columns[f.depth].rows[0]
+}
+
+/// What Enter opens, or `NONE`: nothing while the rows are still those of an earlier text.
+pub fn Filter.target(f: Filter, b: strata.fs.browser.Browser) -> u32 {
+    if !f.open || !f.is_here(b) || f.is_blank() { return strata.fs.browser.NONE }
+    if f.answered is .Some(t) { if t != f.text.trim() { return strata.fs.browser.NONE } }
+    if f.searches && f.mode != strata.view.Mode.Columns { return f.landing(b) }
+    let c: view strata.fs.browser.Column = b.columns[f.depth]
+    if f.offers_first(c) { return c.rows[0] }
+    chosen_in(c, f.mode == strata.view.Mode.Columns)
+}
+
+/// Where Down goes from the field.
+pub fn Filter.landing(f: Filter, b: strata.fs.browser.Browser) -> u32 {
+    let c: view strata.fs.browser.Column = b.columns[f.depth]
+    if c.rows.is_empty() { return strata.fs.browser.NONE }
+    if f.offers_first(c) { return c.rows[0] }
+    let last = f.mode == strata.view.Mode.Columns
+    let one = chosen_in(c, last)
+    if one != strata.fs.browser.NONE { return one }
+    c.rows[if last { 0 } else { c.cursor_row() ?? 0 }]
+}
+
+/// The first or the last selected row.
+priv fn chosen_in(c: strata.fs.browser.Column, last: bool) -> u32 {
+    if c.sel.count() == 0 { return strata.fs.browser.NONE }
+    let out = strata.fs.browser.NONE
+    for id in c.rows {
+        if !c.sel.has(id) { continue }
+        out = id
+        if !last { break }
+    }
+    out
+}
+
+/// The entry that Space previews from the field.
+pub fn Filter.preview(f: Filter, b: strata.fs.browser.Browser) -> u32 {
+    if !f.open || !f.is_here(b) || f.is_blank() { return strata.fs.browser.NONE }
+    let c: view strata.fs.browser.Column = b.columns[f.depth]
+    if c.sel.count() == 0 || f.enter(b) != strata.fs.browser.NONE { return strata.fs.browser.NONE }
+    if c.cursor() is .Some(id) { if c.sel.has(id) { return id } }
+    chosen_in(c, false)
+}
+
+/// Goes into the folder that `/` was typed for, when what the text finds is settled. The filter
+/// stays open there, empty. True if it did.
+pub fn Filter.descend(mut f: Filter, mut b: strata.fs.browser.Browser, types: strata.fs.Types) -> bool {
+    let .Some(d) = f.descent else { return false }
+    if b.generation != d.generation || !f.open || !f.focused || !f.is_here(b) || f.text != d.query { f.descent = .None; return false }
+    if b.is_reading(f.depth) || (f.searches && (f.waiting || f.reading)) { return false }
+    f.descent = .None
+    let id = f.target(b)
+    if id == strata.fs.browser.NONE || !b.columns[f.depth].list.entries[id.to_u64()].is_folder() { return false }
+    let folder = b.columns[f.depth].list.location(id)
+    let (mode, searches, number) = (f.mode, f.searches, f.number + 1)
+    f.show_all(mut b, types)
+    f = Filter { open: true, mode, folder: folder.clone(), searches: searches && !folder.remote, number, wanted: true, hidden: b.options.show_hidden }
+    b.go_to(folder)
+    true
+}
+pub fn Filter.is_descending(f: Filter) -> bool { f.descent.is_some() }
+
+/// Whether it must close: the folder isn't shown any more, or the keyboard went to another
+/// column. `keyboard` tells whether the files or the filter have it, `elsewhere` that something
+/// else in the window has.
+pub fn Filter.is_left(mut f: Filter, b: strata.fs.browser.Browser, mode: strata.view.Mode, keyboard: bool, elsewhere: bool) -> bool {
+    if !f.open { return false }
+    if !f.is_here(b) { return true }
+    if mode != f.mode {
+        // Another view shows the folder with the keyboard: it stays if that is this one.
+        if b.active != f.depth { return true }
+        f.mode = mode
+        f.seen = false
+        return false
+    }
+    if mode != strata.view.Mode.Columns { return false }
+    if f.focused || (keyboard && b.active == f.depth) { f.seen = true; return false }
+    f.seen && !f.wanted && (elsewhere || keyboard)
+}
+
+/// What stands in place of the rows.
+pub fn Filter.says(f: Filter, b: strata.fs.browser.Browser) -> Option<str> needs { strata.sys.Sys } {
+    if !f.open || f.is_blank() || !f.is_here(b) || !b.columns[f.depth].rows.is_empty() { return .None }
+    if f.searches && f.waiting { return .Some(strata.words.t("Searching…")) }
+    if b.columns[f.depth].state is .Loading | .Failed(_) { return .None }
+    let none = strata.words.t("No matching files")
+    if f.partial is .Some(p) { return .Some(strata.words.sentences(none, p)) }
+    .Some(none)
+}
