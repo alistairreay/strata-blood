@@ -318,6 +318,38 @@ pub fn raw(s: str) -> Vec<u8> {
 /// A name for people: what is no UTF-8 is replaced.
 pub fn shown(name: [u8]) -> str { std.text.from_utf8_lossy(name) }
 
+/// What `openat2` does, for kernels before 5.6 and for qemu: one folder after the other, none of them a
+/// link.
+pub fn open_by_steps(dir: i32, name: [u8], flags: i32, mode: u32, within: u64) -> i32 needs { Calls } fails { Fault } {
+    // From the root of all, nothing can lead out.
+    if within & NO_SYMLINKS == 0 { return Calls.openat(dir, c_path(name), flags | CLOEXEC, mode) catch { std.os.Errno { code } => fail Fault.Io(code) } }
+    if name.len() == 0 { fail Fault.Io(NOENT) }
+    if name[0] == '/' { fail Fault.Io(XDEV) }
+    let here = if within & NO_XDEV != 0 { Option.Some(statx_at(dir, b"\0", EMPTY_PATH)?) } else { Option<Stat>.None }
+    let up = dir
+    defer { if up != dir { let _ = Calls.close(up) catch { std.os.Errno { .. } => 0i32 } } }
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(name, from, name.len(), '/')
+        let part = name[from..end]
+        let after = end
+        while after < name.len() && name[after] == '/' { after += 1 }
+        if part.eq(b"..") { fail Fault.Io(XDEV) }
+        let last = after >= name.len()
+        let how = if last { flags | nofollow() | CLOEXEC | (if end < name.len() { folder_flag() } else { 0 }) } else { PATHONLY | folder_flag() | nofollow() | CLOEXEC }
+        let fd = Calls.openat(up, c_path(part), how, if last { mode } else { 0 }) catch { std.os.Errno { code } => fail Fault.Io(code) }
+        if here is .Some(h) {
+            let s = statx_at(fd, b"\0", EMPTY_PATH) catch { _ => Stat { } }
+            if s.mount != h.mount || s.device != h.device { let _ = Calls.close(fd) catch { std.os.Errno { .. } => 0i32 }; fail Fault.Io(XDEV) }
+        }
+        if last { return fd }
+        if up != dir { let _ = Calls.close(up) catch { std.os.Errno { .. } => 0i32 } }
+        up = fd
+        from = after
+    }
+    fail Fault.Io(NOENT)
+}
+
 /// `path` as the kernel wants it.
 priv fn c_path(path: [u8]) -> Vec<u8> {
     let v: Vec<u8> = Vec.zeroed_u8(path.len() + 1)
@@ -351,7 +383,48 @@ priv fn statx_at(dir: i32, path: [u8], flags: i32) -> Stat needs { Calls } fails
     }
     if w[0] & 0x800 != 0 { s.birth = time_at(w, 10) }
     if !s.born() { s.handle = handle_of(dir, path, flags & EMPTY_PATH) }
+    // Kernels before 5.8 don't say it, and it only matters where another mount can begin.
+    if w[0] & 0x1000 == 0 {
+        s.mount = 0
+        if s.kind == .Folder {
+            if path.len() == 1 { s.mount = mount_number(read_whole(fd_info(dir))) } else {
+                let fd = Calls.openat(dir, path, PATHONLY | nofollow() | CLOEXEC, 0) catch { std.os.Errno { .. } => return s }
+                s.mount = mount_number(read_whole(fd_info(fd)))
+                let _ = Calls.close(fd) catch { std.os.Errno { .. } => 0i32 }
+            }
+        }
+    }
     s
+}
+
+pub fn fd_info(fd: i32) -> str { "/proc/self/fdinfo/$fd" }
+/// The mount that `/proc/self/fdinfo` names, or 0.
+pub fn mount_number(d: [u8]) -> u64 {
+    let key: [u8] = b"mnt_id:"
+    let from: u64 = 0
+    while from < d.len() {
+        let end = std.bytes.find_byte(d, from, d.len(), '\n')
+        if d[from..end].starts_with(key) {
+            let n: u64 = 0
+            for c in d[from + key.len()..end] { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+            return n
+        }
+        from = end + 1
+    }
+    0
+}
+priv fn read_whole(path: [u8]) -> Vec<u8> needs { Calls } {
+    let out: Vec<u8> = Vec.new()
+    let fd = Calls.openat(CWD, c_path(path), RDONLY | CLOEXEC | NONBLOCK, 0) catch { std.os.Errno { .. } => return out }
+    while true {
+        let at = out.len()
+        out.resize_u8(at + 4096, 0)
+        let n = natural(Calls.read(fd, mut out[at..]) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) })
+        out.truncate(at + n)
+        if n == 0 { break }
+    }
+    let _ = Calls.close(fd) catch { std.os.Errno { .. } => 0i32 }
+    out
 }
 
 /// On ext4 without birth times and on NFS, the handle tells a file from a later one with its number.
@@ -413,6 +486,7 @@ pub layer Files.Live: Files needs { Calls } {
             let fd = Calls.openat2(std.ffi.CLong.from_i64(437), std.ffi.CLong.from_i64(dir.to_i64()), path, how, strata.sys.word(24)) catch {
                 std.os.Errno { code } => {
                     if (code == AGAIN || code == INTR) && i < 15 { continue }
+                    if code == NOSYS { return open_by_steps(dir, name, flags, mode, within)? }
                     fail Fault.Io(code)
                 }
             }
@@ -651,12 +725,14 @@ pub layer Files.Live: Files needs { Calls } {
         let b = Words32 { }
         let _ = Calls.statx(fd, b"\0", EMPTY_PATH | DONT_SYNC, 0x4000 | 0x1000, mut b) catch { std.os.Errno { .. } => return 0 }
         // Older kernels number mounts from low numbers that they give again.
-        if b.w[0] & 0x4000 != 0 { b.w[18] } else { digest_two(b.w[18], b.w[17]) }
+        if b.w[0] & 0x4000 != 0 { return b.w[18] }
+        digest_two(if b.w[0] & 0x1000 != 0 { b.w[18] } else { mount_number(read_whole(fd_info(fd))) }, b.w[17])
     }
     fn now() -> Time {
         let ts = std.os.Timespec { sec: 0, nsec: 0 }
         let _ = Calls.clock_gettime(0, mut ts)
-        Time { sec: ts.sec, nsec: ts.nsec.to_u32() }
+        // With 32 bits, the nanoseconds follow in the same word.
+        if strata.sys.narrow() { Time { sec: ts.sec & 0xffff_ffff, nsec: ((ts.sec >> 32) & 0xffff_ffff).to_u32() } } else { Time { sec: ts.sec, nsec: ts.nsec.to_u32() } }
     }
     fn rest(ms: i64) { let _ = Calls.poll(b"", std.ffi.CULong.from_u64(0), ms.to_i32()) catch { std.os.Errno { .. } => 0 } }
     fn signal(fd: i32) { if fd >= 0 { let _ = Calls.write(fd, ONE) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } } }
@@ -665,19 +741,7 @@ pub layer Files.Live: Files needs { Calls } {
         if fd >= 0 { let _ = Calls.read(fd, mut b.view_of_mut()) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } } else { let _ = Calls.poll(b"", std.ffi.CULong.from_u64(0), 20) catch { std.os.Errno { .. } => 0 } }
     }
     fn random(mut buf: [u8]) { let _ = Calls.getrandom(mut buf, 0) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } }
-    fn text(path: [u8]) -> Vec<u8> {
-        let out: Vec<u8> = Vec.new()
-        let fd = Calls.openat(CWD, c_path(path), RDONLY | CLOEXEC | NONBLOCK, 0) catch { std.os.Errno { .. } => return out }
-        while true {
-            let at = out.len()
-            out.resize_u8(at + 4096, 0)
-            let n = natural(Calls.read(fd, mut out[at..]) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) })
-            out.truncate(at + n)
-            if n == 0 { break }
-        }
-        let _ = Calls.close(fd) catch { std.os.Errno { .. } => 0i32 }
-        out
-    }
+    fn text(path: [u8]) -> Vec<u8> { read_whole(path) }
 }
 
 @overflow(wrap)

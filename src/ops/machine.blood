@@ -1,0 +1,139 @@
+/// Whether the calls of `calls.blood` do on this machine what they should: 32-bit ones take 64-bit
+/// numbers in halves, and other structures. `tools/ops-check armv7` runs this for ARM.
+namespace strata.ops
+
+/// Where a file of 4.6 GB has something, and it is nowhere near what 32 bits can say.
+priv const ISLANDS: [u64; 4] = [100, (2 << 30) + 1, (4 << 30) - 150_000, 4_600_000_000]
+priv const ISLAND: u64 = 300 << 10
+
+@overflow(wrap)
+priv fn byte_at(at: u64) -> u8 { ((at * 31 + (at >> 8) * 7 + (at >> 31) * 13) & 0xff).to_u8() }
+priv fn island(at: u64) -> Vec<u8> {
+    let d: Vec<u8> = Vec.zeroed_u8(ISLAND)
+    for i in 0..ISLAND { d[i] = byte_at(at + i) }
+    d
+}
+/// Writes it, in pieces that end anywhere.
+priv fn plant_big(b: Bench, name: str) needs { Files } fails { Fault } {
+    let fd = Files.open(b.fd, name, RDWR | CREAT | EXCL, 0o640, 0)?
+    defer let_go(fd)
+    for at in ISLANDS { write_all(fd, island(at), at)? }
+    must(Files.set_size(fd, ISLANDS[3] + ISLAND + 70_000))?
+    must(Files.set_times(fd, Time { sec: 1_000_000_007, nsec: 123_456_789 }, Time { sec: 1_700_000_001, nsec: 987_654_321 }))?
+}
+/// What is wrong with a copy, or nothing.
+priv fn big_wrong(b: Bench, name: str) -> str needs { Files } { look_at_big(b, name) catch { f => "can't be read: ${fault_word(f)}" } }
+priv fn look_at_big(b: Bench, name: str) -> str needs { Files } fails { Fault } {
+    let fd = Files.open(b.fd, name, RDONLY, 0, 0)?
+    defer let_go(fd)
+    let s = Files.stat_fd(fd)?
+    if s.size != ISLANDS[3] + ISLAND + 70_000 { return "is ${s.size} bytes long" }
+    if s.blocks * 512 > 8 << 20 { return "takes ${s.blocks * 512} bytes on the disk" }
+    if s.mode & 0o7777 != 0o640 { return "has other permissions" }
+    if s.mtime != (Time { sec: 1_700_000_001, nsec: 987_654_321 }) { return "has the time ${s.mtime.sec}.${s.mtime.nsec}" }
+    let buf: Vec<u8> = Vec.zeroed_u8(1000)
+    for at in ISLANDS {
+        for from in [at, at + 131_071, at + ISLAND - 1000] {
+            let n = Files.read_at(fd, mut buf.view_of_mut(), from)?
+            if n != 1000 { return "gives $n bytes at $from" }
+            for i in 0..n { if buf[i] != byte_at(from + i) { return "is wrong at ${from + i}" } }
+        }
+        // Nothing beside it.
+        if at > 100 {
+            let _ = Files.read_at(fd, mut buf.view_of_mut(), at - 1000)?
+            if buf.any(|x| x != 0) { return "is not empty before $at" }
+        }
+        let data = Files.seek(fd, if at > 4096 { at - 4096 } else { at }, false)?
+        if data > at || data + 8192 < at { return "has data at $data, not $at" }
+        let hole = Files.seek(fd, at, true)?
+        if hole < at + ISLAND || hole > at + ISLAND + (1 << 20) { return "has a hole at $hole after $at" }
+    }
+    ""
+}
+
+priv struct Findings { bad: u64 = 0 }
+priv fn Findings.note(mut f: Findings, what: str, wrong: str) needs { strata.sys.Sys } {
+    if wrong != "" { f.bad += 1 }
+    let _ = strata.sys.put(1, "${if wrong == "" { "ok  " } else { "BAD " }} $what${if wrong == "" { "" } else { ": $wrong" }}\n")
+}
+priv fn yes(ok: bool, wrong: str) -> str { if ok { "" } else { wrong.clone() } }
+
+/// How many items are in a folder. Its contents may be too big to look at.
+priv fn count_in(b: Bench, name: str) -> u64 needs { Files } { (at(b.fd, name).names() catch { _ => Names { } }).len() }
+
+/// Answers how much is wrong. `now` is the time by another clock, `other` a folder on another disk.
+/// The files stay in `place`, for others to compare.
+pub fn check_machine(w: World, place: str, other: str, now: i64) -> u64 needs { Files, Job, strata.sys.Sys, std.tasks.Tasks } fails { Fault } {
+    let f = Findings { }
+    let b = Bench { path: raw(place), fd: open_folder(raw(place))? }
+    defer let_go(b.fd)
+    f.note("the clock", yes((Files.now().sec - now).abs() < 100, "it says ${Files.now().sec}"))
+    b.folder("from")
+    b.folder("to")
+    plant_big(b, "from/big")?
+    f.note("written at 100, 2 GB + 1, across 4 GB, at 4.6 GB", big_wrong(b, "from/big"))
+    let fd = Files.open(b.fd, "from/big", RDWR, 0, 0)?
+    f.note("written back", yes(Files.write_back(fd, ISLANDS[3], ISLAND, true) == 0, "refused"))
+    f.note("a range that is none", yes(Files.write_back(fd, 1 << 63, 1, true) == INVAL, "not refused"))
+    let room = Files.room(fd)?
+    f.note("the disk's room", yes(room.total > 1 << 20 && room.free <= room.total && room.total < 1 << 50 && room.name_max == 255, "${room.free} of ${room.total}, names ${room.name_max}"))
+    let_go(fd)
+
+    // Every way that the data of a file can go.
+    for (name, rule) in [
+        ("shared or in the kernel", Rule { op: "none" }),
+        ("in the kernel, which stops in the middle", Rule { op: "copy_range", code: XDEV, skip: 1, times: 1 }),
+        ("in the kernel, which is interrupted", Rule { op: "copy_range", code: INTR, skip: 2, times: 3 }),
+        ("read and written", Rule { op: "copy_range", code: XDEV, times: 1000 }),
+        ("read and written, interrupted", Rule { op: "write", code: INTR, skip: 3, times: 4 }),
+    ] {
+        w.reset(Trouble { })
+        if name != "shared or in the kernel" { w.fails(Rule { op: "reflink", code: OPNOTSUPP, times: 1000 }) }
+        if name == "read and written, interrupted" { w.fails(Rule { op: "copy_range", code: XDEV, times: 1000 }) }
+        w.fails(rule.clone())
+        let r = run(b, ["from/big"], .Copy, .KeepBoth)
+        let saved = if r.made.len() == 1 { shown(r.made[0][b.path.len() + 1..]) } else { "to/big" }
+        f.note("copied, $name", if r.why != "" { r.why } else { big_wrong(b, saved) })
+    }
+    // Cut off, and once more.
+    for n in [3i64, 6, 9] {
+        w.reset(Trouble { })
+        w.fails(Rule { op: "reflink", code: OPNOTSUPP, times: 1000 })
+        std.sync.Shared.with_mutex(w.board, { mut x => x.stop_at = n })
+        b.folder("cut$n")
+        let r = run(b, ["from/big"], .Copy, .Ask, "cut$n")
+        f.note("cancelled at $n", yes(r.cancelled && count_in(b, "cut$n") == 0, if r.cancelled { "${count_in(b, "cut$n")} items stay" } else { "it was done before" }))
+        w.reset(Trouble { })
+        let r = run(b, ["from/big"], .Copy, .Ask, "cut$n")
+        f.note("and copied again", if r.why != "" { r.why } else { big_wrong(b, "cut$n/big") })
+    }
+    // To another disk and back: read again before the source is deleted.
+    w.reset(Trouble { })
+    let far = Bench.within(other)
+    defer far.drop()
+    let r = paste(Paste { items: [b.at("cut3/big")], to: far.path.clone(), how: .Move, choice: .Ask }, bin_of(b))
+    f.note("moved to another disk", if r.why != "" { r.why } else if count_in(b, "cut3") > 0 { "it is still there" } else { big_wrong(far, "big") })
+    let back = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
+    f.note("and back", if back.why != "" { back.why } else if count_in(far, ".") > 0 { "it is still there" } else { big_wrong(b, "cut3/big") })
+
+    // Small things.
+    b.folder("small")
+    assert Files.make_node(b.fd, "small/pipe", .Pipe, 0o600) == 0
+    b.write("small/a", "alpha")
+    b.link("small/l", "a")
+    f.note("hard links", yes(Files.link(b.fd, "small/a", b.fd, "small/b") == 0 && Files.stat(b.fd, "small/b", false)?.links == 2, "none"))
+    let _ = Files.set_times_at(b.fd, "small/l", Time { sec: 5, nsec: 6 }, Time { sec: 7, nsec: 8 })
+    let r = run(b, ["small"], .Copy)
+    let l = Files.stat(b.fd, "to/small/l", false)?
+    f.note("a folder with a pipe and links", if r.why != "" { r.why } else { yes(Files.stat(b.fd, "to/small/pipe", false)?.kind == .Pipe && b.read("to/small/b") == "alpha" && l.kind == .Link && l.mtime == (Time { sec: 7, nsec: 8 }) && Files.stat(b.fd, "to/small/a", false)?.links == 2, "not the same") })
+    b.folder("home")
+    let r = throw_away(some(b, ["to/small"]), bin_of(b))
+    let note = b.read("home/Trash/info/small.trashinfo")
+    let year = strata.sys.local_time(now).year
+    f.note("the trash", if r.why != "" { r.why } else { yes(note.contains("DeletionDate=$year-") && b.tree("to/small") == "(none)", note) })
+    let r = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
+    f.note("back from the trash", if r.why != "" { r.why } else { yes(b.read("to/small/a") == "alpha", "not there") })
+    let r = erase(some(b, ["to/small"]))
+    f.note("deleted", if r.why != "" { r.why } else { yes(b.tree("to/small") == "(none)", "still there") })
+    f.bad
+}
