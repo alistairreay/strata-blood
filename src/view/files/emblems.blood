@@ -1,0 +1,118 @@
+/// The marks that other programs put on files, "is on the server" say: a small picture at the lower
+/// right of the icon. `strata.desktop.providers` asks for them; here it is told what is in sight, and
+/// what it answers is kept with the rows.
+namespace strata.view.files
+
+/// What is in sight is told to providers no more often than this while it changes.
+priv const LOOKS_AFTER: i64 = 200
+/// A mark that isn't confirmed goes away; rows look for that so often.
+priv const MARKS_AGAIN: i64 = 1000
+const NO_EMBLEM: u32 = std.u32.MAX
+
+/// A picture of a provider, as `ui.c.pictures` has it.
+priv struct Emblem { provider: u64, name: str, picture: u32 }
+
+/// The pictures that were shown so far. The numbers of providers are never used twice.
+struct Emblems { all: Vec<Emblem> = [] }
+
+/// The number of a picture, or NO_EMBLEM when it can't be read. It is read once.
+fn Emblems.find(mut s: Emblems, mut ui: strata.ui.Ui, from: strata.desktop.providers.Providers, provider: u64, name: str) -> u32 {
+    for e in s.all { if e.provider == provider && e.name == name { return e.picture } }
+    let picture = NO_EMBLEM
+    if from.picture(provider, name) is .Some(png) {
+        let i = image.decode(png, image.Caps { max_pixels: 1_048_576, max_chunks: 4096 }) catch { _ => image.Image { w: 0, h: 0, pixels: [] } }
+        if i.w > 0 && i.h > 0 {
+            let p = strata.preview.finished(i, 1, (0, 0)).in_words()
+            picture = ui.c.pictures.add(p.w.to_i32(), p.h.to_i32(), std.mem.take(mut p.words))
+        }
+    }
+    s.all.push(Emblem { provider, name: name.clone(), picture })
+    picture
+}
+/// Forgets the pictures of providers that are gone.
+fn Emblems.tidy(mut s: Emblems, mut ui: strata.ui.Ui, from: strata.desktop.providers.Providers) {
+    for e in s.all { if e.picture != NO_EMBLEM && from.picture(e.provider, e.name).is_none() { ui.c.pictures.drop(e.picture) } }
+    s.all.retain(|e| from.picture(e.provider, e.name).is_some())
+}
+
+/// How large a mark is on an icon of so many points: smaller than the icon, however small that is.
+fn emblem_size(points: f64) -> f64 { std.num.max(std.num.clamp(points * 0.55, std.num.min(points * 0.65, 10.0), 24.0), 1.0) }
+
+/// Draws the mark of a row at the lower right of its icon.
+fn emblem(mut ui: strata.ui.Ui, k: Kept, icon: strata.ui.Box) {
+    if k.emblem == NO_EMBLEM { return }
+    let size = emblem_size(icon.w)
+    let (w, h) = ui.c.pictures.size(k.emblem)
+    let place = strata.ui.fit(strata.ui.box(icon.right() - size, icon.bottom() - size, size, size), w.to_f64(), h.to_f64())
+    ui.picture(place, k.emblem, 0.0)
+}
+
+/// Has a row know what providers say of its file.
+fn ask_emblem(mut ui: strata.ui.Ui, mut s: Emblems, from: strata.desktop.providers.Providers, mut k: Kept, path: Option<Vec<u8>>) {
+    k.told = from.version + 1
+    k.told_at = ui.now
+    k.emblem = NO_EMBLEM
+    k.says = ""
+    let .Some(path) = path else { return }
+    let .Some(text) = strata.desktop.providers.path_text(path) else { return }
+    let .Some(b) = from.badge(text, ui.now) else { return }
+    k.emblem = s.find(mut ui, from, b.provider, b.icon)
+    k.says = b.description
+}
+/// Whether it has to be asked again.
+fn Kept.wonders(k: Kept, from: strata.desktop.providers.Providers, now: i64) -> bool { k.told != from.version + 1 || now - k.told_at >= MARKS_AGAIN }
+
+@overflow(wrap)
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001b3 }
+
+/// Tells the providers which files the windows show, when these are others than before. There is
+/// nothing to do as long as there are no providers.
+fn tell_providers(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.providers.is_idle() { return }
+    if app.list.known != app.providers.version { app.list.known = app.providers.version; app.list.emblems.tidy(mut ui, app.providers) }
+    let at = app.win.at
+    let stamp = mix(app.win.tabs[at].number + 1, app.others.len())
+    let sight: Vec<Sight> = []
+    for p in app.win.list.panes {
+        if p.tab != app.win.list.tab || p.sight_in != app.win.list.pass { continue }
+        let part = p.sight
+        if part.depth >= app.win.tabs[at].b.columns.len() || app.win.tabs[at].b.columns[part.depth].watch != p.watch { continue }
+        let c: view strata.fs.browser.Column = app.win.tabs[at].b.columns[part.depth]
+        part.to = std.num.min(part.to, c.rows.len())
+        stamp = mix(mix(stamp, p.watch), c.edition)
+        for row in part.from..part.to { stamp = mix(stamp, c.rows[row].to_u64()) }
+        sight.push(part)
+    }
+    if stamp == app.win.list.stamp { return }
+    if ui.now - app.win.list.told_at < LOOKS_AFTER { ui.again_in((app.win.list.told_at + LOOKS_AFTER - ui.now).to_f64()); return }
+    app.win.list.stamp = stamp
+    app.win.list.told_at = ui.now
+    app.win.list.sees.clear()
+    for part in sight {
+        for row in part.from..part.to {
+            let c: view strata.fs.browser.Column = app.win.tabs[at].b.columns[part.depth]
+            if c.list.path(c.rows[row]) is .Some(path) { if strata.desktop.providers.path_text(path) is .Some(text) { app.win.list.sees.push(text) } }
+        }
+    }
+    let all = app.win.list.sees.clone()
+    for w in app.others { all.append_cloned(w.list.sees) }
+    app.providers.look(all, ui.now)
+}
+
+/// What a screen reader is told of a row besides its name: what it is, what else is written there,
+/// and what providers say of it.
+fn Kept.about(k: Kept, more: [str]) -> str needs { strata.sys.Sys } {
+    let kind = match k.f.e.kind {
+        .Folder => if k.f.e.locked() { "Folder that requires administrator access" } else { "Folder" },
+        .FolderLink => if k.f.e.locked() { "Folder link that requires administrator access" } else { "Folder link" },
+        .File => "File", .FileLink => "File link", .BrokenLink => "Broken link", .Other => "Other",
+    }
+    k.found_at(strata.words.t(kind), more)
+}
+/// The same of a result, whose place stands for what it is.
+fn Kept.found_at(k: Kept, place: str, more: [str] = []) -> str {
+    let out = place.clone()
+    for m in more { if !m.is_empty() { out.push("${if out.is_empty() { "" } else { ", " }}$m") } }
+    if !k.says.is_empty() { out.push("${if out.is_empty() { "" } else { ", " }}${k.says}") }
+    out
+}
