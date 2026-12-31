@@ -38,28 +38,35 @@ struct Watched {
     due: i64 = std.i64.MAX,
     /// A thread looks names up.
     busy: bool = false,
+    /// Only its place among the folders of this machine is wanted, which goes here.
+    seek: bool = false,
+    place: Vec<u8> = [],
 }
 
 struct Listener {
     address: str = "",
     bus: strata.bus.Bus = strata.bus.Bus.none(),
     folders: Vec<Watched> = [],
-    /// Those that can't be watched, to be told.
-    blind: Vec<u64> = [],
+    /// What is to be told: that a folder can't be watched, or where it is.
+    over: Vec<FileEvent> = [],
 }
 
-fn Listener.add(mut l: Listener, id: u64, at: strata.fs.Location) needs { strata.sys.Sys } {
+fn Listener.add(mut l: Listener, id: u64, at: strata.fs.Location, seek: bool = false) needs { strata.sys.Sys } {
+    let nothing = Watched { id, at: at.clone(), seek }
     // GVfs lets no other connection than GIO's see an administrator's mount.
-    if at.is_administrator() { l.blind.push(id); return }
+    if at.is_administrator() { l.end(nothing); return }
     if !l.bus.connected() { l.bus = strata.bus.Bus.connect(if l.address.is_empty() { strata.bus.session_address() } else { l.address }) }
-    if !l.bus.connected() { l.blind.push(id); return }
+    if !l.bus.connected() { l.end(nothing); return }
     let call = l.bus.call(GVFS, TRACKER_PATH, TRACKER, "ListMountableInfo", "", strata.bus.Body.new(), 0, strata.bus.USUAL_WAIT)
-    l.folders.push(Watched { id, at: at.clone(), call })
+    nothing.call = call
+    l.folders.push(nothing)
     l.bus.flush()
 }
+/// Nothing more is heard of this folder.
+priv fn Listener.end(mut l: Listener, w: Watched) { l.over.push(if w.seek { .Placed { id: w.id, path: w.place.clone() } } else { .Blind { id: w.id } }) }
 
 fn Listener.remove(mut l: Listener, id: u64) needs { strata.sys.Sys } {
-    l.blind.retain { b => b != id }
+    l.over.retain { e => e.id() != id }
     for w in l.folders {
         if w.id != id { continue }
         if w.call != 0 { l.bus.forget(w.call) }
@@ -77,7 +84,7 @@ fn Listener.remove(mut l: Listener, id: u64) needs { strata.sys.Sys } {
 fn Listener.close(mut l: Listener) needs { strata.sys.Sys } { l.bus.close(); l.bus = strata.bus.Bus.none() }
 
 fn Listener.due(l: Listener) -> i64 {
-    if !l.blind.is_empty() { return 0 }
+    if !l.over.is_empty() { return 0 }
     let at = if l.bus.connected() { l.bus.due() } else { std.i64.MAX }
     for w in l.folders { if !w.busy { at = std.num.min(at, w.due) } }
     at
@@ -86,9 +93,9 @@ fn Listener.due(l: Listener) -> i64 {
 fn Listener.take(mut l: Listener, now: i64, mut out: Vec<FileEvent>) needs { strata.sys.Sys } {
     if l.bus.connected() {
         for m in l.bus.receive() { l.hear(m, now) }
-        if !l.bus.connected() { for w in l.folders { l.blind.push(w.id) }; l.folders.clear() } else { l.bus.flush() }
+        if !l.bus.connected() { for w in std.mem.take(mut l.folders) { l.end(w) } } else { l.bus.flush() }
     }
-    for id in std.mem.take(mut l.blind) { out.push(.Blind { id }) }
+    out.append_move(std.mem.take(mut l.over))
     let over: Vec<u64> = []
     for w in mut l.folders {
         if w.due > now || w.busy || !(w.rescan || w.gone) { continue }
@@ -100,6 +107,7 @@ fn Listener.take(mut l: Listener, now: i64, mut out: Vec<FileEvent>) needs { str
         w.due = std.i64.MAX
     }
     for id in over { l.remove(id) }
+    if l.folders.is_empty() && l.bus.connected() { l.close() }
 }
 
 /// The next folder in which something has to be looked up.
@@ -131,8 +139,8 @@ priv fn Listener.hear(mut l: Listener, m: strata.bus.Message, now: i64) needs { 
     if i == l.folders.len() { return }
     l.folders[i].call = 0
     if m.kind != strata.bus.ANSWER || !l.advance(i, m.body) {
-        l.blind.push(l.folders[i].id)
-        let _ = l.folders.remove(i) catch { std.NotFound => return }
+        let w = l.folders.remove(i) catch { std.NotFound => return }
+        l.end(w)
     }
 }
 
@@ -153,13 +161,18 @@ priv fn Listener.advance(mut l: Listener, i: u64, d: [u8]) -> bool {
             strata.bus.pad(d, mut at, 8)
             let owner = strata.bus.text(d, mut at)
             let object = strata.bus.text(d, mut at)
-            // Its names and icons, whether it is one of the user's, its FUSE path.
-            strata.bus.skip("ssssssbay", d, mut at)
+            // Its names and icons, and whether it is one of the user's.
+            strata.bus.skip("ssssssb", d, mut at)
+            let place = strata.bus.path_bytes(d, mut at)
             let s = read_spec(d, mut at)
             // A mount can start below the top of its server.
             if s.prefix.len() > 1 && strata.sys.parse.starts(l.folders[i].path, std.text.from_utf8_lossy(s.prefix)) {
                 l.folders[i].path.drop_front(s.prefix.len())
                 if l.folders[i].path.is_empty() || l.folders[i].path[0] != '/' { return false }
+            }
+            if l.folders[i].seek {
+                if !place.is_empty() && place[0] == '/' { l.folders[i].place = strata.fs.normal_path(strata.fs.join_path(place, l.folders[i].path)) }
+                return false
             }
             o.bytes(l.folders[i].path, true)
             // G_FILE_MONITOR_WATCH_MOVES

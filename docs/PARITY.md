@@ -125,7 +125,8 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Size of pictures and data of the camera from EXIF, in Properties
 - [x] The preview beside the files, compared with the original step by step (`tools/pair`): follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
 - [x] Files on servers: pictures up to 64 MiB and the first MiB of a text are fetched for the preview, as the original does, and removed afterwards
-- [~] Files on servers in the lists have icons. The original also shows small pictures there, through GVfs' folder
+- [x] Small pictures of files on servers in the lists, where `gvfsd-fuse` shows them among the folders here, as in the original. With a real WebDAV server
+- [~] Photos on cameras (`gphoto2`), and on phones without `gvfsd-fuse`, have icons in the lists; the original asks GVfs for the device's own small pictures
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
 - [>] PDF, office documents, sheets, 3D models, routes, archives; Markdown and HTML as a page (they are shown as text)
