@@ -12,6 +12,17 @@ Strata includes or derives assets from the following projects.
   which draws glyph outlines from them
 - Full license: [`data/licenses/KaTeX-Fonts-OFL-1.1.txt`](data/licenses/KaTeX-Fonts-OFL-1.1.txt)
 
+## Unicode emoji data
+
+- Projects: <https://www.unicode.org/Public/18.0.0/emoji/>, <https://github.com/unicode-org/cldr>
+- Version: Unicode emoji 18.0 and CLDR release-49
+- Copyright: 1991–2026 Unicode, Inc.
+- License: Unicode License V3
+- Derived asset: `data/emoji.tsv`, the emoji, their names and their English keywords, written by `generate.py` of the original Strata
+- Full license: [`data/licenses/Unicode.txt`](data/licenses/Unicode.txt)
+
+The dialog that customizes folders and files offers them.
+
 ## JetBrains Mono
 
 - Project: <https://github.com/JetBrains/JetBrainsMono>
@@ -78,10 +89,10 @@ copy's source revision and what the build changes.
 - Version: Unicode emoji 18.0 and CLDR release-49
 - Copyright: 1991–2026 Unicode, Inc.
 - License: Unicode License V3
-- Derived asset: `crates/strata-components/src/controls/icon_picker/emoji/emoji.tsv`, the emoji, their names and their English keywords, written by `generate.py` beside it
+- Derived asset: `crates/strata-components/src/controls/icon_picker/emoji/emoji.tsv`, the emoji, their names and their English keywords, written by `generate.py` of the original Strata
 - Full license: [`LICENSE-Unicode.txt`](crates/strata-components/src/controls/icon_picker/emoji/LICENSE-Unicode.txt)
 
-The icon picker in `strata-components` reads this data.
+The dialog that customizes folders and files offers them.
 
 ## UnRAR
 
