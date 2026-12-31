@@ -1,0 +1,183 @@
+/// Contents that come from other programs, by a drop or the clipboard, and become new files: pictures,
+/// text, and addresses of the web. An address is never contacted: it becomes a desktop entry of the
+/// type Link, which has no command.
+namespace strata.ops
+
+/// The most that is taken, in bytes.
+pub const MOST_DROPPED: u64 = 64 << 20
+/// So that a name has room for a number and an ending.
+priv const LONGEST_STEM: u64 = 200
+
+/// A file to be made: its name without the ending, the ending with its dot, and what is in it.
+pub struct Fresh { pub stem: str, pub ending: str, pub bytes: Vec<u8> }
+
+pub fn Fresh.text(stem: str, text: str) -> Fresh { Fresh { stem: stem.clone(), ending: ".txt", bytes: raw(text) } }
+/// A picture under the name that came with it, or else `stem`. Its ending is that of what it is, as a name
+/// may promise anything. `.None` if it is no picture that browsers show.
+pub fn Fresh.picture(name: str, stem: str, d: [u8]) -> Option<Fresh> {
+    let ending = picture_ending(d)
+    if ending == "" { return .None }
+    let last = name.clone()
+    if name.contains("/") { last = name[(name.rfind("/") ?? 0) + 1..].clone() }
+    let dot = last.rfind(".") ?? 0
+    let own = stem_from(if dot > 0 { last[..dot] } else { last[..] })
+    .Some(Fresh { stem: if own == "" { stem.clone() } else { own }, ending, bytes: d.to_vec() })
+}
+/// A link to an address, named after its host.
+pub fn Fresh.link(text: str) -> Option<Fresh> {
+    let address = strata.desktop.apps.web_address(text) ?? return .None
+    let u = strata.fs.Uri.parse(address) ?? return .None
+    let host = u.host.clone()
+    if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+    if host.starts_with("www.") { host = host[4..].clone() }
+    let stem = stem_from(host)
+    if stem == "" { return .None }
+    .Some(Fresh { stem: stem.clone(), ending: ".desktop", bytes: raw("[Desktop Entry]\nType=Link\nName=${stem.replace("\\", "\\\\")}\nURL=${address.replace("\\", "\\\\")}\nIcon=text-html\n") })
+}
+
+/// What a drop or the clipboard gave.
+pub enum Given {
+    /// Files, which are copied or moved instead.
+    Files,
+    /// Nothing that can be saved: web addresses among files, or nothing at all.
+    Refused,
+    /// Why it can't be saved.
+    Unreadable(str),
+    New(Vec<Fresh>),
+}
+/// Whether contents of a type can become a file, and how good it is: 1 is best. 0 is of no use.
+pub fn given_rank(mime: str) -> u32 {
+    if mime == "text/uri-list" { return 1 }
+    if mime.starts_with(NAMED) { return 2 }
+    match mime { "application/octet-stream" => 3, "image/png" => 4, "image/jpeg" => 5, "image/gif" => 6, "image/bmp" => 7, "image/tiff" => 8, "image/webp" => 9, "image/x-icon" => 10, "text/plain;charset=utf-8" => 11, "UTF8_STRING" => 12, "text/plain" => 13, _ => 0 }
+}
+priv const NAMED: str = "application/octet-stream;name=\""
+
+/// What contents of a type are.
+pub fn given_by(mime: str, d: [u8]) -> Given needs { strata.sys.Sys } {
+    if d.len() > MOST_DROPPED { return .Unreadable(strata.words.t("The dropped content is too large")) }
+    if mime == "text/uri-list" { return given_list(d) }
+    if mime.starts_with("image/") || mime.starts_with("application/octet-stream") {
+        return match Fresh.picture(name_in(mime), strata.words.t("pasted_image.name"), d) { .Some(f) => .New([f]), .None => .Unreadable(strata.words.t("Unsupported image format")) }
+    }
+    let text = d.to_str() catch { std.Malformed { .. } => return .Refused }
+    if text.is_empty() { return .Refused }
+    if Fresh.link(text) is .Some(f) { return .New([f]) }
+    .New([Fresh.text(strata.words.t("dropped_text.name"), text)])
+}
+priv fn given_list(d: [u8]) -> Given {
+    let links: Vec<Fresh> = []
+    let (files, other): (u64, u64) = (0, 0)
+    for line in std.text.from_utf8_lossy(d).split("\n") {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        if Fresh.link(s) is .Some(f) { links.push(f) } else if is_file(s) { files += 1 } else { other += 1 }
+    }
+    if files > 0 { return if links.len() == 0 && other == 0 { .Files } else { .Refused } }
+    if other > 0 || links.len() == 0 { .Refused } else { .New(links) }
+}
+/// An address of a file, here or on a server that is browsed as folders.
+priv fn is_file(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    if lower.starts_with("http:") || lower.starts_with("https:") { return false }
+    let colon = lower.find(":") ?? return false
+    if colon == 0 || !(lower[0..1] >= "a" && lower[0..1] <= "z") { return false }
+    let rest = lower[colon + 1..]
+    if lower.starts_with("file:") { rest.starts_with("/") } else { rest.starts_with("//") }
+}
+/// The name that Chromium puts in the type, with backslashes before quotes.
+priv fn name_in(mime: str) -> str {
+    if !mime.starts_with(NAMED) || !mime.ends_with("\"") || mime.len() <= NAMED.len() { return "" }
+    let out = ""
+    let after = false
+    for c in mime[NAMED.len()..mime.len() - 1].chars() {
+        let n: u32 = c
+        if n == 92 && !after { after = true; continue }
+        after = false
+        out.push_char(c)
+    }
+    out
+}
+/// The ending for a picture, by its first bytes.
+priv fn picture_ending(d: [u8]) -> str {
+    if d.starts_with(b"\x89PNG\r\n\x1a\n") { return ".png" }
+    if d.len() > 2 && d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff { return ".jpg" }
+    if d.starts_with(b"GIF87a") || d.starts_with(b"GIF89a") { return ".gif" }
+    if d.len() >= 12 && d.starts_with(b"RIFF") && d[8..12] == b"WEBP" { return ".webp" }
+    if d.len() >= 12 && (d[4..12] == b"ftypavif" || d[4..12] == b"ftypavis") { return ".avif" }
+    if d.starts_with(b"BM") { return ".bmp" }
+    if d.starts_with(b"II*\0") || d.starts_with(b"MM\0*") { return ".tiff" }
+    if d.starts_with(b"\0\0\x01\0") { return ".ico" }
+    ""
+}
+/// A name that hides nothing and leads nowhere.
+priv fn stem_from(text: str) -> str {
+    let out = ""
+    let all: [u8] = text.trim()
+    let from: u64 = 0
+    while from < all.len() && all[from] == '.' { from += 1 }
+    for c in std.text.from_utf8_lossy(all[from..]).chars() {
+        let n: u32 = c
+        let bad = c == '/' || n < 32 || (n >= 127 && n < 160)
+        if out.len() + 4 > LONGEST_STEM { break }
+        if bad { out.push("-") } else { out.push_char(c) }
+    }
+    out.trim_end().clone()
+}
+
+/// Makes the files in a folder. A name that is taken gets a number, and each file is only there once it
+/// is whole.
+pub fn save_fresh(to: [u8], files: Vec<Fresh>) -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    let out = Report { }
+    let dir = open_folder(to) catch { f => return Report { why: fault_detail(f) } }
+    defer let_go(dir)
+    // Proves later that nobody changed them, for an undo where there is no trash.
+    let proof = Record { }
+    let ends = proof.add_ends(Ends { from: to.to_vec(), to: to.to_vec() })
+    for f in files {
+        if Job.cancelled() { out.cancelled = true; break }
+        match try saved_fresh(dir, f) {
+            .Ok(name) => {
+                let path = join_path(to, name)
+                let i = proof.add_top(ends, name, name, .File, .None)
+                if (try at(dir, name).stat()) is .Ok(s) { proof.made(i, s.mark()) }
+                Job.tell(News.Made(path.clone()))
+                out.made.push(path)
+            }
+            .Err(e) => { if e == Fault.Cancelled { out.cancelled = true } else { out.why = fault_detail(e) }; break }
+        }
+    }
+    if out.made.len() > 0 {
+        out.done = out.made.clone()
+        let u = Undo { deed: .Copy, made: out.made.clone() }
+        let _ = u.prove(move proof)
+        out.undo = .Some(u)
+    }
+    out
+}
+priv fn saved_fresh(dir: i32, f: Fresh) -> Vec<u8> needs { Files, Job, strata.sys.Sys } fails { Fault } {
+    let (stage, fd, mark) = open_stage(dir)?
+    let r = try filled_fresh(fd, f.bytes)
+    let closed = Files.close(fd)
+    if r is .Ok(_) && closed != 0 { r = .Err(.Io(closed)) }
+    let placed: Result<Vec<u8>, Fault> = match r { .Ok(m) => { mark = m; try placed_fresh(dir, stage, m, f) }, .Err(e) => .Err(e) }
+    if placed is .Err(_) { Job.steady(true); let _ = remove_if(at(dir, stage), mark, false); Job.steady(false) }
+    placed?
+}
+priv fn filled_fresh(fd: i32, d: [u8]) -> Mark needs { Files } fails { Fault } {
+    write_all(fd, d, 0)?
+    let e = Files.chmod(fd, 0o666 & ~umask_now())
+    // Where permissions can't be kept, those of the mount are good enough.
+    if e != 0 && !unsupported(e) && e != PERM { fail Fault.Io(e) }
+    Files.stat_fd(fd)?.mark()
+}
+priv fn placed_fresh(dir: i32, stage: [u8], m: Mark, f: Fresh) -> Vec<u8> needs { Files, Job } fails { Fault } {
+    let limit = mount_of(dir).names().limit
+    for n in 0..10_000u64 {
+        if Job.cancelled() { fail Fault.Cancelled }
+        let name = fit(raw(f.stem), if n == 0 { "" } else { " ($n)" }, raw(f.ending), limit, false)
+        match try place_staged(at(dir, stage), at(dir, name), m) { .Ok(_) => return name, .Err(.Exists) => (), .Err(e) => fail e }
+    }
+    fail Fault.Exists
+}
