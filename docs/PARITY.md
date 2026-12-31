@@ -64,15 +64,15 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 
 ## File operations (src/ops)
 
-Tested as root and as an ordinary user, with system calls that are made to fail one after the other, and on real tmpfs, ext4, ext2, XFS, btrfs, overlayfs, ntfs-3g, exfat-fuse and bindfs. The kernel here has no FAT, exFAT or ntfs3 driver, and there was no NFS or SMB share: their rules are only tested with made-up answers.
+Tested as root and as an ordinary user, with system calls that are made to fail one after the other. All tests pass with their files on real tmpfs, ext4, XFS and btrfs; on ext2, overlayfs, ntfs-3g, exfat-fuse and bindfs a varied tree was copied, moved, replaced, undone and deleted and then compared. The kernel here has no FAT, exFAT or ntfs3 driver, and there was no NFS or SMB share: their rules are only tested with made-up answers.
 
 - [x] Copying, moving and linking: nothing is ever written over by accident, what is copied is proven before a move deletes its source, a move is on the disk before its source goes
 - [x] What is kept: contents, holes, shared blocks (reflinks), times, permissions, owners, ACLs, extended attributes, several names of one file, links, pipes. Devices and sockets are left out and named
 - [x] Taken names: ask, replace, keep both, skip, merge, for one or for all; copies are named as the original names them
 - [x] Replacing: the old item goes to the trash, or waits beside the new one until that is safe on the disk
 - [x] Names that a disk can't hold are changed and told: FAT, exFAT, NTFS and SMB characters, reserved names, capitals and accents that are one name there, length
-- [x] Progress with bytes, items, rate and time left; pausing at a question; cancelling at any point, with what is half done cleaned up
-- [x] A full disk, a disk that goes away, a source or target that someone changes meanwhile
+- [x] Progress with bytes and items (the window works out speed and time left); pausing at a question; cancelling at any point, with what is half done cleaned up
+- [x] A full disk, errors of the disk in the middle, and a source or target that someone changes meanwhile, all made to happen in tests; no real disk was pulled out
 - [x] The trash: at home and on other disks, its notes, restoring, emptying, deleting for good, folders that may not be written to
 - [x] Undo and redo of copying, moving, linking, renaming, creating, replacing, merging, throwing away, extracting and packing. More than the original: creating a file or folder can be undone too
 - [x] Renaming one and many, also where only capitals change on a disk that ignores them; new files and folders
@@ -80,10 +80,10 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] What keeps a folder from being deleted is named, and a file inside it that can be shown is offered. Programs that hold a file open are named as the kernel names them
 - [~] Folders on servers through GVfs's folder: the rules for them are here and tested with made-up answers. The original's check for 60 seconds after a server refused something isn't here (see also src/remote)
 - [x] Extracting zip, 7z, tar (plain, gz, bz2, xz, zst) and single compressed files: all or some of it, with passwords, names in old encodings, limits against bombs, no way out of the folder through paths or links. Zip with deflate, deflate64, bzip2, LZMA, xz, zstd and PPMd; 7z with LZMA, LZMA2, PPMd, bzip2, deflate, the filters for programs, and AES
-- [~] Extracting RAR: with libunrar, or libarchive without encryption, if installed, in a sandbox (bubblewrap and Landlock). The original brings its own unrar. Not tested on ARM
+- [~] Extracting RAR: with libunrar, or libarchive without encryption, if installed, in a sandbox (bubblewrap and Landlock). The original brings its own unrar. Never tried on ARM: its test does nothing without a library, and there was none for ARM
 - [x] Packing zip, 7z, tar and tar.gz, with passwords for zip and 7z. Zip and tar.gz as small as those of zip and gzip in less than half the time; 7z is made in pieces of 4 MB on all cores, which for one large file gave 2 % more than `xz -6`, the level that the original uses (the original itself wasn't measured)
-- [x] What is in an archive is listed for the preview (`list_archive`, in the helper's sandbox), and single members of it are unpacked
-- [~] Pictures, text and web addresses that are dropped or pasted become files (`save_fresh`), but the window doesn't call it yet. Pictures other than PNG keep their format, where the original makes PNG of them
+- [~] What is in a zip, 7z or tar archive is listed for its preview, within the original's limits, also with a password, and single members of it are unpacked. RAR isn't listed, which the original does
+- [x] Pictures, text and web addresses that are dropped or pasted become files, which can be undone. Pictures other than PNG keep their format, where the original makes PNG of them
 
 ## Remote places and devices (src/remote)
 
