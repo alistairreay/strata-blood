@@ -192,6 +192,8 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [x] A window that rests draws nothing and takes no time of the processor; a pointer that moves over a list paints two rows; of a list of 100,000 rows only those in sight are there
 - [x] Scrolling with wheel and touchpad, by dragging the bar, and with a finger that throws; pictures are moved, not painted anew. Wheel and touchpad were tried with sway's virtual pointer, fingers with a made-up Wayland server
 - [x] Touch: a tap, a long press for the menu, dragging handles, two fingers to enlarge (made-up server)
+- [x] A form of the interface for fingers, which the original doesn't have (`docs/TOUCH.md`): larger rows and buttons, one bar with few buttons, ticks for selecting, a bar at the bottom for what is selected, the sidebar as a drawer and the preview as a sheet in narrow windows, menus with a row of large icons, "Undo" after the trash, a thumb for long lists, two fingers for sizes. It comes and goes with what was used last, or by Settings > Appearance. Tried at 1024x768 and 768x1024 at scale 2 with a made-up compositor that has a touchscreen and a keyboard on the screen (`tools/fingers`); never on a tablet
+- [x] With a mouse nothing of that shows: 20 pictures of bars, views, menus, dialogs and settings are the same to the pixel as without it
 - [~] Drawing by the graphics processor (OpenGL ES 2), chosen when the software would be too slow: its pictures are the same as the software's on Mesa's llvmpipe without a window; handing its buffers to a compositor has never run, since no machine here has such a processor. Not on X11
 - [~] Effects drawn by a shader, for the 10xer mode: the same holds; without a graphics processor they are left out
 - [x] Windows that can be seen through, and blur behind them (`ext_background_effect_v1` and KDE's); on X11 with picom, where KDE's blur is asked for but wasn't seen
@@ -255,7 +257,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] Folders that are empty, being read or unreadable, results of filters and searches. The lock on the icon of a folder that can't be read wasn't compared, as everything was tried as root
 - [~] Folders that are slow, and a server that is gone: not compared side by side
 - [x] Bars that show while something moves and fade; rows are drawn at whole pixels
-- [~] Touch: scrolling, a tap that stops it, a long press for the menu; only tried with tests, not with fingers
+- [x] Touch: scrolling, a tap that stops it and opens nothing, a long press for the menu or to drag, columns that slide; tried with `tools/fingers`, not on a tablet
 - [~] Small things: a row or a heading that comes under a resting pointer is lit in the header of the list, and Ctrl alone doesn't take the light from a row; columns that close don't fade; after a change of view the list brings what is selected into sight, where the original may show another place
 - [ ] Scrolling by holding the middle button
 - [ ] The red mark of a server that was lost on its entry in Network

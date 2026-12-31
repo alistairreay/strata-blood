@@ -70,7 +70,8 @@ pass), `DRAGS` (a finger drags it instead of scrolling: for handles, not for row
 For fingers (see `TOUCH.md`): `LIFTS` (a finger that stays takes it up: `lifted`, then `dragging`; `right` comes only when it lets go
 without having moved), `SWIPES` (takes a finger that sets off sideways, and is not there for anything else: declare it before what lies in
 it). A finger that comes down while something moves stops that and presses nothing. `ui.press` with less than `ui.look.target` also takes
-fingers beside it. `ui.flick()` is how fast a finger was that has just let go, `ui.is_touched()` whether one is there.
+fingers beside it. Rows of a menu that are `large` stand beside each other at its top. `look.button_high()` is the height of a dialog's
+buttons. `ui.flick()` is how fast a finger was that has just let go, `ui.is_touched()` whether one is there.
 
 A `Slide` is something that comes in from an edge and goes back: `go(open)`, `pull(t, by, speed)` with the area that the finger moves,
 and `place(ui, id, ms)` tells from 0 to 1 how far it is in sight.

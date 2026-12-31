@@ -31,12 +31,21 @@ something is being selected, or can be pasted.
 and lifts: let go for the menu, move to drag. "Select" in the bar or at the top of that menu starts selecting: then a tap selects, rows
 have ticks, and the bar at the bottom has what can be done with what is selected. (A second long press was to start it, too. It can't: the
 menu of the first is open by then, and a finger that stays once more on the same file wants to drag it.) A finger that comes down to
-stop what moves opens nothing. Where files are chosen for another program, a tap selects.
+stop what moves opens nothing. Where files are chosen for another program, a tap selects;
+the preview comes along only beside the files, never as a sheet over the name and the buttons.
 
 **Room.** The sidebar is a drawer that comes over the files when the window is narrower than 900 (from the button or the left edge);
 the preview is a sheet over them when it is narrower than 1000. Both go back by a swipe (the preview by its header, downwards; its
 contents scroll themselves), by a tap beside the drawer, or Back. Columns are all of one width, as many as fit with 300 each, and the
-strip of them rests only where one begins. Below 900 dialogs that show more than a question, and settings, take the whole width.
+strip of them rests only where one begins. Below 900 a single one takes all of the width. In wider windows its other half stays free,
+as in the original, and the next column or the preview comes to stand there, without the first one moving. Below 900 dialogs that show more than a question, and settings, take the whole width.
+
+**Menus.** What is used most stands in one row at the top, with large icons and names below: cut, copy, rename, open with and the trash
+for files; a new folder, a new file, paste, undo and forward behind "more". The rest is grouped by how often it is needed, so that the
+menu of a file fits into a window 768 high. What a tap does anyway (the preview) and what belongs to the folder (a new folder) isn't in
+the menu of a file. Where it still doesn't fit, it fades out at that end, with an arrow. After something went to the trash a line at the
+bottom says so for six seconds and has a button that brings it back. Dialogs made for choosing from a list don't ask for the keyboard at first.
+Pages of the settings always have their names, since no pointer rests on an icon.
 
 **Moving.** Lists are thrown and stop under a finger; long ones have a thumb at the edge that can be grabbed. Two fingers change the
 size of icons and of what a preview shows. In a preview a swipe goes to the next file and the one before, where nothing in it moves
