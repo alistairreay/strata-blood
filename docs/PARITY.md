@@ -82,7 +82,7 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] Extracting zip, 7z, tar (plain, gz, bz2, xz, zst) and single compressed files: all or some of it, with passwords, names in old encodings, limits against bombs, no way out of the folder through paths or links. Zip with deflate, deflate64, bzip2, LZMA, xz, zstd and PPMd; 7z with LZMA, LZMA2, PPMd, bzip2, deflate, the filters for programs, and AES
 - [~] Extracting RAR: with libunrar, or libarchive without encryption, if installed, in a sandbox (bubblewrap and Landlock). The original brings its own unrar. Not tested on ARM
 - [x] Packing zip, 7z, tar and tar.gz, with passwords for zip and 7z. Zip and tar.gz as small as those of zip and gzip in less than half the time; 7z is made in pieces of 4 MB on all cores, which for one large file gave 2 % more than `xz -6`, the level that the original uses (the original itself wasn't measured)
-- [~] Archives for previews are listed (`list_archive`), but no preview asks for it yet
+- [x] What is in an archive is listed for the preview (`list_archive`, in the helper's sandbox), and single members of it are unpacked
 - [~] Pictures, text and web addresses that are dropped or pasted become files (`save_fresh`), but the window doesn't call it yet. Pictures other than PNG keep their format, where the original makes PNG of them
 
 ## Remote places and devices (src/remote)
@@ -147,7 +147,7 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] The preview beside the files, compared with the original step by step (`tools/pair`): follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
 - [x] Files on servers: pictures up to 64 MiB and the first MiB of a text are fetched for the preview, as the original does, and removed afterwards
 - [x] Small pictures of files on servers in the lists, where `gvfsd-fuse` shows them among the folders here, as in the original. With a real WebDAV server
-- [x] What is in a zip, 7z or tar (gz, bz2, xz, zst), one folder at a time, with the keys and clicks of the original in both sets of keys; the question for the password; damaged, unsupported and too large ones say so. It is listed in the helper, where nothing can be opened. Compared step by step
+- [x] What is in a zip, 7z or tar (gz, bz2, xz, zst), one folder at a time, with the keys and clicks of the original in both sets of keys; the question for the password; damaged, unsupported and too large ones say so. It is listed in the helper, where nothing can be opened. Compared step by step in columns, icons, list and with the 10xer keys, but for an unsupported one, which only a test has seen
 - [~] Photos on cameras (`gphoto2`), and on phones without `gvfsd-fuse`, have icons in the lists; the original asks GVfs for the device's own small pictures
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
@@ -254,7 +254,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The user's own actions: rows in the menu and in "Actions", the question before, how they run, the list of jobs with progress, details, failures, clearing. Compared side by side. The text of a job can't be marked and copied
 - [x] A terminal in a folder, also on an SSH server
 - [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, TAR.GZ and TAR, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
-- [x] Files and folders out of an archive that were chosen in its preview: beside it, or to a folder that is asked for (Ctrl+E), with the password from the preview. The files that both leave were compared
+- [x] Files and folders out of an archive that were chosen in its preview: beside it, or to a folder that is asked for (Ctrl+E), with the password from the preview. "Extract here" was compared by the files that both leave; Ctrl+E was only tried by itself, as the original asks in a window with its files, and here a path is typed
 - [ ] Dragging them out of the preview onto a folder; telling two files of one name in an archive apart (both come out)
 - [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
 - [x] What the 10xer mode says for a moment when there is nothing to cut, yank, paste, delete, restore, rename or open. Compared side by side
