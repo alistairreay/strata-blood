@@ -8,7 +8,12 @@ priv struct Line { tab: u64, feed: strata.remote.Feed }
 struct Servers {
     files: strata.remote.Files,
     priv lines: Vec<Line> = [],
+    priv wants: Vec<Want> = [],
+    priv last: u64 = 0,
 }
+/// What Properties wants to know: under `number` for it, which is 0 when nobody wants it any more, and
+/// under `id` for `files` once that was asked.
+priv struct Want { number: u64, at: strata.fs.Location, whole: bool, id: u64 = 0 }
 
 fn Servers.new() -> Servers needs { strata.sys.Sys } { Servers { files: strata.remote.Files.new() } }
 fn Servers.close(move s: Servers) needs { strata.sys.Sys } { let Servers { files, .. } = move s; files.close() }
@@ -31,6 +36,36 @@ pub fn look_up(mut app: strata.view.App, tab: u64, move asks: Vec<strata.fs.brow
     }
 }
 
+/// For Properties: what a server says of an item, or with `whole` what a folder there holds. The answer goes to
+/// `strata.view.ask` with this number.
+pub fn ask_server(mut app: strata.view.App, at: strata.fs.Location, whole: bool) -> u64 {
+    app.act.servers.last += 1
+    app.act.servers.wants.push(Want { number: app.act.servers.last, at: at.clone(), whole })
+    app.act.servers.last
+}
+pub fn let_server_go(mut app: strata.view.App, number: u64) { for i in 0..app.act.servers.wants.len() { if app.act.servers.wants[i].number == number { app.act.servers.wants[i].number = 0 } } }
+
+/// Asks what is wanted and stops what isn't.
+priv fn Servers.want(mut s: Servers) needs { strata.sys.Sys, strata.remote.Glib, std.sys.Threads } {
+    let i: u64 = 0
+    while i < s.wants.len() {
+        let id = s.wants[i].id
+        if s.wants[i].number == 0 { if id != 0 { s.files.cancel(id) }; let _ = s.wants.try_remove(i); continue }
+        if id == 0 { s.wants[i].id = if s.wants[i].whole { s.files.sum(s.wants[i].at) } else { s.files.learn(s.wants[i].at) } }
+        i += 1
+    }
+}
+/// The number of who wanted this answer, or 0.
+priv fn Servers.wanted(mut s: Servers, id: u64, done: bool) -> u64 {
+    for i in 0..s.wants.len() {
+        if s.wants[i].id != id { continue }
+        let n = s.wants[i].number
+        if done { let _ = s.wants.try_remove(i) }
+        return n
+    }
+    0
+}
+
 /// Hands on what servers said. Answers whether there was anything.
 fn hear_servers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, strata.remote.Glib, std.sys.Threads } {
     let at: u64 = 0
@@ -40,6 +75,7 @@ fn hear_servers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> boo
             let _ = app.act.servers.lines.try_remove(at)
         } else { at += 1 }
     }
+    app.act.servers.want()
     let news = app.act.servers.files.take(now)
     if news.is_empty() { return false }
     for e in move news {
@@ -50,6 +86,11 @@ fn hear_servers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> boo
             if !app.turn_to_tab(mut ui, tab) { rest = .Some(one); continue }
             let n = tab_at(app, tab) ?? 0
             rest = app.act.servers.lines[at].feed.hear(mut app.win.tabs[n].b, one, now, app.files.types)
+        }
+        match move rest {
+            .Some(.Summed { id, sum, done }) => { let n = app.act.servers.wanted(id, done); if n != 0 { strata.view.ask.server_summed(mut app, n, sum, done) } },
+            .Some(.Told { id, about }) => { let n = app.act.servers.wanted(id, true); if n != 0 { app.ask.server_told(n, about) } },
+            _ => {},
         }
     }
     true

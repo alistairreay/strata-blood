@@ -53,6 +53,10 @@ struct Props {
     whole: u64 = 0,
     /// What a picture says of itself, by its number in `strata.view.peek`.
     media: u64 = 0,
+    /// On a server: what it says of the item, and what the folder holds. These have numbers of their own.
+    told: u64 = 0,
+    far: u64 = 0,
+    hidden: Option<bool> = .None,
 }
 
 @derive(Copy, Eq)
@@ -68,6 +72,8 @@ struct Many {
     at: u64 = 0,
     part: strata.fs.Summary = strata.fs.Summary {},
     sum: u64 = 0,
+    /// The same for one on a server.
+    far: u64 = 0,
     done: bool = false,
 }
 
@@ -84,9 +90,12 @@ pub fn properties(mut ui: strata.ui.Ui, mut app: strata.view.App, move items: Ve
         if !p.measured {
             if p.item.at.is_trash_root() { p.whole = app.hands.ask(.Trash) } else { p.sum = app.files.sum([path.clone()]) }
         }
-        if p.free is .Pending { p.space = app.hands.ask(.Space(path)) }
+        if p.free is .Pending { p.space = app.hands.ask(.Space(path.clone())) }
     } else if p.item.at.is_trash_root() { p.whole = app.hands.ask(.Trash) }
-    else { p.measured = true; p.closed = p.folder; if p.folder { p.free = .Unavailable } }
+    else {
+        p.told = strata.view.act.ask_server(mut app, p.item.at, false)
+        if p.folder { p.far = strata.view.act.ask_server(mut app, p.item.at, true) }
+    }
     if !p.trash { p.opener = app.hands.ask(.Opener(p.item.at.clone(), strata.view.act.shares_of(app))) }
     open_page(mut app, .Props(p))
     ui.again()
@@ -125,14 +134,10 @@ fn weigh(mut app: strata.view.App, tab: u64) needs { strata.sys.Sys, std.sys.Thr
     let .Many(m) = move what else { return }
     while m.at < m.items.len() {
         if m.items[m.at].size is .Waits {
-            if m.items[m.at].item.path() is .Some(p) {
-                m.items[m.at].size = .Measuring(0)
-                m.part = strata.fs.Summary {}
-                m.sum = app.files.sum([p])
-                break
-            }
-            m.items[m.at].size = .Unavailable
-            m.total.unreadable = true
+            m.items[m.at].size = .Measuring(0)
+            m.part = strata.fs.Summary {}
+            if m.items[m.at].item.path() is .Some(p) { m.sum = app.files.sum([p]) } else { m.far = strata.view.act.ask_server(mut app, m.items[m.at].item.at, true) }
+            break
         }
         m.at += 1
     }
@@ -140,26 +145,40 @@ fn weigh(mut app: strata.view.App, tab: u64) needs { strata.sys.Sys, std.sys.Thr
     app.ask.pages.push(Page { id, tab, what: .Many(m) })
 }
 
-/// Something was added up. Answers whether it was for this one.
-fn Many.hear(mut m: Many, id: u64, sum: strata.fs.Summary, done: bool) -> bool {
-    if m.sum != id || m.at >= m.items.len() { return false }
+/// Something was added up, here or on a server. Answers whether it was for this one.
+fn Many.hear(mut m: Many, id: u64, sum: strata.fs.Summary, done: bool, far: bool = false) -> bool {
+    if (if far { m.far } else { m.sum }) != id || m.at >= m.items.len() { return false }
     m.part = sum
     m.items[m.at].size = if !done { .Measuring(sum.size) } else if sum.items == 0 && sum.unreadable { .Unavailable } else { .Known(sum.size, sum.truncated()) }
     if done {
         m.total.add(sum)
         m.part = strata.fs.Summary {}
         m.sum = 0
+        m.far = 0
         m.at += 1
     }
     true
 }
 fn Many.so_far(m: Many) -> strata.fs.Summary { let t = m.total; t.add(m.part); t }
 
-fn Props.hear(mut p: Props, id: u64, sum: strata.fs.Summary, done: bool) -> bool {
-    if p.sum != id { return false }
+fn Props.hear(mut p: Props, id: u64, sum: strata.fs.Summary, done: bool, far: bool = false) -> bool {
+    if (if far { p.far } else { p.sum }) != id { return false }
     p.total = sum
     p.closed = done && sum.items == 0 && sum.unreadable
-    if done { p.sum = 0; p.measured = true }
+    if done { p.sum = 0; p.far = 0; p.measured = true }
+    true
+}
+/// What a server says of it. Answers whether it was for this one.
+fn Props.learned(mut p: Props, id: u64, a: strata.remote.About) -> bool {
+    if p.told != id { return false }
+    p.told = 0
+    if !p.folder { if a.size is .Some(_) { p.size = a.size } }
+    if a.modified is .Some(_) { p.modified = a.modified }
+    if a.mode is .Some(_) { p.mode = a.mode }
+    p.hidden = a.hidden
+    p.owner = a.owner.clone()
+    p.group = a.group.clone()
+    if p.free is .Pending { p.free = match a.free { .Some(n) => .Known(n), .None => .Unavailable } }
     true
 }
 
@@ -315,7 +334,7 @@ fn show_props(mut ui: strata.ui.Ui, id: strata.ui.Id, p: Props, app: strata.view
     if p.free != .Hidden { let _ = s.row(mut ui, strata.words.t("FREE SPACE"), match p.free { .Known(x) => strata.words.size(x), .Unavailable => strata.words.t("Unavailable"), _ => NOTHING }) }
     let _ = s.row(mut ui, strata.words.t("MODIFIED"), match p.modified { .Some(at) => app.saved.now.dates(strata.sys.epoch()).full(at), .None => NOTHING })
     let _ = s.row(mut ui, strata.words.t("OPENS WITH"), if p.program.is_empty() { NOTHING } else { p.program })
-    let _ = s.row(mut ui, strata.words.t("HIDDEN"), yes_no(p.item.name.starts_with(".")))
+    let _ = s.row(mut ui, strata.words.t("HIDDEN"), yes_no(p.hidden ?? p.item.name.starts_with(".")))
     let _ = s.row(mut ui, strata.words.t("properties.pinned"), yes_no(pinned == .Yes), 0.0, "", true)
     let _ = s.p.body.cut_top(10.0)
     s.media(mut ui, p, app)
@@ -339,7 +358,8 @@ priv fn Sheet.permissions(mut s: Sheet, mut ui: strata.ui.Ui, p: Props, run: str
     s.section(mut ui, 12.0)
     let out: Option<u32> = .None
     // While one is changed the others wait, but what has the keyboard keeps it.
-    let enabled = p.mode is .Some(_)
+    // What is on a server can't be changed yet.
+    let enabled = p.mode is .Some(_) && p.item.path() is .Some(_)
     let mode = p.mode ?? 0
     let st = small_caps(ui)
     let head = s.p.body.cut_top(st.line.ceil()).trim(left: PAD, right: PAD)
