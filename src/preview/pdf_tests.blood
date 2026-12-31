@@ -1,0 +1,190 @@
+/// PDF files made here: small, long, broken, locked. Those that draw something need poppler, and do nothing without it.
+namespace strata.preview
+
+/// A document with these pages, each with these lines in Helvetica from the upper left corner down, 24 points high.
+/// `promised` stands in it as the number of pages.
+priv fn pdf_of(all: Vec<Vec<str>>, title: str = "", promised: u32 = 0, w: u32 = 300, h: u32 = 400) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    let places: Vec<u64> = []
+    let n = all.len()
+    let kids = ""
+    for i in 0..n { kids.push("${4 + i * 2} 0 R ") }
+    d.push_bytes("%PDF-1.4\n")
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Count ${if promised > 0 { promised.to_u64() } else { n }} /Kids [$kids] >>",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for lines in all {
+        let text = "BT /F 20 Tf 24 TL 20 ${h - 40} Td "
+        for l in lines { text.push("($l) Tj T* ") }
+        text.push("ET")
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Contents ${objects.len() + 2} 0 R /Resources << /Font << /F 3 0 R >> >> >>")
+        objects.push("<< /Length ${text.len()} >>\nstream\n$text\nendstream")
+    }
+    if !title.is_empty() { objects.push("<< /Title ($title) /Author (Someone) >>") }
+    for i in 0..objects.len() {
+        places.push(d.len())
+        d.push_bytes("${i + 1} 0 obj\n${objects[i]}\nendobj\n")
+    }
+    let at = d.len()
+    d.push_bytes("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for p in places { let s = "$p"; while s.len() < 10 { s = "0$s" }; d.push_bytes("$s 00000 n \n") }
+    let info = if title.is_empty() { "" } else { " /Info ${objects.len()} 0 R" }
+    d.push_bytes("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R$info >>\nstartxref\n$at\n%%EOF\n")
+    d.view_of().to_vec()
+}
+
+/// What a job makes of a file, without the helper and its cages.
+struct Reading { pid: i64, line: i32, memory: i32, room: u64 }
+priv fn reading(d: [u8]) -> Option<Reading> needs { strata.sys.Sys, Kernel } {
+    if strata.sys.library(["libpoppler-glib.so.8"]) == 0 { return .None }
+    let q = Request { kind: .Pages }
+    let file = shared_memory(std.num.max(d.len(), 1))
+    let memory = shared_memory(q.room())
+    let _ = write_at(file, d, 0)
+    let line = pair()?
+    let pid = sys(.Clone, 17)
+    if pid == 0 {
+        take_places([file, memory, line.second])
+        finish(pages(q))
+        while true { let _ = sys(.Exit, 0) }
+    }
+    shut(file)
+    shut(line.second)
+    .Some(Reading { pid, line: line.first, memory, room: q.room() })
+}
+priv fn Reading.open(r: Reading) -> Answer needs { strata.sys.Sys, Kernel } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.wait(r.line, 10000, strata.sys.POLLIN)
+    let _ = strata.sys.get(r.line, mut b)
+    read_answer(r.memory, r.room, Request { kind: .Pages })
+}
+priv fn Reading.wish(r: Reading, w: Wish) -> Option<Leaf> needs { strata.sys.Sys, Kernel } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.post(r.line, w.pack().view_of())
+    if !strata.sys.wait(r.line, 10000, strata.sys.POLLIN) || strata.sys.get(r.line, mut b) != 2 || b[0] != DONE { return .None }
+    let l = read_leaf(r.memory, r.room, w, false)
+    punch(r.memory, r.room)
+    l
+}
+priv fn Reading.end(r: Reading) needs { strata.sys.Sys } { shut(r.line); shut(r.memory); let _ = ended(r.pid.to_i32()) }
+
+test "wishes come over whole" {
+    let all: [Wish; 5] = [.Stop, .Draw { page: 7, wide: 900 }, .Part { page: 1, wide: 3000, x: 10, y: 20, w: 300, h: 400 }, .Letters { page: 9 }, .Texts { page: 50 }]
+    for w in all { assert wish_of(w.pack().view_of()) == .Some(w) }
+    assert wish_of([]) is .None && wish_of([9u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is .None
+}
+
+test "the size of a page's picture" {
+    assert page_pixels(612.0, 792.0, 612) == (612, 792)
+    assert page_pixels(600.0, 800.0, 300) == (300, 400)
+    // The original's limits: wide, high, pixels.
+    let (w, h) = page_pixels(612.0, 792.0, 5000)
+    assert w == 1389 && h == 1798
+    assert page_pixels(1000.0, 100.0, 5000) == (1400, 140)
+    let (w, h) = page_pixels(100.0, 10000.0, 1400)
+    assert w == 18 && h == 1800
+    assert page_pixels(0.0, 10.0, 100) == (0, 0) && page_pixels(1.0, std.f64.NAN, 100) == (0, 0)
+    for w in 1..40u32 { for wide in [1u32, 100, 333, 1399, 9000] {
+        let (a, b) = page_pixels(w.to_f64() * 37.0, 999.0 / w.to_f64(), wide)
+        assert a >= 1 && b >= 1 && a <= PAGE_WIDEST && b <= PAGE_HIGHEST && a * b <= PAGE_PIXELS
+    } }
+}
+
+test "words that are divided at the end of a line are whole" {
+    let boxes = std.bytes.Bytes.new()
+    let text = "a co-\nde\nB-\nC \n"
+    for i in 0..text.len() { for v in [i.to_f64() * 5.0, 10.0, i.to_f64() * 5.0 + 5.0, 20.0] { boxes.push_u64_le(v.to_bits()) } }
+    let l = letters_of(text, boxes.view_of(), 100.0, 100.0)
+    assert l.text == "a code\nB-\nC" && l.places.len() == l.text.len() * 4
+    // The end of a line lies at the right edge of what is before it.
+    assert l.places[6 * 4] == l.places[5 * 4 + 2] && l.places[6 * 4 + 2] == l.places[6 * 4]
+    assert letters_of(text, [], 1.0, 1.0).text == l.text
+    let .Some(back) = unpack_letters(l.pack().view_of()) else { assert false; return }
+    assert back.text == l.text && back.places == l.places
+    // Fewer boxes than characters.
+    assert letters_of(text, boxes.view_of()[0..70], 100.0, 100.0).text == "a "
+}
+
+test "what a helper says that lies is refused"(seed: u64, m: [u8; 40]) {
+    let l = Letters { text: "ab", places: [0, 0, 5, 5, 5, 0, 9, 5] }
+    let d = l.pack()
+    d.set(seed % d.len(), m[0])
+    if unpack_letters(d.view_of()) is .Some(l) { let n: u64 = 0; for _ in l.text.chars() { n += 1 }; assert l.places.len() == n * 4 }
+    let _ = unpack_letters(m)
+    if unpack_book(3, m) is .Some(b) { assert b.sizes.len() <= 3 }
+}
+
+test "a document is opened, drawn and read" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        let d = pdf_of([["Hello World", "second line"], ["Page two"], []], "A title")
+        let .Some(r) = reading(d) else { return }
+        let .Book(b) = r.open() else { assert false; return }
+        assert b.count == 3 && b.sizes == [(300.0, 400.0), (300.0, 400.0), (300.0, 400.0)] && b.title == "A title" && b.author == "Someone"
+        let .Some(.Drawn(p)) = r.wish(.Draw { page: 0, wide: 300 }) else { assert false; return }
+        assert p.w == 300 && p.h == 400 && p.full_w == 30000 && p.full_h == 40000
+        // White, with something dark where the first line is.
+        let dark: u32 = 0
+        for y in 0..400u32 { for x in 0..300u32 {
+            let v = p.words[(y * 300 + x).to_u64()]
+            assert v >> 24 == 255
+            if v & 255 < 100 { dark += 1; assert y > 20 && y < 80 && x > 15 && x < 160 }
+        } }
+        assert dark > 100
+        // A part is the same as it is in the whole.
+        let .Some(.Drawn(q)) = r.wish(.Part { page: 0, wide: 300, x: 10, y: 20, w: 100, h: 50 }) else { assert false; return }
+        assert q.w == 100 && q.h == 50
+        let off: u32 = 0
+        for y in 0..50u32 { for x in 0..100u32 { let (a, b) = (q.words[(y * 100 + x).to_u64()] & 255, p.words[((y + 20) * 300 + x + 10).to_u64()] & 255); if a > b + 8 || b > a + 8 { off += 1 } } }
+        assert off == 0
+        let .Some(.Letters(l)) = r.wish(.Letters { page: 0 }) else { assert false; return }
+        assert l.text == "Hello World\nsecond line" && l.places.len() == l.text.len() * 4
+        assert l.places[0] > 4000 && l.places[0] < 5000 && l.places[1] < l.places[12 * 4 + 1]
+        let .Some(.Texts { from, texts }) = r.wish(.Texts { page: 0 }) else { assert false; return }
+        assert from == 0 && texts == ["Hello World\nsecond line", "Page two", ""]
+        // What isn't there fails alone.
+        assert r.wish(.Draw { page: 3, wide: 100 }) is .None && r.wish(.Letters { page: 77 }) is .None && r.wish(.Texts { page: 3 }) is .None
+        assert r.wish(.Part { page: 0, wide: 300, x: 300, y: 0, w: 10, h: 10 }) is .None
+        assert r.wish(.Draw { page: 1, wide: 30 }) is .Some(.Drawn(_))
+        r.end()
+    } }
+}
+
+test "documents that lie, and those that are none" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        let whole = pdf_of([["One"], ["Two"]])
+        // More pages than there are things in the file: poppler doesn't believe it. A few more, and it does.
+        let many = pdf_of([["One"], ["Two"]], "", 1_000_000)
+        let some = pdf_of([["One"], ["Two"]], "", 6)
+        // Without its last words poppler looks for the parts by itself.
+        let cut = whole[0..whole.len() - 20].to_vec()
+        for (d, want) in [(many, 0u32), (some, 1), (cut, 1), ([1u8, 2, 3], 0), (whole[0..60].to_vec(), 0), ([], 0)] {
+            let .Some(r) = reading(d) else { return }
+            match r.open() {
+                .Book(b) => {
+                    assert want == 1 && b.count >= 1 && b.count <= PAGES_MOST
+                    assert r.wish(.Draw { page: 0, wide: 50 }) is .Some(.Drawn(_))
+                    let _ = r.wish(.Draw { page: b.count - 1, wide: 50 })
+                    assert r.wish(.Letters { page: 0 }) is .Some(.Letters(_))
+                },
+                .Failed(why) => { assert want == 0 && why == .Damaged },
+                _ => { assert false },
+            }
+            r.end()
+        }
+    } }
+}
+
+test "a wish that takes too long is ended, and the document stays open" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        let lines: Vec<str> = []
+        for i in 0..30_000u32 { lines.push("0123456789 abcdefghijklmnopqrstuvwxyz $i") }
+        let .Some(r) = reading(pdf_of([lines, ["Two"]])) else { return }
+        assert r.open() is .Book(_)
+        let _ = strata.sys.post(r.line, Wish.Draw { page: 0, wide: 1400 }.pack().view_of())
+        let _ = strata.sys.post(r.line, Wish.Stop.pack().view_of())
+        let b: [u8; 8] = [0; 8]
+        assert strata.sys.wait(r.line, 5000, strata.sys.POLLIN) && strata.sys.get(r.line, mut b) == 2 && b[0] == DIED
+        punch(r.memory, r.room)
+        assert r.wish(.Draw { page: 1, wide: 100 }) is .Some(.Drawn(_))
+        r.end()
+    } }
+}

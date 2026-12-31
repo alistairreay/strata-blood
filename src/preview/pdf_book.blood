@@ -1,0 +1,244 @@
+/// A PDF file that the helper keeps open, on the program's side: what comes back, and the threads' part of it.
+namespace strata.preview
+
+/// A document that is open, in an answer to `Kind.Pages`. `Previews.leaf` asks for something of it, and
+/// `Previews.close_book` closes it. Its number is that of the answer.
+pub struct Book {
+    pub id: u64 = 0,
+    pub count: u32,
+    /// The width and height of its first pages in points. The others are like the first one until they are drawn.
+    pub sizes: Vec<(f64, f64)>,
+    pub title: str = "",
+    pub author: str = "",
+    priv line: i32 = -1,
+    priv memory: i32 = -1,
+    /// The helper that is there for this file only, where there can't be one for all.
+    priv helper: Option<Helper> = .None,
+}
+
+/// What came for a `Wish`.
+pub enum Leaf {
+    /// A page or a part of one, as far as it is drawn: more comes.
+    Draft(Picture),
+    /// Done. `full_w` and `full_h` are the page's size in hundredths of a point.
+    Drawn(Picture),
+    Letters(Letters),
+    /// Of the pages from `from` on.
+    Texts { from: u32, texts: Vec<str> },
+}
+
+/// The characters of a page in the order one reads them.
+pub struct Letters {
+    pub text: str = "",
+    /// Of each character the left, upper, right and lower edge, in 65535ths of the page's width and height. A line's end
+    /// is a character without width, at the end of the line.
+    pub places: Vec<u16> = [],
+}
+
+/// From poppler's text and boxes, four doubles for each character; `w` by `h` is the page. A word that was divided at the
+/// end of a line is one word again.
+fn letters_of(text: str, boxes: [u8], w: f64, h: f64) -> Letters {
+    let out = Letters { text: str.with_capacity(text.len()) }
+    let all: Vec<u32> = []
+    for c in text.chars() { let n: u32 = c; all.push(n) }
+    while all.len() > 0 && all[all.len() - 1] <= 32 { let _ = all.try_pop() }
+    let placed = boxes.len() > 0
+    let n = if placed { std.num.min(all.len(), boxes.len() / 32) } else { all.len() }
+    if placed { out.places = Vec.with_capacity(n * 4) }
+    let i: u64 = 0
+    while i < n {
+        let c = all[i]
+        // The division itself and the end of the line are left out.
+        if is_hyphen(c) && i > 0 && i + 2 < n && all[i + 1] == 10 && is_letter(all[i - 1]) && is_small(all[i + 2]) { i += 2; continue }
+        out.text.push_char(std.text.Char.check(if c == 10 || c >= 32 { c } else { 32 }) ?? ' ')
+        if placed {
+            if c == 10 && out.places.len() >= 4 {
+                let k = out.places.len() - 4
+                for v in [out.places[k + 2], out.places[k + 1], out.places[k + 2], out.places[k + 3]] { out.places.push(v) }
+            } else {
+                let x0 = double_at(boxes, i * 32)
+                let y0 = double_at(boxes, i * 32 + 8)
+                let x1 = double_at(boxes, i * 32 + 16)
+                let y1 = double_at(boxes, i * 32 + 24)
+                for v in [std.num.min(x0, x1) / w, std.num.min(y0, y1) / h, std.num.max(x0, x1) / w, std.num.max(y0, y1) / h] { out.places.push(share_of(v)) }
+            }
+        }
+        i += 1
+    }
+    out
+}
+priv fn share_of(v: f64) -> u16 { if v >= 0.0 { std.num.min(v, 1.0) * 65535.0 + 0.5 } else { 0.0 }.to_u16() }
+priv fn double_at(d: [u8], at: u64) -> f64 { std.f64.from_bits(std.bytes.load_u64_le(d, at)) }
+priv fn is_hyphen(c: u32) -> bool { c == '-' || c == 0xad || c == 0x2010 }
+priv fn is_letter(c: u32) -> bool { if std.text.Char.check(c) is .Some(x) { let y: u32 = std.text.lower_char(x); let z: u32 = std.text.upper_char(x); y != z } else { false } }
+priv fn is_small(c: u32) -> bool { if std.text.Char.check(c) is .Some(x) { let z: u32 = std.text.upper_char(x); z != c } else { false } }
+
+fn Letters.pack(l: Letters) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(l.text.len() + l.places.len() * 2 + 8)
+    put_text(mut b, l.text)
+    put32(mut b, l.places.len().to_u32())
+    for v in l.places { put16(mut b, v) }
+    b
+}
+fn unpack_letters(d: [u8]) -> Option<Letters> {
+    let r = Reader {}
+    let text = r.text(d)
+    let n = r.u32(d).to_u64()
+    if r.bad || n > (d.len() - r.at) / 2 { return .None }
+    let places: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { places.push(r.u16(d)) }
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    // Every character has its place, and edges are the right way round.
+    if count * 4 != n { return .None }
+    for i in 0..count { if places[i * 4] > places[i * 4 + 2] || places[i * 4 + 1] > places[i * 4 + 3] { return .None } }
+    .Some(Letters { text, places })
+}
+
+/// The answer to `Kind.Pages`: `count` and what `pages` wrote behind the head.
+fn unpack_book(count: u32, d: [u8]) -> Option<Book> {
+    let r = Reader {}
+    let title = r.text(d)
+    let author = r.text(d)
+    let n = r.u32(d)
+    if r.bad || count == 0 || count > PAGES_MOST || n > count { return .None }
+    let sizes: Vec<(f64, f64)> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n {
+        let (w, h) = (r.u32(d), r.u32(d))
+        sizes.push(if w == 0 || h == 0 || w > 100_000_000 || h > 100_000_000 { (0.0, 0.0) } else { (w.to_f64() / 100.0, h.to_f64() / 100.0) })
+    }
+    if r.bad { .None } else { .Some(Book { count, sizes, title, author }) }
+}
+
+/// What the helper wrote for `wish`: checked like every other answer. A draft may have come to nothing yet.
+fn read_leaf(memory: i32, room: u64, wish: Wish, draft: bool) -> Option<Leaf> needs { strata.sys.Sys, Kernel } {
+    let d = read_from(memory, 0, ANSWER_HEAD)?
+    let r = Reader {}
+    if r.u32(d) != MAGIC { return .None }
+    let form = r.u16(d)
+    let _ = r.u16(d)
+    let a = r.u32(d)
+    let b = r.u32(d)
+    let full_w = r.u32(d)
+    let full_h = r.u32(d)
+    let n = r.u64(d)
+    if n > room - ANSWER_HEAD { return .None }
+    match wish {
+        .Draw { .. } | .Part { .. } => {
+            let (w, h) = if wish is .Part { w, h, .. } { (w, h) } else { (PAGE_WIDEST, PAGE_HIGHEST) }
+            if form != FORM_PICTURE || a == 0 || b == 0 || a > w || b > h || n != a.to_u64() * b.to_u64() * 4 || full_w == 0 || full_h == 0 { return .None }
+            // White comes first, down to the last pixel.
+            if draft { if (words_at(memory, ANSWER_HEAD + n - 4, 1)?)[0] == 0 { return .None } }
+            let words = words_at(memory, ANSWER_HEAD, n / 4)?
+            let p = Picture { w: a, h: b, pixels: [], words, full_w, full_h }
+            .Some(if draft { .Draft(p) } else { .Drawn(p) })
+        },
+        .Letters { .. } => if form == FORM_LETTERS { .Some(.Letters(unpack_letters(read_from(memory, ANSWER_HEAD, n)?)?)) } else { .None },
+        .Texts { page } => {
+            if form != FORM_TEXTS || a != page || b == 0 || b > PAGES_MOST { return .None }
+            let d = read_from(memory, ANSWER_HEAD, n)?
+            let r = Reader {}
+            let texts: Vec<str> = []
+            for _ in 0..b { texts.push(r.text(d)); if r.bad { return .None } }
+            .Some(.Texts { from: a, texts })
+        },
+        .Stop => .None,
+    }
+}
+
+// ---- between the main loop and the threads
+
+/// A book in the desk's care. Its line is one conversation: one wish at a time.
+struct Lent { id: u64, line: i32, memory: i32, room: u64, busy: bool = false, helper: Option<Helper> = .None }
+
+/// How long a page may take until what there is of it is shown, and how often after that.
+priv const DRAFT_AFTER: i64 = 200
+priv const DRAFT_EVERY: i64 = 400
+
+/// Asks for something of a book. The answer, `.Leaf`, comes with the number that this answers; drafts come before it with
+/// the same number. One wish after the other is done, in the order of `rank` and of asking.
+pub fn Previews.leaf(mut p: Previews, book: u64, wish: Wish, rank: u8 = RANK_PREVIEW) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    p.add(Task { id: 0, rank, path: [], q: Request { kind: .Pages }, shared: false, book, wish })
+}
+
+/// Closes a book. No answers to what was asked of it come any more.
+pub fn Previews.close_book(p: Previews, id: u64) needs { strata.sys.Sys, Kernel } {
+    let hold: Option<u64> = .None
+    let last = std.sync.Shared.with_mutex(p.desk, { mut d =>
+        d.waiting.retain { t => t.book != id }
+        for i in 0..d.busy.len() { if d.busy[i].book == id { d.busy[i].gone = true } }
+        for f in d.films { if f.0 == id { hold = .Some(f.1) } }
+        d.films.retain { f => f.0 != id }
+        d.close_lent(id)
+        d.films.is_empty() && d.threads == 0
+    })
+    if hold is .Some(h) { p.activity.let_go(h) }
+    if last { std.sync.Shared.with_mutex(p.place, { mut p => p.end() }) }
+}
+/// The thread that waits for it has descriptors of its own, and wakes up from this.
+fn Desk.close_lent(mut d: Desk, id: u64) needs { strata.sys.Sys, Kernel } {
+    for b in d.lent {
+        if id != 0 && b.id != id { continue }
+        let _ = sys(.Shutdown, b.line.to_u64(), 2)
+        shut(b.line)
+        shut(b.memory)
+        if b.helper is .Some(h) { h.stop() }
+    }
+    d.lent.retain { b => id != 0 && b.id != id }
+}
+
+/// One wish, to its end.
+fn Worker.fulfil(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } {
+    let leaf = w.leaf(t)
+    punch(t.memory, t.room)
+    shut(t.line)
+    shut(t.memory)
+    let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
+        let gone = d.busy.any { b => b.id == t.id && b.gone }
+        d.busy.retain { b => b.id != t.id }
+        for i in 0..d.lent.len() { if d.lent[i].id == t.book { d.lent[i].busy = false } }
+        if !gone { d.done.push(Event { id: t.id, answer: match move leaf { .Ok(l) => .Leaf(l), .Err(r) => .Failed(r) } }) }
+        !gone
+    })
+    if tell { ring(w.ready) }
+}
+priv fn Worker.leaf(w: Worker, t: Task) -> Result<Leaf, Reason> needs { strata.sys.Sys, Kernel } {
+    if strata.sys.post(t.line, t.wish.pack().view_of()) < 0 { return .Err(.Crashed) }
+    let until = strata.sys.now_ms() + PATIENCE
+    let drawn = t.wish is .Draw { .. } || t.wish is .Part { .. }
+    let draft = if drawn { strata.sys.now_ms() + DRAFT_AFTER } else { std.i64.MAX }
+    let late = false
+    let b: [u8; 8] = [0; 8]
+    while true {
+        let now = strata.sys.now_ms()
+        if strata.sys.wait(t.line, std.num.max(std.num.min(until, draft) - now, 0).to_i32(), strata.sys.POLLIN) {
+            // Two bytes are the document's, one is the helper's: then it is over.
+            if strata.sys.get(t.line, mut b) != 2 { return .Err(.Crashed) }
+            if late { return .Err(.TimedOut) }
+            return match b[0] {
+                DONE => match read_leaf(t.memory, t.room, t.wish, false) { .Some(l) => .Ok(l), .None => .Err(.Crashed) },
+                LATE => .Err(.TimedOut),
+                _ => .Err(.Damaged),
+            }
+        }
+        now = strata.sys.now_ms()
+        if now >= until {
+            if late { return .Err(.Crashed) }
+            late = true
+            until = now + 1000
+            draft = std.i64.MAX
+            let _ = strata.sys.post(t.line, Wish.Stop.pack().view_of())
+        } else if now >= draft {
+            draft = now + DRAFT_EVERY
+            if read_leaf(t.memory, t.room, t.wish, true) is .Some(l) {
+                let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
+                    let gone = d.busy.any { b => b.id == t.id && b.gone }
+                    if !gone { d.done.retain { e => e.id != t.id }; d.done.push(Event { id: t.id, answer: .Leaf(l) }) }
+                    !gone
+                })
+                if tell { ring(w.ready) }
+            }
+        }
+    }
+    .Err(.Crashed)
+}

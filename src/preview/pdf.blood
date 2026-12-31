@@ -1,0 +1,276 @@
+/// PDF files, drawn by the system's poppler, in the outer cage.
+///
+/// The document stays open for as long as someone looks at it: `Kind.Pages` answers what it is, and then this
+/// process waits for wishes on its line. For each it makes a copy of itself, which draws into the memory that both sides
+/// have and is gone: so a page that takes too long can be ended, one that kills the decoder costs nothing but
+/// itself, and what poppler keeps of huge pictures is given back. The copies share what was read before.
+///
+/// poppler draws. It runs no scripts, follows no links and opens no files or connections of a document's, and here it
+/// could not.
+namespace strata.preview
+
+/// The original's limits: pages, and the size of a page's picture.
+pub const PAGES_MOST: u32 = 10_000
+pub const PAGE_WIDEST: u32 = 1400
+pub const PAGE_HIGHEST: u32 = 1800
+pub const PAGE_PIXELS: u32 = 2_500_000
+/// The characters of one page, and what of all pages is handed over at once.
+priv const LETTERS_MOST: u64 = 262_144
+priv const TEXT_ROOM: u64 = 4_194_304
+/// How long the sizes of pages are looked up before the first page is drawn, and texts before pages get their turn.
+priv const SIZES_FOR: i64 = 60
+priv const TEXTS_FOR: i64 = 120
+
+/// What is wanted of an open document.
+@derive(Copy, Eq, Show)
+pub enum Wish {
+    /// A page, `wide` pixels wide or as wide as the limits let it be.
+    Draw { page: u32, wide: u32 },
+    /// What of it lies in this part, of the page `wide` pixels wide.
+    Part { page: u32, wide: u32, x: u32, y: u32, w: u32, h: u32 },
+    /// Its characters and where they are.
+    Letters { page: u32 },
+    /// The texts of pages from this one on, as many as a moment gives.
+    Texts { page: u32 },
+    /// Never mind the last one.
+    Stop,
+}
+pub fn Wish.page(w: Wish) -> u32 { match w { .Draw { page, .. } | .Part { page, .. } | .Letters { page } | .Texts { page } => page, .Stop => 0 } }
+
+priv const WISH: u64 = 28
+fn Wish.pack(w: Wish) -> std.bytes.Bytes {
+    let v: [u32; 7] = match w {
+        .Stop => [0; 7],
+        .Draw { page, wide } => [1, page, wide, 0, 0, 0, 0],
+        .Part { page, wide, x, y, w, h } => [2, page, wide, x, y, w, h],
+        .Letters { page } => [3, page, 0, 0, 0, 0, 0],
+        .Texts { page } => [4, page, 0, 0, 0, 0, 0],
+    }
+    let b = std.bytes.Bytes.with_capacity(WISH)
+    for n in v { put32(mut b, n) }
+    b
+}
+fn wish_of(d: [u8]) -> Option<Wish> {
+    let v: [u32; 7] = [0; 7]
+    if d.len() != WISH { return .None }
+    for i in 0..7u64 { v[i] = std.bytes.load_u32_le(d, i * 4) }
+    match v[0] {
+        0 => .Some(.Stop),
+        1 => .Some(.Draw { page: v[1], wide: v[2] }),
+        2 => .Some(.Part { page: v[1], wide: v[2], x: v[3], y: v[4], w: v[5], h: v[6] }),
+        3 => .Some(.Letters { page: v[1] }),
+        4 => .Some(.Texts { page: v[1] }),
+        _ => .None,
+    }
+}
+
+/// How large a page of `w` by `h` points becomes that should be `wide` pixels wide. Rounded down, as both sides rounded
+/// up can be more than the limit.
+pub fn page_pixels(w: f64, h: f64, wide: u32) -> (u32, u32) {
+    if !(w > 0.0 && h > 0.0) || wide == 0 { return (0, 0) }
+    let most = std.num.min(std.num.min(wide, PAGE_WIDEST).to_f64(), w * 63.0)
+    let k = std.num.min(std.num.min(most / w, std.num.min(PAGE_HIGHEST.to_f64(), h * 63.0) / h), (PAGE_PIXELS.to_f64() / (w * h)).sqrt())
+    // What rounding lost of a width that was meant to be reached is given back.
+    (std.num.max((w * k + 0.001).floor(), 1.0).to_u32(), std.num.max((h * k + 0.001).floor(), 1.0).to_u32())
+}
+
+/// A document that poppler has open; `page` is memory for what functions answer besides.
+struct Pdf { lib: Library, at: u64, pages: u32, page: u64 }
+
+priv fn open_pdf() -> Result<Pdf, Reason> needs { strata.sys.Sys, Kernel } {
+    // What it brings along, cairo and GLib, is found through it.
+    let lib = Library { at: strata.sys.library(["libpoppler-glib.so.8"]) }
+    if lib.at == 0 { return .Err(.NoProgram) }
+    // Half of the machine's memory at most, though there may be more room for addresses: RLIMIT_DATA.
+    let half = strata.sys.Sys.sysconf(85).to_u64() * strata.sys.Sys.sysconf(30).to_u64() / 2
+    let _ = limit(2, std.num.clamp(half, 268_435_456, MEMORY_MOST))
+    let (at, size) = mapped()
+    let page = strata.sys.map_pages(4096)
+    if page == 0 { return .Err(.TooLarge) }
+    if at == 0 { return .Err(.Damaged) }
+    let doc = lib.call("poppler_document_new_from_data", at, size, 0, page)
+    if doc == 0 {
+        // A GError: its domain, its number, its text. 1 is POPPLER_ERROR_ENCRYPTED.
+        let e = word_at(page)
+        let locked = e != 0 && int_at(e) == (lib.call("poppler_error_quark") & 0xffff_ffff).to_u32() && int_at(e + 4) == 1
+        return .Err(if locked { .Locked } else { .Damaged })
+    }
+    let n = int(lib.call("poppler_document_get_n_pages", doc))
+    if n <= 0 { return .Err(.Damaged) }
+    .Ok(Pdf { lib, at: doc, pages: std.num.min(n.to_u32(), PAGES_MOST), page })
+}
+
+/// A page that is open, and its size in points; (0, 0) for one that isn't there or has none.
+priv fn Pdf.leaf(p: Pdf, i: u32) -> (u64, f64, f64) needs { strata.sys.Sys, Kernel } {
+    let at = if i < p.pages { p.lib.call("poppler_document_get_page", p.at, i.to_u64()) } else { 0 }
+    if at == 0 { return (0, 0.0, 0.0) }
+    let (w, h): (f64, f64) = (0.0, 0.0)
+    Kernel.size_of(strata.sys.function(p.lib.at, "poppler_page_get_size"), at, mut w, mut h)
+    if !(w > 0.0 && h > 0.0 && w < 1.0e6 && h < 1.0e6) { return (at, 0.0, 0.0) }
+    (at, w, h)
+}
+priv fn Pdf.free(p: Pdf, object: u64) needs { strata.sys.Sys } { if object != 0 { let _ = p.lib.call("g_object_unref", object) } }
+
+/// Draws a page onto the memory at `to`, `w` by `h` pixels of it from `x`, `y` on; all of the page is `all_w` by `all_h`.
+priv fn Pdf.draw(p: Pdf, leaf: (u64, f64, f64), to: u64, w: u32, h: u32, x: u32, y: u32, all_w: u32, all_h: u32) -> bool needs { strata.sys.Sys, Kernel } {
+    // CAIRO_FORMAT_ARGB32: a word for each pixel, multiplied by alpha, as the screen takes them.
+    let face = p.lib.call("cairo_image_surface_create_for_data", to, 0, w.to_u64(), h.to_u64(), w.to_u64() * 4)
+    let cr = p.lib.call("cairo_create", face)
+    Kernel.colour(strata.sys.function(p.lib.at, "cairo_set_source_rgb"), cr, 1.0, 1.0, 1.0)
+    let _ = p.lib.call("cairo_paint", cr)
+    Kernel.scale(strata.sys.function(p.lib.at, "cairo_translate"), cr, 0.0 - x.to_f64(), 0.0 - y.to_f64())
+    Kernel.scale(strata.sys.function(p.lib.at, "cairo_scale"), cr, all_w.to_f64() / leaf.1, all_h.to_f64() / leaf.2)
+    let _ = p.lib.call("poppler_page_render", leaf.0, cr)
+    let ok = int(p.lib.call("cairo_status", cr)) == 0
+    let _ = p.lib.call("cairo_destroy", cr)
+    let _ = p.lib.call("cairo_surface_finish", face)
+    let _ = p.lib.call("cairo_surface_destroy", face)
+    ok
+}
+
+/// A page's text as poppler has it, and where each of its characters is when `places`.
+priv fn Pdf.letters(p: Pdf, leaf: (u64, f64, f64), places: bool) -> Letters needs { strata.sys.Sys } {
+    let c = p.lib.call("poppler_page_get_text", leaf.0)
+    if c == 0 { return Letters {} }
+    let n = strata.sys.Sys.strnlen(c, TEXT_ROOM)
+    let text: Vec<u8> = Vec.filled(n, 0)
+    if n > 0 { let _ = strata.sys.Sys.copy_from(mut text.view_of_mut(), c, n) }
+    let _ = p.lib.call("g_free", c)
+    let boxes: Vec<u8> = []
+    if places {
+        let ok = p.lib.call("poppler_page_get_text_layout", leaf.0, p.page, p.page + 8) & 0xffff_ffff != 0
+        let (at, count) = (word_at(p.page), std.num.min(int_at(p.page + 8).to_u64(), LETTERS_MOST))
+        // Four doubles each.
+        if ok && at != 0 { boxes = Vec.filled(count * 32, 0); if count > 0 { let _ = strata.sys.Sys.copy_from(mut boxes.view_of_mut(), at, count * 32) } }
+    }
+    letters_of(std.text.from_utf8_lossy(text), boxes, leaf.1, leaf.2)
+}
+
+/// `Kind.Image`: the first page on white, for the lists.
+priv fn first_page(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+    let p = match open_pdf() { .Ok(p) => p, .Err(r) => return .Failed(r) }
+    let leaf = p.leaf(0)
+    if leaf.1 == 0.0 { return .Failed(.Damaged) }
+    let k = std.num.min(std.num.min(q.width.to_f64() / leaf.1, q.height.to_f64() / leaf.2), 63.0)
+    let (w, h) = (std.num.max((leaf.1 * k + 0.001).floor(), 1.0).to_u32(), std.num.max((leaf.2 * k + 0.001).floor(), 1.0).to_u32())
+    let bytes = w.to_u64() * h.to_u64() * 4
+    let to = strata.sys.map_pages(bytes)
+    if to == 0 || !p.draw(leaf, to, w, h, 0, 0, w, h) { return .Failed(.Damaged) }
+    let pixels: Vec<u8> = Vec.filled(bytes, 0)
+    let _ = strata.sys.Sys.copy_from(mut pixels.view_of_mut(), to, bytes)
+    .Picture(Picture { w, h, pixels, full_w: w, full_h: h })
+}
+
+// ---- for as long as someone looks
+
+/// What the copies end with, besides 0.
+priv const WRONG: u64 = 3
+
+/// `Kind.Pages`.
+priv fn pages(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+    let p = match open_pdf() { .Ok(p) => p, .Err(r) => return .Failed(r) }
+    let body = std.bytes.Bytes.new()
+    for name in ["poppler_document_get_title", "poppler_document_get_author"] {
+        let at = p.lib.call(name, p.at)
+        put_text(mut body, strata.sys.c_string(at))
+        if at != 0 { let _ = p.lib.call("g_free", at) }
+    }
+    // The sizes of pages, until it takes too long: then the first one's is taken for the others until they are drawn.
+    let sizes: Vec<u32> = []
+    let until = strata.sys.now_ms() + SIZES_FOR
+    for i in 0..p.pages {
+        let (at, w, h) = p.leaf(i)
+        p.free(at)
+        for v in [w, h] { sizes.push((v * 100.0).round().to_u32()) }
+        if strata.sys.now_ms() > until { break }
+    }
+    put32(mut body, (sizes.len() / 2).to_u32())
+    for v in sizes { put32(mut body, v) }
+    let head = std.bytes.Bytes.new()
+    put_head(mut head, FORM_PAGES, p.pages, 0, body.len())
+    if !write_at(ANSWER, body.view_of(), ANSWER_HEAD) || !write_at(ANSWER, head.view_of(), 0) { return .Failed(.TooLarge) }
+    let _ = strata.sys.post(LINE, [DONE, 0])
+    let b: [u8; 32] = [0; 32]
+    let first = true
+    while true {
+        let n = strata.sys.get(LINE, mut b)
+        if n != WISH.to_i64() { return .Failed(.Cancelled) }
+        let .Some(wish) = wish_of(b[0..WISH]) else { return .Failed(.Cancelled) }
+        if wish == .Stop { continue }
+        let pid = sys(.Clone, 17)
+        if pid == 0 {
+            let _ = sys(.Prctl, 1, 9)
+            let ok = p.grant(wish)
+            exit(if ok { 0 } else { WRONG })
+        }
+        if pid < 0 { let _ = strata.sys.post(LINE, [DIED, 0]); continue }
+        if first {
+            // The system's fonts are looked up once, meanwhile, and not by every copy.
+            first = false
+            let _ = p.lib.call("FcInit")
+        }
+        let watch = sys(.PidfdOpen, pid.to_u64()).to_i32()
+        while true {
+            let polls: [strata.sys.PollFd; 2] = [strata.sys.PollFd { fd: watch, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: LINE, events: strata.sys.POLLIN, revents: 0 }]
+            let _ = strata.sys.Sys.poll(mut polls, -1) catch { std.os.Errno { .. } => continue }
+            if polls[0].revents != 0 { break }
+            // It is told to stop, or nobody is there any more.
+            let _ = strata.sys.Sys.kill(pid.to_i32(), 9) catch { std.os.Errno { .. } => 0i32 }
+            if strata.sys.get(LINE, mut b) != WISH.to_i64() { return .Failed(.Cancelled) }
+        }
+        shut(watch)
+        let _ = strata.sys.post(LINE, [outcome(pid.to_i32()), 0])
+    }
+    .Failed(.Cancelled)
+}
+
+/// In the copy: does what is wished.
+priv fn Pdf.grant(p: Pdf, wish: Wish) -> bool needs { strata.sys.Sys, Kernel } {
+    if wish is .Texts { page } { return p.texts(page) }
+    let leaf = p.leaf(wish.page())
+    let (full_w, full_h) = ((leaf.1 * 100.0).round().to_u32(), (leaf.2 * 100.0).round().to_u32())
+    if full_w == 0 || full_h == 0 { return false }
+    let head = std.bytes.Bytes.new()
+    match wish {
+        .Draw { wide, .. } => {
+            let (w, h) = page_pixels(leaf.1, leaf.2, wide)
+            p.fill(leaf, mut head, (full_w, full_h), w, h, 0, 0, w, h)
+        },
+        .Part { wide, x, y, w, h, .. } => {
+            let high = std.num.max((leaf.2 / leaf.1 * wide.to_f64()).round(), 1.0).to_u32()
+            if w == 0 || h == 0 || w.to_u64() * h.to_u64() > PAGE_PIXELS.to_u64() || x >= wide || y >= high { return false }
+            p.fill(leaf, mut head, (full_w, full_h), w, h, x, y, wide, high)
+        },
+        .Letters { .. } => {
+            let d = p.letters(leaf, true).pack()
+            put_head(mut head, FORM_LETTERS, 0, 0, d.len(), 0, full_w, full_h)
+            d.len() <= TEXT_ROOM && write_at(ANSWER, d.view_of(), ANSWER_HEAD) && write_at(ANSWER, head.view_of(), 0)
+        },
+        _ => false,
+    }
+}
+priv fn Pdf.fill(p: Pdf, leaf: (u64, f64, f64), mut head: std.bytes.Bytes, full: (u32, u32), w: u32, h: u32, x: u32, y: u32, all_w: u32, all_h: u32) -> bool needs { strata.sys.Sys, Kernel } {
+    let bytes = w.to_u64() * h.to_u64() * 4
+    let at = strata.sys.Sys.mmap(0, ANSWER_HEAD + bytes, 3, 1, ANSWER, 0)
+    if at == ~0u64 { return false }
+    // The head first: who waits may look at what there is so far.
+    put_head(mut head, FORM_PICTURE, w, h, bytes, 0, full.0, full.1)
+    write_at(ANSWER, head.view_of(), 0) && p.draw(leaf, at + ANSWER_HEAD, w, h, x, y, all_w, all_h)
+}
+
+priv fn Pdf.texts(p: Pdf, from: u32) -> bool needs { strata.sys.Sys, Kernel } {
+    let until = strata.sys.now_ms() + TEXTS_FOR
+    let body = std.bytes.Bytes.new()
+    let i = from
+    while i < p.pages && strata.sys.now_ms() < until && body.len() < TEXT_ROOM / 2 {
+        let leaf = p.leaf(i)
+        let t = if leaf.0 == 0 { "" } else { p.letters(leaf, false).text }
+        // Longer than any page is; the rest of it isn't searched.
+        put_text(mut body, if t.len() > TEXT_ROOM / 2 { "" } else { t })
+        p.free(leaf.0)
+        i += 1
+    }
+    let head = std.bytes.Bytes.new()
+    put_head(mut head, FORM_TEXTS, from, i - from, body.len())
+    write_at(ANSWER, body.view_of(), ANSWER_HEAD) && write_at(ANSWER, head.view_of(), 0)
+}

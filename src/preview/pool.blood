@@ -22,9 +22,15 @@ struct Task {
     q: Request,
     /// Look into the shared cache first, and put the result there.
     shared: bool,
+    /// Something of a book instead of a file; the rest is from the desk, when its turn comes.
+    book: u64 = 0,
+    wish: Wish = .Stop,
+    line: i32 = -1,
+    memory: i32 = -1,
+    room: u64 = 0,
 }
 
-struct Busy { id: u64, rank: u8, heavy: bool, line: i32, gone: bool, once: bool = false }
+struct Busy { id: u64, rank: u8, heavy: bool, line: i32, gone: bool, once: bool = false, book: u64 = 0 }
 
 /// What the main loop and the threads tell each other.
 struct Desk {
@@ -42,8 +48,9 @@ struct Desk {
     /// People don't want encrypted volumes to keep the thumbnails of their files themselves.
     all_together: bool = false,
     trouble: str = "",
-    /// Animations that someone has: their numbers, and those of their files in `activity`. The helper stays for them.
+    /// Animations and books that someone has: their numbers, and those of their files in `activity`. The helper stays for them.
     films: Vec<(u64, u64)> = [],
+    lent: Vec<Lent> = [],
     /// Threads that still waited for a disk when the program ended.
     left: Vec<std.sys.Thread<()>>,
 }
@@ -58,7 +65,7 @@ struct Place {
     failed_at: i64 = 0,
 }
 
-priv fn Place.end(mut p: Place) needs { strata.sys.Sys } { if p.helper is .Some(h) { h.stop(); p.helper = .None } }
+fn Place.end(mut p: Place) needs { strata.sys.Sys } { if p.helper is .Some(h) { h.stop(); p.helper = .None } }
 
 /// Whoever has this looks which volumes are encrypted; the others wait for what comes out.
 struct Seer {}
@@ -125,7 +132,7 @@ pub fn Previews.thumb(mut p: Previews, path: [u8], kind: Kind, edge: u32, rank: 
     p.add(Task { id: 0, rank, path: path.to_vec(), q: Request { kind, ext: extension(path), width: edge, height: edge }, shared: true })
 }
 
-priv fn Previews.add(mut p: Previews, move t: Task) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+fn Previews.add(mut p: Previews, move t: Task) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
     let id = p.next
     p.next += 1
     t.id = id
@@ -166,15 +173,18 @@ pub fn Previews.rank(p: Previews, id: u64, rank: u8) {
 
 /// Doesn't want it any more. No answer will come.
 pub fn Previews.cancel(p: Previews, id: u64) needs { strata.sys.Sys, Kernel } {
-    std.sync.Shared.with_mutex(p.desk, { mut d =>
+    let holds = std.sync.Shared.with_mutex(p.desk, { mut d =>
         d.waiting.retain { t => t.id != id }
-        d.forget(id)
+        let holds = d.forget(id)
         for i in 0..d.busy.len() {
             if d.busy[i].id != id { continue }
             d.busy[i].gone = true
-            d.busy[i].hang_up()
+            // The book stays open.
+            if d.busy[i].book != 0 { let _ = strata.sys.post(d.busy[i].line, Wish.Stop.pack().view_of()) } else { d.busy[i].hang_up() }
         }
+        holds
     })
+    for h in holds { p.activity.let_go(h) }
 }
 
 /// The job in the helper ends, and then its thread wakes up. The line can't be another's yet: it is closed under
@@ -197,7 +207,7 @@ pub fn Previews.set_workers(p: Previews, n: u32) needs { strata.sys.Sys } {
     std.sync.Shared.with_mutex(p.desk, { mut d => d.limit = limit })
 }
 
-/// What is finished. An animation that was given before is answered again, with `.Changing`, when an operation
+/// What is finished. An animation or a book that was given before is answered again, with `.Changing`, when an operation
 /// wants its file: close it then.
 pub fn Previews.take(mut p: Previews, now: i64) -> Vec<Event> needs { strata.sys.Sys } {
     hush(p.fd)
@@ -233,6 +243,7 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
         d.stop = true
         d.waiting.clear()
         for i in 0..d.busy.len() { d.busy[i].gone = true; d.busy[i].hang_up() }
+        d.close_lent(0)
     })
     for _ in 0..p.threads.len() { ring(p.bell) }
     let Previews { seer, desk, place, threads, bell, fd, activity, .. } = move p
@@ -247,7 +258,7 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
         if t.is_finished() { t.join() } else { all = false; std.sync.Shared.with_mutex(desk, { mut d => d.left.push_linear(move t) }) }
     }
     threads.drain_with { move t => t.join() }
-    std.sync.Shared.with_mutex(desk, { mut d => d.forget(0) })
+    std.sync.Shared.with_mutex(desk, { mut d => { let _ = d.forget(0) } })
     // With animations still open, the last thread left it running.
     if all { std.sync.Shared.with_mutex(place, { mut p => p.end() }) }
     release(move desk)
@@ -271,7 +282,9 @@ priv fn release(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { strata
 // ---- the threads
 
 /// Those that take much memory or CPU: one processor stays free for the others.
-priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot => false, .Show | .Film | .Members | .Png => true } }
+priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot => false, .Show | .Film | .Members | .Pages | .Png => true } }
+/// Its answer stays bound to a process: it is no use a second time.
+priv fn Kind.stays(k: Kind) -> bool { k == .Film || k == .Pages }
 
 enum Step { Do(Task), Wait, Leave { last: bool } }
 
@@ -283,16 +296,23 @@ priv fn Desk.leave(mut d: Desk) -> Step {
 }
 
 
-/// Drops an answer that nobody has taken yet; 0 for all.
-priv fn Desk.forget(mut d: Desk, id: u64) needs { strata.sys.Sys } {
+/// Drops an answer that nobody has taken yet; 0 for all. Answers which files in `activity` nobody has open any more.
+priv fn Desk.forget(mut d: Desk, id: u64) -> Vec<u64> needs { strata.sys.Sys, Kernel } {
+    let holds: Vec<u64> = []
     for i in 0..d.done.len() {
         if id != 0 && d.done[i].id != id { continue }
-        if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); d.films.retain { x => x.1 != f.hold } }
+        if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); holds.push(f.hold); d.films.retain { x => x.1 != f.hold } }
+        if d.done[i].answer is .Book(b) {
+            for f in d.films { if f.0 == b.id { holds.push(f.1) } }
+            d.films.retain { x => x.0 != b.id }
+            d.close_lent(b.id)
+        }
     }
     d.done.retain { e => id != 0 && e.id != id }
+    holds
 }
 
-priv fn Desk.step(mut d: Desk) -> Step {
+priv fn Desk.step(mut d: Desk) -> Step needs { strata.sys.Sys } {
     if d.stop { return d.leave() }
     let small: u32 = 0
     let heavy: u32 = 0
@@ -305,6 +325,7 @@ priv fn Desk.step(mut d: Desk) -> Step {
     let best: Option<u64> = .None
     for i in 0..d.waiting.len() {
         let t = d.waiting[i]
+        if t.book != 0 && d.lent.any({ b => b.id == t.book && b.busy }) { continue }
         let may = if t.rank == RANK_PREVIEW { quick < 4 } else { small < d.limit && (!t.q.kind.heavy() || heavy < std.num.max(d.limit - 1, 1)) }
         if !may { continue }
         if best is .Some(b) { if d.waiting[b].rank < t.rank || (d.waiting[b].rank == t.rank && d.waiting[b].id < t.id) { continue } }
@@ -312,8 +333,17 @@ priv fn Desk.step(mut d: Desk) -> Step {
     }
     let .Some(i) = best else { d.idle += 1; return .Wait }
     let .Some(t) = d.waiting.try_remove(i) else { d.idle += 1; return .Wait }
-    d.busy.push(Busy { id: t.id, rank: t.rank, heavy: t.q.kind.heavy(), line: -1, gone: false })
-    .Do(move t)
+    let task = t
+    for i in 0..d.lent.len() {
+        if task.book == 0 || d.lent[i].id != task.book { continue }
+        // Its own, as the book may be closed meanwhile: F_DUPFD_CLOEXEC.
+        task.line = strata.sys.Sys.fcntl(d.lent[i].line, 1030, 0) catch { std.os.Errno { .. } => -1i32 }
+        task.memory = strata.sys.Sys.fcntl(d.lent[i].memory, 1030, 0) catch { std.os.Errno { .. } => -1i32 }
+        task.room = d.lent[i].room
+        d.lent[i].busy = true
+    }
+    d.busy.push(Busy { id: task.id, rank: task.rank, heavy: task.q.kind.heavy(), line: task.line, gone: false, book: task.book })
+    .Do(move task)
 }
 
 priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
@@ -352,22 +382,35 @@ priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
 /// Does one task, and tells the main loop unless nobody wants to know any more. What the shared cache lacks
 /// is written after that.
 priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } {
+    if t.book != 0 { w.fulfil(move t); return }
     let keep: Option<Keep> = .None
     // An operation may want the file while an animation plays: then the main loop has to hear it.
-    let hold = w.activity.hold(t.path, if t.q.kind == .Film { w.ready } else { w.ring })
+    let hold = w.activity.hold(t.path, if t.q.kind.stays() { w.ready } else { w.ring })
     let answer: Answer = .Failed(.Changing)
+    let held: u64 = 0
+    let holds: Vec<u64> = []
     if hold is .Some(h) {
         answer = w.answer(t, mut keep)
-        if answer is .Film(f) { let film = f.clone(); film.hold = h; answer = .Film(film) } else { w.activity.let_go(h) }
+        if answer is .Film(f) { let film = f.clone(); film.hold = h; answer = .Film(film) }
+        else if answer is .Book(_) { held = h }
+        else { w.activity.let_go(h) }
     }
     let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
         let gone = d.busy.any { b => b.id == t.id && b.gone }
         if keep is .None || gone { d.busy.retain { b => b.id != t.id } }
         if answer is .Film(f) { d.films.push((t.id, f.hold)) }
+        if answer is .Book(b) {
+            d.films.push((t.id, held))
+            d.lent.push(Lent { id: t.id, line: b.line, memory: b.memory, room: t.q.room(), helper: b.helper })
+            let book = b.clone()
+            book.id = t.id
+            answer = .Book(book)
+        }
         d.done.push(Event { id: t.id, answer: move answer })
-        if gone { d.forget(t.id) }
+        if gone { holds = d.forget(t.id) }
         !gone
     })
+    for h in holds { w.activity.let_go(h) }
     if tell { ring(w.ready) }
     if keep is .Some(k) {
         w.store(t.path, k)
@@ -377,7 +420,7 @@ priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } 
 
 /// How much of a file the original reads at most.
 priv fn Kind.input_most(k: Kind) -> u64 {
-    match k { .Image | .Film => PICTURE_FILE_MOST, .Show | .Shot | .Members | .Png => std.i64.MAX.to_u64() }
+    match k { .Image | .Film | .Pages => PICTURE_FILE_MOST, .Show | .Shot | .Members | .Png => std.i64.MAX.to_u64() }
 }
 
 priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer needs { strata.sys.Sys, Kernel } {
@@ -408,6 +451,13 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     // The same file, unchanged, or it isn't this file's picture. Texts may grow while they are read.
     let now = stat_of(file)
     shut(file)
+    if q.kind.stays() {
+        if !(now is .Some(n) && n.same(s)) {
+            if answer is .Film(f) { let film = f.clone(); film.drop_it(); return .Failed(.Changed) }
+            if answer is .Book(b) { shut(b.line); shut(b.memory); if b.helper is .Some(h) { h.stop() }; return .Failed(.Changed) }
+        }
+        return answer
+    }
     if !(now is .Some(n) && n.same(s)) && !(answer is .Failed(_)) { return if answer is .Text(_) { answer } else { .Failed(.Changed) } }
     if !t.shared {
         // The end of a log is new every time, and passwords aren't kept.
@@ -455,11 +505,14 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
     let own: Reason = .Unsupported
     for inner in [true, false] {
         if !inner && (q.kind == .Film || q.kind == .Members) { break }
+        if inner && (q.kind == .Pages || q.ext == "pdf") { continue }
         let again = true
         while true {
             let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
             let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if own == .Unsupported { .Failed(r) } else { .Failed(own) } }
             let answer = w.wait_for(h, id, q, file, inner, once, until)
+            // This one stays with the document.
+            if once && answer is .Some(.Book(b)) { let book = b.clone(); book.helper = .Some(h); return .Book(book) }
             if once { h.stop() }
             match answer {
                 .Some(.Failed(.Forbidden)) => {
@@ -549,7 +602,7 @@ pub fn below(path: [u8], folder: [u8]) -> bool {
 struct Known { path: Vec<u8>, stat: Stat, q: Request, answer: Answer, at: i64 }
 
 priv fn Answer.size(a: Answer) -> u64 {
-    match a { .Picture(p) => p.words.len() * 4, .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Members(m) => m.all.len() * 32 + m.names.len(), .Png(p) => p.data.len(), .Film(_) | .Failed(_) => 0 }
+    match a { .Picture(p) => p.words.len() * 4, .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Members(m) => m.all.len() * 32 + m.names.len(), .Png(p) => p.data.len(), .Film(_) | .Book(_) | .Leaf(_) | .Failed(_) => 0 }
 }
 
 priv fn Desk.recall(mut d: Desk, like: Known) -> Option<Answer> {
