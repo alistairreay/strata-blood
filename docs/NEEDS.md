@@ -6,3 +6,4 @@ One line each: `needed-by -> folder: what, with the signature`. The owner of the
 - view/files -> fs/browser: `Column.watched` true as soon as the watch stands, not only after the first change, so that the first operation in a folder of 100,000 files doesn't read it again
 - view/files -> remote: which servers were lost, for the red mark on their entries in Network
 - view/files -> ui: `Touch` says when the middle button goes up, for scrolling by holding it
+- view/find -> view/ask: "Close" in the dialogs for errors ("Unable to rename item", "Unable to open location") is red in the original, here it has the accent colour.

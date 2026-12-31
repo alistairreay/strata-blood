@@ -310,6 +310,24 @@ Looked at beside the program 1.5.1 (`tools/pair`) unless a line says otherwise. 
 - [x] Short buttons are at least 72 wide, and the main button of an error is blue, as in the source; 1.5.1 has narrower ones
 - [x] Passwords: overwritten when their dialog goes away, never in what a screen reader gets nor in a log
 
+### Finding, and keys by the letter (src/view/find)
+
+Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says otherwise. Where that is older than the source, the source and its documentation count.
+
+- [x] The filter of a folder (Ctrl+F, or by typing), with patterns, `docs/` to go into a folder, in all views, with what stands there when nothing matches; it closes in columns when the keyboard goes elsewhere
+- [x] Results from the folders below as they are found, with where they are; they follow what changes on the disk within about a second
+- [x] A result that gets another name stays selected under it, by F2 with Return or Tab and by `r`, and Delete right after takes it. All keys wait up to two seconds for the name, so that quick typing reaches the right field; the program 1.5.1 loses it in columns. Compared by the files that both leave, in all three views
+- [x] Search (Ctrl+K) over the home folder or all drives, with places that were used before anything is typed; the jump to a folder (Ctrl+Shift+K) with frequent ones, pinning from it. The original has no commands or prefixes in it either
+- [~] Search from the root of a server that is open: not tried with one
+- [x] Jumping by the first letters of a name when typing doesn't filter
+- [x] The window with all shortcuts (F1), its categories and its search. The keys for the size of thumbnails stand there in every view, as in the source; 1.5.1 leaves them out in columns
+- [x] The 10xer mode: moving, ranges, find with `n` and `N`, yank, cut and paste, the prompts in the last line, sequences with the panel of what can follow (`g`, `s`, `c`, `t`, bookmarks), Escape taking back one thing at a time
+- [~] In the 10xer mode Ctrl+T does nothing while a prompt is open, where the original opens a tab; the keys that turn the mode on and off do nothing while a menu is open
+- [~] "Copy as" and each step with tabs in the 10xer mode have tests, but weren't compared by what is on the clipboard and by pictures
+- [~] The splash of the 10xer mode has fewer branches in its lightning, and needs the graphics processor
+- [~] Small things: when what a 10xer filter shows is renamed so that it doesn't match, the cursor goes to the next entry, in the original to the first; Escape after a long way down in results keeps the row that was on top; an empty folder keeps the keyboard, which the original gives to a button; the last line stands 1 px off in places
+- [x] Speed with 100,000 files in the folder, 900x420 and drawn by software: while typing in the filter, in `/` and in the search, a pass takes 2 ms at most, painting 4, 8 and 14 ms. The time from a key to the last result wasn't measured
+
 ## Packages
 
 - [x] Arch Linux: x86-64 and aarch64, each built and tested on a machine of its kind; ARMv7 with NEON, built on x86-64 with the ARMv7 port of Blood. The original has none for ARMv7
