@@ -56,7 +56,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] The command line: files and folders (each in its own window), URIs, `--`, names that aren't UTF-8, `--version`, `--help`, `--gapplication-service`; messages as the original's
 - [x] One process for the session: a second start hands over its arguments, folder and activation token and ends with the answer; when that process is just ending, the start takes its place
 - [x] Other programs: `org.freedesktop.Application`, `org.gtk.Application`, and `org.freedesktop.FileManager1` (folders, items selected in their folder, their properties)
-- [~] Several windows: they open, close and share operations and devices; what a part of the screen remembers isn't apart for each window everywhere yet
+- [x] Several windows: they open and close, share operations, devices and settings, and keep everything else for themselves: tabs, search, filter, dialogs, names being typed, the page of the settings (compared with `tools/pair`)
 - [x] `--unlock-volume`: a window that waits for the volume and asks for its passphrase. Finding the volume is tested with a stand-in for UDisks2, the whole start not yet
 - [x] `--install-udiskie-unlock`, `--uninstall-udiskie-unlock` and `--udiskie-hook`. Not with a real udiskie
 - [~] Phones that KDE names `mtp:udi=…`: looked up in /sys (tested with made-up devices; no phone here)
