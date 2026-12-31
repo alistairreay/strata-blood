@@ -1,0 +1,85 @@
+/// Properties: what is counted, what is said about it, and changing who may do what.
+namespace strata.view.ask
+
+priv fn entry(kind: strata.fs.Kind, size: Option<u64> = .None, mode: u16 = 0) -> strata.fs.Entry {
+    let e = strata.fs.Entry { at: 0, len: 1, kind, mode }
+    if size is .Some(n) { e.set_size(n) }
+    e
+}
+priv fn thing_at(path: str, e: strata.fs.Entry) -> strata.view.act.Item { strata.view.act.Item { at: strata.fs.Location.from_text(path), name: std.text.from_utf8_lossy(strata.fs.base_name(path)), entry: e } }
+priv fn names(p: Props, pinned: strata.view.shell.Pinned) -> str { let out: Vec<str> = []; for (_, n, _) in p.tools(pinned) { out.push(n.clone()) }; std.text.join(out, " ") }
+
+test "modes are written as people read them, and changed bit by bit" {
+    assert mode_words(0o100644) == "-rw-r--r--  644" && mode_words(0o040755) == "drwxr-xr-x  755" && mode_words(0o104711) == "-rwx--x--x  711" && mode_words(0) == "----------  000"
+    assert with_execute(0o100644, true) == 0o100755 && with_execute(0o100755, false) == 0o100644 && with_execute(0o104710, false) == 0o104600
+}
+
+test "what a folder has is said with the doubts there are" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv } {
+        let s = strata.fs.Summary { items: 9, size: 2000, files: 1, folders: 2 }
+        assert size_words(s) == "2 kB" && contents_words(s) == "1 file, 2 folders" && doubts(s).is_empty()
+        s.unreadable = true
+        s.too_deep = true
+        assert size_words(s) == "≥ 2 kB" && contents_words(s) == "≥ 1 file, ≥ 2 folders"
+        assert doubts(s) == "Totals are incomplete.\nSome folders or entries couldn't be read.\nSome folders exceeded the 64-level nesting limit."
+        // More that is hidden is no doubt.
+        assert weight_words(.Known(5, true)) == "≥ 5 B" && weight_words(.Waits) == "—" && weight_words(.Unavailable) == "Unavailable"
+    } }
+}
+
+test "several are added up one after another" {
+    let m = many_of([thing_at("/t/a", entry(.File, .Some(100))), thing_at("/t/d", entry(.Folder)), thing_at("/t/b", entry(.File))])
+    assert m.total.files == 2 && m.total.size == 100 && m.total.unreadable && m.items[1].size == .Waits && m.items[2].size == .Unavailable
+    m.at = 1
+    m.sum = 7
+    assert !m.hear(6, strata.fs.Summary { size: 1 }, false)
+    assert m.hear(7, strata.fs.Summary { size: 50, files: 1, items: 1 }, false) && m.items[1].size == .Measuring(50) && m.so_far().size == 150 && m.total.size == 100
+    assert m.hear(7, strata.fs.Summary { size: 80, files: 2, items: 2 }, true) && m.items[1].size == .Known(80, false) && m.total.size == 180 && m.at == 2 && m.so_far().files == 4
+    // An answer that comes late changes nothing.
+    assert !m.hear(7, strata.fs.Summary { size: 80, files: 2, items: 2 }, true) && m.total.size == 180
+}
+
+test "what can be done with it" {
+    let types = strata.fs.Types.none()
+    let folder = props_of(thing_at("/t/d", entry(.Folder)), types)
+    assert names(folder, .No) == "Open Rename Pin Copy path" && names(folder, .Yes) == "Open Rename Unpin Copy path" && names(folder, .Never) == "Open Rename Copy path" && folder.free == .Pending && !folder.measured
+    let file = props_of(thing_at("/t/f", entry(.File, .Some(3), 0o644)), types)
+    assert names(file, .No) == "Open Rename Copy path" && file.size == .Some(3) && file.mode == .Some(0o644) && file.free == .Hidden && file.measured
+    let gone = props_of(thing_at("trash:///d", entry(.Folder)), types)
+    assert names(gone, .No) == "Open Copy path" && gone.free == .Hidden
+    folder.copied = true
+    assert names(folder, .No).ends_with("Copied")
+    assert path_words(strata.fs.Location.from_text("/t/d"), true) == "/t/d/" && path_words(strata.fs.Location.from_text("/t/f"), false) == "/t/f" && path_words(strata.fs.Location.local(b"/t/\xff"), false) == "file:///t/%FF"
+}
+
+test "permissions are changed for the file, and never for what a link leads to" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-props")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let file = "${dir.path()}/file"
+        assert strata.sys.replace_file(file, b"abc")
+        assert set_mode(file, 0o640) == 0 && facts(file) is .Some(f) && f.mode & 0o7777 == 0o640 && f.size == 3 && !f.owner.is_empty() && !f.group.is_empty()
+        let link: Vec<u8> = []
+        link.push_bytes("${dir.path()}/link")
+        link.push(0)
+        let to: Vec<u8> = []
+        to.push_bytes(file)
+        to.push(0)
+        let made = strata.sys.Sys.symlinkat(to, strata.sys.AT_FDCWD, link) catch { std.os.Errno { .. } => -1i32 }
+        assert made == 0 && set_mode("${dir.path()}/link", 0o777) == 95 && facts(file) is .Some(f) && f.mode & 0o7777 == 0o640
+        assert set_mode("${dir.path()}/none", 0o777) == strata.sys.ENOENT && facts("${dir.path()}/none") is .None
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}
+
+test "a mode that couldn't be changed goes back to what it was" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv, std.sys.Threads.Live } {
+        let files = strata.fs.Files.new(strata.fs.Types.none())
+        let p = props_of(thing_at("/t/f", entry(.File, .Some(3), 0o644)), strata.fs.Types.none())
+        p.was = p.mode
+        p.mode = .Some(0o600)
+        p.change = 4
+        assert p.found(mut files, 3, .Mode(1)) is .None && p.mode == .Some(0o600)
+        assert p.found(mut files, 4, .Mode(1)) == .Some(1) && p.mode == .Some(0o644) && p.was is .None && !p.waits(4)
+        files.close()
+    } }
+}

@@ -4,15 +4,17 @@ namespace strata.view.ask
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
 pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
-    if app.ask.open.is_empty() && app.ask.shut.is_empty() { return }
+    if !app.ask.any() && app.ask.shut.is_empty() { return }
     app.ask.keep_tabs(tabs_of(app))
     let now: Vec<strata.ui.Id> = []
+    if app.ask.page is .Some(p) { if p.tab == app.win.tabs[app.win.at].number { now.push(page_id(p.id)) } else { app.ask.close_page() } }
     for over in [false, true] { if app.ask.shown(over) is .Some(n) { now.push(dialog_id(app.ask.open[n].id)) } }
     // What isn't asked any more goes first: closing a dialog takes along those above it.
     for id in std.mem.replace(mut app.ask.shut, now.clone()) { if !now.contains(id) { ui.close(id) } }
-    if now.len() == 2 && !ui.is_open(now[0]) { ui.close(now[1]) }
+    for i in 1..now.len() { if !ui.is_open(now[i - 1]) { ui.close(now[i]) } }
     // Those above are declared within those below, which so get no keys.
     let sheets: Vec<Sheet> = []
+    if show_page(mut ui, mut app) is .Some(s) { sheets.push(s) }
     let given: Vec<(u64, Answer)> = []
     for over in [false, true] {
         let .Some(n) = app.ask.shown(over) else { continue }
@@ -27,6 +29,66 @@ pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box
     for (id, a) in move given { app.ask.settle(id, a) }
     stop_sums(mut app)
 }
+priv fn page_id(n: u64) -> strata.ui.Id { strata.ui.id("ask page").at(n) }
+
+/// Shows the dialog that asks for nobody, and does what is chosen in it.
+priv fn show_page(mut ui: strata.ui.Ui, mut app: strata.view.App) -> Option<Sheet> needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(page) = std.mem.replace(mut app.ask.page, .None) else { return .None }
+    let c = Chosen.Nothing
+    let Page { id: number, tab, what } = move page
+    let id = page_id(number)
+    match move what {
+        .Many(m) => {
+            let out = show_many(mut ui, id, m, mut c)
+            app.ask.page = .Some(Page { id: number, tab, what: .Many(m) })
+            if c == .Close { app.ask.close_page(); ui.again() }
+            out
+        },
+        .Props(p) => {
+            let out = show_props(mut ui, id, p, app, mut c)
+            if c != .Nothing { ui.again() }
+            if props_do(mut ui, mut app, mut p, c) { app.ask.page = .Some(Page { id: number, tab, what: .Props(p) }) } else if p.sum != 0 { app.ask.stop.push(p.sum) }
+            out
+        },
+    }
+}
+
+/// Something was added up: `.None` when not for this dialog, `.Some(true)` when the next can begin.
+fn State.page_heard(mut s: State, id: u64, sum: strata.fs.Summary, done: bool) -> Option<bool> {
+    let .Some(page) = std.mem.replace(mut s.page, .None) else { return .None }
+    let Page { id: number, tab, what } = move page
+    let out: Option<bool> = .None
+    let back: Body = match move what {
+        .Props(p) => { if p.hear(id, sum, done) { out = .Some(false) }; .Props(p) },
+        .Many(m) => { if m.hear(id, sum, done) { out = .Some(done) }; .Many(m) },
+    }
+    s.page = .Some(Page { id: number, tab, what: back })
+    out
+}
+priv fn State.page_waits(s: State, job: u64) -> bool {
+    if s.page is .Some(page) { if page.what is .Props(p) { return p.waits(job) } }
+    false
+}
+/// A thread has an answer for this dialog.
+priv fn page_found(mut app: strata.view.App, job: u64, move f: Found) needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(page) = std.mem.replace(mut app.ask.page, .None) else { return }
+    let Page { id, tab, what } = move page
+    let .Props(p) = move what else { return }
+    if p.found(mut app.files, job, move f) is .Some(errno) { app.ask.tell(tab, Trouble { title: strata.words.t("Unable to change permissions"), text: strata.words.error(errno) }) }
+    app.ask.page = .Some(Page { id, tab, what: .Props(p) })
+}
+
+fn open_page(mut app: strata.view.App, move what: Body) {
+    app.ask.close_page()
+    app.ask.last += 1
+    app.ask.page = .Some(Page { id: app.ask.last, tab: app.win.tabs[app.win.at].number, what })
+}
+fn State.close_page(mut s: State) {
+    let .Some(p) = std.mem.replace(mut s.page, .None) else { return }
+    let sum = match p.what { .Props(x) => x.sum, .Many(m) => m.sum }
+    if sum != 0 { s.stop.push(sum) }
+}
+
 priv fn dialog_id(n: u64) -> strata.ui.Id { strata.ui.id("ask").at(n) }
 
 /// Shows the dialog of a question. `answer` is what was chosen in it.
@@ -71,8 +133,9 @@ priv fn begin(mut app: strata.view.App, mut o: Open) needs { strata.sys.Sys, std
 pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
 
 /// Takes what `strata.fs.Files` found out, if this part asked for it; else gives it back.
-pub fn hear(mut app: strata.view.App, move e: strata.fs.Event) -> Option<strata.fs.Event> needs { strata.sys.Sys } {
+pub fn hear(mut app: strata.view.App, move e: strata.fs.Event) -> Option<strata.fs.Event> needs { strata.sys.Sys, std.sys.Threads } {
     if e is .Summed { id, sum, done } {
+        match app.ask.page_heard(id, sum, done) { .Some(next) => { if next { weigh(mut app) }; return .None }, .None => {} }
         for i in 0..app.ask.open.len() {
             if app.ask.open[i].at.sum != id { continue }
             if done { app.ask.summed(i, sum) }
@@ -106,11 +169,13 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
     let changed = false
     for (id, f) in move app.hands.take() {
         changed = true
+        if app.ask.page_waits(id) { page_found(mut app, id, move f); continue }
         for i in 0..app.ask.open.len() {
             if app.ask.open[i].at.job != id { continue }
             app.ask.open[i].at.job = 0
-            match f {
+            match move f {
                 .Trash(paths) => if paths.is_empty() { app.ask.settle(app.ask.open[i].id, .No) } else { app.ask.open[i].at.sum = app.files.sum(paths) },
+                _ => {},
             }
             break
         }

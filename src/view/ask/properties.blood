@@ -1,0 +1,447 @@
+/// What there is to know about a file, a folder, or several: how large, whose, who may do what.
+namespace strata.view.ask
+
+/// The least width inside of the frame.
+priv const INNER: f64 = 382.0
+priv const PAD: f64 = 20.0
+priv const LINE_H: f64 = 28.0
+/// One of the boxes of a permission.
+priv const BIT_W: f64 = 30.0
+priv const BIT_H: f64 = 24.0
+
+priv const NOTHING: str = "—"
+
+/// Who, with the places of the three bits.
+priv const GROUPS: [(str, u32, [(str, str); 3]); 3] = [
+    ("Owner", 6, [("Owner read", "Toggle owner read permission"), ("Owner write", "Toggle owner write permission"), ("Owner execute", "Toggle owner execute permission")]),
+    ("permissions.group", 3, [("Group read", "Toggle group read permission"), ("Group write", "Toggle group write permission"), ("Group execute", "Toggle group execute permission")]),
+    ("Others", 0, [("Others read", "Toggle others read permission"), ("Others write", "Toggle others write permission"), ("Others execute", "Toggle others execute permission")]),
+]
+
+/// The free space of the drive that a folder is on.
+@derive(Copy, Eq)
+enum Free { Hidden, Pending, Known(u64), Unavailable }
+
+struct Props {
+    item: strata.view.act.Item,
+    folder: bool,
+    trash: bool,
+    kind: str,
+    size: Option<u64>,
+    modified: Option<i64>,
+    /// `st_mode`, when it is known.
+    mode: Option<u32> = .None,
+    owner: str = "",
+    group: str = "",
+    /// What the folder holds, when it was added up; `measured` when nothing more comes.
+    total: strata.fs.Summary = strata.fs.Summary {},
+    measured: bool = true,
+    /// It couldn't be added up at all.
+    closed: bool = false,
+    free: Free = .Hidden,
+    /// What opens it.
+    program: str = "",
+    copied: bool = false,
+    /// The mode as it was, while it is changed.
+    was: Option<u32> = .None,
+    // Requests that are waited for.
+    sum: u64 = 0,
+    facts: u64 = 0,
+    space: u64 = 0,
+    change: u64 = 0,
+    whole: u64 = 0,
+}
+
+@derive(Copy, Eq)
+enum Weight { Waits, Measuring(u64), Known(u64, bool), Unavailable }
+struct Weighed { item: strata.view.act.Item, size: Weight }
+
+/// Properties of several.
+struct Many {
+    items: Vec<Weighed>,
+    /// Those that are done.
+    total: strata.fs.Summary,
+    /// The one that is being added up, and what is known of it.
+    at: u64 = 0,
+    part: strata.fs.Summary = strata.fs.Summary {},
+    sum: u64 = 0,
+    done: bool = false,
+}
+
+/// Opens Properties of one item, or of several.
+pub fn properties(mut ui: strata.ui.Ui, mut app: strata.view.App, move items: Vec<strata.view.act.Item>) needs { strata.sys.Sys, std.sys.Threads } {
+    if items.is_empty() { return }
+    if items.len() > 1 { open_page(mut app, .Many(many_of(items))); weigh(mut app); return }
+    let .Some(i) = items.try_pop() else { return }
+    if i.at.is_recent() && i.at.parent() is .None { return }
+    let p = props_of(i, app.files.types)
+    if p.item.path() is .Some(path) {
+        p.facts = app.hands.ask(.Facts(path.clone()))
+        if !p.measured {
+            if p.item.at.is_trash_root() { p.whole = app.hands.ask(.Trash) } else { p.sum = app.files.sum([path.clone()]) }
+        }
+        if p.free is .Pending { p.space = app.hands.ask(.Space(path)) }
+    } else if p.item.at.is_trash_root() { p.whole = app.hands.ask(.Trash) }
+    else { p.measured = true; p.closed = p.folder; if p.folder { p.free = .Unavailable } }
+    open_page(mut app, .Props(p))
+    ui.again()
+}
+
+fn props_of(move i: strata.view.act.Item, types: strata.fs.Types) -> Props {
+    let folder = i.is_folder()
+    let trash = i.at.is_trash()
+    let e = i.entry
+    let name = i.at.name() ?? []
+    Props {
+        folder, trash, kind: if folder { "" } else { types.label(e.kind, name) },
+        size: if !folder && e.has_size() is .Yes { .Some(e.size) } else { .None }, modified: if e.has_modified() is .Yes { .Some(e.modified) } else { .None },
+        mode: if e.mode != 0 { .Some(e.mode.to_u32()) } else { .None }, measured: !folder, free: if folder && !trash { .Pending } else { .Hidden }, item: i,
+    }
+}
+
+fn many_of(move items: Vec<strata.view.act.Item>) -> Many {
+    let all: Vec<Weighed> = []
+    let total = strata.fs.Summary {}
+    for i in move items {
+        let size: Weight = if i.is_folder() { .Waits } else {
+            total.items += 1
+            total.files += 1
+            if i.entry.has_size() is .Yes { total.size = std.u64.saturating_add(total.size, i.entry.size); .Known(i.entry.size, false) } else { total.unreadable = true; .Unavailable }
+        }
+        all.push(Weighed { item: i, size })
+    }
+    Many { items: all, total }
+}
+
+/// Goes on with the next folder of several.
+fn weigh(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(page) = std.mem.replace(mut app.ask.page, .None) else { return }
+    let Page { id, tab, what } = move page
+    let .Many(m) = move what else { return }
+    while m.at < m.items.len() {
+        if m.items[m.at].size is .Waits {
+            if m.items[m.at].item.path() is .Some(p) {
+                m.items[m.at].size = .Measuring(0)
+                m.part = strata.fs.Summary {}
+                m.sum = app.files.sum([p])
+                break
+            }
+            m.items[m.at].size = .Unavailable
+            m.total.unreadable = true
+        }
+        m.at += 1
+    }
+    m.done = m.at == m.items.len()
+    app.ask.page = .Some(Page { id, tab, what: .Many(m) })
+}
+
+/// Something was added up. Answers whether it was for this one.
+fn Many.hear(mut m: Many, id: u64, sum: strata.fs.Summary, done: bool) -> bool {
+    if m.sum != id || m.at >= m.items.len() { return false }
+    m.part = sum
+    m.items[m.at].size = if !done { .Measuring(sum.size) } else if sum.items == 0 && sum.unreadable { .Unavailable } else { .Known(sum.size, sum.truncated()) }
+    if done {
+        m.total.add(sum)
+        m.part = strata.fs.Summary {}
+        m.sum = 0
+        m.at += 1
+    }
+    true
+}
+fn Many.so_far(m: Many) -> strata.fs.Summary { let t = m.total; t.add(m.part); t }
+
+fn Props.hear(mut p: Props, id: u64, sum: strata.fs.Summary, done: bool) -> bool {
+    if p.sum != id { return false }
+    p.total = sum
+    p.closed = done && sum.items == 0 && sum.unreadable
+    if done { p.sum = 0; p.measured = true }
+    true
+}
+
+/// What a thread found out. Answers an error to be told.
+fn Props.found(mut p: Props, mut files: strata.fs.Files, id: u64, move f: Found) -> Option<i32> needs { strata.sys.Sys, std.sys.Threads } {
+    match move f {
+        .Facts(got) => if id == p.facts {
+            p.facts = 0
+            let .Some(x) = move got else { return .None }
+            let Facts { size, modified, mode, owner, group } = move x
+            if !p.folder { p.size = .Some(size) }
+            p.modified = .Some(modified)
+            if p.was is .None { p.mode = .Some(mode) }
+            p.owner = owner
+            p.group = group
+        },
+        .Space(n) => if id == p.space { p.space = 0; p.free = match n { .Some(x) => .Known(x), .None => .Unavailable } },
+        .Mode(errno) => if id == p.change {
+            p.change = 0
+            let old = p.was
+            p.was = .None
+            if errno != 0 { p.mode = old; return .Some(errno) }
+        },
+        .Trash(paths) => if id == p.whole { p.whole = 0; if paths.is_empty() { p.measured = true } else { p.sum = files.sum(paths) } },
+    }
+    .None
+}
+fn Props.waits(p: Props, id: u64) -> bool { id == p.facts || id == p.space || id == p.change || id == p.whole }
+
+// ---- words
+
+fn size_words(s: strata.fs.Summary) -> str needs { strata.sys.Sys } { "${if s.truncated() { "≥ " } else { "" }}${strata.words.size(s.size)}" }
+fn contents_words(s: strata.fs.Summary) -> str needs { strata.sys.Sys } {
+    let more = if s.truncated() { "≥ " } else { "" }
+    strata.words.t2("%{files}, %{folders}", "files", "$more${strata.words.count("files", s.files)}", "folders", "$more${strata.words.count("folders", s.folders)}")
+}
+/// Why the numbers may be too small; empty when they are right.
+fn doubts(s: strata.fs.Summary) -> str needs { strata.sys.Sys } {
+    let why: Vec<str> = []
+    if s.unreadable { why.push(strata.words.t("Some folders or entries couldn't be read.")) }
+    if s.timed_out { why.push(strata.words.t("The five-minute calculation limit was reached.")) }
+    if s.too_deep { why.push(strata.words.t("Some folders exceeded the 64-level nesting limit.")) }
+    if why.is_empty() { "" } else { strata.words.t1("Totals are incomplete.\n%{value1}", "value1", std.text.join(why, "\n")) }
+}
+/// "drwxr-xr-x  755".
+fn mode_words(mode: u32) -> str {
+    let out = if mode & 0o170000 == 0o040000 { "d" } else { "-" }
+    let letters: [str; 3] = ["r", "w", "x"]
+    for i in 0u32..9 { out.push(if mode >> (8 - i) & 1 != 0 { letters[(i % 3).to_u64()] } else { "-" }) }
+    "$out  ${mode >> 6 & 7}${mode >> 3 & 7}${mode & 7}"
+}
+fn with_execute(mode: u32, on: bool) -> u32 { if on { mode | 0o111 } else { mode & 0o7777666 } }
+fn weight_words(w: Weight) -> str needs { strata.sys.Sys } {
+    match w { .Waits => NOTHING, .Measuring(n) => strata.words.size(n), .Known(n, more) => "${if more { "≥ " } else { "" }}${strata.words.size(n)}", .Unavailable => strata.words.t("Unavailable") }
+}
+fn yes_no(b: bool) -> str needs { strata.sys.Sys } { strata.words.t(if b { "Yes" } else { "No" }) }
+
+/// The path as text for other programs: an address where it can't be written as text, and with a
+/// slash behind a folder.
+fn path_words(at: strata.fs.Location, folder: bool) -> str {
+    let .Some(p) = at.path() else { return at.display() }
+    let s = std.text.from_utf8(p.to_vec()) catch { std.Malformed { .. } => at.to_uri() }
+    if folder && !s.ends_with("/") { s.push("/") }
+    s
+}
+
+// ---- on the screen
+
+priv fn small_caps(ui: strata.ui.Ui) -> strata.ui.Style { ui.look.gtk(0.76, strata.ui.UI_BOLD).in_color(ui.look.text_muted) }
+priv fn rule_color(ui: strata.ui.Ui) -> u32 { strata.ui.color.fade(ui.look.std_border, 0.18) }
+
+/// A row of a name and what it is; answers the room at its end for a sign of `sign` width.
+priv fn Sheet.row(mut s: Sheet, mut ui: strata.ui.Ui, name: str, value: str, sign: f64 = 0.0, full: str = "", last: bool = false) -> strata.ui.Box needs { strata.ui.Kit } {
+    let b = s.p.body.cut_top(if last { LINE_H } else { LINE_H + 1.0 }).trim(left: PAD, right: PAD)
+    if !last { ui.fill(strata.ui.box(b.x, b.bottom() - 1.0, b.w, 1.0), rule_color(ui)); b = b.trim(bottom: 1.0) }
+    let id = s.id().with(name)
+    ui.say(id, .Row, "$name: ${if full.is_empty() { value } else { full }}", b)
+    let st = small_caps(ui)
+    let _ = ui.label(b.cut_left(std.num.max(ui.text_width(name, st).ceil(), 90.0), 12.0), name, st)
+    let end = if sign > 0.0 { b.cut_right(sign, 12.0) } else { b }
+    let fits = ui.text_width(value, ui.look.gtk()) <= b.w
+    let _ = ui.label(b, value, ui.look.gtk(), .Start, true)
+    if !fits || !full.is_empty() && full != value { let own = id.with("tip"); let _ = ui.area(own, b); ui.tip(own, b, if full.is_empty() { value } else { full }) }
+    end
+}
+priv fn spin(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, what: str) needs { strata.ui.Kit } {
+    ui.spinner(b, ui.look.icon_sm)
+    ui.say(id, .Progress, what, b)
+}
+/// The sign that numbers are too small, with the reason.
+priv fn warn(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, why: str) needs { strata.ui.Kit } {
+    let _ = ui.area(id, b)
+    let _ = ui.focusable(id, false)
+    ui.say(id, .Label, why, b)
+    ui.icon(b, "triangle-alert", ui.look.warning.icon)
+    ui.focus_ring(id, b, 3.0)
+    ui.tip(id, b, why)
+}
+priv fn Sheet.section(mut s: Sheet, mut ui: strata.ui.Ui, top: f64) {
+    let _ = s.p.body.cut_top(12.0)
+    ui.fill(strata.ui.box(s.p.body.x, s.p.body.y, s.p.body.w, 1.0), rule_color(ui))
+    let _ = s.p.body.cut_top(1.0 + top)
+}
+
+/// What was chosen in Properties.
+@derive(Copy, Eq)
+enum Chosen { Nothing, Close, Open, Rename, Pin, Copy, Mode(u32) }
+
+fn Props.tools(p: Props, pinned: strata.view.shell.Pinned) -> Vec<(Chosen, str, str)> {
+    let out: Vec<(Chosen, str, str)> = [(.Open, "Open", "external-link")]
+    if !p.trash { out.push((.Rename, "Rename", "pencil")) }
+    if p.folder && !p.trash && pinned != .Never { out.push((.Pin, if pinned == .Yes { "Unpin" } else { "Pin" }, "pin")) }
+    out.push((.Copy, if p.copied { "Copied" } else { "Copy path" }, "copy"))
+    out
+}
+
+/// Shows Properties of one item.
+fn show_props(mut ui: strata.ui.Ui, id: strata.ui.Id, p: Props, app: strata.view.App, mut out: Chosen) -> Option<Sheet> needs { strata.ui.Kit } {
+    let pinned = app.shell.pinned(p.item.at)
+    let tools = p.tools(pinned)
+    let buttons: Vec<Button> = []
+    let wide: f64 = 0.0
+    for (what, name, icon) in tools {
+        let b = Button { label: strata.words.t(name), icon: icon.clone(), enabled: what != .Rename || p.item.entry.len != 0 }
+        wide = std.num.max(wide, tool_width(mut ui, b.label))
+        buttons.push(b)
+    }
+    let run = strata.words.t("Allow executing file as a program (+x)")
+    // As wide as its buttons or the box below need it.
+    let n = buttons.len().to_f64()
+    let inner = std.num.max(wide * n + 8.0 * (n - 1.0), if p.folder { 0.0 } else { ui.check_width(run) - 4.0 }) + 2.0 * PAD
+    let width = std.num.min(std.num.max(inner, INNER) + 2.0, 1120.0)
+    let name = shown_name(p.item.name)
+    let color = app.saved.now.color_of(p.item.path() ?? [])
+    let .Some(s) = sheet(mut ui, id, name, strata.ui.DialogLook { subtitle: if p.folder { strata.words.t("Folder") } else { p.kind.clone() }, icon: icon_of(p.item.entry.kind, name), tint: color ?? 0, width, middle: true, flush: true }) else { return .None }
+    let _ = s.p.body.cut_top(8.0)
+    let home = strata.fs.home()
+    let _ = s.row(mut ui, strata.words.t("LOCATION"), short_place(p.item.at, home), 0.0, shown_name(p.item.at.display()))
+    let sizes = if !p.folder { match p.size { .Some(x) => strata.words.size(x), .None => NOTHING } } else if p.closed { strata.words.t("Unavailable") } else { size_words(p.total) }
+    let end = s.row(mut ui, strata.words.t("SIZE"), sizes, if p.measured { 0.0 } else { ui.look.icon_sm })
+    if !p.measured { spin(mut ui, id.with("spinner"), end, strata.words.t("Calculating folder size")) }
+    if p.folder {
+        let why = if p.closed { strata.words.t("Folder contents couldn't be read.") } else { doubts(p.total) }
+        let end = s.row(mut ui, strata.words.t("CONTAINS"), if p.closed { strata.words.t("Unavailable") } else { contents_words(p.total) }, if why.is_empty() { 0.0 } else { ui.look.icon_md })
+        if !why.is_empty() { warn(mut ui, id.with("warning"), end, why) }
+    }
+    if p.free != .Hidden { let _ = s.row(mut ui, strata.words.t("FREE SPACE"), match p.free { .Known(x) => strata.words.size(x), .Unavailable => strata.words.t("Unavailable"), _ => NOTHING }) }
+    let _ = s.row(mut ui, strata.words.t("MODIFIED"), match p.modified { .Some(at) => app.saved.now.dates(strata.sys.epoch()).full(at), .None => NOTHING })
+    let _ = s.row(mut ui, strata.words.t("OPENS WITH"), if p.program.is_empty() { NOTHING } else { p.program })
+    let _ = s.row(mut ui, strata.words.t("HIDDEN"), yes_no(p.item.name.starts_with(".")))
+    let _ = s.row(mut ui, strata.words.t("properties.pinned"), yes_no(pinned == .Yes), 0.0, "", true)
+    let _ = s.p.body.cut_top(10.0)
+    if s.permissions(mut ui, p, run, ui.w - 2.0 * ui.look.lg < width) is .Some(mode) { out = .Mode(mode) }
+    match s.tools(mut ui, buttons, wide) { .Nothing => {}, .Close => out = .Close, .One(i) => out = tools[i].0 }
+    if s.fresh { ui.focus(id.with("close"), ui.by_keys()) }
+    .Some(s)
+}
+
+/// The mode that was asked for.
+priv fn Sheet.permissions(mut s: Sheet, mut ui: strata.ui.Ui, p: Props, run: str, short: bool) -> Option<u32> needs { strata.ui.Kit } {
+    s.section(mut ui, 12.0)
+    let out: Option<u32> = .None
+    let enabled = p.mode is .Some(_) && p.was is .None
+    let mode = p.mode ?? 0
+    let st = small_caps(ui)
+    let head = s.p.body.cut_top(st.line.ceil()).trim(left: PAD, right: PAD)
+    let words = if p.mode is .Some(_) { mode_words(mode) } else { NOTHING }
+    ui.say(s.id().with("mode"), .Label, "${strata.words.t("PERMISSIONS")}: $words", head)
+    let _ = ui.label(head, strata.words.t("PERMISSIONS"), st)
+    let _ = ui.label(head, words, st, .Right)
+    let small = ui.look.gtk(0.82).in_color(ui.look.text_muted)
+    for (name, shift, bits) in GROUPS {
+        let _ = s.p.body.cut_top(8.0)
+        let b = s.p.body.cut_top(BIT_H).trim(left: PAD, right: PAD)
+        let who = if shift == 6 { p.owner.clone() } else if shift == 3 { p.group.clone() } else { "" }
+        let boxes: Vec<strata.ui.Box> = []
+        for _ in 0..3 { boxes.push(b.cut_right(BIT_W, 6.0)) }
+        let title = strata.words.t(name)
+        let _ = ui.label(b.cut_left(std.num.max(ui.text_width(title, ui.look.gtk()).ceil(), 48.0), 6.0), title, ui.look.gtk())
+        let _ = ui.label(b, if who.is_empty() { NOTHING } else { shown_name(who) }, small)
+        for i in 0u64..3 {
+            let mask = 4u32 >> i.to_u32() << shift
+            if bit(mut ui, s.id().with(bits[i].0), boxes[2 - i], ["r", "w", "x"][i], strata.words.t(bits[i].0), strata.words.t(bits[i].1), mode & mask != 0, enabled) { out = .Some(mode ^ mask) }
+        }
+    }
+    if !p.folder {
+        let _ = s.p.body.cut_top(12.0)
+        let words = if short { strata.words.t("Executable (+x)") } else { run }
+        let b = s.p.body.cut_top(BIT_H).trim(left: PAD - 4.0, right: PAD)
+        let on = mode & 0o111 != 0
+        if ui.check(s.id().with("executable"), strata.ui.box(b.x, b.y, std.num.min(ui.check_width(words), b.w), b.h), words, mut on, enabled) { out = .Some(with_execute(mode, on)) }
+    }
+    let _ = s.p.body.cut_top(14.0)
+    out
+}
+
+/// The box of one permission.
+priv fn bit(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, letter: str, name: str, about: str, on: bool, enabled: bool) -> bool needs { strata.ui.Kit } {
+    let t = ui.press(id, b, enabled)
+    ui.say(id, .Check, name, b, (if on { strata.ui.CHECKED } else { 0 }) | (if enabled { 0 } else { strata.ui.DISABLED }))
+    ui.tip(id, b, about)
+    let l = ui.look
+    let r = l.round(4.0)
+    let had = ui.fade(if enabled { 1.0 } else { 0.58 })
+    let over = t.hovered && enabled
+    if on { ui.fill(b, strata.ui.color.fade(l.fill_highlight, 0.48), r) }
+    if over { ui.fill(b, strata.ui.color.fade(l.bg_accent, if t.down { 0.22 } else { 0.12 }), r) }
+    ui.frame(b, if on || over { l.border_active } else { strata.ui.color.fade(l.std_border, 0.34) }, r)
+    let _ = ui.label(b, if on { letter } else { NOTHING }, l.gtk().in_color(if on { l.text_accent } else if over { l.text_base } else { l.text_muted }), .Center)
+    ui.focus_ring(id, b, r)
+    ui.unfade(had)
+    t.clicked
+}
+
+/// Shows Properties of several.
+fn show_many(mut ui: strata.ui.Ui, id: strata.ui.Id, m: Many, mut out: Chosen) -> Option<Sheet> needs { strata.ui.Kit } {
+    let .Some(s) = sheet(mut ui, id, strata.words.t1("%{items} selected", "items", strata.words.count("items", m.items.len())), strata.ui.DialogLook { subtitle: strata.words.t("Selection"), icon: "info", flush: true }) else { return .None }
+    let sum = m.so_far()
+    let _ = s.p.body.cut_top(8.0)
+    let end = s.row(mut ui, strata.words.t("SIZE"), size_words(sum), if m.done { 0.0 } else { ui.look.icon_sm })
+    if !m.done { spin(mut ui, id.with("spinner"), end, strata.words.t("Calculating selection size")) }
+    let why = doubts(sum)
+    let end = s.row(mut ui, strata.words.t("CONTAINS"), contents_words(sum), if why.is_empty() { 0.0 } else { ui.look.icon_md }, "", true)
+    if !why.is_empty() { warn(mut ui, id.with("warning"), end, why) }
+    let _ = s.p.body.cut_top(10.0)
+    s.section(mut ui, 12.0)
+    let st = small_caps(ui)
+    let head = s.p.body.cut_top(st.line.ceil() + 4.0).trim(left: PAD, right: PAD, bottom: 4.0)
+    let _ = ui.label(head, strata.words.t("SELECTED ITEMS"), st)
+    let note = ui.look.gtk(0.9).in_color(ui.look.text_muted)
+    for i in 0..std.num.min(m.items.len(), 100) {
+        let _ = s.p.body.cut_top(4.0)
+        let b = s.p.body.cut_top(26.0).trim(left: PAD, right: PAD)
+        if !ui.sees(b) { continue }
+        let one: view Weighed = m.items[i]
+        let name = shown_name(one.item.name)
+        let size = weight_words(one.size)
+        ui.say(id.with("item").at(i), .Row, "$name, $size", b)
+        let own = id.with("item tip").at(i)
+        let _ = ui.area(own, b)
+        ui.tip(own, b, shown_name(one.item.at.display()))
+        ui.color_icon(b.cut_left(ui.look.icon_md, 8.0), icon_of(one.item.entry.kind, name), ui.look.icon_accent)
+        let _ = ui.label(b.cut_right(ui.text_width(size, note).ceil(), 6.0), size, note)
+        if one.size is .Measuring(_) { spin(mut ui, id.with("item spinner"), b.cut_right(ui.look.icon_sm, 8.0), strata.words.t("Calculating folder size")) }
+        let _ = ui.label(b, name, ui.look.gtk(), .Start, true)
+    }
+    if m.items.len() > 100 {
+        let _ = s.p.body.cut_top(6.0)
+        let st = ui.look.gtk(0.85).in_color(ui.look.text_muted)
+        let _ = ui.label(s.p.body.cut_top(st.line.ceil()).trim(left: PAD, right: PAD), strata.words.t1("+%{count} more", "count", strata.words.integer(m.items.len() - 100)), st)
+    }
+    let _ = s.p.body.cut_top(10.0)
+    if s.fresh { ui.focus(id.with("close"), ui.by_keys()) }
+    if s.p.closing || s.p.outside || ui.key("Escape") { out = .Close }
+    .Some(s)
+}
+
+/// Does what was chosen in Properties of one item. Answers whether the dialog stays.
+fn props_do(mut ui: strata.ui.Ui, mut app: strata.view.App, mut p: Props, c: Chosen) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let at = p.item.at.clone()
+    let t = app.win.at
+    match c {
+        .Nothing => return true,
+        .Mode(mode) => {
+            if p.item.path() is .Some(path) {
+                p.was = p.mode
+                p.mode = .Some(mode)
+                p.change = app.hands.ask(.Mode(path, mode & 0o7777))
+            }
+            return true
+        },
+        .Copy => { p.copied = true; ui.copy_text(path_words(at, p.folder)); return true },
+        .Close => {},
+        .Open => if p.folder && !p.trash { app.win.tabs[t].b.go_to(at) } else { strata.view.act.went(mut ui, mut app, t, .Open(at)) },
+        .Pin => {
+            let edit: strata.fs.PinEdit = if app.shell.pinned(at) == .Yes { .Remove { locations: [at] } } else { .Add { pins: [strata.fs.Pin { location: at, name: p.item.name.clone() }], after: .None, before: .None } }
+            let _ = app.files.pins(edit)
+        },
+        .Rename => for d in 0..app.win.tabs[t].b.columns.len() {
+            if app.win.tabs[t].b.columns[d].find(at) is .Some(row) {
+                app.win.tabs[t].b.columns[d].sel.only(row)
+                app.win.tabs[t].b.columns[d].look = row
+                let _ = app.win.tabs[t].b.focus(d)
+                app.todo.push(.Run { command: .Rename })
+                break
+            }
+        },
+    }
+    false
+}

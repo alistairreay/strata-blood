@@ -5,10 +5,21 @@ namespace strata.view.ask
 enum Job {
     /// The folders with what was thrown away.
     Trash,
+    /// What Properties show of a file.
+    Facts(Vec<u8>),
+    /// The free space around a folder.
+    Space(Vec<u8>),
+    /// Changes who may do what.
+    Mode(Vec<u8>, u32),
 }
 enum Found {
     Trash(Vec<Vec<u8>>),
+    Facts(Option<Facts>),
+    Space(Option<u64>),
+    /// The number of the error, or 0.
+    Mode(i32),
 }
+struct Facts { size: u64, modified: i64, mode: u32, owner: str, group: str }
 
 priv struct Mail {
     found: Vec<(u64, Found)> = [],
@@ -84,6 +95,9 @@ priv fn work(move h: Hand) needs { strata.sys.Sys } {
     let Hand { mail, ready, id, job } = move h
     let found: Found = match move job {
         .Trash => .Trash(trash_files()),
+        .Facts(path) => .Facts(facts(path)),
+        .Space(path) => .Space(match strata.fs.usage(path) { .Some(u) => .Some(u.1), .None => .None }),
+        .Mode(path, mode) => .Mode(set_mode(path, mode)),
     }
     std.sync.Shared.with_mutex(mail, { mut m => m.found.push((id, found)) })
     let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
@@ -98,5 +112,36 @@ priv fn trash_files() -> Vec<Vec<u8>> needs { strata.sys.Sys } {
         let s = strata.sys.Stat.empty()
         if strata.sys.stat(strata.sys.AT_FDCWD, p, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 { out.push(p) }
     }
+    out
+}
+
+/// Of the file itself, not of what a link leads to.
+fn facts(path: [u8]) -> Option<Facts> needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { return .None }
+    // Without a name for the number the number is what there is.
+    let owner = strata.sys.first_string(strata.sys.Sys.getpwuid(s.uid))
+    let group = strata.sys.first_string(strata.sys.Sys.getgrgid(s.gid))
+    .Some(Facts { size: s.size, modified: s.mtime.sec, mode: s.mode.to_u32(), owner: if owner.is_empty() { "${s.uid}" } else { owner }, group: if group.is_empty() { "${s.gid}" } else { group } })
+}
+
+/// EOPNOTSUPP: a link has no permissions of its own.
+priv const NOT_FOR_LINKS: i32 = 95
+
+/// Changes the permissions of the file that is there, never of one that a link leads to: also when
+/// it became a link just now.
+fn set_mode(path: [u8], mode: u32) -> i32 needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_PATH | strata.sys.o_nofollow())
+    if fd < 0 { return -fd }
+    let s = strata.sys.Stat.empty()
+    let out: i32 = 0
+    let rc = strata.sys.stat(fd, b"", strata.sys.AT_EMPTY_PATH, mut s)
+    if rc != 0 { out = rc.abs() } else if strata.ops.Kind.of_mode(s.mode.to_u32()) is .Link { out = NOT_FOR_LINKS } else {
+        let p: Vec<u8> = []
+        p.push_bytes("/proc/self/fd/$fd")
+        p.push(0)
+        let _ = strata.sys.Sys.fchmodat(strata.sys.AT_FDCWD, p, mode, 0) catch { std.os.Errno { code } => { out = code; 0i32 } }
+    }
+    let _ = strata.sys.Sys.close(fd)
     out
 }
