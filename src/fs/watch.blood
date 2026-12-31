@@ -187,7 +187,7 @@ pub fn Watcher.take(mut w: Watcher, now: i64) -> Vec<LookWork> needs { strata.sy
 pub struct LookWork { id: u64, path: Vec<u8>, stamp: Stamp, new: Touched }
 
 /// On a thread: what became of the names.
-priv fn look(p: Pipe, move w: LookWork) needs { strata.sys.Sys } {
+priv fn look(p: Pipe, move w: LookWork, mounts: Mounts) needs { strata.sys.Sys, std.sys.Threads } {
     let LookWork { id, path, stamp, new } = move w
     let dir = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_directory())
     let out: Vec<Change> = []
@@ -197,26 +197,27 @@ priv fn look(p: Pipe, move w: LookWork) needs { strata.sys.Sys } {
         let same = Stamp { shared: stamp.shared, coarse: stamp.coarse, ..Stamp.of(s, .None, 0) }
         if same.replaced(stamp) { out.push(.Gone) }
         else if new.rescan || has_name(new.names, b".hidden") { out.push(.Rescan) }
-        else { look_at_names(dir, new, mut out) }
+        else { look_at_names(dir, new, Away.at(mounts, dir, path), p.activity, mut out) }
         let _ = strata.sys.Sys.close(dir)
     }
     p.post(.Looked { id, changes: out })
 }
 
-priv fn see(dir: i32, name: [u8], me: Me, more: std.Map<Vec<u8>, bool>) -> Option<Entry> needs { strata.sys.Sys } {
+priv fn see(dir: i32, name: [u8], me: Me, more: std.Map<Vec<u8>, bool>, mut away: Away, act: Activity) -> Option<Entry> needs { strata.sys.Sys, std.sys.Threads } {
     let c = name.to_vec()
     c.push(0)
     let e = Entry { at: 0, len: 0, kind: .Other }
-    if !look_up(dir, c, mut e, me) { return .None }
+    if !away.look_up(act, dir, c, mut e, me, FOR_LINKS) { return .None }
     e.set_hidden(is_hidden(name, more))
     .Some(e)
 }
-priv fn look_at_names(dir: i32, new: Touched, mut out: Vec<Change>) needs { strata.sys.Sys } {
+priv fn look_at_names(dir: i32, new: Touched, move from: Away, act: Activity, mut out: Vec<Change>) needs { strata.sys.Sys, std.sys.Threads } {
+    let away = from
     let more = hidden_names(dir)
     let me = Me.new()
     let done: Vec<Vec<u8>> = []
     for m in new.moves {
-        match see(dir, m.1, me, more) {
+        match see(dir, m.1, me, more, mut away, act) {
             .Some(entry) => out.push(.Move { from: m.0.clone(), entry, name: m.1.clone() }),
             .None => { out.push(.Remove { name: m.0.clone() }); out.push(.Remove { name: m.1.clone() }) },
         }
@@ -224,7 +225,7 @@ priv fn look_at_names(dir: i32, new: Touched, mut out: Vec<Change>) needs { stra
     }
     for name in new.names.keys_view() {
         if done.any(|d| d == name) { continue }
-        match see(dir, name, me, more) {
+        match see(dir, name, me, more, mut away, act) {
             .Some(entry) => out.push(.Upsert { entry, name: name.clone() }),
             // A name that was moved away is told by the move.
             .None => if !new.moves.any(|m| m.0 == name) { out.push(.Remove { name: name.clone() }) },

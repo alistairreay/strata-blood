@@ -23,14 +23,16 @@ priv struct Fence { id: u64, roots: Vec<Vec<u8>> }
 
 priv struct Acts { last: u64 = 0, reads: Vec<Read> = [], changes: Vec<Doing> = [], fences: Vec<Fence> = [] }
 
-pub linear struct Activity { priv acts: std.sync.Shared<std.sync.Mutex<Acts>> }
+pub linear struct Activity { priv acts: std.sync.Shared<std.sync.Mutex<Acts>>, strays: std.sync.Shared<std.sync.Mutex<Strays>> }
 
-pub fn Activity.new() -> Activity { Activity { acts: std.sync.Shared.new_mutex(Acts {}) } }
+pub fn Activity.new() -> Activity { Activity { acts: std.sync.Shared.new_mutex(Acts {}), strays: std.sync.Shared.new_mutex(Strays { threads: Vec.new_linear() }) } }
 /// Another handle to the same register, for a thread.
-pub fn Activity.share(a: Activity) -> Activity { Activity { acts: a.acts.share() } }
+pub fn Activity.share(a: Activity) -> Activity { Activity { acts: a.acts.share(), strays: a.strays.share() } }
 pub fn Activity.release(move a: Activity) {
-    let Activity { acts } = move a
+    let Activity { acts, strays } = move a
     std.sync.Shared.release_mutex(move acts)
+    // Threads that still wait hold on to it themselves.
+    std.sync.Shared.release_mutex_with(move strays, { move x => let Strays { threads, .. } = move x; threads.drain_with({ move t => t.join() }) })
 }
 
 priv fn covers(roots: Vec<Vec<u8>>, path: [u8]) -> bool {
@@ -41,11 +43,16 @@ priv fn covers(roots: Vec<Vec<u8>>, path: [u8]) -> bool {
 pub fn real_path(path: [u8]) -> Vec<u8> needs { strata.sys.Sys } {
     let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_PATH)
     if fd < 0 { return path.to_vec() }
+    let real = open_path(fd)
+    let _ = strata.sys.Sys.close(fd)
+    real ?? path.to_vec()
+}
+/// Where the open file `fd` is.
+pub fn open_path(fd: i32) -> Option<Vec<u8>> needs { strata.sys.Sys } {
     let c: Vec<u8> = std.bytes.of_str("/proc/self/fd/$fd\0")
     let buf: Vec<u8> = Vec.filled(4096, 0)
     let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, c, mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
-    let _ = strata.sys.Sys.close(fd)
-    if n <= 0 || buf[0] != '/' { path.to_vec() } else { buf[0..n.to_u64()].to_vec() }
+    if n <= 0 || buf[0] != '/' { .None } else { .Some(buf[0..n.to_u64()].to_vec()) }
 }
 
 /// Says that `path` is about to be read for a while. `.None` when an operation has it: leave it

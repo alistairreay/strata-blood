@@ -81,6 +81,8 @@ pub struct Walk {
     real: Vec<Vec<u8>>,
     /// Mounts of servers.
     servers: Vec<Vec<u8>>,
+    /// The same and other mounts that may not answer, for links.
+    away: strata.fs.Away,
     /// This thread reads from a server itself.
     far: bool = false,
     /// Nothing is passed on before all is read; it is in `done` until then.
@@ -110,7 +112,7 @@ pub enum Halt { Go, Limit, Cancel }
 pub fn Walk.new(scope: Scope, mounts: strata.fs.Mounts) -> Walk needs { strata.sys.Sys } {
     let now = strata.sys.now_ms()
     let w = Walk {
-        scope: scope.clone(), real: [], servers: [], told: now, end: std.i64.saturating_add(now, scope.limits.budget),
+        scope: scope.clone(), real: [], servers: [], away: strata.fs.Away.of(mounts, []), told: now, end: std.i64.saturating_add(now, scope.limits.budget),
         batch: std.num.clamp(scope.limits.entries / 100, 1, 64), buf: Vec.filled(65536, 0),
     }
     for m in mounts.all { if m.is_share() || m.is_gvfs() { w.servers.push(m.point.clone()) } }
@@ -120,15 +122,16 @@ pub fn Walk.new(scope: Scope, mounts: strata.fs.Mounts) -> Walk needs { strata.s
 /// A thread for the same with nothing to do yet.
 pub fn Walk.twin(w: Walk) -> Walk {
     Walk {
-        scope: w.scope.clone(), real: w.real.clone(), servers: w.servers.clone(), told: w.told, end: w.end, batch: w.batch, buf: Vec.filled(65536, 0),
+        scope: w.scope.clone(), real: w.real.clone(), servers: w.servers.clone(), away: w.away.clone(), told: w.told, end: w.end, batch: w.batch, buf: Vec.filled(65536, 0),
     }
 }
 
 /// Adds the roots.
 pub fn Walk.start(mut w: Walk, l: Line) needs { strata.sys.Sys } {
+    let away = w.away.clone()
     for i in 0..w.scope.roots.len() {
         let root = w.scope.roots[i].clone()
-        let server = is_address(root) || w.servers.any(|s| strata.fs.path_within(root, s))
+        let server = is_address(root) || w.servers.any(|s| strata.fs.path_within(root, s)) || away.leads(root) is .Some(i) && !w.is_local(away.points[i])
         // Asking a server may take forever; the thread for it does that.
         w.real.push(if server { root.clone() } else { strata.fs.real_path(root) })
         if w.scope.exclusions.covers(root, true) { continue }
@@ -138,6 +141,8 @@ pub fn Walk.start(mut w: Walk, l: Line) needs { strata.sys.Sys } {
         w.plant(d)
     }
 }
+/// A program is behind it that shows local files.
+pub fn Walk.is_local(w: Walk, point: Vec<u8>) -> bool { !w.servers.any(|s| s == point) }
 pub fn Walk.next(mut w: Walk) -> u64 { w.turn += 1; w.turn }
 /// A branch of its own for a folder.
 pub fn Walk.plant(mut w: Walk, move d: Dir) {
@@ -145,6 +150,16 @@ pub fn Walk.plant(mut w: Walk, move d: Dir) {
     b.dirs.push(d)
     w.branches.push_back(b)
     w.waiting += 1
+}
+
+/// So long a server may take for a first sign of life, in milliseconds.
+priv const FOR_SERVER: i64 = 2000
+/// Whether the server answers that the only folder to read is on.
+pub fn Walk.asks(w: Walk, l: Line) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(b) = w.branches.front() else { return true }
+    let .Some(d) = b.dirs.peek_view() else { return true }
+    let .Some(i) = w.away.leads(d.path) else { return true }
+    l.activity.answers(w.away.points[i], FOR_SERVER)
 }
 
 /// Reads until there is nothing left, or the limits are reached. After a while it asks others to
@@ -365,7 +380,10 @@ pub fn Walk.items(mut w: Walk, l: Line, mut d: Dir, mut branch: Branch, hold: u6
         let kind: strata.fs.Kind = match what { 4 => .Folder, 8 => .File, 10 => .FileLink, _ => .Other }
         w.path.truncate(head)
         w.path.push_bytes(name)
-        if what == 0 || what == 10 && !w.scope.deep { kind = kind_at(w.path) }
+        if what == 0 || what == 10 && !w.scope.deep { 
+            // What a link leads to is asked when it is found.
+            if w.far || w.away.leads(w.path) is .None { kind = kind_at(w.path) }
+        }
         let is_dir = kind is .Folder
         if w.scope.deep {
             if is_dir && (is_generated(w.path[below..w.path.len()], name) || is_kernel(w.path) || w.scope.roots.len() > 1 && w.scope.roots.any(|r| r == w.path)) { continue }

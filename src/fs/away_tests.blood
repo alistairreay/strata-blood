@@ -1,0 +1,74 @@
+namespace strata.fs
+
+/// `$dir/nas` is said to be a mount of a server, on a disk that holds the rest.
+priv fn t_table(dir: str) -> Mounts { Mounts.parse(std.bytes.of_str("1 0 8:1 / / rw - ext4 /dev/root rw\n42 1 0:90 / $dir/nas rw - nfs4 nas:/export rw\n")) }
+
+test "links to a server are found without asking it" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        strata.sys.make_dirs("$dir/local/deep")
+        strata.sys.make_dirs("$dir/nas/films")
+        t_link("$dir/nas/films", "$dir/local/films")
+        t_link("../../nas", "$dir/local/deep/up")
+        t_link("local/deep/../films/new", "$dir/twice")
+        t_link("local", "$dir/near")
+        t_link("round", "$dir/round")
+        t_link("nowhere/nas", "$dir/broken")
+        let whole = Away.of(t_table(dir), [])
+        let paths: Vec<str> = ["nas", "nas/a", "local/films", "local/deep/up", "twice", "near/films/x", "local", "near", "round", "broken", "missing/nas", "local/./../local//films"]
+        let out = ""
+        for p in paths { out.push(if whole.leads(std.bytes.of_str("$dir/$p")) is .Some(0) { "1" } else { "0" }) }
+        assert out == "111111000001"
+        let here = Away.of(t_table(dir), std.bytes.of_str("$dir/local"))
+        assert here.any() && here.leads("films") is .Some(0) && here.leads("deep") is .None && here.leads("deep/up") is .Some(0)
+        // On the server itself nothing leads away.
+        assert !Away.of(t_table(dir), std.bytes.of_str("$dir/nas/films")).any()
+        t_clean(std.bytes.of_str(dir))
+    }
+}
+
+test "a server that is silent holds up nothing but itself" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        strata.sys.make_dirs("$dir/local")
+        strata.sys.make_dirs("$dir/nas/films")
+        t_write("$dir/local/keep.txt", "twelve bytes")
+        t_write("$dir/nas/behind.txt", "behind")
+        t_link("$dir/nas/films", "$dir/local/films")
+        let point: Vec<u8> = std.bytes.of_str("$dir/nas")
+        let f = Files.new(Types.none())
+        f.mounts = t_table(dir)
+        assert f.activity.answers(point, 5000)
+        // Someone has waited for it for a minute.
+        std.sync.Shared.with_mutex(f.activity.strays, { mut s => s.probes.push(Probe { point: point.clone(), since: strata.sys.now_ms() - 60_000 }) })
+        let began = strata.sys.now_ms()
+        assert !f.activity.answers(point, 5000)
+
+        let (l, _) = t_load(mut f, "$dir/local")
+        assert l.len() == 2 && l.name(0).eq("films") && l.entries[0].kind is .FileLink && !l.entries[0].filled() && l.entries[1].filled()
+        let id = f.fill(l, l.ids(), true)
+        let rows = ""
+        for e in move t_events(mut f, id) { if e is .Filled { rows: r, .. } { for x in r { rows.push("${x.i} ${x.entry.filled()} ${x.entry.size} ${x.gone} ") } } }
+        assert rows == "1 true 12 false 0 true 0 false "
+        let id = f.check([std.bytes.of_str("$dir/local/films"), std.bytes.of_str("$dir/local")])
+        for e in move t_events(mut f, id) { if e is .Checked { looks, .. } { assert looks[0] is .Failed(110) && looks[1] is .Ok(_) } }
+        let id = f.sum([std.bytes.of_str(dir)])
+        let sum = Summary {}
+        for e in move t_events(mut f, id) { if e is .Summed { sum: s, .. } { sum = s } }
+        assert sum.unreadable && sum.size == 12 && sum.items == 4 && sum.files == 2 && sum.folders == 2
+        let id = f.load(Location.local("$dir/local/films"))
+        let failed = false
+        for e in move t_events(mut f, id) { if e is .Failed { why, .. } { failed = why.silent } }
+        assert failed && strata.sys.now_ms() - began < 5000
+
+        // It is back.
+        std.sync.Shared.with_mutex(f.activity.strays, { mut s => s.probes.clear() })
+        let (l, _) = t_load(mut f, "$dir/local")
+        assert l.entries[0].kind is .FolderLink && l.entries[0].filled()
+        let id = f.sum([std.bytes.of_str(dir)])
+        for e in move t_events(mut f, id) { if e is .Summed { sum: s, .. } { sum = s } }
+        assert !sum.unreadable && sum.size == 18
+        f.close()
+        t_clean(std.bytes.of_str(dir))
+    }
+}

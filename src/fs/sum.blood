@@ -48,6 +48,8 @@ priv struct Dir_ { path: Vec<u8>, depth: u64, hidden: bool }
 /// What the threads that add up share.
 priv struct Adding {
     todo: Vec<Dir_> = [],
+    /// Folders on servers, for when nothing else is left.
+    far: Vec<Dir_> = [],
     /// Threads that are in a folder and may still find more.
     active: u64 = 0,
     total: Summary = Summary {},
@@ -60,6 +62,8 @@ priv linear struct SumWork {
     adding: std.sync.Shared<std.sync.Mutex<Adding>>,
     /// Kernel data: neither gone into nor counted in bytes.
     pseudo: Vec<Vec<u8>>,
+    /// Mounts that may not answer, below what is added up.
+    servers: Vec<Vec<u8>>,
     limits: SumLimits,
     end: i64,
 }
@@ -82,27 +86,27 @@ priv fn sum(p: Pipe, id: u64, paths: Vec<Vec<u8>>, limits: SumLimits, mounts: Mo
             if s.mode & S_IFMT == S_IFREG && !(mounts.of(path) is .Some(m) && is_pseudo(m.kind)) { start.total.size += s.size }
         }
     }
-    let pseudo: Vec<Vec<u8>> = []
-    for m in mounts.all { if is_pseudo(m.kind) { pseudo.push(m.point.clone()) } }
+    let (pseudo, servers): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
+    for m in mounts.all { if is_pseudo(m.kind) { pseudo.push(m.point.clone()) } else if is_remote_kind(m.kind) { servers.push(m.point.clone()) } }
     let adding = std.sync.Shared.new_mutex(start)
     // A server that is slow for one is not faster for eight.
     let n = if far { 1 } else { std.num.min(workers(), 4) }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
     for _ in 1..n {
-        match std.sys.Thread.spawn(move SumWork.of(id, p, adding, pseudo, limits, end), std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(262144) }, { move w => add_up(move w, holds_none()) }) {
+        match std.sys.Thread.spawn(move SumWork.of(id, p, adding, pseudo, servers, limits, end), std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(262144) }, { move w => add_up(move w, holds_none()) }) {
             .Ok(t) => threads.push_linear(t),
             .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release() },
         }
     }
-    add_up(move SumWork.of(id, p, adding, pseudo, limits, end), holds)
+    add_up(move SumWork.of(id, p, adding, pseudo, servers, limits, end), holds)
     threads.drain_with({ move t => t.join() })
     for h in holds { p.activity.let_go(h) }
     let total = std.sync.Shared.with_mutex(adding, { mut a => a.total })
     std.sync.Shared.release_mutex(move adding)
     if !p.stopped() || total.unreadable { p.tell(.Summed { id, sum: total, done: true }) }
 }
-pub fn SumWork.of(id: u64, p: Pipe, adding: std.sync.Shared<std.sync.Mutex<Adding>>, pseudo: Vec<Vec<u8>>, limits: SumLimits, end: i64) -> SumWork {
-    SumWork { id, pipe: p.share(), adding: adding.share(), pseudo: pseudo.clone(), limits, end }
+pub fn SumWork.of(id: u64, p: Pipe, adding: std.sync.Shared<std.sync.Mutex<Adding>>, pseudo: Vec<Vec<u8>>, servers: Vec<Vec<u8>>, limits: SumLimits, end: i64) -> SumWork {
+    SumWork { id, pipe: p.share(), adding: adding.share(), pseudo: pseudo.clone(), servers: servers.clone(), limits, end }
 }
 priv fn holds_none() -> Vec<u64> { [] }
 pub fn SumWork.release(move w: SumWork) needs { strata.sys.Sys } {
@@ -115,26 +119,28 @@ pub fn SumWork.release(move w: SumWork) needs { strata.sys.Sys } {
 priv const TELL: i64 = 120
 
 /// Takes folders from the list until there are none and nobody finds more.
-priv fn add_up(move w: SumWork, holds: Vec<u64>) needs { strata.sys.Sys } {
+priv fn add_up(move w: SumWork, holds: Vec<u64>) needs { strata.sys.Sys, std.sys.Threads } {
     let buf: Vec<u8> = Vec.filled(65536, 0)
     while true {
         let (dir, wait) = std.sync.Shared.with_mutex(w.adding, { mut a =>
             // The last one first: that keeps the list short, as going down into each folder would.
             let none: Option<Dir_> = .None
-            if a.todo.is_empty() { return (none, a.active > 0) }
-            let d = a.todo.pop() catch { _ => return (none, false) }
+            let d = a.todo.pop() catch { _ => a.far.pop() catch { _ => return (none, a.active > 0) } }
             a.active += 1
             (.Some(d), false)
         })
         match move dir {
             .Some(d) => {
                 let found: Vec<Dir_> = []
-                let s = w.add_folder(d, mut buf, mut found, holds)
+                let s = Summary { unreadable: true }
+                if !w.servers.any(|m| m == d.path) || w.asks(d.path) { s = w.add_folder(d, mut buf, mut found, holds) }
                 let now = strata.sys.now_ms()
                 let tell = std.sync.Shared.with_mutex(w.adding, { mut a =>
                     a.active -= 1
                     a.total.add(s)
-                    if s.timed_out || w.pipe.stopped() { a.todo.clear() } else { a.todo.append_move(found) }
+                    if s.timed_out || w.pipe.stopped() { a.todo.clear(); a.far.clear() } else {
+                        for f in move found { if w.servers.any(|m| m == f.path) { a.far.push(f) } else { a.todo.push(f) } }
+                    }
                     if now - a.told < TELL { return (a.total, false) }
                     a.told = now
                     (a.total, true)
@@ -142,13 +148,22 @@ priv fn add_up(move w: SumWork, holds: Vec<u64>) needs { strata.sys.Sys } {
                 if tell.1 { w.pipe.tell(.Summed { id: w.id, sum: tell.0, done: false }) }
             },
             .None => {
-                if !wait { break }
+                if !wait || w.pipe.stopped() { break }
                 let none: [strata.sys.PollFd; 0] = []
                 let _ = strata.sys.Sys.poll(mut none, 1) catch { std.os.Errno { .. } => 0i32 }
             },
         }
     }
     w.release()
+}
+
+/// So long nothing is heard of a server until it is left out, in milliseconds.
+priv const FOR_SERVER: i64 = 2000
+/// Whether the server behind a folder answers. What was added up so far is told before.
+pub fn SumWork.asks(w: SumWork, point: [u8]) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let sum = std.sync.Shared.with_mutex(w.adding, { mut a => a.told = strata.sys.now_ms(); a.total })
+    w.pipe.tell(.Summed { id: w.id, sum, done: false })
+    w.pipe.activity.answers(point, FOR_SERVER)
 }
 
 pub fn SumWork.add_folder(w: SumWork, d: Dir_, mut buf: Vec<u8>, mut found: Vec<Dir_>, holds: Vec<u64>) -> Summary needs { strata.sys.Sys } {
@@ -194,6 +209,12 @@ pub fn SumWork.add_folder(w: SumWork, d: Dir_, mut buf: Vec<u8>, mut found: Vec<
                 let path = join_path(d.path, name)
                 if d.depth >= w.limits.depth { s.too_deep = true }
                 else if !w.pseudo.any(|p| p == path) { found.push(Dir_ { path, depth: d.depth + 1, hidden }) }
+            }
+            if count & 0xffff == 0 {
+                // A sign of life from a folder with very many files.
+                let sum = std.sync.Shared.with_mutex(w.adding, { mut a => a.total })
+                sum.add(s)
+                w.pipe.tell(.Summed { id: w.id, sum, done: false })
             }
             if count & 255 == 0 && strata.sys.now_ms() >= w.end { s.timed_out = true; s.partial = d.depth == 0; break }
         }

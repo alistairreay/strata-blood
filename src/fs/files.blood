@@ -90,7 +90,7 @@ priv enum Task {
     Check { paths: Vec<Vec<u8>>, mounts: Mounts }
     Trace { path: Vec<u8>, stamp: Stamp, mounts: Mounts }
     Sum { paths: Vec<Vec<u8>>, limits: SumLimits, mounts: Mounts }
-    Look { work: LookWork }
+    Look { work: LookWork, mounts: Mounts }
     Watch { path: Vec<u8>, inotify: i32, mounts: Mounts }
     Describe { types: Types, language: str }
     Pins { path: Vec<u8>, edit: PinEdit }
@@ -173,6 +173,8 @@ priv linear struct Job {
     slow: bool = false,
     /// Nothing it says is passed on.
     mute: bool = false,
+    /// What it added up so far, when it does that.
+    sum: Option<Summary> = .None,
 }
 
 /// After this long without a word a folder is slow, and then the mount is given up.
@@ -223,7 +225,9 @@ pub fn Files.due(f: Files) -> i64 {
     if !f.early.is_empty() { return 0 }
     let at = f.watcher.due()
     for j in f.jobs.view_linear() {
-        if !j.waits || j.mute { continue }
+        if j.mute { continue }
+        if j.sum.is_some() { at = std.num.min(at, j.heard + SILENT_AFTER) }
+        if !j.waits { continue }
         if !j.slow { at = std.num.min(at, j.heard + SLOW_AFTER) } else if j.mount != 0 { at = std.num.min(at, j.heard + SILENT_AFTER) }
     }
     at
@@ -260,12 +264,13 @@ priv fn work(move w: Order_) needs { strata.sys.Sys, std.sys.Threads } {
         .Fill { work } => fill(pipe, id, work),
         .Check { paths, mounts } => {
             let looks: Vec<Look> = Vec.with_capacity(paths.len())
-            for i in 0..paths.len() { looks.push(look_at(paths[i], mounts)) }
+            let away = Away.of(mounts, [])
+            for i in 0..paths.len() { looks.push(if away.reaches(pipe.activity, paths[i], SILENT_AFTER) { look_at(paths[i], mounts) } else { .Failed(ETIMEDOUT) }) }
             pipe.tell(.Checked { id, looks })
         },
         .Trace { path, stamp, mounts } => pipe.tell(.Traced { id, at: trace(path, stamp, mounts) }),
         .Sum { paths, limits, mounts } => sum(pipe, id, paths, limits, mounts),
-        .Look { work } => look(pipe, work),
+        .Look { work, mounts } => look(pipe, work, mounts),
         .Describe { types, language } => {
             types.describe(data_dirs(), language, (strata.words.t("Folder"), strata.words.t("Broken link"), strata.words.t("Other")))
             pipe.post(.Described { types })
@@ -296,7 +301,10 @@ priv fn Files.careful(f: Files, path: [u8]) -> u64 {
     match f.mounts.of(path) { .Some(m) => if is_remote_kind(m.kind) { m.id } else { 0 }, .None => 0 }
 }
 /// Whether someone waits in vain for this mount already.
-priv fn Files.is_silent(f: Files, mount: u64) -> bool { mount != 0 && f.jobs.view_linear().any(|j| j.mount == mount && j.waits && j.mute && j.slow) }
+priv fn Files.is_silent(f: Files, mount: u64) -> bool needs { strata.sys.Sys } {
+    let now = strata.sys.now_ms()
+    mount != 0 && f.jobs.view_linear().any(|j| j.mount == mount && now - j.heard >= SILENT_AFTER)
+}
 
 /// Reads a folder, the trash or Recent. `Batch`es come with this number, then `Done`, or `Failed`.
 pub fn Files.load(mut f: Files, at: Location, options: LoadOptions = LoadOptions {}) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
@@ -317,7 +325,9 @@ pub fn Files.load(mut f: Files, at: Location, options: LoadOptions = LoadOptions
 /// Asks sizes, times, modes and kinds of the entries `ids`, and with `children` how many items are
 /// in the folders among them. `Filled` comes one or more times, then `FillDone`.
 pub fn Files.fill(mut f: Files, l: Listing, ids: [u32], children: bool = false, budget: i64 = 5000) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
-    f.start(.Fill { work: FillWork.of(l, ids, f.mounts, children, budget) }, false, 0)
+    let mount = if l.folder.remote { 0 } else { f.careful(l.folder.text) }
+    if f.is_silent(mount) { f.last += 1; f.early.push(.FillDone { id: f.last, complete: false }); return f.last }
+    f.start(.Fill { work: FillWork.of(l, ids, f.mounts, children, budget) }, false, mount)
 }
 
 /// Asks whether folders are still there and when they changed: for mounts where inotify doesn't
@@ -333,7 +343,11 @@ pub fn Files.trace(mut f: Files, path: [u8], stamp: Stamp) -> u64 needs { strata
 
 /// Adds up everything in these files and folders. `Summed` comes a few times a second.
 pub fn Files.sum(mut f: Files, move paths: Vec<Vec<u8>>, limits: SumLimits = SumLimits {}) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
-    f.start(.Sum { paths, limits, mounts: f.mounts.clone() }, false, 0)
+    let mount = if paths.len() == 1 { f.careful(paths[0]) } else { 0 }
+    if f.is_silent(mount) { f.last += 1; f.early.push(.Summed { id: f.last, sum: Summary { unreadable: true, partial: true }, done: true }); return f.last }
+    let id = f.start(.Sum { paths, limits, mounts: f.mounts.clone() }, false, mount)
+    for i in 0..f.jobs.len_linear() { if f.jobs[i].id == id { f.jobs[i].sum = .Some(Summary {}) } }
+    id
 }
 
 /// Forget about a request; nothing more comes with its number.
@@ -343,7 +357,7 @@ pub fn Files.cancel(mut f: Files, id: u64) {
         std.sync.Shared.with(f.jobs[i].stop, { a => a.store(1, .Relaxed) })
         f.jobs[i].mute = true
     }
-    f.early.retain(|e| !(e is .Failed { id: x, .. } && x == id))
+    f.early.retain(|e| e.id() != id)
 }
 
 /// Tells what changes in a folder of a disk until `unwatch`, without reading it. `Blind` comes when
@@ -400,6 +414,7 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<Event> needs { strata.sys.Sys, 
                     wanted = !f.jobs[i].mute
                     f.jobs[i].heard = now
                     if e is .Done { .. } | .Failed { .. } { f.jobs[i].waits = false }
+                    if e is .Summed { sum, done, .. } { f.jobs[i].sum = if done { .None } else { .Some(sum) } }
                 }
                 if wanted { out.push(e) }
             },
@@ -423,8 +438,18 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<Event> needs { strata.sys.Sys, 
         }
     }
     for i in 0..f.jobs.len_linear() {
-        if !f.jobs[i].waits || f.jobs[i].mute { continue }
+        if f.jobs[i].mute { continue }
         let id = f.jobs[i].id
+        if f.jobs[i].sum is .Some(so_far) { if now - f.jobs[i].heard >= SILENT_AFTER {
+            std.sync.Shared.with(f.jobs[i].stop, { a => a.store(1, .Relaxed) })
+            f.jobs[i].mute = true
+            let sum = so_far
+            sum.unreadable = true
+            sum.partial = true
+            out.push(.Summed { id, sum, done: true })
+            continue
+        } }
+        if !f.jobs[i].waits { continue }
         if !f.jobs[i].slow && now - f.jobs[i].heard >= SLOW_AFTER {
             f.jobs[i].slow = true
             out.push(.Slow { id })
@@ -442,7 +467,7 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<Event> needs { strata.sys.Sys, 
         out.push(.Mounted)
     }
     if f.editing != 0 && !f.jobs.view_linear().any(|j| j.id == f.editing) { f.editing = 0; f.next_edit() }
-    for w in move f.watcher.take(now) { let _ = f.start(.Look { work: w }, false, 0) }
+    for w in move f.watcher.take(now) { let _ = f.start(.Look { work: w, mounts: f.mounts.clone() }, false, 0) }
     out
 }
 

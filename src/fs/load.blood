@@ -193,7 +193,10 @@ pub fn Look.of(err: i32) -> Look {
 
 priv fn load(p: Pipe, id: u64, at: Location, o: LoadOptions, types: Types, mounts: Mounts, inotify: i32) needs { strata.sys.Sys, std.sys.Threads } {
     if at.is_trash() { load_trash(p, id, at, o, types, mounts); return }
-    if at.is_recent() { load_recent(p, id, at, o, types); return }
+    if at.is_recent() { load_recent(p, id, at, o, types, mounts); return }
+    // When the path itself says so, the main loop looks after it.
+    let away = Away.of(mounts, [])
+    if away.any() && !away.points.any(|m| path_within(at.text, m)) && !away.reaches(p.activity, at.text, SILENT_AFTER) { p.tell(.Failed { id, why: Failure.of(ETIMEDOUT) }); return }
     let dir = strata.sys.open_read(strata.sys.AT_FDCWD, at.text, strata.sys.o_directory())
     if inotify != -2 { watch_folder(p, id, inotify, dir, mounts) }
     if dir < 0 { p.tell(.Failed { id, why: Failure.of(-dir) }); return }
@@ -210,14 +213,22 @@ priv struct Part {
     unsure: Vec<u32> = [],
 }
 
+/// So long a folder waits for the servers that links in it lead to, in milliseconds.
+priv const FOR_LINKS: i64 = 150
+
 /// Completes, sorts and sends it.
-priv fn send_part(p: Pipe, id: u64, dir: i32, move part: Part, o: LoadOptions, types: Types, skip: Vec<Vec<u8>>, first: bool, end: i64) needs { strata.sys.Sys, std.sys.Threads } {
+priv fn send_part(p: Pipe, id: u64, dir: i32, move part: Part, o: LoadOptions, types: Types, skip: Vec<Vec<u8>>, mut away: Away, first: bool, end: i64) needs { strata.sys.Sys, std.sys.Threads } {
     let Part { list, inos, unsure } = move part
-    let late: Vec<u32> = []
-    for i in 0..skip.len() { if list.find(skip[i]) is .Some(k) { late.push(k) } }
     let all = o.order.key.needs_stat()
+    let late: Vec<bool> = if skip.is_empty() && !away.any() { [] } else { Vec.filled(list.len(), false) }
+    for i in 0..skip.len() { if list.find(skip[i]) is .Some(k) { late[k.to_u64()] = true } }
+    // Links to where nobody answers stay as they are; whoever shows them asks again with `fill`.
+    if away.any() { for i in unsure {
+        let e = list.entries[i.to_u64()]
+        if !late[i.to_u64()] && away.holds_up(p.activity, list.name(i), mut e, FOR_LINKS) { list.entries[i.to_u64()].kind = e.kind; late[i.to_u64()] = true }
+    } }
     let ids = if all { list.ids() } else { unsure }
-    if !late.is_empty() { ids.retain(|i| !late.contains(i)) }
+    if !late.is_empty() { ids.retain(|i| !late[i.to_u64()]) }
     look_up_all(p, dir, mut list, ids, inos, end)
     if p.stopped() { return }
     list.sort(o.order, types)
@@ -225,7 +236,8 @@ priv fn send_part(p: Pipe, id: u64, dir: i32, move part: Part, o: LoadOptions, t
         let some: Vec<u32> = []
         for i in 0..std.num.min(FIRST_ROWS, list.len()) {
             let e = list.entries[i]
-            if e.filled() || skip.any(|s| s.view_of().eq(list.name_of(e))) { continue }
+            // A link that isn't known by now leads to where nobody answers.
+            if e.filled() || e.kind.is_link() || skip.any(|s| s.view_of().eq(list.name_of(e))) { continue }
             some.push(i.to_u32())
         }
         look_up_all(p, dir, mut list, some, [], end)
@@ -247,6 +259,7 @@ priv fn load_folder(p: Pipe, id: u64, at: Location, dir: i32, o: LoadOptions, ty
     for i in 0..mounts.all.len() {
         if is_remote_kind(mounts.all[i].kind) && (parent_path(mounts.all[i].point) ?? "").eq(at.text) { skip.push(base_name(mounts.all[i].point).to_vec()) }
     }
+    let away = Away.at(mounts, dir, at.text)
     let part = Part { list: Listing.new(at.clone()) }
     let buf: Vec<u8> = Vec.filled(131072, 0)
     let sent: u64 = 0
@@ -288,13 +301,13 @@ priv fn load_folder(p: Pipe, id: u64, at: Location, dir: i32, o: LoadOptions, ty
         if now >= end { loaded.truncated = true }
         if loaded.truncated { break }
         if now - last >= gap && part.list.len() > 0 {
-            send_part(p, id, dir, std.mem.replace(mut part, Part { list: Listing.new(at.clone()) }), o, types, skip, sent == 0, end)
+            send_part(p, id, dir, std.mem.replace(mut part, Part { list: Listing.new(at.clone()) }), o, types, skip, mut away, sent == 0, end)
             sent += 1
             last = strata.sys.now_ms()
             gap *= 2
         }
     }
-    if part.list.len() > 0 || sent == 0 { send_part(p, id, dir, part, o, types, skip, sent == 0, std.num.max(end, strata.sys.now_ms() + 1000)) }
+    if part.list.len() > 0 || sent == 0 { send_part(p, id, dir, part, o, types, skip, mut away, sent == 0, std.num.max(end, strata.sys.now_ms() + 1000)) }
     if p.stopped() { return 0 }
     let rights = folder_rights(dir, at.text, s, probe, mounts)
     loaded.can_write = rights.0
@@ -326,21 +339,13 @@ priv struct FillWork {
     ids: Vec<u32> = [],
     children: bool = false,
     budget: i64 = 5000,
+    mounts: Mounts = Mounts {},
 }
 
 pub fn FillWork.of(l: Listing, ids: [u32], mounts: Mounts, children: bool, budget: i64) -> FillWork {
-    let w = FillWork { children, budget }
+    let w = FillWork { children, budget, mounts: mounts.clone() }
     if !l.folder.remote { w.folder = l.folder.text.clone() }
-    // What may not answer goes last, when the rest is told already.
-    let late: Vec<u32> = []
-    let careful = false
-    for m in mounts.all { if is_remote_kind(m.kind) && (parent_path(m.point) ?? "").eq(w.folder) { careful = true } }
-    for i in ids {
-        if l.is_gone(i) { continue }
-        if careful { let path = l.path(i) ?? []; if mounts.all.any(|m| is_remote_kind(m.kind) && m.point.view_of().eq(path)) { late.push(i); continue } }
-        w.add(l, i)
-    }
-    for i in late { w.add(l, i) }
+    for i in ids { if !l.is_gone(i) { w.add(l, i) } }
     w
 }
 pub fn FillWork.add(mut w: FillWork, l: Listing, i: u32) {
@@ -376,14 +381,57 @@ priv fn count_items(dir: i32, name: [u8], end: i64, p: Pipe) -> u64 needs { stra
     n
 }
 
+/// So long rows wait for a server that didn't answer yet, in milliseconds.
+priv const FOR_FILL: i64 = 2000
 /// Rows are told together that take less than this, in milliseconds.
 priv const TOGETHER: i64 = 24
 
 priv fn fill(p: Pipe, id: u64, move w: FillWork) needs { strata.sys.Sys, std.sys.Threads } {
-    let FillWork { folder, chunk, ids, children, budget } = move w
+    let FillWork { folder, chunk, ids, children, budget, mounts } = move w
     let end = strata.sys.now_ms() + budget
     let dir = if folder.is_empty() { strata.sys.AT_FDCWD } else { strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory()) }
     if dir < 0 && dir != strata.sys.AT_FDCWD { p.tell(.FillDone { id, complete: false }); return }
+    let away = if dir < 0 { Away.of(mounts, []) } else { Away.at(mounts, dir, folder) }
+    let complete = true
+    if away.any() {
+        // What may not answer goes last, when the rest is told already.
+        let (near, far) = (Chunk {}, Chunk {})
+        let (mine, late): (Vec<u32>, Vec<u32>) = ([], [])
+        let at: u64 = 0
+        let points = away.points.any(|m| (parent_path(m) ?? "").eq(away.real))
+        for i in 0..ids.len() {
+            let stop = std.bytes.find_byte(chunk.names, at, chunk.names.len(), 0)
+            let e = chunk.entries[i]
+            let name = chunk.names[at..stop + 1]
+            at = stop + 1
+            // Only these can lead away from an open folder.
+            let may = dir < 0 || points || e.kind.is_link() || e.kind is .Other
+            if may && away.leads(name[0..name.len() - 1]) is .Some(_) { far.names.push_bytes(name); far.entries.push(e); late.push(ids[i]) } else { near.names.push_bytes(name); near.entries.push(e); mine.push(ids[i]) }
+        }
+        if !fill_rows(p, id, dir, near, mine, children, end) { complete = false }
+        if !late.is_empty() && !p.stopped() {
+            let (rows, reached): (Vec<Row>, Vec<u32>) = ([], [])
+            let there = Chunk {}
+            at = 0
+            for i in 0..late.len() {
+                let stop = std.bytes.find_byte(far.names, at, far.names.len(), 0)
+                let e = far.entries[i]
+                if away.holds_up(p.activity, far.names[at..stop], mut e, FOR_FILL) {
+                    e.no_stat()
+                    rows.push(Row { i: late[i], entry: e })
+                } else { there.names.push_bytes(far.names[at..stop + 1]); there.entries.push(e); reached.push(late[i]) }
+                at = stop + 1
+            }
+            if !rows.is_empty() { p.tell(.Filled { id, rows }) }
+            if !reached.is_empty() && !fill_rows(p, id, dir, there, reached, children, std.num.max(end, strata.sys.now_ms() + 1000)) { complete = false }
+        }
+    } else { complete = fill_rows(p, id, dir, chunk, ids, children, end) }
+    if dir >= 0 { let _ = strata.sys.Sys.close(dir) }
+    p.tell(.FillDone { id, complete })
+}
+
+/// Answers false when the time ran out before all rows were told.
+priv fn fill_rows(p: Pipe, id: u64, dir: i32, chunk: Chunk, ids: Vec<u32>, children: bool, end: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
     let complete = true
     if !children && ids.len() >= 1024 {
         // Many at once: sorting by size or time waits for all of them.
@@ -435,6 +483,5 @@ priv fn fill(p: Pipe, id: u64, move w: FillWork) needs { strata.sys.Sys, std.sys
         }
         if !rows.is_empty() { p.tell(.Filled { id, rows }) }
     }
-    if dir >= 0 { let _ = strata.sys.Sys.close(dir) }
-    p.tell(.FillDone { id, complete })
+    complete
 }

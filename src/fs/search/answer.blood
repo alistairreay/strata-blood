@@ -8,9 +8,11 @@ pub linear struct Answerer {
     news: std.sync.Shared<std.sync.Atomic<u32>>,
     ready: i32,
     bell: i32,
+    activity: strata.fs.Activity,
 }
 pub fn Answerer.release(move a: Answerer) needs { strata.sys.Sys } {
-    let Answerer { board, mail, news, .. } = move a
+    let Answerer { board, mail, news, activity, .. } = move a
+    activity.release()
     release_board(move board)
     std.sync.Shared.release_atomic(move news)
     release_mail(move mail)
@@ -50,8 +52,9 @@ pub linear struct Job {
 
 priv fn answer(move a: Answerer) needs { strata.sys.Sys, std.sys.Threads } {
     let known: Vec<Work> = []
+    let mounts = strata.fs.Mounts.read()
     let servers: Vec<Vec<u8>> = []
-    for m in strata.fs.Mounts.read().all { if m.is_share() || m.is_gvfs() { servers.push(m.point.clone()) } }
+    for m in mounts.all { if m.is_share() || m.is_gvfs() { servers.push(m.point.clone()) } }
     let over = false
     while !over {
         let _ = strata.sys.wait(a.bell, -1, strata.sys.POLLIN)
@@ -59,7 +62,7 @@ priv fn answer(move a: Answerer) needs { strata.sys.Sys, std.sys.Threads } {
         while true {
             let (job, closed) = a.next(mut known)
             over = closed
-            match move job { .Some(j) => a.work(j, mut known, servers), .None => break }
+            match move job { .Some(j) => a.work(j, mut known, servers, mounts), .None => break }
         }
     }
     a.release()
@@ -87,7 +90,7 @@ pub fn Board.job(b: Board, mut known: Vec<Work>, news: u32) -> (Option<Job>, boo
     (.None, false)
 }
 
-pub fn Answerer.work(a: Answerer, move j: Job, mut known: Vec<Work>, servers: Vec<Vec<u8>>) needs { strata.sys.Sys, std.sys.Threads } {
+pub fn Answerer.work(a: Answerer, move j: Job, mut known: Vec<Work>, servers: Vec<Vec<u8>>, mounts: strata.fs.Mounts) needs { strata.sys.Sys, std.sys.Threads } {
     let Job { id, turn, query, limit, ask, roots, blocks, edition, building, cover, news } = move j
     let at = std.u64.MAX
     for k in 0..known.len() { if known[k].id == id { at = k } }
@@ -123,7 +126,7 @@ pub fn Answerer.work(a: Answerer, move j: Job, mut known: Vec<Work>, servers: Ve
     if same { for i in 0..hits.len() { if hits[i].block != known[at].sent[i].block || hits[i].run != known[at].sent[i].run || hits[i].item != known[at].sent[i].item { same = false; break } } }
     if same || !asked && known[at].ask.empty && (building || !changed) { blocks.release(); return }
     known[at].sent = hits.clone()
-    let list = listing_of(blocks, known[at].ask.roots, hits, servers)
+    let list = listing_of(blocks, known[at].ask.roots, hits, servers, strata.fs.Away.of(mounts, []), a.activity)
     blocks.release()
     let more = hits.len() >= known[at].best.limit && known[at].best.limit < 200_000
     let f = Found { id, query: known[at].query.clone(), list, building, cover, more, count: hits.len() }
@@ -192,7 +195,8 @@ priv fn sort_hits(blocks: Blocks, mut hits: Vec<Hit>) {
 }
 
 /// The results with all that is known of them. Those that don't exist any more are left out.
-priv fn listing_of(blocks: Blocks, roots: Vec<Vec<u8>>, hits: Vec<Hit>, servers: Vec<Vec<u8>>) -> strata.fs.Listing needs { strata.sys.Sys } {
+priv fn listing_of(blocks: Blocks, roots: Vec<Vec<u8>>, hits: Vec<Hit>, servers: Vec<Vec<u8>>, move mounts: strata.fs.Away, activity: strata.fs.Activity) -> strata.fs.Listing needs { strata.sys.Sys, std.sys.Threads } {
+    let away = mounts
     let l = strata.fs.Listing.new(if roots.len() != 1 { strata.fs.Location.local("/") } else if is_address(roots[0]) { strata.fs.Location.uri(roots[0]) } else { strata.fs.Location.local(roots[0]) })
     let me = strata.fs.Me.new()
     for h in hits {
@@ -207,7 +211,7 @@ priv fn listing_of(blocks: Blocks, roots: Vec<Vec<u8>>, hits: Vec<Hit>, servers:
         // A server may take its time; the entry is shown without size and date.
         if !at.remote && !servers.any(|s| strata.fs.path_within(path, s)) {
             path.push(0)
-            let there = strata.fs.look_up(strata.sys.AT_FDCWD, path, mut e, me)
+            let there = away.look_up(activity, strata.sys.AT_FDCWD, path, mut e, me, 150)
             if !there { continue }
         }
         if name[0] == '.' { e.set_hidden(true) }

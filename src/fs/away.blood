@@ -1,0 +1,150 @@
+/// Mounts with a server or a program behind them, which may not answer: a link that leads there would
+/// hold up whoever follows it, and a folder is not to wait for one of its entries.
+namespace strata.fs
+
+/// Someone asks this mount for a sign of life since `since`.
+priv struct Probe { point: Vec<u8>, since: i64 }
+/// Those who ask. A thread for a mount that never answers stays here until the program ends.
+pub struct Strays { probes: Vec<Probe> = [], threads: Vec<std.sys.Thread<()>> }
+
+/// For threads only.
+pub fn nap(ms: i32) needs { strata.sys.Sys } {
+    let none: [strata.sys.PollFd; 0] = []
+    let _ = strata.sys.Sys.poll(mut none, ms) catch { std.os.Errno { .. } => 0i32 }
+}
+
+priv const AT_STATX_FORCE_SYNC: i32 = 0x2000
+
+priv linear struct Asking { point: Vec<u8>, strays: std.sync.Shared<std.sync.Mutex<Strays>> }
+priv fn run_probe(move a: Asking) needs { strata.sys.Sys } {
+    let Asking { point, strays } = move a
+    let s = strata.sys.Stat.empty()
+    // What the kernel remembers says nothing about the server.
+    let _ = strata.sys.stat(strata.sys.AT_FDCWD, point, AT_STATX_FORCE_SYNC, mut s)
+    std.sync.Shared.with_mutex(strays, { mut x => x.probes.retain(|p| p.point != point) })
+    std.sync.Shared.release_mutex_with(move strays, { move x =>
+        let Strays { threads, .. } = move x
+        // Everyone else is gone, and this thread can't wait for itself: it sleeps until the program ends.
+        while threads.len_linear() > 0 { nap(-1) }
+        threads.drain_with({ move t => t.join() })
+    })
+}
+
+/// Whether what is behind the mount at `point` answers within `patience` milliseconds, or has just
+/// done so. One that is known to be silent isn't waited for again. For threads only.
+pub fn Activity.answers(a: Activity, point: [u8], patience: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let asked = false
+    let pause: i32 = 1
+    while true {
+        let now = strata.sys.now_ms()
+        // Since when someone waits for it, or -1.
+        let since = std.sync.Shared.with_mutex(a.strays, { mut x =>
+            let i: u64 = 0
+            while i < x.threads.len_linear() {
+                if !x.threads.view_linear()[i].is_finished() { i += 1; continue }
+                x.threads.swap(i, x.threads.len_linear() - 1)
+                let t = x.threads.pop_linear() catch { _ => break }
+                t.join()
+            }
+            for p in x.probes { if p.point.view_of().eq(point) { return p.since } }
+            if !asked { x.probes.push(Probe { point: point.to_vec(), since: now }) }
+            -1
+        })
+        if since < 0 {
+            if asked { return true }
+            let options = std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(65536) }
+            match std.sys.Thread.spawn(move Asking { point: point.to_vec(), strays: a.strays.share() }, options, { move q => run_probe(move q) }) {
+                .Ok(t) => std.sync.Shared.with_mutex(a.strays, { mut x => x.threads.push_linear(move t) }),
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; run_probe(move arg) },
+            }
+        } else {
+            if now - since >= patience { return false }
+            nap(pause)
+            if pause < 8 { pause *= 2 }
+        }
+        asked = true
+    }
+    false
+}
+
+/// The mounts that may not answer, as seen from one folder.
+pub struct Away {
+    points: Vec<Vec<u8>>,
+    /// The folder without symbolic links; empty when names are whole paths.
+    real: Vec<u8> = [],
+    /// Those that were asked: 1 answers, 2 doesn't.
+    known: Vec<u8> = [],
+}
+/// For names in the folder `real`, or for whole paths when it is empty. The mount that the folder is on itself doesn't count.
+pub fn Away.of(m: Mounts, move real: Vec<u8>) -> Away {
+    let a = Away { points: [] }
+    for x in m.all { if is_remote_kind(x.kind) && x.point.len() > 1 && (real.is_empty() || !path_within(real, x.point)) { a.points.push(x.point.clone()); a.known.push(0) } }
+    a.real = real
+    a
+}
+/// The same for the open folder `dir` at `path`.
+pub fn Away.at(m: Mounts, dir: i32, path: [u8]) -> Away needs { strata.sys.Sys } {
+    if !m.all.any(|x| is_remote_kind(x.kind)) { return Away { points: [] } }
+    Away.of(m, open_path(dir) ?? path.to_vec())
+}
+/// Otherwise there is nothing to be careful about.
+pub fn Away.any(a: Away) -> bool { !a.points.is_empty() }
+
+/// Which mount someone comes to who follows `name`. Nothing is asked of the mounts.
+pub fn Away.leads(a: Away, name: [u8]) -> Option<u64> needs { strata.sys.Sys } {
+    if a.points.is_empty() { return .None }
+    let at = a.real.clone()
+    if at.len() == 1 { at.clear() }
+    let rest: Vec<u8> = name.to_vec()
+    let from: u64 = 0
+    let links: u64 = 0
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    while true {
+        while from < rest.len() && rest[from] == '/' { from += 1 }
+        if from >= rest.len() { return .None }
+        let to = std.bytes.find_byte(rest, from, rest.len(), '/')
+        let part = rest[from..to].to_vec()
+        from = to
+        if part.view_of().eq(".") { continue }
+        let up = at.len()
+        while up > 0 && at[up - 1] != '/' { up -= 1 }
+        if part.view_of().eq("..") { at.truncate(std.num.max(up, 1) - 1); continue }
+        let before = at.len()
+        at.push('/')
+        at.push_bytes(part)
+        for i in 0..a.points.len() { if a.points[i] == at { return .Some(i) } }
+        at.push(0)
+        let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, at, mut buf.view_of_mut()) catch { std.os.Errno { code } => 0i64 - code.to_i64() }
+        at.truncate(at.len() - 1)
+        if n == 0 - strata.sys.ENOENT.to_i64() { return .None }
+        if n <= 0 { continue }
+        links += 1
+        if links > 40 { return .None }
+        let to = buf[0..n.to_u64()].to_vec()
+        at.truncate(if to[0] == '/' { 0 } else { before })
+        to.push_bytes(rest[from..rest.len()])
+        rest = to
+        from = 0
+    }
+    .None
+}
+/// Whether `name` can be followed without waiting for long. Each mount is asked once.
+pub fn Away.reaches(mut a: Away, act: Activity, name: [u8], patience: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(i) = a.leads(name) else { return true }
+    if a.known[i] == 0 { a.known[i] = if act.answers(a.points[i], patience) { 1 } else { 2 } }
+    a.known[i] == 1
+}
+
+/// `look_up` for a name that may lead to where nobody answers. Then the entry stays without size and date.
+/// `name` ends with a zero.
+pub fn Away.look_up(mut a: Away, act: Activity, dir: i32, name: [u8], mut e: Entry, me: Me, patience: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if a.holds_up(act, name[0..name.len() - 1], mut e, patience) { return true }
+    look_up(dir, name, mut e, me)
+}
+/// Whether to leave this entry alone, and then what it is as far as anyone can tell.
+pub fn Away.holds_up(mut a: Away, act: Activity, name: [u8], mut e: Entry, patience: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if a.reaches(act, name, patience) { return false }
+    let here = join_path(a.real, name)
+    e.kind = if a.points.any(|p| p == here || p.view_of().eq(name)) { .Folder } else { .FileLink }
+    true
+}
