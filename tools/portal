@@ -1,0 +1,78 @@
+#!/bin/bash
+# tools/portal SCRIPT [PROGRAM]: other programs ask the port for files, by way of the real xdg-desktop-portal, in a
+# headless Sway with a home and a session bus of its own. Pictures are NAME-1.png and so on; what is written is in
+# NAME.txt, what the programs of the bus said in NAME.log.
+#
+# SCRIPT is Bash with the helpers of tools/pair (key, txt, move, click, drag, wheel, shot, files, titles), and:
+#   ask ARGUMENTS       tools/portal-ask.py in the background, which prints the answer
+#   answer              waits for that
+#   $strata             the program, for `$strata --install-portal` and the like
+# The program is the file chooser from the start, unless SETUP=0. SIZE is the screen; TILED=1 has no rule of Sway's.
+# PORTAL_DIR is where all of it goes. Needs what tools/pair needs, and xdg-desktop-portal.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+script=$(realpath "$1"); prog=$(realpath "${2:-$here/out/strata}")
+D=${PORTAL_DIR:-${TMPDIR:-/tmp}/strata-portal}; mkdir -p "$D"; D=$(cd "$D" && pwd)
+name=$(basename "$script" .sh); home=$D/home-$name; dir=$D/run-$name
+[ -d "$dir" ] && "$here/tools/quit" "$dir" || true
+rm -rf "${D:?}/home-${name:?}" "${D:?}/run-${name:?}"; rm -f "$D/$name"-[0-9]*.png
+mkdir -m 700 "$dir"; mkdir -p "$home"/{Documents/reports,Pictures,Downloads,.config/xdg-desktop-portal,.local/share/xdg-desktop-portal/portals,.local/share/dbus-1/services}
+for i in 1 2 3 4 5; do echo "text $i" > "$home/Documents/note$i.txt"; done
+echo 'print("hi")' > "$home/Documents/reports/a.py"
+python3 -c "
+from PIL import Image
+for i, c in enumerate(((200, 60, 60), (60, 160, 90), (60, 90, 200))): Image.new('RGB', (640, 400), c).save('$home/Pictures/p%d.png' % i)"
+if [ "${SETUP:-1}" = 1 ]; then
+    printf '[preferred]\norg.freedesktop.impl.portal.FileChooser=strata;\n' > "$home/.config/xdg-desktop-portal/portals.conf"
+    cp "$here/data/portal/strata.portal" "$home/.local/share/xdg-desktop-portal/portals/"
+    sed "s|/usr/bin/strata|$prog|" "$here/data/portal/org.freedesktop.impl.portal.desktop.strata.service" > "$home/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.strata.service"
+fi
+# Before 1.19, xdg-desktop-portal looks for these files in one place of the system's only. Nothing is written there:
+# what runs here sees another folder in its place.
+in=()
+if [ -d /usr/share/xdg-desktop-portal ] && [ "$(id -u)" = 0 ]; then
+    rm -rf "$D/system-$name"; cp -r /usr/share/xdg-desktop-portal "$D/system-$name"; mkdir -p "$D/system-$name/portals"
+    cp "$here/data/portal/strata.portal" "$D/system-$name/portals/"
+    in=(unshare -m bash -c 'mount --bind "$0" /usr/share/xdg-desktop-portal && exec "$@"' "$D/system-$name")
+fi
+W=${SIZE:-1280x800}
+# The Python that has GLib's bindings is not always the first one.
+asker=python3
+for p in python3 /usr/bin/python3 /usr/bin/python3.[0-9][0-9]; do if "$p" -c 'from gi.repository import Gio' 2> /dev/null; then asker=$p; break; fi; done
+cat > "$D/$name.inner" <<IN
+home=$home; cd "\$home"; n=0; strata=$prog
+key() { for k in "\$@"; do a=(); z=(); while [[ \$k == *+?* ]]; do a+=(-M "\${k%%+*}"); z+=(-m "\${k%%+*}"); k=\${k#*+}; done; wtype -s 120 "\${a[@]}" -k "\$k" "\${z[@]}" -s 40; sleep .12; done; }
+txt() { wtype -s 120 -d 15 "\$1" -s 40; sleep .15; }
+point() { echo "\$*" >&9; }
+move() { point m \$1 \$2; sleep .1; }
+click() { point d \${1:-0}; sleep .06; point u \${1:-0}; sleep .1; }
+drag() { move \$1 \$2; point d 0; for i in 1 2 3 4 5 6 7 8; do move \$((\$1 + (\$3 - \$1) * i / 8)) \$((\$2 + (\$4 - \$2) * i / 8)); done; sleep .2; point u 0; sleep .1; }
+wheel() { for i in \$(seq \${1#-}); do if [ \$1 -lt 0 ]; then point w -1; else point w 1; fi; sleep .05; done; }
+shot() { sleep .3; n=\$((n + 1)); grim "$D/$name-\$n.png"; }
+files() { (cd "\$home" && find . \( -path ./.config -o -path ./.cache -o -path ./.state -o -path ./.local \) -prune -o -printf '%y %P %s\n' | grep -v '^d' | sort); }
+titles() { swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n, floats):
+    if n.get("pid") and n.get("name"):
+        r = n["rect"]; p = n.get("window_properties") or {}
+        print("window", repr(n["name"]), n.get("app_id") or p.get("class"), "%dx%d" % (r["width"], r["height"]), "floats" if floats else "tiled", "(keyboard)" if n["focused"] else "")
+    for c in n.get("nodes", []): walk(c, floats)
+    for c in n.get("floating_nodes", []): walk(c, True)
+walk(json.load(sys.stdin), False)'; }
+ask() { $asker "$here/tools/portal-ask.py" "\$@" & asks=\$!; sleep 2.5; }
+answer() { wait \$asks; }
+dbus-update-activation-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY XDG_CURRENT_DESKTOP PATH
+exec 9> >(VW=${W%x*} VH=${W#*x} exec "$here/tools/pointer"); sleep .3; move 1 1
+wtype -s 3600000 & stays=\$!
+. "$script"
+kill \$stays 2> /dev/null
+swaymsg exit 2> /dev/null
+IN
+printf 'output HEADLESS-1 resolution %s\ndefault_border none\nxwayland %s\nexec bash %s > %s 2>&1\n' "$W" "${XWAYLAND:-disable}" "$D/$name.inner" "$D/$name.txt" > "$D/$name.sway"
+env -u DISPLAY -u WAYLAND_DISPLAY HOME="$home" XDG_RUNTIME_DIR="$dir" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" \
+    XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.state" XDG_CURRENT_DESKTOP="${DESKTOP:-sway}" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 \
+    "${in[@]}" timeout "${LIMIT:-90}" dbus-run-session -- sway -c "$D/$name.sway" > "$D/$name.log" 2>&1 || true
+"$here/tools/quit" "$dir" || true
+cat "$D/$name.txt"
+if grep -E 'blood trap|panicked' -A9 "$D/$name.log"; then echo "the program ended"; fi
+ls "$D/$name"-[0-9]*.png 2> /dev/null || true
