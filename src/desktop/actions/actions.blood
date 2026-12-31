@@ -1,0 +1,274 @@
+/// All of it as one part of the program: the actions as they were read last, the jobs, and the
+/// threads behind them.
+namespace strata.desktop.actions
+
+/// What can be asked. Each gets an answer with the number that asking gave.
+pub enum Ask {
+    /// Reads all actions again.
+    Read,
+    /// Whether an action still is on the disk as it was shown: ask this before it runs.
+    Check(Request),
+    /// One with its script, for the editor.
+    Open { id: str },
+    Create(Draft),
+    Write(Draft),
+    Enable { id: str, on: bool },
+    Delete { id: str },
+    Duplicate { id: str, name: str },
+    /// Adds the action in a folder somewhere else.
+    Import { from: Vec<u8> },
+    Export { id: str, to: Vec<u8> },
+    /// Looks for a program or interpreter.
+    Find { program: str },
+    priv Adopt(Draft),
+}
+pub enum Answer {
+    Read,
+    /// It can run; ask the user first if `action.what.confirm`.
+    Ready(Request),
+    Draft(Draft),
+    /// Changed, with the id it has now.
+    Saved { id: str },
+    Exported { folder: Vec<u8> },
+    Found(Option<Vec<u8>>),
+    /// For the user.
+    Trouble(str),
+}
+
+priv struct Reply { id: u64, catalog: Option<Catalog>, answer: Answer, adopt: Option<Draft> = .None }
+priv struct Word { job: u64, turn: u64, told: Told }
+priv linear struct Mail {
+    asks: Vec<(u64, Ask)> = [],
+    /// A thread works on `asks`.
+    busy: bool = false,
+    replies: Vec<Reply> = [],
+    words: Vec<Word> = [],
+    /// Threads that were still at it when this was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+priv enum Work { Asks, One { id: u64, ask: Ask }, Run { run: Run, base: Vec<u8>, stop: i32 } }
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, root: Vec<u8>, path: Vec<u8>, work: Work }
+
+pub linear struct Actions {
+    pub catalog: Catalog = Catalog {},
+    /// Another number whenever `catalog` changed.
+    pub version: u64 = 0,
+    pub jobs: Jobs = Jobs {},
+    /// Readable when there is something to `take`.
+    pub fd: i32,
+    priv root: Vec<u8>,
+    priv path: Vec<u8>,
+    priv base: Vec<u8>,
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u64 = 0,
+    /// What ends each start that is going on.
+    priv stops: Vec<(u64, u64, i32)> = [],
+}
+
+/// `root` is the folder with the actions, `base` where scripts get their own folders while they run.
+pub fn Actions.new(root: [u8], base: [u8]) -> Actions needs { strata.sys.Sys } {
+    let fd = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    Actions { fd, root: root.to_vec(), path: strata.sys.env_bytes("PATH"), base: base.to_vec(), mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), threads: Vec.new_linear() }
+}
+pub fn Actions.here() -> Actions needs { strata.sys.Sys } { Actions.new(actions_folder(), runtime_folder()) }
+
+/// False when no thread could be had.
+priv fn Actions.give(mut a: Actions, move work: Work) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let h = Hand { mail: a.mail.share(), ready: a.fd, root: a.root.clone(), path: a.path.clone(), work }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("action"), stack_bytes: .Some(524288) }, { move h => serve(move h) }) {
+        .Ok(t) => { a.threads.push_linear(move t); true },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            release(move mail)
+            false
+        },
+    }
+}
+
+/// Asks for something; the answer comes from `take` with this number. What changes the actions is
+/// done one after the other, in this order.
+pub fn Actions.ask(mut a: Actions, move what: Ask) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    a.last += 1
+    a.put(a.last, what)
+    a.last
+}
+priv fn Actions.put(mut a: Actions, id: u64, move what: Ask) needs { strata.sys.Sys, std.sys.Threads } {
+    // What reads or writes elsewhere may hang there, and holds up nothing else.
+    if what is .Import { .. } | .Export { .. } | .Find { .. } {
+        if a.give(.One { id, ask: what }) { return }
+    } else {
+        let idle = std.sync.Shared.with_mutex(a.mail, { mut m =>
+            // One reading is enough for all who want to know.
+            m.asks.push((id, what.clone()))
+            let was = m.busy
+            m.busy = true
+            !was
+        })
+        if !idle || a.give(.Asks) { return }
+        std.sync.Shared.with_mutex(a.mail, { mut m => m.busy = false; m.asks.clear() })
+    }
+    let r = Reply { id, catalog: .None, answer: .Trouble(strata.words.error(strata.sys.EAGAIN)) }
+    std.sync.Shared.with_mutex(a.mail, { mut m => m.replies.push(r) })
+    ring(a.fd)
+}
+/// Whether actions are being read or changed.
+pub fn Actions.is_busy(a: Actions) -> bool { std.sync.Shared.with_mutex(a.mail, { mut m => m.busy }) }
+
+/// Runs an action that `Ask.Check` has found ready, as soon as fewer than two others run. Answers the
+/// number of the job.
+pub fn Actions.run(mut a: Actions, move r: Request, now: i64) -> u64 needs { strata.sys.Sys, std.sys.Threads } fails { strata.desktop.Refused } {
+    let id = a.jobs.add(r)?
+    a.advance(now)
+    id
+}
+pub fn Actions.stop(mut a: Actions, job: u64, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    if a.jobs.stop(job, now) { for s in a.stops { if s.0 == job { ring(s.2) } } }
+    a.advance(now)
+}
+priv fn Actions.advance(mut a: Actions, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    while true {
+        let starts = a.jobs.starts(now)
+        if starts.is_empty() { return }
+        for r in starts {
+            let stop = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+            if stop >= 0 {
+                if a.give(.Run { run: r.clone(), base: a.base.clone(), stop }) { a.stops.push((r.job, r.turn, stop)); continue }
+                let _ = strata.sys.Sys.close(stop)
+            }
+            let _ = a.jobs.hear(r.job, r.turn, .Failed("Unable to start the action worker: ${strata.words.error(strata.sys.EAGAIN)}"), now)
+        }
+    }
+}
+
+pub fn Actions.due(a: Actions) -> i64 { a.jobs.due() }
+
+/// The answers since the last time. Whether a job has changed is in the second place.
+pub fn Actions.take(mut a: Actions, now: i64) -> (Vec<(u64, Answer)>, bool) needs { strata.sys.Sys, std.sys.Threads } {
+    let late = a.jobs.late(now)
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(a.fd, mut b)
+    let replies: Vec<Reply> = std.sync.Shared.with_mutex(a.mail, { mut m => std.mem.take(mut m.replies) })
+    let words: Vec<Word> = std.sync.Shared.with_mutex(a.mail, { mut m => std.mem.take(mut m.words) })
+    let out: Vec<(u64, Answer)> = []
+    for r in move replies {
+        if r.catalog is .Some(c) { if c != a.catalog { a.catalog = c.clone(); a.version += 1 } }
+        if r.adopt is .Some(d) { a.put(r.id, .Adopt(d.clone())) } else { out.push((r.id, r.answer.clone())) }
+    }
+    let changed = late
+    for w in move words {
+        if w.told is .Ended { .. } | .Failed(_) {
+            for s in a.stops { if s.0 == w.job && s.1 == w.turn { let _ = strata.sys.Sys.close(s.2) } }
+            a.stops.retain(|s| s.0 != w.job || s.1 != w.turn)
+        }
+        if a.jobs.hear(w.job, w.turn, w.told.clone(), now) { changed = true }
+    }
+    if changed { a.advance(now) }
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !a.threads.is_empty_linear() {
+        let t = a.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut a.threads, move still)
+    old.drain_with({ move t => t.join() })
+    (out, changed)
+}
+
+/// Stops the jobs that run, and waits for them, but no longer than `most` milliseconds.
+pub fn Actions.close(move a: Actions, most: i64 = 2500) needs { strata.sys.Sys, std.sys.Threads } {
+    for s in a.stops { ring(s.2) }
+    let end = strata.sys.now_ms() + most
+    while (!a.stops.is_empty() || a.is_busy()) && strata.sys.now_ms() < end {
+        let _ = strata.sys.wait(a.fd, 50, strata.sys.POLLIN)
+        let b: [u8; 8] = [0; 8]
+        let _ = strata.sys.get(a.fd, mut b)
+        let words: Vec<Word> = std.sync.Shared.with_mutex(a.mail, { mut m => std.mem.take(mut m.words) })
+        for w in words { if w.told is .Ended { .. } | .Failed(_) { a.stops.retain(|s| s.0 != w.job || s.1 != w.turn) } }
+    }
+    let Actions { mail, threads, .. } = move a
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    release(move mail)
+}
+
+/// The last to go. When that is a thread that was left behind, it can't wait for itself, so it
+/// sleeps until the program ends.
+priv fn release(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m =>
+        let Mail { left, .. } = move m
+        while !left.is_empty_linear() {
+            let none: [strata.sys.PollFd; 0] = []
+            let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+        }
+        left.drain_with({ move t => t.join() })
+    })
+}
+priv fn ring(fd: i32) needs { strata.sys.Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(fd, one)
+}
+
+/// The thread.
+priv fn serve(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, root, path, work } = move h
+    match move work {
+        .Asks => while true {
+            let next: Option<(u64, Ask)> = std.sync.Shared.with_mutex(mail, { mut m =>
+                if m.asks.is_empty() { m.busy = false; return Option<(u64, Ask)>.None }
+                let one = m.asks.remove(0) catch { _ => { m.busy = false; return Option<(u64, Ask)>.None } }
+                Option<(u64, Ask)>.Some(one)
+            })
+            let (id, ask) = next ?? break
+            let r = perform(root, path, id, ask)
+            std.sync.Shared.with_mutex(mail, { mut m => m.replies.push(r) })
+            ring(ready)
+        },
+        .One { id, ask } => {
+            let r = perform(root, path, id, ask)
+            std.sync.Shared.with_mutex(mail, { mut m => m.replies.push(r) })
+            ring(ready)
+        },
+        .Run { run, base, stop } => {
+            let job = run.job
+            let turn = run.turn
+            run.go(base, stop, { t =>
+                std.sync.Shared.with_mutex(mail, { mut m => m.tell(job, turn, t) })
+                ring(ready)
+            })
+        },
+    }
+    release(move mail)
+}
+/// Progress and output only count as they are now.
+priv fn Mail.tell(mut m: Mail, job: u64, turn: u64, t: Told) {
+    m.words.retain(|w| w.job != job || w.turn != turn || !((t is .Progress(_) && w.told is .Progress(_)) || (t is .Output(_) && w.told is .Output(_))))
+    m.words.push(Word { job, turn, told: t.clone() })
+}
+
+priv fn perform(root: [u8], path: [u8], id: u64, move ask: Ask) -> Reply needs { strata.sys.Sys } {
+    let changes = ask is .Read | .Create(_) | .Write(_) | .Enable { .. } | .Delete { .. } | .Duplicate { .. } | .Adopt(_)
+    let adopt: Option<Draft> = .None
+    let answer = answer_to(root, path, ask, mut adopt) catch { strata.desktop.Refused { why } => Answer.Trouble(why) }
+    if answer is .Trouble(_) { changes = false }
+    Reply { id, catalog: if changes { .Some(Catalog.load(root, path)) } else { .None }, answer, adopt }
+}
+priv fn answer_to(root: [u8], path: [u8], move ask: Ask, mut adopted: Option<Draft>) -> Answer needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    match move ask {
+        .Read => .Read,
+        .Check(r) => if definition(root, r.action.what.id)? == r.action.what { .Ready(r) } else { .Trouble(strata.words.t("Actions changed")) },
+        .Open { id } => .Draft(draft(root, id)?),
+        .Create(d) => if create(root, d)? { .Saved { id: d.what.id } } else { .Trouble(taken(d.what.id)) },
+        .Write(d) => { write(root, d)?; .Saved { id: d.what.id } },
+        .Enable { id, on } => { enable(root, id, on)?; .Saved { id } },
+        .Delete { id } => { delete(root, id)?; .Saved { id } },
+        .Duplicate { id, name } => .Saved { id: duplicate(root, id, name)? },
+        .Import { from } => { adopted = .Some(foreign(from)?); .Read },
+        .Adopt(d) => .Saved { id: adopt(root, d)? },
+        .Export { id, to } => .Exported { folder: export(root, id, to)? },
+        .Find { program } => .Found(program_file(program, path)),
+    }
+}

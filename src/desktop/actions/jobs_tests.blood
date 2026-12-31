@@ -1,0 +1,136 @@
+namespace strata.desktop.actions
+
+priv fn t_request(id: str, inputs: Vec<str>, per_item: bool = false, stop: bool = false) -> Request {
+    let list: Vec<Vec<u8>> = []
+    for i in inputs { list.push(std.bytes.of_str(i)) }
+    Request { action: Action { what: Definition { id: id.clone(), name: id.clone(), runtime: .Command, program: .Some("true"), per_item, stop }, folder: [] }, inputs: list, parent: std.bytes.of_str("/tmp/p") }
+}
+priv fn Jobs.t_add(mut l: Jobs, id: str, inputs: Vec<str>, per_item: bool = false, stop: bool = false) -> u64 needs { strata.sys.Sys } {
+    l.add(t_request(id, inputs, per_item, stop)) catch { strata.desktop.Refused { why } => { assert why == ""; 0 } }
+}
+priv fn Jobs.t_end(mut l: Jobs, r: Run, code: i32, now: i64 = 1) needs { strata.sys.Sys } { assert l.hear(r.job, r.turn, .Ended { code, signal: 0, log: "exit $code\n" }, now) }
+priv fn Jobs.t_of(l: Jobs, id: u64) -> Job { let i = l.place(id) ?? 0; l.list[i].clone() }
+/// Starts and ends until there is nothing left to do.
+priv fn Jobs.t_settle(mut l: Jobs, code: i32) -> u64 needs { strata.sys.Sys } {
+    let n: u64 = 0
+    while true {
+        let s = l.starts(1)
+        if s.is_empty() { return n }
+        for r in s { l.t_end(r, code); n += 1 }
+    }
+    n
+}
+
+test "two jobs run at once, the others wait, and what is over goes in time" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let l = Jobs {}
+        let ids: Vec<u64> = []
+        for id in ["a1", "a2", "a3", "a4"] { ids.push(l.t_add(id, ["/tmp/a"])) }
+        let first = l.starts(5)
+        assert first.len() == 2 && l.running() == 2 && l.count(.Waiting) == 2 && l.starts(5).is_empty()
+        assert !l.stop(ids[3], 6) && l.t_of(ids[3]).status == Status.Stopped && l.t_of(ids[3]).trouble == "Removed before starting" && !l.stop(ids[3], 6)
+        l.t_end(first[1], 0)
+        assert l.starts(7).len() == 1 && l.count(.Waiting) == 0 && l.running() == 2
+        let order = l.order()
+        assert !l.list[order[0]].status.is_over() && l.list[order[3]].id == ids[1] && l.list[order[2]].id == ids[3]
+        assert !l.dismiss(ids[0]) && l.dismiss(ids[3]) && l.place(ids[3]) is .None
+        assert l.clear() && !l.clear() && l.place(ids[0]) is .Some(_)
+
+        // One that is being stopped keeps its place until it has ended, and does no more files.
+        let l = Jobs {}
+        let id = l.t_add("c1", ["/tmp/a.png", "/tmp/b.png"], true)
+        let r = l.starts(1)
+        assert l.stop(id, 10) && !l.stop(id, 10) && l.running() == 1 && l.t_of(id).status == Status.Stopping && l.due() == 10_010
+        assert l.starts(11).is_empty() && !l.late(11)
+        assert l.hear(id, r[0].turn, .Ended { code: 0, signal: 15, log: "" }, 12)
+        assert l.t_of(id).status == Status.Stopped && l.t_of(id).trouble == "Cancelled" && l.starts(13).is_empty() && l.due() == std.i64.MAX
+        // One that doesn't stop is given up, and what it says later isn't heard.
+        let id = l.t_add("c2", ["/tmp/a"])
+        let r = l.starts(1)
+        let _ = l.stop(id, 10)
+        assert l.late(10_010) && l.t_of(id).trouble == "Cancelled; the action did not stop cleanly" && l.running() == 0
+        assert !l.hear(id, r[0].turn, .Ended { code: 0, signal: 9, log: "" }, 20_000)
+
+        let l = Jobs {}
+        let ids: Vec<u64> = []
+        for i in 0..24 { ids.push(l.t_add("h$i", ["/tmp/a"])) }
+        let _ = l.t_settle(0)
+        assert l.count(.Done) == KEPT && l.place(ids[0]) is .None && l.place(ids[23]) is .Some(_)
+    }
+}
+
+test "once for each file or once for all, and going on or not when one fails" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let l = Jobs {}
+        let id = l.t_add("p", ["/tmp/a", "/tmp/b", "/tmp/c"], true)
+        let r = l.starts(1)
+        assert r[0].what.inputs == [std.bytes.of_str("/tmp/a")] && r[0].place == Option<(u64, u64)>.Some((1, 3))
+        assert l.hear(id, 1, .Progress(Progress { done: 1, total: .Some(4), said: "w" }), 1) && l.t_of(id).said == "w"
+        l.t_end(r[0], 0)
+        let r = l.starts(1)
+        assert r[0].what.inputs == [std.bytes.of_str("/tmp/b")] && r[0].place == Option<(u64, u64)>.Some((2, 3)) && !l.hear(id, 1, .Output("old"), 1)
+        l.t_end(r[0], 0)
+        assert l.t_settle(0) == 1
+        let j = l.t_of(id)
+        assert j.status == Status.Done && j.ended == 3 && j.bad == 0 && j.total == 3 && j.output() == "exit 0\nexit 0\nexit 0\n"
+
+        let id = l.t_add("w", ["/tmp/a", "/tmp/b"])
+        let r = l.starts(1)
+        assert r[0].what.inputs.len() == 2 && r[0].place is .None
+        assert l.hear(id, 1, .Failed("Unable to…"), 1) && l.t_of(id).status == Status.Failed && l.t_of(id).trouble == "Unable to…" && l.t_of(id).output() == "Unable to…\n"
+
+        let id = l.t_add("e", ["/tmp/a", "/tmp/b", "/tmp/c"], true, true)
+        assert l.t_settle(1) == 1 && l.t_of(id).ended == 1 && l.t_of(id).status == Status.Failed
+
+        let id = l.t_add("m", ["/tmp/a", "/tmp/b"], true)
+        let r = l.starts(1)
+        let _ = l.hear(id, 1, .Made(std.bytes.of_str("/tmp/out.png")), 1)
+        l.t_end(r[0], 2)
+        assert l.t_settle(0) == 1
+        let j = l.t_of(id)
+        assert j.status == Status.Failed && j.bad == 1 && j.ended == 2 && j.made.len() == 1 && j.trouble == "m exited with status 2"
+
+        // A job of many files doesn't keep one that waits from its turn.
+        let l = Jobs {}
+        let _ = l.t_add("j1", ["/tmp/a", "/tmp/b"], true)
+        let _ = l.t_add("j2", ["/tmp/c", "/tmp/d"])
+        let _ = l.t_add("j3", ["/tmp/e", "/tmp/f"], true)
+        for r in l.starts(1) { l.t_end(r, 0) }
+        let r = l.starts(1)
+        assert r.len() == 2 && r[0].what.inputs == [std.bytes.of_str("/tmp/b")] && r[1].what.inputs == [std.bytes.of_str("/tmp/e")] && l.count(.Waiting) == 0
+    }
+}
+
+priv fn t_fraction(total: u64, ended: u64, part: Option<(u64, Option<u64>)>, per_item: bool) -> i64 {
+    let f = Job { id: 1, what: t_request("a", [], per_item), total, ended, part }.fraction() ?? return -1
+    (f * 1000.0).round().to_i64()
+}
+test "how far a job is, what is refused, and how much is kept of what it says" {
+    assert t_fraction(4, 1, .None, true) == 250 && t_fraction(4, 1, .Some((2, .Some(4))), true) == 375
+    assert t_fraction(1, 0, .None, false) == -1 && t_fraction(1, 0, .Some((3, .Some(10))), false) == 300 && t_fraction(1, 0, .Some((5, .Some(0))), false) == -1
+    provide { std.Unsafe, strata.sys.Sys } {
+        let l = Jobs {}
+        assert (try { let _ = l.add(t_request("a", []))?; "" } catch { strata.desktop.Refused { why } => why }) == "Select at least one item first"
+        assert (try { let _ = l.add(t_request("a", ["rel.txt"]))?; "" } catch { strata.desktop.Refused { why } => why }).starts_with("“rel.txt” is not an absolute path")
+        let r = t_request("a", ["/tmp/a"])
+        r.action.lacks = "missing"
+        assert (try { let _ = l.add(r)?; "" } catch { strata.desktop.Refused { why } => why }) == "missing" && l.list.is_empty()
+    }
+    let j = Job { id: 1, what: t_request("a", []), total: 1 }
+    j.note("first\n")
+    for i in 0..9000 { j.note("line $i\n") }
+    assert j.output().len() <= 65536 && j.cut && !j.output().starts_with("first") && j.output().starts_with("line ") && j.output().ends_with("line 8999\n")
+    let t = Tail {}
+    for _ in 0..3000 { t.add(b"xxxxxxxxxx") }
+    assert t.text.len() == LIVE && t.cut
+    t.add(b"\nend")
+    assert t.shown() == "end"
+}
+
+test "what scripts say about their progress" {
+    for bad in ["", "not json", r#"{"event":"progress","processed":-1}"#, r#"{"event":"progress"}"#, r#"{"event":"output","path":"relative"}"#, r#"{"event":"other"}"#, r#"{"event":"progress","processed":1000001}"#] { assert note(std.bytes.of_str(bad)) is .None }
+    if note(std.bytes.of_str(r#"{"event":"progress","processed":1,"total":2,"message":" go\u0007 on "}"#)) is .Some(.Progress(p)) { assert p == Progress { done: 1, total: .Some(2), said: "go on" } } else { assert false }
+    if note(std.bytes.of_str(r#"{"event":"progress","processed":1,"total":"x"}"#)) is .Some(.Progress(p)) { assert p == Progress { done: 1 } } else { assert false }
+    if note(std.bytes.of_str(r#"{"event":"output","path":"/tmp/out.png"}"#)) is .Some(.Made(p)) { assert p == std.bytes.of_str("/tmp/out.png") } else { assert false }
+    assert json("a\"b\\\n\t\x01é") == r#""a\"b\\\n\t\u0001é""#
+}

@@ -1,0 +1,218 @@
+/// The jobs: actions that wait, run or have run. Two run at once.
+namespace strata.desktop.actions
+
+pub const AT_ONCE: u64 = 2
+/// So many that are over stay in the list.
+pub const KEPT: u64 = 20
+priv const MAX_LOG: u64 = 65536
+priv const MAX_MADE: u64 = 20
+/// One that hasn't stopped after so long is given up.
+priv const STOPS_WITHIN: i64 = 10_000
+
+@derive(Copy, Eq)
+pub enum Status { Waiting, Running, Stopping, Done, Failed, Stopped }
+pub fn Status.is_over(s: Status) -> bool { s == Status.Done || s == Status.Failed || s == Status.Stopped }
+
+pub struct Job {
+    pub id: u64,
+    pub what: Request,
+    pub status: Status = .Waiting,
+    /// How many starts there are, how many have ended, and how many of those badly.
+    pub total: u64,
+    pub ended: u64 = 0,
+    pub bad: u64 = 0,
+    /// What the script says it has done, of how much, and in words.
+    pub part: Option<(u64, Option<u64>)> = .None,
+    pub said: str = "",
+    /// Files it says it made.
+    pub made: Vec<Vec<u8>> = [],
+    /// What went wrong, or that it is being stopped.
+    pub trouble: str = "",
+    /// Milliseconds of `strata.sys.now_ms`; 0 when it isn't so far.
+    pub began: i64 = 0,
+    pub over: i64 = 0,
+    /// Something was left out at the beginning of the log.
+    pub cut: bool = false,
+    priv log: str = "",
+    /// The end of what the start that is going on wrote.
+    priv live: str = "",
+    /// The number of the start, and whether it is going on.
+    priv turn: u64 = 0,
+    priv going: bool = false,
+    priv next: u64 = 0,
+    priv stopping: i64 = 0,
+}
+/// What it wrote.
+pub fn Job.output(j: Job) -> str { "${j.log}${j.live}" }
+/// Between 0 and 1, if anyone knows.
+pub fn Job.fraction(j: Job) -> Option<f64> {
+    let within: Option<f64> = .None
+    if j.part is .Some(p) { if p.1 is .Some(n) { if n > 0 { within = .Some(std.num.min(p.0, n).to_f64() / n.to_f64()) } } }
+    if !j.what.action.what.per_item { return within }
+    if j.total == 0 { return .None }
+    .Some(std.num.min((j.ended.to_f64() + (within ?? 0.0)) / j.total.to_f64(), 1.0))
+}
+/// So many of so many, when that is known.
+pub fn Job.count(j: Job) -> Option<(u64, u64)> {
+    if j.what.action.what.per_item && j.total > 0 { return .Some((j.ended, j.total)) }
+    let p = j.part?
+    let n = p.1?
+    if n > 0 { .Some((p.0, n)) } else { .None }
+}
+
+pub struct Jobs { pub list: Vec<Job> = [], priv last: u64 = 0 }
+
+/// Adds a job. Why it can't be is for the user.
+fn Jobs.add(mut l: Jobs, move r: Request) -> u64 needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if r.inputs.is_empty() { fail wrong(strata.words.t("Select at least one item first")) }
+    for i in r.inputs { if i.is_empty() || i[0] != '/' { fail wrong(strata.words.t1("“%{path}” is not an absolute path, so it cannot be passed to an action", "path", strata.desktop.shown(i))) } }
+    if !r.action.lacks.is_empty() { fail wrong(r.action.lacks) }
+    l.last += 1
+    let total = if r.action.what.per_item { r.inputs.len() } else { 1 }
+    l.list.push(Job { id: l.last, what: r, total })
+    l.last
+}
+pub fn Jobs.count(l: Jobs, s: Status) -> u64 { let n: u64 = 0; for j in l.list { if j.status == s { n += 1 } }; n }
+pub fn Jobs.running(l: Jobs) -> u64 { l.count(.Running) + l.count(.Stopping) }
+/// Whether one waits or runs.
+pub fn Jobs.is_busy(l: Jobs) -> bool { l.list.any(|j| !j.status.is_over()) }
+pub fn Jobs.place(l: Jobs, id: u64) -> Option<u64> { for i in 0..l.list.len() { if l.list[i].id == id { return .Some(i) } }; .None }
+/// The places in `list` as they are shown: what runs, what waits, then what is over, the last first.
+pub fn Jobs.order(l: Jobs) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..l.list.len() { if l.list[i].status == Status.Running || l.list[i].status == Status.Stopping { out.push(i) } }
+    for i in 0..l.list.len() { if l.list[i].status == Status.Waiting { out.push(i) } }
+    let i = l.list.len()
+    while i > 0 { i -= 1; if l.list[i].status.is_over() { out.push(i) } }
+    out
+}
+
+priv fn Job.start(j: Job) -> Run {
+    let w = j.what
+    let one = w.action.what.per_item
+    Run {
+        job: j.id, turn: j.turn, place: if one { .Some((j.next, w.inputs.len())) } else { .None },
+        what: Request { action: w.action.clone(), inputs: if one { [w.inputs[j.next - 1].clone()] } else { w.inputs.clone() }, parent: w.parent.clone(), background: w.background },
+    }
+}
+/// What is to be started now.
+fn Jobs.starts(mut l: Jobs, now: i64) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let busy = l.running()
+    for i in 0..l.list.len() {
+        let first = l.list[i].status == Status.Waiting && busy < AT_ONCE
+        if !first && !(l.list[i].status == Status.Running && !l.list[i].going) { continue }
+        if first { busy += 1; l.list[i].began = now }
+        l.list[i].status = .Running
+        l.list[i].going = true
+        l.list[i].turn += 1
+        l.list[i].next += 1
+        out.push(l.list[i].start())
+    }
+    out
+}
+
+/// Takes in what came from a start. False when nobody waits for that any more.
+fn Jobs.hear(mut l: Jobs, job: u64, turn: u64, move t: Told, now: i64) -> bool needs { strata.sys.Sys } {
+    let i = l.place(job) ?? return false
+    if l.list[i].turn != turn || !l.list[i].going { return false }
+    match move t {
+        .Progress(p) => { l.list[i].part = .Some((p.done, p.total)); l.list[i].said = p.said },
+        .Output(s) => l.list[i].live = s,
+        .Made(p) => if l.list[i].made.len() < MAX_MADE { l.list[i].made.push(p) },
+        .Ended { code, signal, log } => {
+            let name = l.list[i].what.action.what.name.clone()
+            let why = if signal != 0 { strata.words.t2("%{name} was stopped by signal %{signal}", "name", name, "signal", "$signal") }
+                else if code != 0 { strata.words.t2("%{name} exited with status %{code}", "name", name, "code", "$code") } else { "" }
+            l.end(i, log, why, now)
+        },
+        .Failed(why) => l.end(i, "$why\n", plain(why), now),
+    }
+    true
+}
+priv fn Jobs.end(mut l: Jobs, i: u64, log: str, why: str, now: i64) needs { strata.sys.Sys } {
+    l.list[i].note(log)
+    l.list[i].live = ""
+    l.list[i].going = false
+    l.list[i].part = .None
+    if l.list[i].status == Status.Stopping {
+        l.list[i].status = .Stopped
+        l.list[i].over = now
+        l.list[i].trouble = strata.words.t("Cancelled")
+        l.tidy()
+        return
+    }
+    l.list[i].ended += 1
+    if !why.is_empty() { l.list[i].bad += 1; l.list[i].trouble = why.clone() }
+    let d = l.list[i].what.action.what
+    if d.per_item && l.list[i].next < l.list[i].what.inputs.len() && !(d.stop && l.list[i].bad > 0) { return }
+    l.list[i].status = if l.list[i].bad > 0 { .Failed } else { .Done }
+    l.list[i].over = now
+    l.tidy()
+}
+fn Job.note(mut j: Job, s: str) {
+    j.log.push(s)
+    if j.log.len() <= MAX_LOG { return }
+    j.cut = true
+    let from = j.log.len() - MAX_LOG
+    let d = std.bytes.of_str(j.log)
+    let line = std.bytes.find_byte(d, from, d.len(), '\n')
+    if line < d.len() { from = line + 1 }
+    while !j.log.is_char_boundary(from) { from += 1 }
+    j.log = j.log[from..j.log.len()].clone()
+}
+/// Only the last that are over stay.
+priv fn Jobs.tidy(mut l: Jobs) {
+    let over: Vec<i64> = []
+    for j in l.list { if j.status.is_over() { over.push(j.over) } }
+    if over.len() <= KEPT { return }
+    over.sort()
+    let many = over.len() - KEPT
+    while many > 0 {
+        let oldest = over[0]
+        for i in 0..l.list.len() { if l.list[i].status.is_over() && l.list[i].over == oldest { let _ = l.list.remove(i) ?? return; break } }
+        let _ = over.remove(0) ?? return
+        many -= 1
+    }
+}
+
+/// Stops one, or takes it out if it hasn't begun. True when its start has to be told.
+fn Jobs.stop(mut l: Jobs, id: u64, now: i64) -> bool needs { strata.sys.Sys } {
+    let i = l.place(id) ?? return false
+    if l.list[i].status == Status.Waiting {
+        l.list[i].status = .Stopped
+        l.list[i].over = now
+        l.list[i].trouble = strata.words.t("Removed before starting")
+        l.tidy()
+        return false
+    }
+    if l.list[i].status != Status.Running { return false }
+    l.list[i].status = .Stopping
+    l.list[i].stopping = now
+    l.list[i].trouble = strata.words.t("Cancelling…")
+    true
+}
+/// When to call `late` at the latest.
+fn Jobs.due(l: Jobs) -> i64 {
+    let out: i64 = std.i64.MAX
+    for j in l.list { if j.status == Status.Stopping { out = std.num.min(out, j.stopping + STOPS_WITHIN) } }
+    out
+}
+/// Gives up those that don't stop.
+fn Jobs.late(mut l: Jobs, now: i64) -> bool needs { strata.sys.Sys } {
+    let any = false
+    for i in 0..l.list.len() {
+        if l.list[i].status != Status.Stopping || now < l.list[i].stopping + STOPS_WITHIN { continue }
+        l.list[i].status = .Stopped
+        l.list[i].going = false
+        l.list[i].over = now
+        l.list[i].trouble = strata.words.t("Cancelled; the action did not stop cleanly")
+        any = true
+    }
+    if any { l.tidy() }
+    any
+}
+/// Takes one that is over out of the list.
+pub fn Jobs.dismiss(mut l: Jobs, id: u64) -> bool { let n = l.list.len(); l.list.retain(|j| j.id != id || !j.status.is_over()); l.list.len() != n }
+/// Takes out all that are over.
+pub fn Jobs.clear(mut l: Jobs) -> bool { let n = l.list.len(); l.list.retain(|j| !j.status.is_over()); l.list.len() != n }

@@ -1,0 +1,329 @@
+/// One start of an action: its files, the program, and what comes from it while it runs. All on a
+/// thread of its own.
+namespace strata.desktop.actions
+
+/// An action and the files it is for, as they were when it was chosen.
+pub struct Request {
+    pub action: Action,
+    /// Whole paths.
+    pub inputs: Vec<Vec<u8>>,
+    /// The folder it was called in.
+    pub parent: Vec<u8>,
+    /// From the menu of the folder itself.
+    pub background: bool = false,
+}
+struct Run {
+    job: u64,
+    turn: u64,
+    what: Request,
+    /// Which of how many, when it runs once for each file.
+    place: Option<(u64, u64)> = .None,
+}
+
+/// What a script says it has done, of how much, and in words.
+@derive(Eq)
+struct Progress { done: u64, total: Option<u64> = .None, said: str = "" }
+
+enum Told {
+    Progress(Progress),
+    /// The last of what it wrote so far.
+    Output(str),
+    /// A file it made.
+    Made(Vec<u8>),
+    /// It ended by itself or by a signal (else 0), having written this.
+    Ended { code: i32, signal: i32, log: str },
+    /// It never began, or was lost.
+    Failed(str),
+}
+
+/// So much of the output is kept while it runs.
+const LIVE: u64 = 8192
+const MAX_PATHS: u64 = 4 * 1024 * 1024
+const MAX_LINE: u64 = 4096
+const MAX_EVENTS: u64 = 20_000
+const MAX_NOTES: u64 = 4 * 1024 * 1024
+const MAX_UNITS: u64 = 1_000_000
+const MAX_SAID: u64 = 512
+/// Between looking at output and progress, so that a script that is noisy doesn't keep us busy.
+const REST: i64 = 50
+/// How often the output is told.
+const TELL: i64 = 500
+/// From asking a program to stop to stopping it, and then to giving up on it.
+const GRACE: i64 = 2000
+const GIVE_UP: i64 = 5000
+
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+
+/// Does it, and says what happens. Something to read at `stop` ends it early. The last that is told
+/// is `.Ended` or `.Failed`.
+fn Run.go(r: Run, base: [u8], stop: i32, tell: Told -> ()) needs { strata.sys.Sys } {
+    let folder = scratch(base) catch { strata.desktop.Refused { why } => { tell(.Failed("Unable to prepare a private working directory: $why")); return } }
+    let last = r.start(folder, stop, tell) catch { strata.desktop.Refused { why } => Told.Failed(why) }
+    let _ = strata.desktop.remove_tree(folder)
+    tell(last)
+}
+
+/// `$XDG_RUNTIME_DIR/strata`: never a folder that others can write to.
+fn runtime_folder() -> Vec<u8> needs { strata.sys.Sys } { strata.desktop.join_str(strata.desktop.xdg_dir("XDG_RUNTIME_DIR", ".cache"), "strata") }
+
+/// A new folder for one start, in `actions` of `base`.
+fn scratch(base: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let all = strata.desktop.join_str(base, "actions")
+    private_folders(all)?
+    let s = strata.sys.Stat.empty()
+    let error = strata.sys.stat(strata.sys.AT_FDCWD, all, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+    if error != 0 { fail failed(error) }
+    if s.uid != strata.sys.Sys.geteuid() { fail wrong("${strata.desktop.shown(all)} is not owned by this user") }
+    for n in 0..10_000 {
+        let one = strata.desktop.join_str(all, "${strata.sys.Sys.getpid()}-$n")
+        let error = strata.desktop.new_folder(one)
+        if error == 0 { return one }
+        if error != EEXIST { fail failed(error) }
+    }
+    fail wrong("Unable to allocate a private working directory")
+}
+priv fn put_file(folder: [u8], name: str, data: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let c = std.bytes.Bytes.new()
+    strata.sys.cpath(mut c, strata.desktop.join_str(folder, name))
+    let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, c.view_of(), strata.sys.O_WRONLY | strata.sys.O_CREAT | 0o200 | strata.sys.O_CLOEXEC, 0o600) catch { std.os.Errno { code } => fail failed(code) }
+    let at: u64 = 0
+    let error: i32 = 0
+    while at < data.len() && error == 0 {
+        let n = strata.sys.put(fd, data[at..data.len()])
+        if n >= 0 { at += n.to_u64() } else if n != -(strata.sys.EINTR.to_i64()) { error = (-n).to_i32() }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    if error != 0 { fail failed(error) }
+}
+
+fn json(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let n: u32 = c
+        match n {
+            34 => out.push("\\\""), 92 => out.push("\\\\"), 10 => out.push("\\n"), 13 => out.push("\\r"), 9 => out.push("\\t"),
+            _ => if n < 32 || (n >= 127 && n < 160) { out.push("\\u00${DIGITS[(n >> 4).to_u64()]}${DIGITS[(n & 15).to_u64()]}") } else { out.push_char(c) },
+        }
+    }
+    out.push("\"")
+    out
+}
+const DIGITS: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+
+/// Program and arguments, with the files put in.
+fn Run.command(r: Run) -> Vec<Vec<u8>> {
+    let a = r.what.action
+    let out: Vec<Vec<u8>> = [a.program.clone()]
+    for x in a.before { out.push(x.clone()) }
+    if a.what.runtime == Runtime.Command {
+        for x in a.what.args {
+            if x == "{path}" || x == "{paths}" { for i in r.what.inputs { out.push(i.clone()) } }
+            else if x == "{parent}" { out.push(r.what.parent.clone()) }
+            else { out.push(std.bytes.of_str(x)) }
+        }
+    }
+    out
+}
+
+/// The files that tell the script what it is for, and the variables that say where they are.
+priv fn Run.prepare(r: Run, folder: [u8]) -> Vec<Vec<u8>> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let a = r.what.action
+    let paths: Vec<u8> = []
+    for p in r.what.inputs {
+        paths.push_bytes(p)
+        paths.push(0)
+        if paths.len() > MAX_PATHS { fail wrong("Too many selected paths for one action invocation") }
+    }
+    put_file(folder, "paths", paths)?
+    put_file(folder, "parent", r.what.parent)?
+    put_file(folder, NOTES, [])?
+    let mode = if a.what.per_item { "per-item" } else { "whole-selection" }
+    let source = if r.what.background { "background" } else { "selection" }
+    let place = if r.place is .Some(p) { "${p.0},${p.1}" } else { "" }
+    let lines: Vec<str> = []
+    for x in [("version", "1"), ("action_id", a.what.id.clone()), ("action_name", a.what.name.clone()), ("mode", mode.clone()), ("source", source.clone()), ("count", "${r.what.inputs.len()}"), ("position", place),
+        ("paths_file", "paths"), ("parent_file", "parent"), ("parent_display", strata.desktop.shown(r.what.parent))] { lines.push("  \"${x.0}\": ${json(x.1)}") }
+    put_file(folder, "context.json", std.bytes.of_str("{\n${std.text.join(lines, ",\n")}\n}\n"))?
+    let out: Vec<Vec<u8>> = []
+    for x in [("VERSION", "1"), ("ID", a.what.id.clone()), ("MODE", mode), ("SOURCE", source), ("COUNT", "${r.what.inputs.len()}")] { out.push(std.bytes.of_str("STRATA_ACTION_${x.0}=${x.1}")) }
+    if r.place is .Some(p) { out.push(std.bytes.of_str("STRATA_ACTION_POSITION=${p.0}")) }
+    for x in [("CONTEXT", "context.json"), ("PATHS", "paths"), ("PARENT", "parent"), ("PROGRESS", NOTES)] { out.push(variable("STRATA_ACTION_${x.0}", strata.desktop.join_str(folder, x.1))) }
+    out.push(variable("STRATA_ACTION_DIR", a.folder))
+    out.push(variable("STRATA_ACTION_RUN_DIR", folder))
+    if a.what.runtime == Runtime.Python {
+        put_file(folder, "strata_actions.py", std.bytes.of_str(python_helper()))?
+        let more = strata.sys.env_bytes("PYTHONPATH")
+        let path = folder.to_vec()
+        if !more.is_empty() { path.push(':'); path.push_bytes(more) }
+        out.push(variable("PYTHONPATH", path))
+        out.push(std.bytes.of_str("PYTHONUNBUFFERED=1"))
+    }
+    out
+}
+const NOTES: str = "progress.jsonl"
+priv fn variable(name: str, value: [u8]) -> Vec<u8> { let out = std.bytes.of_str("$name="); out.push_bytes(value); out }
+
+/// The end of what a program wrote.
+struct Tail { text: Vec<u8> = [], cut: bool = false }
+fn Tail.add(mut t: Tail, d: [u8]) {
+    t.text.push_bytes(d)
+    if t.text.len() <= LIVE { return }
+    t.cut = true
+    let from = t.text.len() - LIVE
+    let line = std.bytes.find_byte(t.text, from, t.text.len(), '\n')
+    if line < t.text.len() { from = line + 1 }
+    t.text = t.text[from..t.text.len()].to_vec()
+}
+fn Tail.shown(t: Tail) -> str { strata.desktop.shown(t.text) }
+
+/// The file that a script writes its progress into, a JSON object on each line.
+struct Notes { fd: i32, read: u64 = 0, events: u64 = 0, rest: Vec<u8> = [] }
+fn Notes.look(mut n: Notes, tell: Told -> ()) needs { strata.sys.Sys } {
+    let d: Vec<u8> = Vec.filled(16384, 0)
+    while n.read < MAX_NOTES && n.events < MAX_EVENTS {
+        let got = strata.sys.get(n.fd, mut d.view_of_mut())
+        if got <= 0 { return }
+        n.read += got.to_u64()
+        n.rest.push_bytes(d[0..got.to_u64()])
+        let at: u64 = 0
+        while n.events < MAX_EVENTS {
+            let end = std.bytes.find_byte(n.rest, at, n.rest.len(), '\n')
+            if end == n.rest.len() { break }
+            if note(n.rest[at..end]) is .Some(t) { tell(t); n.events += 1 }
+            at = end + 1
+        }
+        n.rest = n.rest[at..n.rest.len()].to_vec()
+        if n.rest.len() > MAX_LINE { n.rest.clear() }
+    }
+}
+/// What a line says, if it is right.
+fn note(line: [u8]) -> Option<Told> {
+    if line.is_empty() || line.len() > MAX_LINE { return .None }
+    try {
+        let c = std.json.Cursor.new(line)
+        match c.opt_str("event")? ?? "" {
+            "progress" => {
+                let done = c.opt_u64("processed")? ?? return .None
+                let total = c.opt_u64("total") catch { std.json.Bad { .. } => .None }
+                if done > MAX_UNITS { return .None }
+                let said = c.opt_str("message") catch { std.json.Bad { .. } => .None }
+                .Some(.Progress(Progress { done, total: if (total ?? 0) > MAX_UNITS { .None } else { total }, said: plain(said ?? "") }))
+            },
+            "output" => {
+                let path = c.opt_str("path")? ?? return .None
+                if path.starts_with("/") { .Some(.Made(std.bytes.of_str(path))) } else { .None }
+            },
+            _ => .None,
+        }
+    } catch { std.json.Bad { .. } => .None }
+}
+/// Text from outside, fit to be shown: no control characters, and not too long.
+fn plain(s: str) -> str {
+    let out = ""
+    for c in s.chars() { let n: u32 = c; if n == 10 || (n >= 32 && (n < 127 || n >= 160)) { out.push_char(c) } }
+    let n: u64 = 0
+    let short = ""
+    for c in out.trim().chars() {
+        if n == MAX_SAID { short.push("…"); break }
+        short.push_char(c)
+        n += 1
+    }
+    short
+}
+
+/// Starts the program and stays with it until it has ended.
+priv fn Run.start(r: Run, folder: [u8], stop: i32, tell: Told -> ()) -> Told needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let with = r.prepare(folder)?
+    let a = r.what.action
+    let at = match a.what.start { .Parent => r.what.parent.clone(), .Home => strata.desktop.home_dir(), .Action => a.folder.clone() }
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.pipe2(mut ends, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { code } => fail failed(code) }
+    // Only our end may be told that there is nothing yet; a program doesn't expect that of its output.
+    let _ = strata.sys.Sys.fcntl(ends.second, 4, strata.sys.O_WRONLY) catch { std.os.Errno { .. } => 0i32 } // F_SETFL
+    let pid = strata.sys.launch.spawn(r.command(), at, with, ends.second)
+    let _ = strata.sys.Sys.close(ends.second)
+    if pid < 0 {
+        let _ = strata.sys.Sys.close(ends.first)
+        let name = if a.what.runtime == Runtime.Command { strata.desktop.shown(a.program) } else { a.what.entrypoint.clone() ?? "" }
+        fail wrong(if pid == -strata.sys.ENOENT { "“$name” was not found" } else { "Unable to start “$name”: ${strata.words.error(-pid)}" })
+    }
+    let notes = Notes { fd: strata.sys.open_read(strata.sys.AT_FDCWD, strata.desktop.join_str(folder, NOTES), 0) }
+    let watch = strata.sys.Sys.inotify_init1(strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let c = std.bytes.Bytes.new()
+    strata.sys.cpath(mut c, strata.desktop.join_str(folder, NOTES))
+    let _ = strata.sys.Sys.inotify_add_watch(watch, c.view_of(), 2) catch { std.os.Errno { .. } => -1i32 } // IN_MODIFY
+    let handle = strata.sys.call(strata.sys.function(0, "syscall"), PIDFD_OPEN, pid.to_u64()).to_u32().to_i32()
+    let tail = Tail {}
+    let out = ends.first
+    let ended = follow(pid, handle, stop, watch, mut out, mut tail, mut notes, tell)
+    // What it had started may still be at work; without it nobody waits for that.
+    let _ = read_output(mut out, mut tail)
+    notes.look(tell)
+    for fd in [out, notes.fd, watch, handle] { if fd >= 0 { let _ = strata.sys.Sys.close(fd) } }
+    .Ended { code: ended.0, signal: ended.1, log: if tail.cut { "…\n${tail.shown()}" } else { tail.shown() } }
+}
+const PIDFD_OPEN: u64 = 434
+
+/// Reads what is there; `false` when there won't be more.
+priv fn read_output(mut fd: i32, mut t: Tail) -> bool needs { strata.sys.Sys } {
+    if fd < 0 { return false }
+    let d: Vec<u8> = Vec.filled(8192, 0)
+    // A pipe holds this much; a program that goes on writing has to wait for its next turn.
+    for _ in 0..8 {
+        let n = strata.sys.get(fd, mut d.view_of_mut())
+        if n == 0 || (n < 0 && n != -(strata.sys.EAGAIN.to_i64()) && n != -(strata.sys.EINTR.to_i64())) {
+            let _ = strata.sys.Sys.close(fd)
+            fd = -1
+            return false
+        }
+        if n < 0 { return true }
+        t.add(d[0..n.to_u64()])
+    }
+    true
+}
+
+/// Waits for the end, and answers code and signal.
+priv fn follow(pid: i32, handle: i32, stop: i32, watch: i32, mut out: i32, mut tail: Tail, mut notes: Notes, tell: Told -> ()) -> (i32, i32) needs { strata.sys.Sys } {
+    let rest: i64 = 0
+    let told: i64 = strata.sys.now_ms()
+    let news = false
+    // When it was asked to stop, when it was made to.
+    let asked: i64 = 0
+    let forced: i64 = 0
+    while true {
+        let now = strata.sys.now_ms()
+        if asked > 0 && forced == 0 && now >= asked + GRACE { forced = now; signal_all(pid, SIGKILL) }
+        // It hangs in the kernel; that is no reason for us to hang as well.
+        if forced > 0 && now >= forced + GIVE_UP { return (0, SIGKILL) }
+        if news && now >= told + TELL { told = now; news = false; tell(.Output(tail.shown())) }
+        let until: i64 = -1
+        if now < rest { until = rest }
+        if news { until = earlier(until, told + TELL) }
+        if asked > 0 { until = earlier(until, if forced > 0 { forced + GIVE_UP } else { asked + GRACE }) }
+        if handle < 0 { until = earlier(until, now + 100) }
+        let quiet = now < rest
+        let fds: [strata.sys.PollFd; 4] = [strata.sys.PollFd { fd: handle, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: if asked > 0 { -1 } else { stop }, events: strata.sys.POLLIN, revents: 0 },
+            strata.sys.PollFd { fd: if quiet { -1 } else { out }, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: if quiet { -1 } else { watch }, events: strata.sys.POLLIN, revents: 0 }]
+        let _ = strata.sys.Sys.poll(mut fds, if until < 0 { -1 } else { std.num.max(until - now, 0).to_i32() }) catch { std.os.Errno { .. } => 0i32 }
+        if fds[1].revents != 0 { asked = strata.sys.now_ms(); signal_all(pid, SIGTERM) }
+        if fds[2].revents != 0 { let _ = read_output(mut out, mut tail); news = true; rest = strata.sys.now_ms() + REST }
+        if fds[3].revents != 0 {
+            let d: [u8; 512] = [0; 512]
+            while strata.sys.get(watch, mut d) > 0 {}
+            notes.look(tell)
+            rest = strata.sys.now_ms() + REST
+        }
+        if handle < 0 || fds[0].revents != 0 {
+            let status = std.sys.SpawnStatus { value: 0 }
+            if strata.sys.Sys.waitpid(pid, mut status, 1) == pid { // WNOHANG
+                if asked > 0 { signal_all(pid, SIGKILL) }
+                let signal = status.value & 0x7f
+                return (if signal == 0 { (status.value >> 8) & 0xff } else { 0 }, signal)
+            }
+        }
+    }
+    (0, 0)
+}
+priv fn earlier(a: i64, b: i64) -> i64 { if a < 0 || b < a { b } else { a } }
+priv fn signal_all(pid: i32, n: i32) needs { strata.sys.Sys } { let _ = strata.sys.Sys.kill(-pid, n) catch { std.os.Errno { .. } => 0i32 } }

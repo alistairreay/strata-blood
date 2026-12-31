@@ -1,0 +1,174 @@
+namespace strata.desktop.actions
+
+priv linear struct Set { a: Actions, dir: str }
+priv fn Set.new(name: str) -> Set needs { strata.sys.Sys } {
+    let dir = strata.desktop.test_dir(name)
+    Set { a: Actions.new(std.bytes.of_str("$dir/actions"), std.bytes.of_str("$dir/runtime")), dir }
+}
+priv fn Set.close(move s: Set) needs { strata.sys.Sys, std.sys.Threads } { let Set { a, dir } = move s; a.close(); strata.desktop.clear(dir) }
+/// The answer to a question.
+priv fn Set.told(mut s: Set, move q: Ask) -> Answer needs { strata.sys.Sys, std.sys.Threads } {
+    let id = s.a.ask(q)
+    let end = strata.sys.now_ms() + 10_000
+    while strata.sys.now_ms() < end {
+        let _ = strata.sys.wait(s.a.fd, 1000, strata.sys.POLLIN)
+        for x in s.a.take(strata.sys.now_ms()).0 { if x.0 == id { return x.1.clone() } }
+    }
+    .Trouble("no answer")
+}
+/// Makes an action and answers it as it is in the catalog.
+priv fn Set.make(mut s: Set, id: str, run: str, script: str = "") -> Action needs { strata.sys.Sys, std.sys.Threads } {
+    let what = t_of("schema_version = 1\nid = \"$id\"\nname = \"Test\"\n[when]\n[run]\n$run\n")
+    let answer = s.told(.Create(Draft { what, script: if script.is_empty() { .None } else { .Some(script.clone()) } }))
+    assert answer is .Saved { .. }
+    for a in s.a.catalog.actions { if a.what.id == id { return a.clone() } }
+    assert false
+    Action { what, folder: [] }
+}
+priv fn Set.python(mut s: Set, id: str, script: str) -> Action needs { strata.sys.Sys, std.sys.Threads } { s.make(id, "runtime = \"python\"\nentrypoint = \"main.py\"", script) }
+priv fn Set.bash(mut s: Set, id: str, script: str) -> Action needs { strata.sys.Sys, std.sys.Threads } { s.make(id, "runtime = \"bash\"\nentrypoint = \"run.sh\"", "#!/bin/bash\n$script") }
+priv fn Set.begin(mut s: Set, a: Action, inputs: Vec<Vec<u8>>, parent: str = "") -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    let r = Request { action: a.clone(), inputs: if inputs.is_empty() { [std.bytes.of_str(s.dir)] } else { inputs.clone() }, parent: std.bytes.of_str(if parent.is_empty() { s.dir } else { parent }) }
+    s.a.run(r, strata.sys.now_ms()) catch { strata.desktop.Refused { why } => { assert why == ""; 0 } }
+}
+priv fn Set.job(s: Set, id: u64) -> Job { let i = s.a.jobs.place(id) ?? 0; s.a.jobs.list[i].clone() }
+/// The job once `done` says so.
+priv fn Set.until(mut s: Set, id: u64, done: (Job) -> bool) -> Job needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + 10_000
+    while strata.sys.now_ms() < end {
+        let _ = s.a.take(strata.sys.now_ms())
+        let j = s.job(id)
+        if done(j) { return j }
+        let _ = strata.sys.wait(s.a.fd, 1000, strata.sys.POLLIN)
+    }
+    assert false
+    s.job(id)
+}
+priv fn Set.ended(mut s: Set, id: u64) -> Job needs { strata.sys.Sys, std.sys.Threads } { s.until(id, { j => j.status.is_over() }) }
+
+test "scripts run, are stopped, and leave nothing behind" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = Set.new("runs")
+        let a = s.bash("hello", "echo \"hello $$STRATA_ACTION_ID $$STRATA_ACTION_MODE $$STRATA_ACTION_COUNT\"\ntr '\\0' '\\n' < \"$$STRATA_ACTION_PATHS\"\ncat \"$$STRATA_ACTION_PARENT\"\necho\npwd\necho $$STRATA_ACTION_RUN_DIR $$PPID\nexit 0\n")
+        let id = s.begin(a, [b"/tmp/a b".to_vec(), b"/tmp/\xff".to_vec()])
+        let j = s.ended(id)
+        assert j.status == Status.Done && j.output().starts_with("hello hello whole-selection 2\n/tmp/a b\n/tmp/\u{fffd}\n${s.dir}\n${s.dir}\n${s.dir}/runtime/actions/")
+        assert strata.desktop.names_in("${s.dir}/runtime/actions").is_empty()
+        let a = s.bash("fails", "echo bad >&2\nexit 3\n")
+        let id = s.begin(a, [])
+        let j = s.ended(id)
+        assert j.status == Status.Failed && j.output() == "bad\n" && j.trouble == "Test exited with status 3"
+
+        let a = s.bash("sleepy", "echo started\nsleep 30 &\nwait\necho never\n")
+        let id = s.begin(a, [])
+        let j = s.until(id, { j => j.output().contains("started") })
+        assert j.status == Status.Running
+        s.a.stop(id, strata.sys.now_ms())
+        let j = s.ended(id)
+        assert j.status == Status.Stopped && !j.output().contains("never") && j.over - j.began < 5000
+
+        // One that doesn't want to stop is made to.
+        let a = s.bash("stubborn", "trap '' TERM\necho started\nwhile true; do sleep 0.1; done\n")
+        let id = s.begin(a, [])
+        let _ = s.until(id, { j => j.output().contains("started") })
+        s.a.stop(id, strata.sys.now_ms())
+        let j = s.ended(id)
+        assert j.status == Status.Stopped && j.over - j.began >= 2000
+        assert strata.desktop.names_in("${s.dir}/runtime/actions").is_empty()
+        s.close()
+    }
+}
+
+test "python scripts get their helper, and tell how far they are" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = Set.new("python")
+        let a = s.python("py", "#!/usr/bin/env python3\nfrom strata_actions import context\nimport time\nctx = context()\nprint(repr(ctx.paths[0].encode('utf-8', 'surrogateescape')), ctx.metadata['action_name'], ctx.source)\nctx.progress(2, 5, 'half')\nctx.output('${s.dir}/out.txt')\nctx.output('relative.txt')\ntime.sleep(0.3)\n")
+        let id = s.begin(a, [b"/tmp/na\xffme space.png".to_vec()])
+        let j = s.until(id, { j => j.part is .Some(_) })
+        assert j.part == Option<(u64, Option<u64>)>.Some((2, .Some(5))) && j.said == "half" && j.count() == Option<(u64, u64)>.Some((2, 5))
+        let j = s.ended(id)
+        assert j.status == Status.Done && j.output() == "b'/tmp/na\\xffme space.png' Test selection\n" && j.made == [std.bytes.of_str("${s.dir}/out.txt")] && j.part is .None
+
+        // Arguments go to the program as they are; no shell sees them.
+        strata.desktop.put_text("${s.dir}/argv.py", "import sys\nprint('|'.join(sys.argv[1:]))\n")
+        let a = s.make("argv", "runtime = \"command\"\nprogram = \"python3\"\nargs = [\"${s.dir}/argv.py\", \"--flag\", \"{paths}\", \"{parent}\"]")
+        let id = s.begin(a, [std.bytes.of_str("${s.dir}/$$(touch pwned); rm -rf")])
+        assert s.ended(id).output() == "--flag|${s.dir}/$$(touch pwned); rm -rf|${s.dir}\n" && !strata.desktop.names_in(s.dir).contains("pwned")
+
+        let a = s.python("noisy", "import sys\nsys.stdout.write('x' * 262144 + 'END')\nsys.stdout.flush()\nsys.stderr.write('tail')\n")
+        let id = s.begin(a, [])
+        let j = s.ended(id)
+        assert j.status == Status.Done && j.output().len() <= LIVE + 4 && j.output().starts_with("…\n") && j.output().ends_with("ENDtail")
+
+        // Something it left running doesn't keep the job.
+        let a = s.python("left", "import subprocess, sys\nc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'])\nprint('done', flush=True)\n")
+        let id = s.begin(a, [])
+        let j = s.ended(id)
+        assert j.status == Status.Done && j.output() == "done\n" && j.over - j.began < 3000
+
+        // Scripts of the library run as they are.
+        let e = examples()
+        let a = s.python("count", e[0].script())
+        let id = s.begin(a, [b"/tmp/x".to_vec(), b"/tmp/y".to_vec()])
+        assert s.ended(id).output() == "Processing /tmp/x\nProcessing /tmp/y\n"
+        strata.desktop.put_text("${s.dir}/one.txt", "1")
+        let a = s.make("rename", "runtime = \"python\"\nentrypoint = \"main.py\"\nmode = \"per-item\"", e[1].script())
+        let id = s.begin(a, [std.bytes.of_str("${s.dir}/one.txt")])
+        let j = s.ended(id)
+        assert j.status == Status.Done && strata.desktop.text_at("${s.dir}/001_one.txt") == "1"
+        s.close()
+    }
+}
+
+test "what can't be started fails, and gives its place to the next" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = Set.new("setup")
+        let a = s.make("true", "runtime = \"command\"\nprogram = \"true\"")
+        let many: Vec<Vec<u8>> = []
+        let long = std.bytes.of_str("/")
+        for _ in 0..1024 { long.push('x') }
+        for _ in 0..4096 { many.push(long.clone()) }
+        let bad = s.begin(a, many)
+        let good = s.begin(a, [])
+        let j = s.ended(bad)
+        assert j.status == Status.Failed && j.trouble.contains("Too many selected paths")
+        assert s.ended(good).status == Status.Done && !s.a.jobs.is_busy()
+        let id = s.begin(a, [], "${s.dir}/gone")
+        assert s.ended(id).trouble.contains("was not found")
+        // What was shown has to be what runs.
+        let r = Request { action: a.clone(), inputs: [b"/tmp".to_vec()], parent: b"/tmp".to_vec() }
+        assert s.told(.Check(r.clone())) is .Ready(_)
+        let was = s.a.version
+        assert s.told(.Enable { id: "true", on: false }) is .Saved { .. } && s.a.version == was + 1 && s.told(.Read) is .Read && s.a.version == was + 1
+        if s.told(.Check(r)) is .Trouble(why) { assert why == "Actions changed" } else { assert false }
+        if s.told(.Import { from: a.folder.clone() }) is .Saved { id } { assert id == "true-1" && s.a.catalog.actions.len() == 2 } else { assert false }
+        assert s.told(.Delete { id: "true" }) is .Saved { .. } && s.a.catalog.actions.len() == 1
+        if s.told(.Find { program: "sh" }) is .Found(.Some(p)) { assert strata.desktop.shown(p).ends_with("/sh") } else { assert false }
+        assert s.told(.Find { program: "no-such-program-here" }) is .Found(.None)
+
+        // The folder for scripts is ours alone, or there is none.
+        let base = "${s.dir}/linked"
+        for f in ["linked", "elsewhere"] { let _ = strata.desktop.new_folder(std.bytes.of_str("${s.dir}/$f")) }
+        strata.desktop.link("${s.dir}/elsewhere", "$base/actions")
+        assert (try { let _ = scratch(std.bytes.of_str(base))?; "" } catch { strata.desktop.Refused { why } => why }) != "" && strata.desktop.names_in("${s.dir}/elsewhere").is_empty()
+        strata.desktop.put_text("${s.dir}/elsewhere/actions", "")
+        assert (try { let _ = scratch(std.bytes.of_str("${s.dir}/elsewhere"))?; "" } catch { strata.desktop.Refused { why } => why }) != ""
+        let one = scratch(std.bytes.of_str("${s.dir}/fresh")) catch { strata.desktop.Refused { .. } => [] }
+        let two = scratch(std.bytes.of_str("${s.dir}/fresh")) catch { strata.desktop.Refused { .. } => [] }
+        assert one != two && strata.desktop.disk_state(one).mode & 0o777 == 0o700
+        s.close()
+    }
+}
+
+test "the scripts in the program are those of data/actions" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let t = texts()
+        let names = ["strata_actions.py", "context-api.txt", "rename-engine.py", "examples/starter.py", "examples/rename.py", "examples/lowercase.py", "examples/checksums.py", "examples/webp.py", "examples/resize.py", "examples/mp4.py", "examples/mp3.py", "examples/count-lines.sh", "examples/strip-exif.sh"]
+        assert t.len() == names.len()
+        for i in 0..t.len() { assert t[i] == strata.desktop.text_at("data/actions/${names[i]}") }
+        for e in examples() {
+            assert strata.words.known(e.name) && strata.words.known(e.description) && strata.words.known(e.requirements) && strata.words.known(e.inputs)
+            assert e.script().contains(e.description) && Definition { id: "a", name: "a", runtime: e.runtime, entrypoint: .Some(e.runtime.script()) }.runs_with(e.script())? is .Some(_)
+        }
+    }
+}
