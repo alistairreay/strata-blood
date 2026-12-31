@@ -13,13 +13,18 @@ enum Work {
     /// Where items in the trash would go back to.
     Find(Vec<Vec<u8>>),
     Restore(Vec<strata.ops.Restoring>),
+    /// A new file or folder; `like` is the file that it is a copy of.
+    Make { parent: Vec<u8>, name: Vec<u8>, folder: bool, like: Vec<u8> },
+    Name { from: Vec<u8>, to: Vec<u8>, folder: bool, fresh: bool },
+    /// Into a new folder with this name.
+    Group { items: Vec<Vec<u8>>, name: Vec<u8> },
     /// Undo, or do again.
     Back { undo: strata.ops.Undo, again: bool },
 }
 
 /// What an operation is, for the words around it.
 @derive(Copy, Eq)
-enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Restore, Undo, Redo }
+enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Restore, Undo, Redo, Make, Name, Group }
 
 /// An operation that is wanted.
 struct Order {
@@ -38,12 +43,16 @@ struct Order {
     go: bool = false,
     /// Keep Both is the first choice when a name is taken.
     keep_first: bool = false,
+    /// As what an item gets its name.
+    naming: strata.fs.browser.Naming = .Path,
 }
 
 /// While one of these runs, its tab has to wait with the next.
-fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo => true, _ => false } }
+fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo | .Make | .Name | .Group => true, _ => false } }
 /// It only looks: nobody has to wait for it, and nobody sees it.
 fn Kind.only_looks(k: Kind) -> bool { k == .Find }
+/// It is done in no time.
+fn Kind.is_quiet(k: Kind) -> bool { match k { .Find | .Make | .Name => true, _ => false } }
 /// It writes to a device.
 fn Kind.is_transfer(k: Kind) -> bool { match k { .Copy | .Move | .Link => true, _ => false } }
 
@@ -189,7 +198,8 @@ fn Desk.take(mut d: Desk, mut dock: Dock, now: i64) -> (Vec<News>, bool) needs {
     }
     let ended: Vec<(u64, Outcome)> = std.sync.Shared.with_mutex(d.out, { mut o => std.mem.take(mut o.done) })
     for (id, o) in move ended {
-        d.forget(id)
+        let news = d.forget(id)
+        if !news.is_empty() { out.push(.Went(news)) }
         let which = d.jobs.len()
         for k in 0..d.jobs.len() { if d.jobs[k].id == id { which = k } }
         let .Some(j) = d.jobs.try_remove(which) else { continue }
@@ -198,15 +208,17 @@ fn Desk.take(mut d: Desk, mut dock: Dock, now: i64) -> (Vec<News>, bool) needs {
     (out, changed || !out.is_empty())
 }
 
-/// Its thread has ended, or is about to.
-priv fn Desk.forget(mut d: Desk, id: u64) needs { strata.sys.Sys } {
+/// Its thread has ended, or is about to. Answers what it told last.
+priv fn Desk.forget(mut d: Desk, id: u64) -> Vec<strata.ops.News> needs { strata.sys.Sys } {
+    let news: Vec<strata.ops.News> = []
     let rest: Vec<Post> = Vec.new_linear()
     while true {
         let l = d.lines.pop_linear() catch { std.NotFound => break }
-        if l.id == id { l.finish() } else { rest.push_linear(move l) }
+        if l.id == id { news = std.sync.Shared.with_mutex(l.board, { mut b => std.mem.take(mut b.news) }); l.finish() } else { rest.push_linear(move l) }
     }
     let old = std.mem.replace(mut d.lines, move rest)
     old.drain_with({ move l => l.finish() })
+    news
 }
 priv fn Post.finish(move l: Post) needs { strata.sys.Sys } {
     let Post { thread, board, wake, .. } = move l
@@ -280,6 +292,9 @@ priv fn work_on(move h: Hire) needs { strata.sys.Sys, strata.ops.Calls, std.sys.
         .Empty(m) => { let all: Vec<Vec<u8>> = []; for t in strata.fs.trash_dirs(m) { all.push(t.path.clone()) }; .Report(strata.ops.empty_trash(all)) },
         .Find(items) => { let all: Vec<Result<Vec<u8>, str>> = []; for i in items { all.push(strata.ops.trash_destination(i)) }; .Places(all) },
         .Restore(items) => .Report(strata.ops.restore(items)),
+        .Make { parent, name, folder, like } => .Report(strata.ops.make(parent, name, folder, false, like)),
+        .Name { from, to, folder, fresh } => .Report(strata.ops.rename(from, to, folder, fresh)),
+        .Group { items, name } => .Report(strata.ops.group(items, name, bins)),
         .Back { undo, again } => .Report(strata.ops.revert(undo, bins, again)),
         .Nothing => .Report(strata.ops.Report {}),
     } } }
@@ -303,7 +318,9 @@ priv fn Work.touches(w: Work) -> (Vec<Vec<u8>>, Vec<strata.fs.Location>) {
             add_parents(mut folders, p.items)
             (p.items.clone(), folders)
         },
-        .Throw(items) | .Erase(items) => { add_parents(mut folders, items); (items.clone(), folders) },
+        .Make { parent, .. } => ([], [local(parent)]),
+        .Name { from, to, .. } => { add_parents(mut folders, [from.clone(), to.clone()]); ([from.clone()], folders) },
+        .Throw(items) | .Erase(items) | .Group { items, .. } => { add_parents(mut folders, items); (items.clone(), folders) },
         .Restore(items) => {
             let roots: Vec<Vec<u8>> = []
             for i in items { roots.push(i.item.clone()); add_parents(mut folders, [i.to.clone()]) }
@@ -332,7 +349,7 @@ fn add_parents(mut folders: Vec<strata.fs.Location>, items: [Vec<u8>]) {
 /// The card of an operation.
 fn card_of(o: Order, id: u64, now: i64) -> Card needs { strata.sys.Sys } {
     // An undo is what it does: it moves, brings back, or takes away.
-    let like: Kind = if o.work is .Back { undo, .. } { if !undo.moved.is_empty() { .Move } else if !undo.thrown.is_empty() || !undo.covered.is_empty() { .Restore } else { .Delete } } else { o.kind }
+    let like: Kind = if o.work is .Back { undo, .. } { if !undo.moved.is_empty() { .Move } else if !undo.thrown.is_empty() || !undo.covered.is_empty() { .Restore } else { .Delete } } else if o.kind == .Group { .Move } else { o.kind }
     let (icon, title): (str, str) = match like {
         .Move => ("folder", "Moving items"),
         .Trash | .Delete => ("trash", "Deleting items"),

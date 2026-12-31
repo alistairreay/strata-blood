@@ -1,0 +1,85 @@
+namespace strata.view.act
+
+priv fn row_of(path: str, folder: bool, naming: strata.fs.browser.Naming) -> ToName {
+    let at = place(path)
+    ToName { tab: 1, depth: 0, id: 0, name: std.text.from_utf8_lossy(at.name() ?? []), at, folder, naming }
+}
+/// Where it goes, with a slash at the end if it becomes a folder.
+priv fn goes(n: ToName, text: str) -> str { match wanted(n, text) { .Some(w) => if w.1 { "${w.0.display()}/" } else { w.0.display() }, .None => "-" } }
+
+test "what a typed name means" {
+    let file = row_of("/x/work/a.txt", false, .Path)
+    assert goes(file, "b.txt") == "/x/work/b.txt"
+    assert goes(file, "a.txt") == "-"
+    assert goes(file, "") == "-" && goes(file, "  ") == "-" && goes(file, "..") == "-"
+    assert goes(file, "sub/b.txt") == "/x/work/sub/b.txt"
+    assert goes(file, "../b.txt") == "/x/b.txt"
+    assert goes(file, "../work/b.txt") == "/x/work/b.txt"
+    assert goes(file, "../../../../b") == "-"
+    // What is in it doesn't become a folder.
+    assert goes(file, "b/") == "-"
+    let new = row_of("/x/work/new file", false, .Fresh)
+    assert goes(new, "docs/") == "/x/work/docs/"
+    assert goes(new, "docs/a") == "/x/work/docs/a"
+    let folder = row_of("/x/work/new folder", true, .Fresh)
+    assert goes(folder, "docs/") == "/x/work/docs"
+    assert goes(folder, "new folder/") == "-"
+    let one = row_of("/x/work/new folder", true, .Single)
+    assert goes(one, "docs") == "/x/work/docs"
+    assert goes(one, "docs/a") == "-"
+}
+
+priv fn created(path: str) -> strata.ops.Undo { strata.ops.Undo { deed: .Copy, made: [std.bytes.of_str(path)] } }
+priv fn shift(from: str, to: str) -> strata.ops.Shifted { strata.ops.Shifted { before: std.bytes.of_str(from), now: std.bytes.of_str(to) } }
+
+test "making something and naming it is one step to undo" {
+    let h = History {}
+    h.push(created("/x/new file"))
+    h.push(created("/x/b"))
+    h.named(b"/x/new file", .Fresh, created("/x/docs"))
+    assert h.past.len() == 2 && h.past[0].made == [b"/x/docs".to_vec()]
+    // It was undone meanwhile: nothing is there to be undone.
+    h.named(b"/x/new file", .Fresh, created("/x/other"))
+    assert h.past.len() == 2
+
+    let renamed = strata.ops.Undo { deed: .Rename, moved: [shift("/x/new folder", "/x/old")] }
+    h.push(strata.ops.Undo { deed: .Group, folder: b"/x/new folder".to_vec(), moved: [shift("/x/a", "/x/new folder/a")] })
+    h.named(b"/x/new folder", .Single, renamed.clone())
+    assert h.past.len() == 3
+    assert h.past[2].folder == b"/x/old".to_vec() && h.past[2].moved[0].now == b"/x/old/a".to_vec()
+    // Named later it is a step of its own.
+    h.named(b"/x/old", .Path, renamed)
+    assert h.past.len() == 4
+}
+
+test "made, named, grouped and undone on the desk" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["home", "in"] { b.folder(f) }
+        b.write("in/a", "one"); b.write("in/c", "two")
+        let activity = strata.fs.Activity.new()
+        let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 })
+        let dock = Dock {}
+        let _ = desk.start(Order { tab: 1, kind: .Make, work: .Make { parent: b.at("in"), name: b"new file".to_vec(), folder: false, like: [] }, items: [] }, 0, [], activity, 0)
+        assert ends(mut desk, mut dock).made == [b.at("in/new file")]
+        let _ = desk.start(Order { tab: 1, kind: .Make, work: .Make { parent: b.at("in"), name: b"a".to_vec(), folder: false, like: b.at("in/c") }, items: [] }, 0, [], activity, 0)
+        let copy = ends(mut desk, mut dock)
+        assert copy.good() && copy.made.len() == 1 && copy.made[0] != b.at("in/a")
+        assert b.tree("in").starts_with("a=one") && b.tree("in").contains("=two c=two")
+        // A name that is taken replaces nothing.
+        let _ = desk.start(Order { tab: 1, kind: .Name, work: .Name { from: b.at("in/a"), to: b.at("in/c"), folder: false, fresh: false }, items: [] }, 0, [], activity, 0)
+        assert !ends(mut desk, mut dock).good()
+        assert b.tree("in").contains("=two c=two")
+        let _ = desk.start(Order { tab: 1, kind: .Group, work: .Group { items: [b.at("in/a"), b.at("in/c")], name: b"both".to_vec() }, items: [] }, 1, [], activity, 0)
+        let r = ends(mut desk, mut dock)
+        assert r.good() && r.made[0] == b.at("in/both")
+        assert b.tree("in/both") == "a=one c=two"
+        let .Some(u) = r.undo.clone() else { assert false; desk.close(); activity.release(); return }
+        let _ = desk.start(Order { tab: 1, kind: .Undo, work: .Back { undo: u, again: false }, items: [] }, 2, [], activity, 0)
+        assert ends(mut desk, mut dock).good()
+        assert b.tree("in").starts_with("a=one") && !b.tree("in").contains("both")
+        desk.close()
+        activity.release()
+    } }
+}

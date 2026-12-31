@@ -1,0 +1,143 @@
+/// New files and folders, which are made at once and named afterwards in their row, and names that
+/// are typed there.
+namespace strata.view.act
+
+/// An item whose name is to be typed in its row. The files take one that was just made from
+/// `app.act.to_name`, get one for a row from `begin_naming`, and give it back to `named`.
+pub struct ToName {
+    pub tab: u64,
+    pub depth: u64,
+    pub id: u32,
+    pub at: strata.fs.Location,
+    /// What the field starts with.
+    pub name: str,
+    pub folder: bool,
+    pub naming: strata.fs.browser.Naming,
+    /// All of the name is selected at first, else a file's without its extension.
+    pub whole: bool = false,
+}
+
+/// What is wrong with a text while it is typed.
+pub fn ToName.error(n: ToName, text: str) -> Option<str> needs { strata.sys.Sys } {
+    match strata.fs.browser.name_error(text, n.naming, n.folder) { .Some(why) => .Some(strata.words.t(why)), .None => .None }
+}
+
+/// Something new that isn't in its list yet.
+struct Awaited { tab: u64, depth: u64, at: strata.fs.Location, until: i64, naming: strata.fs.browser.Naming, whole: bool }
+/// How long its row may take.
+priv const ROW_COMES: i64 = 5000
+/// A name that isn't in the list yet.
+struct Renaming { at: strata.fs.Location, name: str, until: i64 }
+priv const NAME_COMES: i64 = 1000
+
+pub fn State.is_renaming(s: State, now: i64) -> bool { s.renaming is .Some(r) && now < r.until }
+/// The name that an item is about to have, so that the old one doesn't show again in between.
+pub fn coming_name(ui: strata.ui.Ui, app: strata.view.App, at: strata.fs.Location) -> Option<str> {
+    if app.act.renaming is .Some(r) && ui.now < r.until && r.at == at { .Some(r.name.clone()) } else { .None }
+}
+
+/// Makes a file or folder in the folder of a scene, to be named by the user. `like` is a template.
+fn make_new(mut ui: strata.ui.Ui, mut app: strata.view.App, s: Scene, folder: bool, like: [u8]) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if s.away || !s.is_real() { return true }
+    if refuse_read_only(mut app, s) || refuse_server(mut app, s.tab, s.at, "Unable to complete operation") { return true }
+    if app.act.desk.in_front(s.tab) { say_busy(mut app, s.tab); return true }
+    strata.view.find.clear(mut ui, mut app, s.depth)
+    app.act.awaited = .None
+    app.act.to_name = .None
+    let name = if !like.is_empty() { strata.fs.base_name(like).to_vec() } else { std.bytes.of_str(strata.words.t(if folder { "new folder" } else { "new file" })) }
+    // What is in a template is no reason to lose it: such a file can't become a folder.
+    let naming: strata.fs.browser.Naming = if like.is_empty() { .Fresh } else { .Path }
+    queue(mut app, Order { tab: s.tab, kind: .Make, work: .Make { parent: s.at.text.clone(), name, folder, like: like.to_vec() }, items: [], to: .Some(s.at.clone()), naming }, ui.now)
+    true
+}
+
+/// Moves items into a new folder beside them.
+fn group(mut ui: strata.ui.Ui, mut app: strata.view.App, s: Scene) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if s.items.is_empty() || s.filtering || s.away || !s.is_real() { return false }
+    if refuse_read_only(mut app, s) || refuse_server(mut app, s.tab, s.at, "Unable to complete operation") { return true }
+    if app.act.desk.in_front(s.tab) { say_busy(mut app, s.tab); return true }
+    let paths: Vec<Vec<u8>> = []
+    for i in s.items { paths.push(i.path() ?? return false) }
+    app.act.awaited = .None
+    app.act.to_name = .None
+    queue(mut app, Order { tab: s.tab, kind: .Group, work: .Group { items: paths, name: std.bytes.of_str(strata.words.t("new folder")) }, items: places_of(s.items), to: .Some(s.at.clone()), naming: .Single, place: place_text(app, s.at) }, ui.now)
+    true
+}
+
+/// Operations work on paths; those that a server's address stands for aren't known yet.
+fn refuse_server(mut app: strata.view.App, tab: u64, at: strata.fs.Location, title: str) -> bool needs { strata.sys.Sys } {
+    if !at.remote { return false }
+    trouble(mut app, tab, strata.words.t(title), strata.words.t2("%{name}: %{error}", "name", at.display_name(), "error", strata.words.error_detail(EOPNOTSUPP)))
+    true
+}
+
+/// Something was made: its name is typed as soon as its row is there.
+fn await_row(mut app: strata.view.App, t: u64, o: Order, at: strata.fs.Location, now: i64) {
+    let .Some(up) = at.parent() else { return }
+    let .Some(depth) = app.win.tabs[t].b.depth_of(up) else { return }
+    app.act.awaited = .Some(Awaited { tab: o.tab, depth, at: at.clone(), until: now + ROW_COMES, naming: o.naming, whole: o.naming != .Path })
+}
+fn look_for_row(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool {
+    let .Some(a) = std.mem.replace(mut app.act.awaited, .None) else { return false }
+    let .Some(t) = tab_at(app, a.tab) else { return false }
+    if ui.now >= a.until || app.win.tabs[t].b.depth_of(a.at.parent() ?? return false) != .Some(a.depth) { return false }
+    let row = app.win.tabs[t].b.columns[a.depth].find(a.at)
+    let .Some(id) = row else { app.act.awaited = .Some(a); return false }
+    if !app.win.tabs[t].b.columns[a.depth].shows(id) { app.act.awaited = .Some(a); return false }
+    if app.win.tabs[t].mode == .Columns { app.win.tabs[t].b.show_created(a.depth, id) }
+    else {
+        app.win.tabs[t].b.columns[a.depth].sel.only(id)
+        app.win.tabs[t].b.columns[a.depth].look = id
+    }
+    let c = app.win.tabs[t].b.columns[a.depth]
+    let (name, folder) = (c.list.text(id), c.list.entries[id.to_u64()].is_folder())
+    app.act.to_name = .Some(ToName { tab: a.tab, depth: a.depth, id, at: a.at, name, folder, naming: a.naming, whole: a.whole })
+    ui.again()
+    true
+}
+
+/// What a row starts with when its name is about to be typed; `.None` if it can't get another, which
+/// was said then.
+pub fn begin_naming(mut app: strata.view.App, depth: u64, id: u32) -> Option<ToName> needs { strata.sys.Sys } {
+    let .Some(s) = scene_at(app, depth, id) else { return .None }
+    let i = items_of(app.win.tabs[app.win.at].b.columns[depth], [id])[0].clone()
+    if s.away || i.at.is_trash() || app.act.desk.does(.Name) { return .None }
+    app.act.awaited = .None
+    app.act.to_name = .None
+    if refuse_read_only(mut app, s) || refuse_server(mut app, s.tab, i.at, "Unable to rename item") { return .None }
+    .Some(ToName { tab: s.tab, depth, id, name: i.name.clone(), folder: i.is_folder(), naming: .Path, at: i.at })
+}
+
+/// What was typed means: the path that the item gets, and whether it becomes a folder. Nothing when it
+/// stays as it is.
+fn wanted(n: ToName, text: str) -> Option<(strata.fs.Location, bool)> {
+    let .Some(up) = n.at.parent() else { return .None }
+    if n.naming == .Single {
+        strata.fs.browser.check_basename(text) catch { _ => return .None }
+        if text == n.name { return .None }
+        return .Some((up.child(std.bytes.of_str(text))?, false))
+    }
+    let typed = strata.fs.browser.TypedPath.parse(text, n.folder, n.naming == .Fresh) catch { _ => return .None }
+    let p = typed.inside(up)
+    if p.is_rename(n.folder) { return if p.name == n.name { .None } else { .Some((up.child(std.bytes.of_str(p.name))?, false)) } }
+    let .Some(to) = p.start(up) else { return .None }
+    for f in p.folders { to = to.child(std.bytes.of_str(f))? }
+    .Some((to.child(std.bytes.of_str(p.name))?, p.folder && !n.folder))
+}
+
+/// A name was typed. True if something is done about it.
+pub fn named(mut ui: strata.ui.Ui, mut app: strata.view.App, n: ToName, text: str) -> bool needs { strata.sys.Sys } {
+    let .Some((to, folder)) = wanted(n, text) else { return false }
+    let .Some(from) = n.at.path() else { return false }
+    if app.act.desk.in_front(n.tab) { say_busy(mut app, n.tab); return false }
+    if to.parent() == n.at.parent() { app.act.renaming = .Some(Renaming { at: n.at.clone(), name: to.display_name(), until: std.i64.MAX }) }
+    queue(mut app, Order { tab: n.tab, kind: .Name, work: .Name { from: from.to_vec(), to: to.text.clone(), folder, fresh: n.naming == .Fresh }, items: [n.at.clone()], to: to.parent(), naming: n.naming }, ui.now)
+    true
+}
+/// Another name was given, or couldn't be.
+fn after_naming(mut app: strata.view.App, t: Option<u64>, o: Order, good: bool, made: [strata.fs.Location], now: i64) {
+    if app.act.renaming is .Some(r) && r.at == o.items[0] { app.act.renaming = if good { .Some(Renaming { until: now + NAME_COMES, ..r.clone() }) } else { .None } }
+    if !good || made.is_empty() || made[0].parent() == o.items[0].parent() { return }
+    // It went to another folder: shown there if that is open.
+    if t is .Some(t) && made[0].parent() is .Some(up) && app.win.tabs[t].b.depth_of(up) is .Some(_) { let _ = app.win.tabs[t].b.reveal(up, [made[0].clone()], app.files.types) }
+}
