@@ -1,0 +1,324 @@
+/// One process for all windows of the session: a second start hands over what it was started with
+/// and ends. Desktops start the program, open files with it and show items in their folder through
+/// the same name on the session's bus, the way GApplication does it.
+namespace strata.launch
+
+pub const NAME: str = "io.github.lgse.Strata"
+const PATH: str = "/io/github/lgse/Strata"
+const SHOWER: str = "org.freedesktop.FileManager1"
+const SHOWER_PATH: str = "/org/freedesktop/FileManager1"
+const GTK: str = "org.gtk.Application"
+const DESKTOP: str = "org.freedesktop.Application"
+const ACTIONS: str = "org.gtk.Actions"
+/// Where the process that hands over hears what is to be printed for it.
+const BACK_PATH: str = "/org/gtk/Application/CommandLine"
+const BACK: str = "org.gtk.private.CommandLine"
+
+/// How long the bus has to answer, and the process that runs already.
+const BUS_WAIT: i64 = 5000
+const HAND_WAIT: i64 = 30_000
+const TRIES: u32 = 3
+
+/// What a start was given.
+pub struct Start {
+    /// With the program's name first.
+    pub args: Vec<Vec<u8>>,
+    pub cwd: Vec<u8>,
+    pub token: str = "",
+    pub startup: str = "",
+}
+
+/// The name on the bus and what comes for it. Without a bus it does nothing: then each start has its
+/// own process.
+pub struct Instance {
+    priv bus: strata.bus.Bus,
+    priv objects: Vec<strata.bus.Object>,
+    /// The windows that others asked for and nobody opened yet.
+    pub asked: Vec<Asked> = [],
+}
+
+/// What becomes of a start.
+pub enum Claim {
+    /// It runs, and hears of all that follow.
+    Here(Instance),
+    /// Another process took it over, or it failed: end with this.
+    Done(u8),
+}
+
+/// What this process was started with. The arguments that `std.os.args` has are text; files' names
+/// need not be.
+pub fn Start.own() -> Start needs { strata.sys.Sys } {
+    let all = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/proc/self/cmdline", mut all)
+    let args: Vec<Vec<u8>> = []
+    let d = all.view_of()
+    let from: u64 = 0
+    while from < d.len() {
+        let end = std.bytes.find_byte(d, from, d.len(), 0)
+        args.push(d[from..end].to_vec())
+        from = end + 1
+    }
+    Start { args, cwd: strata.sys.cwd(), token: strata.sys.env("XDG_ACTIVATION_TOKEN"), startup: strata.sys.env("DESKTOP_STARTUP_ID") }
+}
+
+/// The arguments without the program's name.
+pub fn Start.rest(s: Start) -> [Vec<u8>] from { s } { if s.args.is_empty() { s.args.view_of() } else { s.args.view_of()[1..s.args.len()] } }
+
+/// What lets a window come to the front.
+priv fn front(token: str, startup: str) -> str { if token.is_empty() { startup.clone() } else { token.clone() } }
+
+/// Takes the name, or hands the start over to who has it. With `service`, the bus started the program
+/// and the call that it did that for comes next.
+pub fn claim(start: Start, service: bool, address: str) -> Claim needs { strata.sys.Sys } {
+    let gone = "the running instance kept going away"
+    for _ in 0..TRIES {
+        let one = Instance { bus: strata.bus.Bus.connect(address), objects: objects() }
+        let has = one.take_name()
+        if has is .Taken {
+            if service { one.bus.close(); return .Done(0) }
+            let answer = one.hand_over(start)
+            one.bus.close()
+            match move answer {
+                .Ended(status) => return .Done(status),
+                .Gone(why) => { gone = why; continue },
+                .Failed(why) => { gone = why; break },
+            }
+        }
+        if !service {
+            for o in move openings(start.rest(), start.cwd, false) { one.asked.push(Asked { opening: o, token: front(start.token, start.startup) }) }
+        }
+        return .Here(one)
+    }
+    let _ = strata.sys.put(2, "$NAME: could not reach the running instance: $gone\n")
+    .Done(1)
+}
+
+/// The bus's answer to the names, or that there is no bus: then the program runs alone.
+priv fn Instance.take_name(mut n: Instance) -> strata.bus.Owning needs { strata.sys.Sys } {
+    if !n.bus.connected() { return .Owner }
+    let asked = n.bus.own(NAME, strata.bus.DONT_QUEUE, BUS_WAIT)
+    let .Some(answer) = n.bus.wait_for(asked) else { n.bus.close(); return .Owner }
+    if answer.kind != strata.bus.ANSWER { n.bus.close(); return .Owner }
+    if strata.bus.owning(answer) != .Owner { return .Taken }
+    // Where another file manager has this one, it comes here when that ends.
+    let _ = n.bus.own(SHOWER)
+    n.bus.flush()
+    .Owner
+}
+
+// ---- handing over
+
+priv enum Answer { Ended(u8), Gone(str), Failed(str) }
+
+/// "a{sv}" with where a start comes from.
+priv fn write_origin(mut o: strata.bus.Body, start: Start) {
+    let all = o.open(8)
+    if !start.cwd.is_empty() { o.entry("cwd", "ay"); o.bytes(start.cwd, true) }
+    if !start.token.is_empty() { o.entry("activation-token", "s"); o.text(start.token) }
+    if !start.startup.is_empty() { o.entry("desktop-startup-id", "s"); o.text(start.startup) }
+    o.close(all)
+}
+
+priv fn Instance.hand_over(mut n: Instance, start: Start) -> Answer needs { strata.sys.Sys } {
+    let o = strata.bus.Body.new()
+    o.text(BACK_PATH)
+    let list = o.open(4)
+    for a in start.args { o.bytes(a, true) }
+    o.close(list)
+    write_origin(mut o, start)
+    let asked = n.bus.call(NAME, PATH, GTK, "CommandLine", "oaaya{sv}", o, 0, HAND_WAIT)
+    n.bus.flush()
+    loop {
+        for m in move n.bus.receive() {
+            if m.kind == strata.bus.CALL {
+                // What the other process has to say here.
+                if m.path == BACK_PATH && m.interface == BACK && m.signature == "s" && (m.member == "Print" || m.member == "PrintError") {
+                    let at: u64 = 0
+                    let _ = strata.sys.put(if m.member == "Print" { 1 } else { 2 }, strata.bus.text(m.body, mut at))
+                    n.bus.answer(m, "", strata.bus.Body.new())
+                } else { n.bus.refuse(m) }
+                n.bus.flush()
+                continue
+            }
+            if m.reply_to != asked { continue }
+            if m.kind == strata.bus.ANSWER {
+                let at: u64 = 0
+                return .Ended((strata.bus.number(m.body, mut at) & 0xff).to_u8())
+            }
+            let text = "${m.error}: ${m.error_text()}"
+            return if is_gone(m.error, m.error_text()) { .Gone(text) } else { .Failed(text) }
+        }
+        if !n.bus.connected() && n.bus.due() == std.i64.MAX { return .Gone("the session bus closed") }
+        n.bus.rest()
+    }
+    .Failed("")
+}
+
+/// The process ended before it answered: this one may take its place.
+fn is_gone(error: str, text: str) -> bool {
+    if error == "org.freedesktop.DBus.Error.NoReply" { return text.contains("disconnected") }
+    for e in ["ServiceUnknown", "NameHasNoOwner", "UnknownObject", "Disconnected"] { if error == "org.freedesktop.DBus.Error.$e" { return true } }
+    false
+}
+
+/// Waits for the bus until it has something, or an answer is overdue.
+priv fn strata.bus.Bus.rest(mut b: strata.bus.Bus) needs { strata.sys.Sys } {
+    b.flush()
+    if !b.connected() { return }
+    let left = std.num.clamp(b.due() - strata.sys.now_ms(), 0, 1000)
+    let _ = strata.sys.wait(b.fd, left.to_i32(), b.events())
+}
+/// The answer to a call that was made with a time to wait.
+priv fn strata.bus.Bus.wait_for(mut b: strata.bus.Bus, asked: u32) -> Option<strata.bus.Message> needs { strata.sys.Sys } {
+    loop {
+        b.flush()
+        for m in move b.receive() { if m.reply_to == asked { return .Some(m) } }
+        if !b.connected() { return .None }
+        b.rest()
+    }
+    .None
+}
+
+// ---- what others can call
+
+priv fn objects() -> Vec<strata.bus.Object> {
+    let start = "platform_data a{sv}"
+    [
+        strata.bus.Object { path: PATH, interfaces: [
+            strata.bus.Interface { name: GTK, methods: [
+                strata.bus.Method { name: "Activate", input: start.clone() },
+                strata.bus.Method { name: "Open", input: "uris as, hint s, $start" },
+                strata.bus.Method { name: "CommandLine", input: "path o, arguments aay, $start", output: "exit_status i" },
+            ] },
+            strata.bus.Interface { name: DESKTOP, methods: [
+                strata.bus.Method { name: "Activate", input: start.clone() },
+                strata.bus.Method { name: "Open", input: "uris as, $start" },
+                strata.bus.Method { name: "ActivateAction", input: "action_name s, parameter av, $start" },
+            ] },
+            strata.bus.Interface { name: ACTIONS, methods: [
+                strata.bus.Method { name: "List", output: "list as" },
+                strata.bus.Method { name: "Describe", input: "action_name s", output: "description (bgav)" },
+                strata.bus.Method { name: "DescribeAll", output: "descriptions a{s(bgav)}" },
+                strata.bus.Method { name: "Activate", input: "action_name s, parameter av, $start" },
+            ] },
+        ] },
+        strata.bus.Object { path: SHOWER_PATH, interfaces: [
+            strata.bus.Interface { name: SHOWER, methods: [
+                strata.bus.Method { name: "ShowFolders", input: "URIs as, StartupId s" },
+                strata.bus.Method { name: "ShowItems", input: "URIs as, StartupId s" },
+                strata.bus.Method { name: "ShowItemProperties", input: "URIs as, StartupId s" },
+            ] },
+        ] },
+    ]
+}
+
+/// What stands in "a{sv}" about where a start comes from.
+priv fn read_origin(d: [u8], mut at: u64) -> (Vec<u8>, str) {
+    let cwd: Vec<u8> = []
+    let token = ""
+    let startup = ""
+    let end = strata.bus.items(d, mut at, '{')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let v = strata.bus.value(d, mut at)
+        if key == "cwd" { cwd = v.bytes() }
+        if key == "activation-token" { token = v.text() }
+        if key == "desktop-startup-id" { startup = v.text() }
+    }
+    (cwd, front(token, startup))
+}
+
+pub fn Instance.fds(n: Instance) -> Vec<i32> { if n.bus.connected() { [n.bus.fd] } else { [] } }
+pub fn Instance.due(n: Instance) -> i64 { if n.asked.is_empty() { n.bus.due() } else { 0 } }
+
+/// Takes what came from the bus: windows that are asked for go to `asked`.
+pub fn Instance.take(mut n: Instance) needs { strata.sys.Sys } {
+    if !n.bus.connected() { return }
+    for m in move n.bus.receive() {
+        if m.kind != strata.bus.CALL { continue }
+        if n.bus.serve(m, n.objects) { continue }
+        n.answer(m)
+    }
+    n.bus.flush()
+}
+
+priv fn Instance.answer(mut n: Instance, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let at: u64 = 0
+    let none = strata.bus.Body.new()
+    let d = m.body.view_of()
+    if m.path == SHOWER_PATH {
+        let uris = strata.bus.texts(d, mut at)
+        let token = strata.bus.text(d, mut at)
+        let how: Reveals = if m.member == "ShowFolders" { .Folders } else if m.member == "ShowItems" { .Items } else { .Properties }
+        for o in move reveals(how, uris) { n.asked.push(Asked { opening: o, token: token.clone() }) }
+        n.bus.answer(m, "", none)
+        return
+    }
+    if m.member == "Activate" && m.signature == "a{sv}" {
+        let (_, token) = read_origin(d, mut at)
+        n.asked.push(Asked { opening: .Present, token })
+        n.bus.answer(m, "", none)
+        return
+    }
+    if m.member == "Open" {
+        let uris = strata.bus.texts(d, mut at)
+        if m.signature == "assa{sv}" { let _ = strata.bus.text(d, mut at) }
+        let (_, token) = read_origin(d, mut at)
+        for u in uris { n.asked.push(Asked { opening: opening_of_uri(u), token: token.clone() }) }
+        n.bus.answer(m, "", none)
+        return
+    }
+    if m.member == "CommandLine" {
+        let _ = strata.bus.text(d, mut at)
+        let args: Vec<Vec<u8>> = []
+        let end = strata.bus.items(d, mut at, 'a')
+        while at < end { args.push(strata.bus.path_bytes(d, mut at)) }
+        let (cwd, token) = read_origin(d, mut at)
+        if !args.is_empty() { args.drop_front(1) }
+        for o in move openings(args, cwd, true) { n.asked.push(Asked { opening: o, token: token.clone() }) }
+        let o = strata.bus.Body.new()
+        o.int(0)
+        n.bus.answer(m, "i", o)
+        return
+    }
+    // There are no actions.
+    if m.member == "List" { let o = strata.bus.Body.new(); o.texts([]); n.bus.answer(m, "as", o); return }
+    if m.member == "DescribeAll" { let o = strata.bus.Body.new(); let all = o.open(8); o.close(all); n.bus.answer(m, "a{s(bgav)}", o); return }
+    n.bus.fail(m, "org.freedesktop.DBus.Error.InvalidArgs", "Unknown action “${strata.bus.text(d, mut at)}”")
+}
+
+/// The last window closed. A start that came just before isn't lost: when this answers false, open
+/// what is in `asked` and go on. Else the name is given away and the program ends.
+pub fn Instance.leave(mut n: Instance) -> bool needs { strata.sys.Sys } {
+    n.take()
+    if !n.asked.is_empty() { return false }
+    if !n.bus.connected() { return true }
+    n.bus.disown(SHOWER)
+    n.bus.disown(NAME)
+    // What was sent to the name before that is here when the bus answers.
+    let asked = n.bus.has_owner(NAME, 1000)
+    n.bus.flush()
+    let there = false
+    while !there && n.bus.connected() {
+        for m in move n.bus.receive() {
+            if m.reply_to == asked { there = true }
+            if m.kind == strata.bus.CALL && !n.bus.serve(m, n.objects) { n.answer(m) }
+        }
+        if !there { n.bus.rest() }
+    }
+    n.bus.flush()
+    if n.asked.is_empty() { n.bus.close(); return true }
+    let _ = n.take_name()
+    false
+}
+
+/// Waits for the call that the bus started the program for.
+pub fn Instance.wait_first(mut n: Instance, ms: i64) needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + ms
+    while n.asked.is_empty() && n.bus.connected() {
+        let left = end - strata.sys.now_ms()
+        if left <= 0 { return }
+        if strata.sys.wait(n.bus.fd, left.to_i32(), n.bus.events()) { n.take() }
+    }
+}

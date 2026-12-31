@@ -1,0 +1,73 @@
+namespace strata.launch
+
+priv fn raw(d: [u8]) -> Vec<u8> { let out: Vec<u8> = []; out.push_bytes(d); out }
+priv fn argv(list: [str]) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for s in list { out.push(raw(s)) }; out }
+priv fn wanted(list: [str]) -> str { match try read(argv(list)) { .Ok(w) => word(w), .Err(e) => e.why } }
+priv fn word(w: Wanted) -> str { match w { .Open => "open", .Unlock => "unlock", .Service => "service", .Version => "version", .Help => "help" } }
+priv fn path(p: [u8]) -> Opening { .Argument(strata.fs.Location.local(p)) }
+
+test "the command line says what a start is for" {
+    assert wanted([]) == "open"
+    assert wanted(["/srv/files", "--", "-x", "--"]) == "open"
+    assert wanted(["--help", "--version"]) == "help"
+    assert wanted(["--version", "/srv/files"]) == "version"
+    assert wanted(["-V"]) == "version"
+    assert wanted(["/srv/files", "--version"]) == "unknown option --version"
+    assert wanted(["/srv/files", "-V"]) == "unknown option -V"
+    assert wanted(["--", "--version"]) == "open"
+    assert wanted(["--qa"]) == "unknown option --qa"
+    assert wanted(["-"]) == "open"
+    assert wanted(["--gapplication-service"]) == "service"
+    assert wanted(["--gapplication-service", "/srv/files"]) == "--gapplication-service takes no directory"
+    assert wanted(["--unlock-volume", "/dev/sdb1"]) == "unlock"
+    assert wanted(["--unlock-volume=01234567-89ab-cdef-0123-456789abcdef"]) == "unlock"
+    assert wanted(["--unlock-volume", "sdb1", "--unlock-volume", "/dev/sdb1"]) == "unlock"
+    assert wanted(["--unlock-volume"]) == "invalid --unlock-volume operand"
+    assert wanted(["--unlock-volume="]) == "invalid --unlock-volume operand"
+    assert wanted(["--unlock-volume=/dev/sdb1", "/srv/files"]) == "cannot combine --unlock-volume with file arguments"
+    assert wanted(["--unlock-volume", "/dev/sdb1", "--gapplication-service"]) == "cannot combine --unlock-volume with --gapplication-service"
+    assert wanted(["--", "--unlock-volume=foo"]) == "open"
+    // Bytes that are no text are a name, but not in an option's value.
+    let name: Vec<u8> = raw(b"-caf\xe9")
+    assert read([name])? == .Open
+    let bad: Vec<u8> = raw(b"--unlock-volume=/dev/sdb\xff")
+    let refused = try read([bad.clone()])
+    assert refused is .Err(_)
+    assert read([bad, raw(b"--unlock-volume"), raw(b"/dev/sdb1")])? == .Unlock
+}
+
+test "arguments become places, whatever their bytes are" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let cwd = b"/srv/launch"
+        assert openings([], cwd, false) == [Opening.Plain]
+        assert openings([], cwd, true) == [Opening.Present]
+        assert openings(argv(["first", "/srv/second", "../up/./x/"]), cwd, true) == [path(b"/srv/launch/first"), path(b"/srv/second"), path(b"/srv/up/x")]
+        assert openings([raw(b"caf\xe9")], cwd, true) == [path(b"/srv/launch/caf\xe9")]
+        assert openings(argv(["file:///srv/third%20one"]), cwd, false) == [path(b"/srv/third one")]
+        assert openings(argv(["--unknown", "--", "-dashed", "--"]), cwd, true) == [path(b"/srv/launch/-dashed"), path(b"/srv/launch/--")]
+        assert openings(argv(["--unknown"]), cwd, false) == [Opening.Plain]
+        assert openings(argv(["--unlock-volume", "/dev/sda1", "--unlock-volume=/dev/sdb1"]), cwd, true) == [Opening.Unlock("/dev/sdb1")]
+        assert openings(argv(["--", "--unlock-volume=/dev/sdb1"]), cwd, true) == [path(b"/srv/launch/--unlock-volume=/dev/sdb1")]
+        assert openings(argv(["sftp://host/a%20b", "trash:///"]), cwd, true) == [Opening.Argument(strata.fs.Location.uri("sftp://host/a%20b")), Opening.Argument(strata.fs.Location.uri("trash:///"))]
+        // Passwords neither stay in places nor are shown.
+        assert openings(argv(["sftp://me:secret@host/a"]), cwd, true) == [Opening.Argument(strata.fs.Location.uri("sftp://me@host/a"))]
+        assert openings(argv(["mtp://[]/"]), cwd, false) == [Opening.Unavailable("mtp://[]/")]
+        assert openings(argv(["gphoto2://u:p@[usb:001,004]/"]), cwd, true) == [Opening.Unavailable("gphoto2://[usb:001,004]/")]
+        assert openings(argv(["/srv/valid", "smb://user:secret@[usb:001,002]/My Share?tok=1#f"]), cwd, false) == [path(b"/srv/valid"), Opening.Unavailable("smb://[usb:001,002]/My Share")]
+    } }
+}
+
+priv fn local(p: str) -> strata.fs.Location { strata.fs.Location.local(p) }
+
+test "other programs' items are shown by folder" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        assert reveals(.Folders, ["file:///home/user/Downloads"]) == [Opening.Reveal { folder: local("/home/user/Downloads"), items: [], properties: false }]
+        assert reveals(.Items, ["file:///home/user/Downloads/first.md", "file:///home/user/Pictures/photo.png", "file:///home/user/Downloads/second.md"]) == [
+            Opening.Reveal { folder: local("/home/user/Downloads"), items: [local("/home/user/Downloads/first.md"), local("/home/user/Downloads/second.md")], properties: false },
+            Opening.Reveal { folder: local("/home/user/Pictures"), items: [local("/home/user/Pictures/photo.png")], properties: false }]
+        assert reveals(.Properties, ["file:///a/example.md"]) == [Opening.Reveal { folder: local("/a"), items: [local("/a/example.md")], properties: true }]
+        assert reveals(.Items, ["file:///"]) == [Opening.Reveal { folder: local("/"), items: [], properties: false }]
+        assert reveals(.Items, ["sftp://host/home/user/notes.txt"]) == [Opening.Reveal { folder: strata.fs.Location.uri("sftp://host/home/user"), items: [strata.fs.Location.uri("sftp://host/home/user/notes.txt")], properties: false }]
+        assert reveals(.Folders, ["mtp:udi=/org/kde/solid/udev/sys/devices/nonexistent", "smb://[usb:001,002]/share"]) == []
+    } }
+}

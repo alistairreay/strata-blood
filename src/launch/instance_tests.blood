@@ -1,0 +1,124 @@
+namespace strata.launch
+
+priv fn start(list: [str]) -> Start { Start { args: argv(list), cwd: raw("/srv/launch"), token: "tok" } }
+priv fn here(c: Claim) -> bool { c is .Here(_) }
+
+/// Lets the one that runs work while another process calls it.
+priv fn serve_for(mut n: Instance, ms: i64) needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + ms
+    while strata.sys.now_ms() < end {
+        if n.bus.fd >= 0 && strata.sys.wait(n.bus.fd, 20, n.bus.events()) { n.take() }
+    }
+}
+/// A call to the one that runs, and its answer.
+priv fn call(mut b: strata.bus.Bus, mut n: Instance, name: str, path: str, interface: str, member: str, signature: str, body: strata.bus.Body) -> Option<strata.bus.Message> needs { strata.sys.Sys } {
+    let asked = b.call(name, path, interface, member, signature, body, 0, 3000)
+    b.flush()
+    for _ in 0..100 {
+        if strata.sys.wait(n.bus.fd, 10, n.bus.events()) { n.take() }
+        for m in move b.receive() { if m.reply_to == asked { return .Some(m) } }
+    }
+    .None
+}
+priv fn folder(o: Asked) -> str { match o.opening { .Argument(l) => l.display(), .Reveal { folder: f, items, properties } => "${f.display()} ${items.len()} $properties", .Present => "present", .Plain => "plain", .Unavailable(s) => "no $s", .Unlock(s) => "unlock $s" } }
+
+test "one process has the name, and hears of the starts after it" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-launch")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some(stage) = strata.bus.Stage.start(dir.path()) else { std.r#test.TempDir.close_quiet(move dir); return }
+        let .Here(first) = claim(start(["strata", "one"]), false, stage.address) else { stage.stop(); std.r#test.TempDir.close_quiet(move dir); assert false; return }
+        let n = first
+        assert n.asked.len() == 1 && folder(n.asked[0]) == "/srv/launch/one" && n.asked[0].token == "tok"
+        n.asked.clear()
+        // The bus started a second one for a call: it isn't needed.
+        let idle = claim(start(["strata", "--gapplication-service"]), true, stage.address)
+        assert idle is .Done(0)
+
+        let b = stage.join()
+        // As a start that hands over does it.
+        let o = strata.bus.Body.new()
+        o.text(BACK_PATH)
+        let list = o.open(4)
+        for a in argv(["strata", "two", "/three"]) { o.bytes(a, true) }
+        o.close(list)
+        write_origin(mut o, start([]))
+        let told = call(mut b, mut n, NAME, PATH, GTK, "CommandLine", "oaaya{sv}", o)
+        assert told is .Some(_)
+        if told is .Some(m) { assert m.kind == strata.bus.ANSWER && m.signature == "i" }
+        assert n.asked.len() == 2 && folder(n.asked[0]) == "/srv/launch/two" && folder(n.asked[1]) == "/three" && n.asked[1].token == "tok"
+        n.asked.clear()
+        // What desktops call.
+        let e = strata.bus.Body.new()
+        write_origin(mut e, Start { args: [], cwd: [], startup: "s1" })
+        let _ = call(mut b, mut n, NAME, PATH, DESKTOP, "Activate", "a{sv}", e)
+        assert n.asked.len() == 1 && folder(n.asked[0]) == "present" && n.asked[0].token == "s1"
+        n.asked.clear()
+        let f = strata.bus.Body.new()
+        f.texts(["file:///a%20b", "mtp://[]/"])
+        write_origin(mut f, start([]))
+        let _ = call(mut b, mut n, NAME, PATH, DESKTOP, "Open", "asa{sv}", f)
+        assert n.asked.len() == 2 && folder(n.asked[0]) == "/a b" && folder(n.asked[1]) == "no mtp://[]/"
+        n.asked.clear()
+        // Browsers show downloads by this name.
+        let s = strata.bus.Body.new()
+        s.texts(["file:///d/one", "file:///d/two"])
+        s.text("t2")
+        let _ = call(mut b, mut n, SHOWER, SHOWER_PATH, SHOWER, "ShowItems", "ass", s)
+        assert n.asked.len() == 1 && folder(n.asked[0]) == "/d 2 false" && n.asked[0].token == "t2"
+        n.asked.clear()
+        let nothing = call(mut b, mut n, NAME, PATH, ACTIONS, "List", "", strata.bus.Body.new())
+        assert nothing is .Some(_)
+        // A wrong call is refused, and nothing opens.
+        let wrong = call(mut b, mut n, NAME, PATH, GTK, "Open", "s", { let w = strata.bus.Body.new(); w.text("x"); w })
+        if wrong is .Some(m) { assert m.kind == strata.bus.ERROR }
+        assert n.asked.is_empty()
+
+        // The last window closes: the name is free, and the next start has it.
+        assert n.leave()
+        let next = claim(start(["strata"]), false, stage.address)
+        assert here(next)
+        if move next is .Here(x) { let last = x; assert folder(last.asked[0]) == "plain"; last.asked.clear(); assert last.leave() }
+        b.close()
+        stage.stop()
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}
+
+test "a start that comes while the last window closes isn't lost" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-leave")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some(stage) = strata.bus.Stage.start(dir.path()) else { std.r#test.TempDir.close_quiet(move dir); return }
+        let .Here(first) = claim(start(["strata"]), false, stage.address) else { stage.stop(); std.r#test.TempDir.close_quiet(move dir); assert false; return }
+        let n = first
+        n.asked.clear()
+        let b = stage.join()
+        let e = strata.bus.Body.new()
+        write_origin(mut e, start([]))
+        let _ = b.call(NAME, PATH, GTK, "Activate", "a{sv}", e, 0, 3000)
+        b.flush()
+        let _ = b.reply(b.has_owner(NAME, 1000))
+        assert !n.leave() && n.asked.len() == 1
+        // It has the name again.
+        n.asked.clear()
+        let owned = b.has_owner(NAME, 1000)
+        let answer = b.reply(owned)
+        if answer is .Some(m) { let at: u64 = 0; assert strata.bus.flag(m.body, mut at) }
+        assert n.leave()
+        b.close()
+        stage.stop()
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}
+
+test "without a bus each start has its own process" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let alone = claim(start(["strata", "/x"]), false, "unix:path=/nonexistent/bus")
+        let .Here(one) = move alone else { assert false; return }
+        let n = one
+        assert folder(n.asked[0]) == "/x" && n.fds().is_empty() && n.leave() == false
+        n.asked.clear()
+        assert n.leave()
+        assert is_gone("org.freedesktop.DBus.Error.NoReply", "Message recipient disconnected from message bus without replying") && !is_gone("org.freedesktop.DBus.Error.NoReply", "Timeout was reached")
+        assert is_gone("org.freedesktop.DBus.Error.ServiceUnknown", "") && !is_gone("org.freedesktop.DBus.Error.AccessDenied", "")
+    } }
+}

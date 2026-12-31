@@ -1,0 +1,190 @@
+/// The command line: what a start of the program is for, and what it asks the program to open.
+/// Arguments are bytes, as names of files need not be UTF-8.
+namespace strata.launch
+
+pub const USAGE: str = "usage: strata [PATH...|--unlock-volume DEVICE|--version]"
+/// D-Bus starts the program with it: no window until the call that started it is there.
+const SERVICE: str = "--gapplication-service"
+const UNLOCK: str = "--unlock-volume"
+
+@derive(Copy, Eq)
+pub enum Wanted { Open, Unlock, Service, Version, Help }
+
+/// Why the arguments can't be used.
+@derive(Show, Eq)
+pub struct BadUse { pub why: str }
+
+/// What the program is asked for. The arguments come without its own name.
+pub fn read(args: [Vec<u8>]) -> Wanted fails { BadUse } {
+    if !args.is_empty() && (args[0].eq(b"--version") || args[0].eq(b"-V")) { return .Version }
+    let paths: u64 = 0
+    let service = false
+    // The last volume that is named counts.
+    let volume: Option<Option<str>> = .None
+    let ended = false
+    let i: u64 = 0
+    while i < args.len() {
+        let one = args[i].view_of()
+        i += 1
+        if !ended { if inline_volume(one) is .Some(v) { volume = .Some(volume_in(v)); continue } }
+        if ended || !is_option(one) { paths += 1; continue }
+        let name = std.text.from_utf8_lossy(one)
+        if name == "--" { ended = true }
+        else if name == "--help" || name == "-h" { return .Help }
+        else if name == "--portal" { fail BadUse { why: "--portal is not in this version: it can't be the file chooser of other programs" } }
+        else if name == SERVICE { service = true }
+        else if name == UNLOCK {
+            if i >= args.len() { fail BadUse { why: "invalid $UNLOCK operand" } }
+            volume = .Some(volume_in(args[i].view_of()))
+            i += 1
+        } else { fail BadUse { why: "unknown option $name" } }
+    }
+    if volume is .Some(v) {
+        if service { fail BadUse { why: "cannot combine $UNLOCK with $SERVICE" } }
+        if paths > 0 { fail BadUse { why: "cannot combine $UNLOCK with file arguments" } }
+        if v.is_none() { fail BadUse { why: "invalid $UNLOCK operand" } }
+        return .Unlock
+    }
+    if service { if paths > 0 { fail BadUse { why: "$SERVICE takes no directory" } }; return .Service }
+    .Open
+}
+
+/// A name that isn't UTF-8 is that of a file, whatever it begins with.
+priv fn is_option(a: [u8]) -> bool { a.len() > 1 && a[0] == '-' && a.is_valid_utf8() }
+
+/// What comes after `--unlock-volume=`.
+priv fn inline_volume(a: [u8]) -> Option<[u8]> from { a } {
+    let n = UNLOCK.len()
+    if a.len() > n && a[n] == '=' && a.starts_with(UNLOCK) { .Some(a[n + 1..a.len()]) } else { .None }
+}
+
+/// A volume by the path of its device or by the UUID of its encryption.
+priv fn volume_in(a: [u8]) -> Option<str> {
+    if a.is_empty() || !a.is_valid_utf8() { return .None }
+    let s = std.text.from_utf8_lossy(a)
+    if a[0] == '/' { return .Some(s) }
+    // With or without dashes, in any case.
+    let digits: u64 = 0
+    for c in a { if std.text.is_ascii_hexdigit(c) { digits += 1 } else if c != '-' { return .None } }
+    if digits == 32 { .Some(std.text.ascii_lower_str(s)) } else { .None }
+}
+
+// ---- what to open
+
+/// What a window is opened for.
+@derive(Eq)
+pub enum Opening {
+    /// A start without anything: the tabs of the last time, or the folder to start in.
+    Plain,
+    /// The same while the program runs already.
+    Present,
+    /// A folder to go to, or a file to show in its folder.
+    Argument(strata.fs.Location),
+    /// No place can be made of it. Without passwords, for people.
+    Unavailable(str),
+    /// Another program wants these shown in their folder.
+    Reveal { folder: strata.fs.Location, items: Vec<strata.fs.Location>, properties: bool },
+    /// An encrypted volume to be unlocked: a device or a UUID.
+    Unlock(str),
+}
+
+/// A window that is asked for, with what lets it come to the front.
+pub struct Asked { pub opening: Opening, pub token: str = "" }
+
+/// What the arguments of one start ask for, wherever it was started. `handed` when that was another
+/// process than this.
+pub fn openings(args: [Vec<u8>], cwd: [u8], handed: bool) -> Vec<Opening> needs { strata.sys.Sys } {
+    let out: Vec<Opening> = []
+    let volume: Option<str> = .None
+    let ended = false
+    let i: u64 = 0
+    while i < args.len() {
+        let one = args[i].view_of()
+        i += 1
+        if !ended && one.eq(b"--") { ended = true; continue }
+        if !ended && one.eq(std.bytes.of_str(UNLOCK)) { if i < args.len() { volume = volume_in(args[i].view_of()) }; i += 1; continue }
+        if !ended { if inline_volume(one) is .Some(v) { volume = volume_in(v); continue } }
+        if !ended && is_option(one) { continue }
+        out.push(opening_of(one, cwd))
+    }
+    if volume is .Some(v) { return [Opening.Unlock(v)] }
+    if out.is_empty() { out.push(if handed { .Present } else { .Plain }) }
+    out
+}
+
+priv fn opening_of(a: [u8], cwd: [u8]) -> Opening needs { strata.sys.Sys } {
+    if a.len() > 0 && a[0] == '/' { return .Argument(strata.fs.Location { remote: false, text: strata.fs.normal_path(a) }) }
+    if has_scheme(a) { return opening_of_uri(std.text.from_utf8_lossy(a)) }
+    .Argument(strata.fs.Location { remote: false, text: strata.fs.normal_path(strata.fs.join_path(cwd, a)) })
+}
+
+/// "name:" at the beginning, as GLib reads arguments: a file "a:b" of the working directory needs "./".
+priv fn has_scheme(a: [u8]) -> bool {
+    if a.is_empty() || !std.text.is_ascii_alpha(a[0]) { return false }
+    for c in a {
+        if c == ':' { return true }
+        if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != '+' && c != '-' && c != '.' { return false }
+    }
+    false
+}
+
+pub fn opening_of_uri(uri: str) -> Opening needs { strata.sys.Sys } {
+    if place_of_uri(uri) is .Some(at) { .Argument(at) } else { .Unavailable(for_people(uri)) }
+}
+
+/// Where a URI from outside leads. A password in it isn't kept.
+priv fn place_of_uri(uri: str) -> Option<strata.fs.Location> needs { strata.sys.Sys } {
+    if strata.fs.scheme_of(uri) == "file" {
+        let .Some(path) = strata.fs.path_of_uri(uri) else { return .None }
+        return .Some(strata.fs.Location { remote: false, text: strata.fs.normal_path(path) })
+    }
+    // KDE names phones "mtp:udi=…"; that isn't looked up.
+    if !uri.contains("://") || strata.fs.Uri.parse(uri) is .None { return .None }
+    let (clean, _) = strata.fs.browser.split_secret(uri)
+    // What is in brackets is the address of a device: "[usb:001,004]". Only cameras and phones have them.
+    let is_device = clean.starts_with("mtp://[usb:") || clean.starts_with("gphoto2://[usb:")
+    if clean.contains("://[]") || (clean.contains("[usb:") && (!is_device || clean != uri)) { return .None }
+    .Some(strata.fs.Location.uri(clean))
+}
+
+/// Without a name, a password, a query and a fragment.
+priv fn for_people(uri: str) -> str {
+    let d: [u8] = uri
+    let end: u64 = 0
+    while end < d.len() && d[end] != '?' && d[end] != '#' { end += 1 }
+    let kept: Vec<u8> = []
+    for c in d[0..end] { if c >= ' ' && c != 0x7f { kept.push(c) } }
+    let out = std.text.from_utf8_lossy(kept)
+    let at = out.find("://") ?? return out
+    let rest = out[at + 3..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest[0..slash].clone()
+    loop { let n = host.find("@") ?? break; host = host[n + 1..].clone() }
+    "${out[0..at + 3]}$host${rest[slash..]}"
+}
+
+@derive(Copy, Eq)
+pub enum Reveals { Folders, Items, Properties }
+
+/// The windows for a request of `org.freedesktop.FileManager1`: one for each folder, in which all
+/// that is in it is selected.
+pub fn reveals(how: Reveals, uris: [str]) -> Vec<Opening> needs { strata.sys.Sys } {
+    let folders: Vec<strata.fs.Location> = []
+    let items: Vec<Vec<strata.fs.Location>> = []
+    for uri in uris {
+        let .Some(at) = place_of_uri(uri) else { continue }
+        let folder = at.clone()
+        let item: Option<strata.fs.Location> = .None
+        if how != .Folders {
+            // The root of a file system is in no folder.
+            if at.parent() is .Some(up) { folder = up; item = .Some(at) }
+        }
+        let n: u64 = 0
+        while n < folders.len() && folders[n] != folder { n += 1 }
+        if n == folders.len() { folders.push(folder); items.push([]) }
+        if move item is .Some(i) { items[n].push(i) }
+    }
+    let out: Vec<Opening> = []
+    for n in 0..folders.len() { out.push(.Reveal { folder: folders[n].clone(), items: items[n].clone(), properties: how == .Properties }) }
+    out
+}
