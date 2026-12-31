@@ -97,6 +97,11 @@ The package for ARMv7 is built on an x86-64 machine, with the
 the Cortex-A9 with NEON, which makes it larger: 15 MB. It was tested and used
 under emulation; nobody has run it on a device yet.
 
+Previews and small pictures of files are made in a sandbox, on every
+architecture: that needs a kernel with user namespaces, seccomp and Landlock
+(`CONFIG_SECURITY_LANDLOCK`, Linux 5.13). Without them the preview says so, and
+everything else works.
+
 ## Drawing
 
 The software draws unless it would take too long for a window of that size,
