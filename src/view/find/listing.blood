@@ -1,0 +1,187 @@
+/// What the 10xer mode does with a listing from the footer: its filter, a search in it and below
+/// it, and going to the next name that has a text in it.
+namespace strata.view.find
+
+// ---- finding a name
+
+/// What `n` and `N` go on with.
+struct Lookup {
+    text: str = "",
+    backward: bool = false,
+    /// The names show where they have the text.
+    lit: bool = false,
+}
+
+/// Where a name has these letters, as bytes from and to. All of them, or only whether there is one.
+fn places_of(name: [u8], letters: [u32], all: bool = true) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if letters.len() == 0 || name.len() < letters.len() { return out }
+    let at: u64 = 0
+    while at < name.len() {
+        let (first, step) = strata.fs.scalar(name, at)
+        if strata.fs.browser.search_letter(first) != letters[0] { at += step; continue }
+        let end = at + step
+        let k: u64 = 1
+        while k < letters.len() && end < name.len() {
+            let (c, n) = strata.fs.scalar(name, end)
+            if strata.fs.browser.search_letter(c) != letters[k] { break }
+            end += n
+            k += 1
+        }
+        if k < letters.len() { at += step; continue }
+        out.push((at, end))
+        if !all { return out }
+        at = end
+    }
+    out
+}
+
+/// The next row with these letters in its name, from the cursor on and around; the cursor's own row
+/// is the last. Without a cursor all rows are looked at, from the end when going back.
+fn next_match(c: strata.fs.browser.Column, letters: [u32], backward: bool) -> Option<u64> {
+    let len = c.rows.len()
+    let from = c.cursor_row()
+    for step in 1..len + 1 {
+        let row = if from is .Some(at) { if backward { (at + len - step) % len } else { (at + step) % len } } else if backward { len - step } else { step - 1 }
+        if !places_of(c.list.name(c.rows[row]), letters, false).is_empty() { return .Some(row) }
+    }
+    .None
+}
+
+/// Goes to the next name with the text. The selection stays.
+fn find_next(mut app: strata.view.App, backward: bool) -> bool {
+    let n = app.win.at
+    let d = app.win.tabs[n].b.active
+    if d >= app.win.tabs[n].b.columns.len() { return false }
+    let letters = strata.fs.browser.search_letters(app.find.lookup.text)
+    let .Some(row) = next_match(app.win.tabs[n].b.columns[d], letters, backward) else { return false }
+    let id = app.win.tabs[n].b.columns[d].rows[row]
+    app.win.tabs[n].b.columns[d].sel.move_cursor(id, false)
+    app.win.tabs[n].b.columns[d].look = id
+    true
+}
+/// Begins with a text from the prompt. An empty one is no reason to complain.
+fn find_text(mut app: strata.view.App, move text: str, backward: bool) needs { strata.sys.Sys } {
+    if text == "" { return }
+    app.find.lookup = Lookup { text, backward, lit: true }
+    if !find_next(mut app, backward) { missed(mut app) }
+}
+fn find_again(mut app: strata.view.App, reverse: bool) needs { strata.sys.Sys } {
+    if app.find.lookup.text == "" { flash(mut app, strata.words.t("No previous find")); return }
+    app.find.lookup.lit = true
+    if !find_next(mut app, app.find.lookup.backward != reverse) { missed(mut app) }
+}
+priv fn missed(mut app: strata.view.App) needs { strata.sys.Sys } { flash(mut app, strata.words.t1("No matches for “%{query}”", "query", app.find.lookup.text)) }
+
+// ---- the filter and the search
+
+/// The filter is open in the folder that has the keyboard.
+fn filters_here(app: strata.view.App) -> bool { app.win.tabs[app.win.at].b.here().is_some() && is_on(app, app.win.tabs[app.win.at].b.active) }
+/// A search in the folder and below it is shown there.
+fn searches_here(app: strata.view.App) -> bool { filters_here(app) && app.win.tabs[app.win.at].filter.forced && !app.win.tabs[app.win.at].filter.is_blank() }
+
+priv fn saved_text(app: strata.view.App) -> str { if app.find.saved is .Some(s) { s.clone() } else { "" } }
+/// What the filter of the folder is, also while a search is in its place.
+fn filter_text(app: strata.view.App) -> str {
+    if !filters_here(app) { return "" }
+    let f: view Filter = app.win.tabs[app.win.at].filter
+    let text = if f.forced { saved_text(app) } else { f.text.clone() }
+    if text.trim().is_empty() { "" } else { text }
+}
+
+/// Filters or searches the folder. `now` doesn't wait for more letters.
+priv fn query(mut ui: strata.ui.Ui, mut app: strata.view.App, move text: str, forced: bool, at_once: bool) needs { strata.ui.Kit, std.sys.Threads } {
+    let n = app.win.at
+    if app.win.tabs[n].b.here().is_none() { return }
+    let here = filters_here(app)
+    if text.trim().is_empty() && !forced { if here { close(mut ui, mut app) }; return }
+    if app.win.tabs[n].filter.open && !here { close(mut ui, mut app) }
+    let mode = app.win.tabs[n].mode
+    let f = std.mem.replace(mut app.win.tabs[n].filter, Filter {})
+    f.begin(app.win.tabs[n].b, mode, true, "")
+    f.quiet = true
+    let next = f.ask_for(mut app.win.tabs[n].b, text, forced, app.files.types, ui.now)
+    if at_once && f.ask_at != std.i64.MAX { f.ask_at = ui.now }
+    app.win.tabs[n].filter = f
+    drop_question(mut app, next.drop)
+    ui.again()
+}
+
+fn set_filter(mut ui: strata.ui.Ui, mut app: strata.view.App, move text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    app.find.saved = .None
+    query(mut ui, mut app, text, false, false)
+}
+fn enter_filter(mut ui: strata.ui.Ui, mut app: strata.view.App, move text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    app.find.saved = .None
+    query(mut ui, mut app, text, false, true)
+    to_results(mut ui, mut app)
+}
+/// Escape in the prompt. False if there was no filter.
+fn clear_filter(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if !filters_here(app) || app.win.tabs[app.win.at].filter.text == "" { return false }
+    close(mut ui, mut app)
+    strata.view.files.focus(mut ui, app)
+    true
+}
+
+/// The text that a prompt for a search starts with, or nothing if there is no folder to search. The
+/// filter is kept for when the search ends.
+fn begin_search(mut app: strata.view.App) -> Option<str> {
+    let t: view strata.view.Tab = app.win.tabs[app.win.at]
+    let .Some(at) = t.b.here() else { return .None }
+    if at.remote { return .None }
+    if searches_here(app) { return .Some(t.filter.text.clone()) }
+    app.find.saved = .Some(filter_text(app))
+    .Some("")
+}
+fn set_search(mut ui: strata.ui.Ui, mut app: strata.view.App, move text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    if text.trim().is_empty() { query(mut ui, mut app, saved_text(app), false, false); return }
+    end_ranges(mut app)
+    query(mut ui, mut app, text, true, false)
+}
+fn enter_search(mut ui: strata.ui.Ui, mut app: strata.view.App, move text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    if text.trim().is_empty() {
+        if !end_search(mut ui, mut app) { to_results(mut ui, mut app) }
+        return
+    }
+    query(mut ui, mut app, text, true, true)
+    to_results(mut ui, mut app)
+}
+/// Ends a search; the filter that was there before comes back. False if there was none.
+fn end_search(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let forced = app.win.tabs[app.win.at].filter.open && app.win.tabs[app.win.at].filter.forced
+    let before = std.mem.replace(mut app.find.saved, .None)
+    if !forced && before.is_none() { return false }
+    let text = before ?? ""
+    if text.trim().is_empty() { close(mut ui, mut app) } else { query(mut ui, mut app, text, false, true) }
+    to_results(mut ui, mut app)
+    true
+}
+/// Ends a filter that isn't a search.
+fn end_filter(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if app.win.tabs[app.win.at].filter.forced || !filters_here(app) || app.win.tabs[app.win.at].filter.is_blank() { return false }
+    close(mut ui, mut app)
+    true
+}
+
+/// The files get the keyboard, with the cursor on the first result when it is nowhere.
+priv fn to_results(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let n = app.win.at
+    if app.win.tabs[n].filter.shows(app.win.tabs[n].b) {
+        app.win.tabs[n].filter.lands = true
+        let f = std.mem.replace(mut app.win.tabs[n].filter, Filter {})
+        if f.is_settled(app.win.tabs[n].b) { f.land(mut app.win.tabs[n].b) }
+        app.win.tabs[n].filter = f
+    }
+    strata.view.files.focus(mut ui, app)
+}
+
+/// Ends what `v` began, everywhere in the tab. True if there was a range.
+fn end_ranges(mut app: strata.view.App) -> bool {
+    let n = app.win.at
+    let any = false
+    for d in 0..app.win.tabs[n].b.columns.len() {
+        if app.win.tabs[n].b.columns[d].keys.range is .Some(_) { app.win.tabs[n].b.columns[d].keys.range = .None; any = true }
+    }
+    any
+}

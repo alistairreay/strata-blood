@@ -1,0 +1,310 @@
+/// What the prompts of the 10xer mode start with, what they offer, and what Return does. Whatever
+/// needs the disk is an errand; its answer counts only while the prompt has the same text.
+namespace strata.view.find
+
+/// Opens the prompt of a command, or says why not.
+fn begin_prompt(mut ui: strata.ui.Ui, mut app: strata.view.App, w: Wants) needs { strata.ui.Kit, std.sys.Threads } {
+    ui.again()
+    match w {
+        .Filter => open_prompt(mut ui, mut app, Prompt { wants: w, text: filter_text(app) }),
+        .Search => {
+            let .Some(text) = begin_search(mut app) else { flash(mut app, strata.words.t("Nothing to search")); return }
+            open_prompt(mut ui, mut app, Prompt { wants: w, text })
+        },
+        .Create => {
+            let can = if strata.view.act.scene_here(app) is .Some(s) { s.can_create() } else { false }
+            if can { open_prompt(mut ui, mut app, Prompt { wants: w }) } else { flash(mut app, strata.words.t("Can’t create items here")) }
+        },
+        .Rename => begin_rename(mut ui, mut app),
+        .Move | .Copy => begin_transfer(mut ui, mut app, w),
+        _ => open_prompt(mut ui, mut app, Prompt { wants: w }),
+    }
+}
+
+/// The items a command of the 10xer mode is for: the selected ones, or the one with the cursor.
+fn targets_here(app: strata.view.App) -> Vec<strata.view.act.Item> {
+    let .Some(s) = strata.view.act.scene_here(app) else { return [] }
+    if !s.items.is_empty() { return s.items }
+    let c = app.win.tabs[app.win.at].b.columns[s.depth]
+    if c.cursor() is .Some(id) { strata.view.act.items_of(c, [id]) } else { [] }
+}
+
+priv fn begin_rename(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let n = app.win.at
+    let d = app.win.tabs[n].b.active
+    let id: Option<u32> = if d < app.win.tabs[n].b.columns.len() { app.win.tabs[n].b.columns[d].cursor() } else { .None }
+    let .Some(id) = id else { flash(mut app, strata.words.t("Nothing to rename")); return }
+    if app.win.tabs[n].b.columns[d].list.location(id).is_trash() { flash(mut app, strata.words.t("Can’t rename items here")); return }
+    let .Some(to) = strata.view.act.begin_naming(mut app, d, id) else { return }
+    let stem = strata.fs.browser.stem_len(to.name, to.folder)
+    open_prompt(mut ui, mut app, Prompt { wants: .Rename, text: to.name.clone(), naming: .Some(to) }, .Some((0, stem)))
+}
+
+priv fn begin_transfer(mut ui: strata.ui.Ui, mut app: strata.view.App, w: Wants) needs { strata.ui.Kit, std.sys.Threads } {
+    let moving = w == .Move
+    let items = targets_here(app)
+    if items.is_empty() { flash(mut app, strata.words.t(if moving { "Nothing to move" } else { "Nothing to copy" })); return }
+    if moving && !items.all(|i| strata.view.act.can_remove(i.at)) { flash(mut app, strata.words.t("Can’t move these items")); return }
+    if moving { if strata.view.act.scene_here(app) is .Some(s) { if strata.view.act.refuse_read_only(mut app, s) { return } } }
+    open_prompt(mut ui, mut app, Prompt { wants: w, items })
+}
+
+// ---- folders to choose from
+
+/// Asks for the folders that the text is about.
+fn complete(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    let here = open_here(app)
+    let home = app.home.text.clone()
+    let (wants, text) = (p.wants, "${p.text.trim()}")
+    p.pending = true
+    p.ask_at = std.i64.MAX
+    p.itself = false
+    if wants.picks_visited() {
+        let found = if wants == .Jump { app.find.history.best(p.text, here, seconds()) } else { app.find.history.recent(p.text, here) }
+        if found.is_empty() { p.hint = strata.words.t("No matching folders") }
+        let _ = p.offer(choices_of(found, here, home), true)
+        app.find.prompt = .Some(p)
+        return
+    }
+    let why = ""
+    let pick: Option<Pick> = .None
+    if !(wants == .Go && (names_server(text) || strata.fs.browser.typed_uri(text).is_some())) {
+        pick = pick_of(p.text, here, home) catch { NoPick { why: w } => { why = strata.words.t(w); Option<Pick>.None } }
+    }
+    let .Some(pick) = pick else {
+        p.hint = why
+        let _ = p.offer([], true)
+        app.find.prompt = .Some(p)
+        return
+    }
+    let hidden = app.win.tabs[app.win.at].b.options.show_hidden || asks_hidden(pick.query)
+    if p.question != 0 && (p.base != pick.base || p.hidden != hidden) { drop_question(mut app, p.question); p.question = 0 }
+    p.itself = pick.query.is_empty() && !refused_for(p).refuses(pick.base)
+    if p.itself { let _ = p.offer([choice_of(pick.base, here, home)], false) }
+    let near = pick.base == here
+    p.base = pick.base
+    p.query = pick.query
+    p.hidden = hidden
+    // Another folder is only searched when no more is typed for a moment: each letter could name another.
+    p.ask_at = if near { ui.now } else { ui.now + ELSEWHERE }
+    app.find.prompt = .Some(p)
+    if near { ask_folders(mut app) }
+}
+priv const ELSEWHERE: i64 = 150
+
+priv fn choices_of(folders: [Vec<u8>], here: [u8], home: [u8]) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for f in folders { out.push(choice_of(f, here, home)) }
+    out
+}
+
+/// Where the items can't go: into themselves, or to where they are.
+fn refused_for(p: Prompt) -> strata.fs.search.Refused {
+    let out = strata.fs.search.Refused {}
+    if p.wants == .Go { return out }
+    for i in p.items { if i.entry.kind == strata.fs.Kind.Folder && !i.at.remote { out.trees.push(i.at.text.clone()) } }
+    if p.wants == .Move && all_from(p.items) is .Some(up) { out.folder = up }
+    out
+}
+/// The folder that all of them are in.
+priv fn all_from(items: [strata.view.act.Item]) -> Option<Vec<u8>> {
+    let out: Option<Vec<u8>> = .None
+    for i in items {
+        let up = i.at.parent() ?? return .None
+        if up.remote { return .None }
+        if out is .Some(o) { if o != up.text { return .None } }
+        out = .Some(up.text)
+    }
+    out
+}
+
+fn ask_folders(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    p.ask_at = std.i64.MAX
+    if p.question == 0 {
+        let scope = strata.fs.search.Scope { roots: [p.base.clone()], hidden: p.hidden, limits: limits(app) }
+        p.question = app.find.search.open(scope, .Folders { visits: app.find.history.within(p.base, seconds()), refused: refused_for(p) })
+    }
+    app.find.search.ask(p.question, p.query)
+    app.find.prompt = .Some(p)
+}
+
+fn found_folders(mut ui: strata.ui.Ui, mut app: strata.view.App, query: str, list: strata.fs.Listing, building: bool) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    if p.ask_at != std.i64.MAX || query.trim() != p.query { app.find.prompt = .Some(p); return }
+    let (here, home) = (open_here(app), app.home.text.clone())
+    let all: Vec<Choice> = []
+    if p.itself { all.push(choice_of(p.base, here, home)) }
+    for i in 0..list.len() { all.push(choice_of(list.location(i.to_u32()).text, here, home)) }
+    p.hint = if !all.is_empty() { "" } else { strata.words.t(if building { "Searching…" } else { "No matching folders" }) }
+    let enter = p.offer(all, !building)
+    app.find.prompt = .Some(p)
+    if enter { submit(mut ui, mut app) }
+}
+
+// ---- Return
+
+fn submit(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let (wants, text, stepped) = (p.wants, p.text.clone(), p.stepped)
+    ui.again()
+    match wants {
+        .Filter => { shut_prompt(mut app); enter_filter(mut ui, mut app, text) },
+        .Search => { shut_prompt(mut app); enter_search(mut ui, mut app, text) },
+        .Find | .FindBackward => { leave_prompt(mut ui, mut app); find_text(mut app, text, wants == .FindBackward) },
+        .Jump | .Recent => {
+            let .Some(to) = p.chosen() else { remark(mut app, strata.words.t("No matching folders")); return }
+            leave_prompt(mut ui, mut app)
+            app.win.tabs[app.win.at].b.go_to(strata.fs.Location.local(to))
+        },
+        .Go | .Move | .Copy => {
+            if stepped { choose(mut ui, mut app, .None); return }
+            // A path that is there is meant, whatever is found for it.
+            if typed_folder(text, open_here(app), app.home.text) is .Some(at) { look_up(mut app, .Exists { path: at.clone() }, at) } else { wait_or_choose(mut ui, mut app) }
+        },
+        .Create => create(mut ui, mut app, text),
+        .Rename => rename(mut ui, mut app, text),
+    }
+}
+
+priv fn remark(mut app: strata.view.App, why: str, refused: bool = false) {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    p.hint = why.clone()
+    if refused { p.refused = true }
+    app.find.prompt = .Some(p)
+}
+/// Has something looked up. `about` is what for.
+priv fn look_up(mut app: strata.view.App, move e: Errand, move about: Vec<u8>) {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    p.errand = app.find.desk.send(e)
+    p.about = about
+    p.generation = app.win.tabs[app.win.at].b.generation
+    app.find.prompt = .Some(p)
+}
+/// Whether an answer is still wanted: nothing else was typed, and the tab is where it was.
+priv fn asked_for(mut app: strata.view.App, id: u64) -> bool {
+    let .Some(p) = app.find.prompt else { return false }
+    p.errand == id && p.generation == app.win.tabs[app.win.at].b.generation
+}
+
+fn heard_of_path(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64, yes: bool) needs { strata.ui.Kit, std.sys.Threads } {
+    if !asked_for(mut app, id) { return }
+    let .Some(p) = app.find.prompt else { return }
+    let at = p.about.clone()
+    if yes { choose(mut ui, mut app, .Some(at)) } else { wait_or_choose(mut ui, mut app) }
+}
+
+/// Takes the first folder, when it is known which that is.
+priv fn wait_or_choose(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    let wait = p.pending
+    if wait { p.deferred = true; p.hint = strata.words.t("Searching…") }
+    app.find.prompt = .Some(p)
+    if !wait { choose(mut ui, mut app, .None) }
+}
+
+priv fn choose(mut ui: strata.ui.Ui, mut app: strata.view.App, move typed: Option<Vec<u8>>) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let (wants, text, chosen, none) = (p.wants, p.text.clone(), p.chosen(), p.items.is_empty())
+    let blank = text.trim().is_empty()
+    if wants == .Go {
+        leave_prompt(mut ui, mut app)
+        if blank { return }
+        if typed is .None { if chosen is .Some(at) { app.win.tabs[app.win.at].b.go_to(strata.fs.Location.local(at)); return } }
+        go_typed(mut ui, mut app, text)
+        return
+    }
+    if blank || none { leave_prompt(mut ui, mut app); return }
+    let to = if typed is .Some(at) { typed } else { chosen }
+    let .Some(to) = to else {
+        let why = "No matching folders"
+        let _ = pick_of(text, open_here(app), app.home.text) catch { NoPick { why: w } => { why = w; Option<Pick>.None } }
+        remark(mut app, strata.words.t(why))
+        return
+    }
+    look_up(mut app, .Target { path: to.clone() }, to)
+}
+
+/// The same as in the location field of the header.
+priv fn go_typed(mut ui: strata.ui.Ui, mut app: strata.view.App, text: str) needs { strata.ui.Kit } {
+    let (text, _) = strata.fs.browser.split_secret(text)
+    let here = open_here(app)
+    let p = strata.fs.browser.typed_place(text, if here.is_empty() { .None } else { .Some(here) }, app.home.text) catch {
+        strata.fs.browser.BadPlace { why } => { app.shell.path.typed_for = .None; ui.toast(why, danger: true); return },
+    }
+    app.shell.path.typed = text
+    app.shell.path.typed_for = .Some(p.at.clone())
+    app.win.tabs[app.win.at].b.go_typed(p.at)
+}
+
+fn heard_of_target(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64, why: str) needs { strata.ui.Kit, std.sys.Threads } {
+    if !asked_for(mut app, id) { return }
+    let .Some(p) = app.find.prompt else { return }
+    let to = strata.fs.Location.local(p.about.clone())
+    let wrong = if why.is_empty() { strata.words.t(no_target(p, to.text)) } else { why.clone() }
+    if !wrong.is_empty() { remark(mut app, wrong); return }
+    let kind: strata.view.act.Kind = if p.wants == .Move { .Move } else { .Copy }
+    let items = strata.view.act.places_of(p.items)
+    leave_prompt(mut ui, mut app)
+    strata.view.act.transfer(mut app, app.win.tabs[app.win.at].number, items, to, kind, false, ui.now)
+}
+/// Why these items can't go into this folder, by its key; empty if they can.
+fn no_target(p: Prompt, to: [u8]) -> str {
+    for i in p.items { if i.entry.kind == strata.fs.Kind.Folder && !i.at.remote && strata.fs.path_within(to, i.at.text) { return "Can’t put a folder inside itself" } }
+    if p.wants == .Move { if all_from(p.items) is .Some(up) { if up.view_of().eq(to) { return "Already in this folder" } } }
+    ""
+}
+
+// ---- names
+
+priv fn create(mut ui: strata.ui.Ui, mut app: strata.view.App, text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    let is_folder = text.ends_with("/")
+    let name = if is_folder { "${text[0..text.len - 1]}" } else { text.clone() }
+    strata.fs.browser.check_basename(name) catch { strata.fs.browser.BadName { why } => { remark(mut app, strata.words.t(why), true); return } }
+    let scene = strata.view.act.scene_here(app)
+    let can = if scene is .Some(s) { s.can_create() } else { false }
+    if !can { leave_prompt(mut ui, mut app); flash(mut app, strata.words.t("Can’t create items here")); return }
+    let .Some(s) = scene else { return }
+    look_up(mut app, .NewName { folder: s.at.text.clone(), name, is_folder }, s.at.text.clone())
+}
+
+priv fn rename(mut ui: strata.ui.Ui, mut app: strata.view.App, text: str) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let .Some(n) = p.naming else { leave_prompt(mut ui, mut app); return }
+    let typed = strata.fs.browser.TypedPath.parse(text, n.folder, false) catch { strata.fs.browser.BadName { why } => { remark(mut app, strata.words.t(why), true); return } }
+    if strata.view.act.wanted(n, text) is .None { leave_prompt(mut ui, mut app); return }
+    let .Some(up) = n.at.parent() else { return }
+    let to = typed.inside(up)
+    let .Some(start) = to.start(up) else { return }
+    look_up(mut app, .OtherName { from: n.at.text.clone(), start: start.text, folders: to.folders.clone(), name: to.name.clone(), is_folder: to.folder, typed: text.clone() }, n.at.text.clone())
+}
+
+fn heard_of_name(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64, why: str) needs { strata.ui.Kit, std.sys.Threads } {
+    if !asked_for(mut app, id) { return }
+    if !why.is_empty() { remark(mut app, why, true); return }
+    let .Some(p) = app.find.prompt else { return }
+    let (text, folder, naming) = (p.text.clone(), p.about.clone(), p.naming.clone())
+    leave_prompt(mut ui, mut app)
+    if naming is .Some(n) { let _ = strata.view.act.named(mut ui, mut app, n, text); return }
+    make(mut ui, mut app, folder, text)
+}
+
+/// Makes a file or a folder with this name. `act` asks for a name in the row of what is new, which
+/// isn't wanted here: `forget_made` takes that back.
+priv fn make(mut ui: strata.ui.Ui, mut app: strata.view.App, folder: Vec<u8>, text: str) needs { strata.ui.Kit } {
+    let tab = app.win.tabs[app.win.at].number
+    if app.act.desk.in_front(tab) { strata.view.act.say_busy(mut app, tab); return }
+    let is_folder = text.ends_with("/")
+    let name = std.bytes.of_str(if is_folder { "${text[0..text.len - 1]}" } else { text.clone() })
+    let at = strata.fs.Location.local(folder.clone())
+    app.find.made = .Some(strata.fs.Location.local(strata.fs.join_path(folder, name)))
+    app.act.awaited = .None
+    app.act.to_name = .None
+    strata.view.act.queue(mut app, strata.view.act.Order { tab, kind: .Make, work: .Make { parent: folder.clone(), name, folder: is_folder, like: [] }, items: [], to: .Some(at) }, ui.now)
+}
+fn forget_made(mut app: strata.view.App) {
+    let .Some(at) = app.find.made else { return }
+    if app.act.to_name is .Some(n) { if n.at == at { app.act.to_name = .None; app.find.made = .None; return } }
+    if app.act.awaited is .None && !app.act.desk.is_busy() { app.find.made = .None }
+}

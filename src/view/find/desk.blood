@@ -12,6 +12,14 @@ enum Errand {
     Check { path: Vec<u8>, missing: str }
     /// The volumes whose visits aren't kept in the home folder.
     Volumes { home: Vec<u8> }
+    /// Whether there is anything with this path.
+    Exists { path: Vec<u8> }
+    /// Whether things can be put into this folder.
+    Target { path: Vec<u8> }
+    /// Whether something new can have this name.
+    NewName { folder: Vec<u8>, name: str, is_folder: bool }
+    /// Whether an item can get this path: `folders` are made for it from `start` on.
+    OtherName { from: Vec<u8>, start: Vec<u8>, folders: Vec<str>, name: str, is_folder: bool, typed: str }
 }
 enum Reply {
     Letters { all: std.Result<Vec<(u8, Vec<u8>)>, i32> }
@@ -19,6 +27,10 @@ enum Reply {
     Jump { letter: u8, to: Jump }
     Checked { path: Vec<u8>, missing: str, gone: bool }
     Volumes { roots: Vec<Vec<u8>> }
+    Exists { yes: bool }
+    /// Why not, for people; empty if nothing is wrong.
+    Target { why: str }
+    Name { why: str }
 }
 enum Jump { To(Vec<u8>), Unavailable, None, Failed(i32) }
 
@@ -31,6 +43,7 @@ linear struct Desk {
     ready: i32,
     priv threads: Vec<std.sys.Thread<()>>,
     priv last: u64 = 0,
+    priv sent: bool = false,
 }
 
 fn Desk.new() -> Desk needs { strata.sys.Sys } {
@@ -38,19 +51,24 @@ fn Desk.new() -> Desk needs { strata.sys.Sys } {
     Desk { tray: std.sync.Shared.new_mutex(Tray { left: Vec.new_linear() }), ready, threads: Vec.new_linear() }
 }
 
-/// Answers the number that the reply comes with.
-fn Desk.send(mut d: Desk, move e: Errand) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+/// Answers the number that the reply comes with. `start` has it done, after every pass.
+fn Desk.send(mut d: Desk, move e: Errand) -> u64 {
     d.last += 1
     let id = d.last
-    let idle = std.sync.Shared.with_mutex(d.tray, { mut t => t.errands.push((id, e.clone())); let was = t.busy; t.busy = true; !was })
-    if !idle { return id }
+    std.sync.Shared.with_mutex(d.tray, { mut t => t.errands.push((id, e.clone())) })
+    d.sent = true
+    id
+}
+fn Desk.start(mut d: Desk) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    if !std.mem.replace(mut d.sent, false) { return }
+    let idle = std.sync.Shared.with_mutex(d.tray, { mut t => let was = t.busy; t.busy = true; !was })
+    if !idle { return }
     while true { let t = d.threads.pop_linear() catch { _ => break }; t.join() }
     let boy = Boy { tray: d.tray.share(), ready: d.ready }
     match std.sys.Thread.spawn(move boy, std.sys.Thread.Options { name: .Some("keys"), stack_bytes: .Some(262144) }, { move b => run_errands(move b) }) {
         .Ok(t) => d.threads.push_linear(move t),
         .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; run_errands(move arg) },
     }
-    id
 }
 
 fn Desk.take(mut d: Desk) -> Vec<(u64, Reply)> needs { strata.sys.Sys } {
@@ -81,7 +99,7 @@ priv fn release_tray(move tray: std.sync.Shared<std.sync.Mutex<Tray>>) needs { s
     })
 }
 
-priv fn run_errands(move b: Boy) needs { strata.sys.Sys } {
+priv fn run_errands(move b: Boy) needs { strata.sys.Sys, strata.ops.Calls } {
     let Boy { tray, ready } = move b
     while true {
         let next: Option<(u64, Errand)> = std.sync.Shared.with_mutex(tray, { mut t =>
@@ -96,7 +114,7 @@ priv fn run_errands(move b: Boy) needs { strata.sys.Sys } {
     release_tray(move tray)
 }
 
-priv fn do_errand(e: Errand) -> Reply needs { strata.sys.Sys } {
+priv fn do_errand(e: Errand) -> Reply needs { strata.sys.Sys, strata.ops.Calls } {
     let file = strata.fs.letters_file()
     match e {
         .Letters => Reply.Letters { all: strata.fs.read_letters(file) },
@@ -104,7 +122,56 @@ priv fn do_errand(e: Errand) -> Reply needs { strata.sys.Sys } {
         .Jump { letter } => Reply.Jump { letter, to: jump_of(file, letter) },
         .Check { path, missing } => Reply.Checked { missing: missing.clone(), gone: look_at(path) is .Missing | .NotFolder, path: path.clone() },
         .Volumes { home } => Reply.Volumes { roots: strata.fs.Mounts.read().encrypted(home) },
+        .Exists { path } => { let s = strata.sys.Stat.empty(); Reply.Exists { yes: strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0 } },
+        .Target { path } => Reply.Target { why: target_problem(path) },
+        .NewName { .. } | .OtherName { .. } => Reply.Name { why: name_problem(e) },
     }
+}
+
+priv fn target_problem(path: [u8]) -> str needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) != 0 { return strata.words.t("No such folder") }
+    if s.mode & 0o170000 == 0o040000 { "" } else { strata.words.t("Not a folder") }
+}
+
+/// What is wrong with a name. The functions for that belong to operations and want what those have.
+fn name_problem(e: Errand) -> str needs { strata.sys.Sys, strata.ops.Calls } {
+    let board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>> = std.sync.Shared.new_mutex(strata.ops.Board {})
+    let mounts: std.sync.Shared<std.sync.Mutex<strata.ops.Mounts>> = std.sync.Shared.new_mutex(strata.ops.Mounts {})
+    let out = provide { strata.ops.Files.Live } { provide { strata.ops.Job.Live(board.share(), mounts.share()) } { match e {
+        .NewName { folder, name, is_folder } => new_name_problem(folder, name, is_folder),
+        .OtherName { from, start, folders, name, is_folder, typed } => other_name_problem(from, start, folders, name, is_folder, typed),
+        _ => "",
+    } } }
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release_mutex(move mounts)
+    out
+}
+priv fn new_name_problem(folder: [u8], name: str, is_folder: bool) -> str needs { strata.ops.Files, strata.ops.Job, strata.sys.Sys } {
+    let dir = strata.ops.open_folder(folder) catch { _ => return "" }
+    let why = strata.ops.typed_problem(dir, std.bytes.of_str(name), is_folder)
+    strata.ops.let_go(dir)
+    if why != "" { return why }
+    let s = strata.sys.Stat.empty()
+    let gone = strata.sys.stat(strata.sys.AT_FDCWD, strata.fs.join_path(folder, std.bytes.of_str(name)), strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0
+    if gone { "" } else { strata.words.t1("“%{name}” already exists", "name", name) }
+}
+priv fn other_name_problem(from: [u8], start: [u8], folders: Vec<str>, name: str, is_folder: bool, typed: str) -> str needs { strata.ops.Files, strata.ops.Job, strata.sys.Sys } {
+    let dir = strata.ops.open_folder(start) catch { _ => return "" }
+    let why = ""
+    let way: Vec<Vec<u8>> = []
+    let to = start.to_vec()
+    for f in folders {
+        if why == "" { why = strata.ops.typed_problem(dir, std.bytes.of_str(f), true) }
+        way.push(std.bytes.of_str(f))
+        to = strata.fs.join_path(to, std.bytes.of_str(f))
+    }
+    if why == "" { why = strata.ops.typed_problem(dir, std.bytes.of_str(name), is_folder) }
+    strata.ops.let_go(dir)
+    if why != "" { return why }
+    if strata.ops.blocked_folder(start, way) is .Some(f) { return strata.words.t1("“%{name}” is not a folder", "name", std.text.from_utf8_lossy(f)) }
+    if strata.ops.rename_taken(from, strata.fs.join_path(to, std.bytes.of_str(name))) { return strata.words.t1("“%{name}” already exists", "name", typed) }
+    ""
 }
 fn jump_of(file: [u8], letter: u8) -> Jump needs { strata.sys.Sys } {
     let all: Vec<(u8, Vec<u8>)> = match strata.fs.read_letters(file) { .Ok(all) => all, .Err(code) => return if code == 22 { .Unavailable } else { .Failed(code) } }

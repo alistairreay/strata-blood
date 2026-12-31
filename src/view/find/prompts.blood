@@ -1,0 +1,340 @@
+/// The prompts of the 10xer mode, which take the place of the footer: a line of text, for some of
+/// them with a list of folders above it. What they lead to is in `submit.blood`.
+namespace strata.view.find
+
+@derive(Copy, Eq)
+enum Wants { Find, FindBackward, Filter, Search, Go, Jump, Recent, Create, Rename, Move, Copy }
+
+fn Wants.picks_visited(w: Wants) -> bool { w == .Jump || w == .Recent }
+fn Wants.picks_folder(w: Wants) -> bool { w == .Go || w == .Move || w == .Copy }
+fn Wants.picks(w: Wants) -> bool { w.picks_visited() || w.picks_folder() }
+
+priv fn Wants.label(w: Wants, k: strata.desktop.keys.Keys) -> str needs { strata.sys.Sys } {
+    match w {
+        .Find => k.hint(.Find), .FindBackward => k.hint(.FindBackward),
+        .Filter => strata.words.t("filter:"), .Search => strata.words.t("search:"), .Go => strata.words.t("go ›"), .Jump => strata.words.t("jump ›"),
+        .Recent => strata.words.t("recent ›"), .Create => strata.words.t("create ›"), .Rename => strata.words.t("rename ›"),
+        .Move => strata.words.t("move to ›"), .Copy => strata.words.t("copy to ›"),
+    }
+}
+priv fn Wants.name(w: Wants) -> str needs { strata.sys.Sys } {
+    strata.words.t(match w {
+        .Find => "Find in this listing", .FindBackward => "Find backward in this listing", .Filter => "Filter this listing", .Search => "Search this folder and its subfolders",
+        .Go => "Go to a path or URI", .Jump => "Jump to a visited folder", .Recent => "Jump to a recently visited folder",
+        .Create => "Create a file, or a folder ending in /", .Rename => "Rename the focused item", .Move => "Move the selection to a folder", .Copy => "Copy the selection to a folder",
+    })
+}
+
+struct Prompt {
+    wants: Wants,
+    /// Each has a field of its own, so that nothing of the last text is undone into it.
+    number: u64 = 0,
+    text: str = "",
+    /// The text before the last key.
+    before: str = "",
+    hint: str = "",
+    /// What was typed can't be used; the hint says why.
+    refused: bool = false,
+    all: Vec<Choice> = [],
+    /// The chosen folder: the first, until the arrows went to another.
+    at: u64 = 0,
+    stepped: bool = false,
+    /// More folders may come. Return waits for them if it is `deferred`.
+    pending: bool = false,
+    deferred: bool = false,
+    /// The list has to be rolled to the chosen one.
+    follows: bool = false,
+    /// The field had the keyboard.
+    seen: bool = false,
+
+    /// The search for folders, or 0, and what it is about.
+    question: u64 = 0,
+    base: Vec<u8> = [],
+    query: str = "",
+    hidden: bool = false,
+    ask_at: i64 = std.i64.MAX,
+    /// The folder that was typed so far is the first one that can be chosen.
+    itself: bool = false,
+
+    /// What is moved or copied, and what gets another name.
+    items: Vec<strata.view.act.Item> = [],
+    naming: Option<strata.view.act.ToName> = .None,
+    /// What the desk was asked last, about what, and how often the tab had gone somewhere then.
+    errand: u64 = 0,
+    about: Vec<u8> = [],
+    generation: u64 = 0,
+
+    /// The arrows went to a row since the text changed, so `/` goes into that one.
+    moved: bool = false,
+    descends: Option<Into> = .None,
+}
+/// `/` was typed over the text of a filter: into the row with the cursor, or the first one.
+@derive(Copy)
+struct Into { generation: u64, at_cursor: bool }
+
+/// Another text.
+fn Prompt.edited(mut p: Prompt) {
+    p.hint = ""
+    p.refused = false
+    p.deferred = false
+    p.stepped = false
+    p.errand = 0
+}
+
+/// Folders to choose from. One that the arrows went to stays chosen. True if Return waited for this.
+fn Prompt.offer(mut p: Prompt, move all: Vec<Choice>, done: bool) -> bool {
+    let at: Option<u64> = .None
+    if p.stepped && p.at < p.all.len() { for i in 0..all.len() { if all[i].path == p.all[p.at].path { at = .Some(i); break } } }
+    p.stepped = at.is_some()
+    p.follows = p.follows || (at ?? 0) != p.at
+    p.at = at ?? 0
+    p.all = all
+    if !done { return false }
+    p.pending = false
+    std.mem.replace(mut p.deferred, false)
+}
+/// Up and Down go around.
+fn Prompt.step(mut p: Prompt, down: bool) {
+    let n = p.all.len()
+    if n == 0 { return }
+    p.at = if down { (p.at + 1) % n } else { (p.at + n - 1) % n }
+    p.stepped = true
+    p.follows = true
+    p.hint = ""
+    p.refused = false
+}
+fn Prompt.chosen(p: Prompt) -> Option<Vec<u8>> { if p.at < p.all.len() { .Some(p.all[p.at].path.clone()) } else { .None } }
+fn Prompt.refuse(mut p: Prompt, why: str) { p.hint = why.clone(); p.refused = true }
+
+priv fn Prompt.says(p: Prompt) -> str needs { strata.sys.Sys } {
+    if !p.hint.is_empty() || !p.wants.picks() || p.all.len() < 2 { return p.hint.clone() }
+    strata.words.t2("%{position} of %{count}", "position", strata.words.integer(p.at + 1), "count", strata.words.integer(p.all.len()))
+}
+
+priv fn field_of_prompt(p: Prompt) -> strata.ui.Id { strata.ui.id("prompt").at(p.number) }
+fn has_prompt(app: strata.view.App, w: Wants) -> bool { if app.find.prompt is .Some(p) { p.wants == w } else { false } }
+/// Whether the prompt has the keyboard.
+fn in_prompt(ui: strata.ui.Ui, app: strata.view.App) -> bool { if app.find.prompt is .Some(p) { ui.has_focus(field_of_prompt(p)) } else { false } }
+
+/// Opens a prompt. `select` is the part of the text that is selected; the cursor is at its end.
+fn open_prompt(mut ui: strata.ui.Ui, mut app: strata.view.App, move p: Prompt, select: Option<(u64, u64)> = .None) needs { strata.ui.Kit, std.sys.Threads } {
+    let _ = disarm(mut app)
+    shut_prompt(mut app)
+    app.find.prompts += 1
+    p.number = app.find.prompts
+    p.before = p.text.clone()
+    let id = field_of_prompt(p)
+    let (from, to) = select ?? (p.text.len, p.text.len)
+    let picks = p.wants.picks()
+    app.find.prompt = .Some(p)
+    ui.focus(id)
+    ui.select(id, from, to)
+    ui.again()
+    if picks { complete(mut ui, mut app) }
+}
+/// Closes it, whoever has the keyboard then.
+fn shut_prompt(mut app: strata.view.App) needs { strata.sys.Sys } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    drop_question(mut app, p.question)
+}
+/// Closes it, and the files get the keyboard.
+fn leave_prompt(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    shut_prompt(mut app)
+    strata.view.files.focus(mut ui, app)
+    ui.again()
+}
+
+/// Escape.
+priv fn give_up(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let (wants, text) = (p.wants, p.text.clone())
+    leave_prompt(mut ui, mut app)
+    match wants {
+        .Filter => { let _ = clear_filter(mut ui, mut app) },
+        // What was found stays; Escape once more ends it.
+        .Search => enter_search(mut ui, mut app, text),
+        .Find | .FindBackward => app.find.lookup.lit = false,
+        _ => {},
+    }
+}
+
+// ---- on the screen
+
+priv const LIST_MIN: f64 = 280.0
+priv const LIST_MAX: f64 = 560.0
+priv const LIST_ROWS: u64 = 8
+
+priv enum Pressed { Nothing, Edited, Enter, Escape, Arrow(bool) }
+
+/// The prompt takes the whole footer. False when there is none.
+pub fn prompt(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return false }
+    let id = field_of_prompt(p)
+    let r = b.trim(left: ui.look.sm, right: ui.look.sm)
+    let label = p.wants.label(app.keys)
+    let st = ui.look.ui_medium.in_color(ui.look.text_accent)
+    let _ = ui.label(r.cut_left(ui.text_width(label, st).ceil(), ui.look.sm), label, st)
+    let hint = p.says()
+    if !hint.is_empty() {
+        let small = ui.look.small.in_color(if p.refused { ui.look.danger.fg } else { ui.look.text_muted })
+        let _ = ui.label(r.cut_right(std.num.min(ui.text_width(hint, small).ceil(), std.num.max(r.w - 80.0, 0.0)), ui.look.sm), hint, small, .Start, true)
+    }
+    let field = r.center(r.w, ui.look.control)
+    let did = in_field(mut ui, mut p, id, field)
+    let taken: Option<u64> = if p.all.is_empty() { .None } else { choices(mut ui, app.keys, mut p, id, field) }
+    if taken is .Some(i) { p.at = i; p.stepped = true; p.deferred = false }
+    let away = p.seen && !ui.has_focus(id) && !ui.any_open()
+    if ui.has_focus(id) { p.seen = true }
+    app.find.prompt = .Some(p)
+    if taken is .Some(_) { submit(mut ui, mut app); return true }
+    match did {
+        .Edited => { ui.again(); on_edit(mut ui, mut app, id) },
+        .Enter => submit(mut ui, mut app),
+        .Escape => give_up(mut ui, mut app),
+        .Arrow(down) => arrow(mut ui, mut app, down),
+        .Nothing => if away { shut_prompt(mut app); ui.again() },
+    }
+    true
+}
+
+priv fn in_field(mut ui: strata.ui.Ui, mut p: Prompt, id: strata.ui.Id, b: strata.ui.Box) -> Pressed needs { strata.ui.Kit } {
+    let again = if ui.stroke() is .Some(k) { k.repeat } else { false }
+    let did: Pressed = .Nothing
+    if ui.own_key(id, "Up|KP_Up|Shift+Up|Shift+KP_Up") { did = .Arrow(false) }
+    else if ui.own_key(id, "Down|KP_Down|Shift+Down|Shift+KP_Down") { did = .Arrow(true) }
+    else if ui.own_key(id, "Enter|KP_Enter|Shift+Enter|Shift+KP_Enter") { if !again { did = .Enter } }
+    else if ui.own_key(id, "Escape|Shift+Escape") { if !again { did = .Escape } }
+    else if p.wants.picks_folder() && ui.own_key(id, "Tab") {
+        if p.at < p.all.len() { p.text = p.all[p.at].typed.clone(); ui.select(id, p.text.len, p.text.len); did = .Edited }
+    }
+    // A password in an address must not come back.
+    else if p.wants == .Go { let _ = ui.own_key(id, "Ctrl+z|Ctrl+y|Ctrl+Shift+z") }
+
+    ui.fill(b, ui.look.bg_base, ui.look.radius_md)
+    let name = p.wants.name()
+    let e = ui.field(id, b.trim(left: ui.look.sm, right: ui.look.sm), mut p.text, name, bare: true, style: .Some(ui.look.ui_compact), pad: 0.0)
+    ui.frame(b, if p.refused { ui.look.danger.fg } else if e.focused { ui.look.border_focus } else { ui.look.border_base }, ui.look.radius_md)
+    if e.changed { .Edited } else { did }
+}
+
+/// The folders above the field, and below them what the keys do. Answers the one that was pressed.
+priv fn choices(mut ui: strata.ui.Ui, k: strata.desktop.keys.Keys, mut p: Prompt, id: strata.ui.Id, field: strata.ui.Box) -> Option<u64> needs { strata.ui.Kit } {
+    let high = ui.look.row_list
+    let small = ui.look.small.in_color(ui.look.text_muted)
+    let foot = std.num.max(small.line, 14.0) + 2.0 * ui.look.xs
+    let shown = std.num.min(p.all.len(), LIST_ROWS).to_f64() * high
+    let h = shown + foot + 2.0 * ui.look.xxs
+    let b = strata.ui.box(field.x, field.y - ui.look.xs - h, std.num.clamp(field.w, LIST_MIN, LIST_MAX), h)
+    ui.layer(.Popover)
+    ui.shadow(b, 16.0, 4.0, ui.look.radius_md)
+    ui.surface(b, ui.look.surface_raised, ui.look.radius_md)
+    let _ = ui.area(id.with("folders"), b)
+    let inside = b.inset(ui.look.xxs)
+    let list = id.with("list")
+    ui.say(list, .List, strata.words.t("Folders"), b)
+    if std.mem.replace(mut p.follows, false) { ui.reveal_row(list, p.at, high) }
+    let rows = ui.list(list, inside.cut_top(shown), p.all.len(), high)
+    let taken: Option<u64> = .None
+    for i in rows.first..rows.end {
+        let r = rows.row(i)
+        let t = ui.area(id.with("folder").at(i), r)
+        if t.hovered || p.at == i { ui.fill(r, ui.look.hover, ui.look.radius_sm) }
+        if t.clicked { taken = .Some(i) }
+        let c = r.trim(left: ui.look.sm, right: ui.look.sm)
+        let f: view Choice = p.all[i]
+        ui.icon(c.cut_left(ui.look.icon_md, ui.look.sm), "folder", ui.look.icon_accent)
+        let name = std.num.min(ui.text_width(f.name, ui.look.ui_compact).ceil(), c.w)
+        let _ = ui.label(c.cut_right(std.num.min(ui.text_width(f.place, small).ceil(), std.num.max(c.w - name - ui.look.sm, 0.0)), ui.look.sm), f.place, small, .Right, true)
+        let _ = ui.label(c, f.name, ui.look.ui_compact, .Start, true)
+        ui.say(id.with("folder").at(i), .Row, f.name, r, if p.at == i { strata.ui.SELECTED } else { 0 }, f.place)
+    }
+    ui.list_end(rows)
+    legend(mut ui, k, p.wants, mut inside.trim(left: ui.look.sm, right: ui.look.sm))
+    ui.layer_end()
+    taken
+}
+priv fn legend(mut ui: strata.ui.Ui, k: strata.desktop.keys.Keys, w: Wants, mut b: strata.ui.Box) needs { strata.ui.Kit } {
+    let here = strata.words.here()
+    let arrows = "${strata.desktop.keys.Binding { key: strata.desktop.keys.UP }.label(here)} / ${strata.desktop.keys.Binding { key: strata.desktop.keys.DOWN }.label(here)}"
+    let does = match w { .Move => "Move", .Copy => "Copy", _ => "Open" }
+    let st = ui.look.small.in_color(ui.look.text_muted)
+    for (key, says) in [(arrows, "Choose"), (k.hint(.Complete), "completion.complete"), (k.hint(.Enter), does), (k.hint(.Escape), "Cancel")] {
+        if says == "completion.complete" && !w.picks_folder() { continue }
+        b.cut_left(cap(mut ui, b.x, b, key), ui.look.xs)
+        let text = strata.words.t(says)
+        let _ = ui.label(b.cut_left(ui.text_width(text, st).ceil(), ui.look.md), text, st)
+    }
+}
+
+// ---- what is typed
+
+priv fn arrow(mut ui: strata.ui.Ui, mut app: strata.view.App, down: bool) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let wants = p.wants
+    ui.again()
+    if wants == .Rename { return }
+    if wants.picks() {
+        let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+        p.step(down)
+        app.find.prompt = .Some(p)
+        return
+    }
+    let _ = strata.view.files.obey(mut ui, mut app, .Cursor(.Step(if down { .Down } else { .Up })))
+    if wants != .Filter { return }
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    p.moved = true
+    app.find.prompt = .Some(p)
+}
+
+priv fn on_edit(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+    p.edited()
+    let (wants, text) = (p.wants, p.text.clone())
+    if wants == .Filter && slash_over(p.before, text) is .Some(at) {
+        // The slash goes no further than the key.
+        p.text = p.before.clone()
+        ui.select(id, at, at)
+        p.descends = if p.text.trim().is_empty() { .None } else { .Some(Into { generation: app.win.tabs[app.win.at].b.generation, at_cursor: p.moved }) }
+        app.find.prompt = .Some(p)
+        descend(mut ui, mut app)
+        return
+    }
+    p.before = text.clone()
+    p.moved = false
+    p.descends = .None
+    app.find.prompt = .Some(p)
+    match wants {
+        .Filter => set_filter(mut ui, mut app, text),
+        .Search => set_search(mut ui, mut app, text),
+        _ => if wants.picks() { complete(mut ui, mut app) },
+    }
+}
+
+/// Goes into the folder that `/` was typed for once it is known which that is. The next filter
+/// begins there.
+fn descend(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(p) = app.find.prompt else { return }
+    let .Some(way) = p.descends else { return }
+    let n = app.win.at
+    let to: Option<strata.fs.Location> = .None
+    if app.win.tabs[n].b.generation == way.generation && ui.has_focus(field_of_prompt(p)) && filters_here(app) {
+        let d = app.win.tabs[n].filter.depth
+        let row: Option<u64> = if way.at_cursor { app.win.tabs[n].b.columns[d].cursor_row() } else { .None }
+        if row.is_none() {
+            if !app.win.tabs[n].filter.is_settled(app.win.tabs[n].b) { return }
+            row = .Some(0)
+        }
+        let c = app.win.tabs[n].b.columns[d]
+        if row is .Some(at) { if at < c.rows.len() && c.list.entries[c.rows[at].to_u64()].is_folder() { to = .Some(c.list.location(c.rows[at])) } }
+    }
+    let .Some(to) = to else {
+        let .Some(p) = std.mem.replace(mut app.find.prompt, .None) else { return }
+        p.descends = .None
+        app.find.prompt = .Some(p)
+        return
+    }
+    shut_prompt(mut app)
+    close(mut ui, mut app)
+    app.win.tabs[n].b.go_to(to)
+    open_prompt(mut ui, mut app, Prompt { wants: .Filter })
+}
