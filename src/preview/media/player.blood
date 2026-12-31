@@ -1,0 +1,197 @@
+/// A sound or a video that plays: a background part. It starts the decoders in the sandbox, hands on the picture
+/// that belongs to what is heard, and knows where it is. Times in a clip are microseconds; `now` is in
+/// milliseconds, as everywhere.
+///
+/// Whoever owns one calls `take` when one of `fds` is readable or `due` has come, hands it the helper's answers that
+/// it `asks` for with `land`, and calls `close` at the end. Everything it is told takes effect at the next `take`.
+namespace strata.preview.media
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// Nothing is known yet, not even its size.
+    Loading,
+    Paused,
+    Playing,
+    /// The picture for the new place isn't there yet; `position` says the new place.
+    Seeking,
+    Ended,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Start {
+    At(i64),
+    /// So many hundredths of its length, where that can be sought.
+    Percent(u32),
+}
+
+pub struct Wish {
+    /// Where the file is.
+    pub path: Vec<u8>,
+    /// Pictures are no larger than this, in pixels of the screen.
+    pub w: u32 = 640,
+    pub h: u32 = 360,
+    /// It is a sound by its name: a picture in it isn't looked at, unless it is a video after all.
+    pub sound: bool = false,
+    pub start: Start = .At(0),
+    pub loops: bool = false,
+    /// At once, and rising from silence (the original's autoplay). Otherwise its first picture is shown.
+    pub plays: bool = false,
+    pub volume: f64 = 1.0,
+    pub muted: bool = false,
+    /// Pictures come as planes, for the graphics processor to colour and scale.
+    pub planes: bool = false,
+}
+
+/// How planes become colours.
+@derive(Copy, Eq, Show)
+pub enum Matrix { Bt601, Bt709, Bt2020 }
+
+pub struct Frame {
+    pub w: u32,
+    pub h: u32,
+    /// 0xAARRGGBB, all of them solid. Empty when it has planes.
+    pub words: Vec<u32> = [],
+    /// `w` x `h` bytes of brightness, then twice (w + 1) / 2 x (h + 1) / 2 bytes of colour: Cb, Cr. Rows have no gaps.
+    pub planes: Vec<u8> = [],
+    pub matrix: Matrix = .Bt709,
+    /// Brightness from 0 to 255, not from 16 to 235.
+    pub full: bool = false,
+}
+
+/// Why it doesn't play.
+pub enum Trouble {
+    /// ffmpeg or ffprobe isn't installed.
+    NoProgram,
+    /// They can't read this.
+    NoDecoder,
+    /// Four play already. It goes on by itself when one of them ends.
+    Busy,
+    /// An operation is changing the file.
+    Changing,
+    Other(strata.preview.Reason),
+}
+
+pub struct Player {
+    pub facts: Facts = Facts {},
+    pub trouble: Option<Trouble> = .None,
+    /// Nothing can be heard, for want of a sound system.
+    pub silent: bool = false,
+    priv wish: Wish,
+    priv state: State = .Loading,
+    priv playing: bool = false,
+    /// Where it was at the time `since`.
+    priv at: i64 = 0,
+    priv since: i64 = 0,
+    priv frame: Option<Frame> = .None,
+    priv shown: i64 = -1,
+}
+
+/// How long the picture of a clip whose rate isn't known stays.
+priv const STEP: i64 = 33_333
+priv const MADE_UP: i64 = 30_000_000
+
+pub fn Player.open(move w: Wish, now: i64) -> Player {
+    let playing = w.plays
+    Player { wish: w, playing, since: now }
+}
+
+pub fn Player.fds(p: Player) -> Vec<i32> { [] }
+/// When it wants `take` at the latest.
+pub fn Player.due(p: Player) -> i64 {
+    match p.state {
+        .Loading | .Seeking => p.since,
+        .Playing => p.since + (p.shown + 1) * STEP / 1000 - p.at / 1000 + 1,
+        _ => std.i64.MAX,
+    }
+}
+/// Whether this answer of the helper is for it.
+pub fn Player.asks(p: Player, id: u64) -> bool { false }
+pub fn Player.land(mut p: Player, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {}
+
+/// Goes on. Whether anything that can be asked below is different now.
+pub fn Player.take(mut p: Player, mut helper: strata.preview.Previews, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.pretend(now) }
+
+/// Frees the sound, the memory and the processes.
+pub fn Player.close(mut p: Player, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.state = .Ended }
+
+// ---- what it is told
+
+/// After the end it begins again.
+pub fn Player.play(mut p: Player, now: i64) {
+    if p.state == .Ended { p.at = 0; p.shown = -1 }
+    p.playing = true
+    p.since = now
+    if p.state == .Paused || p.state == .Ended { p.state = .Playing }
+}
+pub fn Player.pause(mut p: Player, now: i64) {
+    p.at = p.position(now)
+    p.playing = false
+    if p.state == .Playing { p.state = .Paused }
+}
+/// Many in a row, as while dragging, become a few.
+pub fn Player.seek(mut p: Player, at: i64, now: i64) {
+    p.at = std.num.clamp(at, 0, std.num.max(p.facts.length, 0))
+    p.since = now
+    p.shown = -1
+    if p.state != .Loading { p.state = .Seeking }
+}
+pub fn Player.can_seek(p: Player) -> bool { p.facts.length > 0 }
+pub fn Player.resize(mut p: Player, w: u32, h: u32, now: i64) { p.wish.w = w; p.wish.h = h }
+/// From 0 to 1.
+pub fn Player.set_volume(mut p: Player, volume: f64, muted: bool) { p.wish.volume = volume; p.wish.muted = muted }
+/// Nobody sees it: it stands still and gives everything back, and goes on when it is shown again.
+pub fn Player.hide(mut p: Player, on: bool, now: i64) {}
+
+// ---- what it knows
+
+pub fn Player.state(p: Player) -> State { p.state }
+/// Whether it goes on by itself, also while it is still loading or seeking.
+pub fn Player.plays(p: Player) -> bool { p.playing && p.state != .Ended }
+pub fn Player.position(p: Player, now: i64) -> i64 {
+    if p.state != .Playing { return p.at }
+    std.num.min(p.at + std.num.max(now - p.since, 0) * 1000, if p.facts.length > 0 { p.facts.length } else { std.i64.MAX })
+}
+/// The whole of it; 0 while nobody knows.
+pub fn Player.length(p: Player) -> i64 { p.facts.length }
+/// The picture for now, once.
+pub fn Player.picture(mut p: Player) -> Option<Frame> { std.mem.replace(mut p.frame, .None) }
+/// Fills `out` with what was heard last, 48000 in a second, both sides together, from -1 to 1. False when it is silent.
+pub fn Player.heard(p: Player, now: i64, mut out: [f32]) -> bool {
+    if p.state != .Playing || !p.facts.sound { return false }
+    let from = p.position(now) * 48 / 1000 - out.len().to_i64()
+    for i in 0..out.len() {
+        let t = (from + i.to_i64()).to_f64() / 48000.0
+        out[i] = ((t * 440.0 * 6.283185307).sin() * 0.5 * (0.6 + 0.4 * (t * 3.0).sin())).to_f32()
+    }
+    true
+}
+
+// ---- a made-up clip, until there is a real one
+
+priv fn Player.pretend(mut p: Player, now: i64) -> bool {
+    let was = p.state
+    if p.state == .Loading {
+        if now < p.since + 150 { return false }
+        p.facts = Facts {
+            sound: true, moving: !p.wish.sound, length: MADE_UP, rate: 1_500_000, stored_w: 1920, stored_h: 1080, w: 1920, h: 1080, fps: 30.0, video: "h264", pixels: "yuv420p", audio: "aac", hz: 48000, channels: 2, layout: "stereo",
+            chapters: [Chapter { at: 0, title: "One" }, Chapter { at: 12_000_000, title: "Two" }], title: "Made up", artist: "Nobody", album: "Nothing", track: 3, tracks: 12,
+        }
+        p.at = match p.wish.start { .At(t) => t, .Percent(n) => MADE_UP / 100 * n.to_i64() }
+        p.since = now
+        p.state = if p.playing { .Playing } else { .Paused }
+    }
+    if p.state == .Seeking && now >= p.since + 80 { p.since = now; p.state = if p.playing { .Playing } else { .Paused } }
+    if p.state == .Playing && p.position(now) >= MADE_UP {
+        if p.wish.loops { p.at = 0; p.since = now } else { p.at = MADE_UP; p.state = .Ended }
+    }
+    let n = p.position(now) / STEP
+    if p.facts.moving && p.state != .Seeking && n != p.shown { p.shown = n; p.frame = .Some(bars(n)); return true }
+    p.state != was
+}
+
+priv fn bars(n: i64) -> Frame {
+    let f = Frame { w: 320, h: 180, words: Vec.with_capacity(57600) }
+    let colors: [u32; 8] = [0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff101010]
+    for y in 0..180i64 { for x in 0..320i64 { f.words.push(if y > 150 && x == n * 2 % 320 { 0xffffffff } else if y > 150 { 0xff202020 } else { colors[((x + n) / 40 % 8).to_u64()] }) } }
+    f
+}
