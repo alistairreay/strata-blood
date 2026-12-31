@@ -20,9 +20,10 @@ written of them is on the branch named:
 
 ## Settings, keys and desktop integration (src/desktop)
 
-- [ ] Settings: the file, its values and rules, live reload, session, folder views
-- [~] Keys: every command with its keys in both maps, matching a press, sequences, problems of a key, labels and the list of shortcuts; the changes in the settings file are still to be read and written
-- [ ] Themes: the catalog, own theme files, following Omarchy
+- [x] Settings: the file with its values, rules and unknown keys, changes from outside while it runs, tabs of the last time, folder views, icons and colours of items
+- [~] Folder settings kept on an encrypted volume: written and read, but nothing finds out which volumes are encrypted yet
+- [x] Keys: every command with its keys in both maps, own keys from the settings file, matching a press, sequences, problems of a key, labels and the list of shortcuts
+- [x] Themes: files of one's own written, changed and deleted (choosing and following them is with the settings in src/view)
 - [ ] Applications: desktop entries, defaults, Open With, launching
 - [ ] Custom actions and document templates
 - [ ] udiskie setup, single instance, command line options
