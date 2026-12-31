@@ -20,22 +20,23 @@ What it leaves out is [below](#what-is-missing).
 
 |                                     | Original 1.5.1 | This port |
 |-------------------------------------|---------------:|----------:|
-| Program                             |       107.9 MB |    7.1 MB |
-| Start until the window appears      |         635 ms |    110 ms |
-| Memory (PSS), home folder           |          78 MB |     13 MB |
-| Memory (PSS), 100,000 files         |     156-178 MB |  29-30 MB |
-| CPU time to open those              |     600-730 ms | 100-130 ms |
-| CPU time, 150 rows down             | 1,620-1,820 ms |    200 ms |
-| CPU time, 40 pages down             |     650-680 ms | 110-120 ms |
-| CPU time, 3 s of scrolling          | 1,250-1,470 ms | 180-200 ms |
-| CPU when left open                  |              0 |         0 |
+| Program                             |       107.9 MB |    9.4 MB |
+| Start until the window appears      |         136 ms |     25 ms |
+| CPU time for that                   |          80 ms |     20 ms |
+| Memory (PSS), home folder           |          77 MB |     13 MB |
+| Memory (PSS), 100,000 files         |         176 MB |     34 MB |
+| CPU time to open those              |         520 ms |     90 ms |
+| CPU time, 150 rows down             |       2,430 ms |    290 ms |
+| CPU time, 40 pages down             |       1,190 ms |    180 ms |
+| CPU time, 3 s of scrolling          |       2,320 ms |    220 ms |
+| CPU when left open for 6 s          |        0-10 ms |         0 |
 
-Both ran on the same x86-64 virtual machine under Sway without a screen, two to
-four times each, while the machine was busy with other work, which slows both.
-There was no GPU: the original drew with Mesa's software renderer, the port with
-its own. On a machine with a GPU the original spends less CPU on drawing; that
-was not measured, and neither was what either takes of a GPU. `tools/compare`
-repeats all of this. The original also does more: see below.
+Both ran in turn on the same x86-64 virtual machine under Sway without a screen,
+five times each with nothing else going on; these are the medians. There was no
+GPU: the original drew with Mesa's software renderer, the port with its own. On
+a machine with a GPU the original spends less CPU on drawing; that was not
+measured, and neither was what either takes of a GPU. `tools/compare` repeats
+all of this. The original also does more: see below.
 
 ## Install
 
@@ -93,8 +94,8 @@ The package for ARMv7 is built on an x86-64 machine, with the
 
 `pkgbuild/armv7` lists what that needs. It leaves
 `dist/strata-blood-armv7h.pkg.tar.zst`. The program is built for speed and for
-the Cortex-A9 with NEON, which makes it about twice as large. It was tested and
-used under emulation; nobody has run it on a device yet.
+the Cortex-A9 with NEON, which makes it larger: 15 MB. It was tested and used
+under emulation; nobody has run it on a device yet.
 
 ## Drawing
 
@@ -124,6 +125,7 @@ Left for a later build:
 - previews of PDF, office documents, sheets, 3D models, audio, video and camera
   RAW; Markdown and HTML are shown as text
 - being the file chooser of other programs
+- installing new versions from within the program, which only tells of them
 
 [docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and
 says what works here, what works in part, and what was never tried on real
