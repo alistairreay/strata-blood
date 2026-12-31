@@ -1,0 +1,287 @@
+/// Scrolling: what a part shows of something larger, by wheel, fingers, bars and keys.
+namespace strata.ui
+
+/// How far something is scrolled. `x` and `y` are where it is drawn; it moves to `to_x`, `to_y`, or
+/// with a speed in pixels per ms after fingers let go.
+@derive(Copy)
+struct Scroll {
+    id: Id,
+    x: f64 = 0.0, y: f64 = 0.0,
+    to_x: f64 = 0.0, to_y: f64 = 0.0,
+    vx: f64 = 0.0, vy: f64 = 0.0,
+    rolls: bool = false,
+    w: f64 = 0.0, h: f64 = 0.0,
+    whole_w: f64 = 0.0, whole_h: f64 = 0.0,
+    at: i64 = 0,
+    /// When it last moved, so that its bars show for a while.
+    moved: i64 = -100000,
+    pushed: i64 = 0,
+    seen: u32 = 0,
+}
+
+/// Which bar a scrolled part has. `Listing` lies over the rows and is shown while it scrolls;
+/// `Plain` is there whenever there is more to see.
+@derive(Copy, Eq)
+pub enum Bars { None, Plain, Listing, Column, Strip }
+
+/// What is shown of something larger.
+@derive(Copy)
+pub struct View {
+    pub id: Id,
+    /// Where it is on the window, and how far it is scrolled.
+    pub box: Box,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    bars: Bars,
+    was: strata.ui.canvas.Area,
+}
+/// Where a box of the contents is on the window.
+pub fn View.at(v: View, x: f64, y: f64, w: f64, h: f64) -> Box { Box { x: v.box.x + x - v.x, y: v.box.y + y - v.y, w, h } }
+/// What of the contents a place of the window is.
+pub fn View.of(v: View, x: f64, y: f64) -> (f64, f64) { (x - v.box.x + v.x, y - v.box.y + v.y) }
+
+fn Scroll.most_x(s: Scroll) -> f64 { std.num.max(s.whole_w - s.w, 0.0) }
+fn Scroll.most_y(s: Scroll) -> f64 { std.num.max(s.whole_h - s.h, 0.0) }
+fn Scroll.moves(s: Scroll, dx: f64, dy: f64) -> bool {
+    dx < 0.0 && s.to_x > 0.0 || dx > 0.0 && s.to_x < s.most_x() || dy < 0.0 && s.to_y > 0.0 || dy > 0.0 && s.to_y < s.most_y()
+}
+
+fn Ui.scroll_index(mut ui: Ui, id: Id) -> u64 {
+    for i in 0..ui.win.scrolls.len() { if ui.win.scrolls[i].id == id { return i } }
+    ui.win.scrolls.push(Scroll { id, at: ui.now, seen: ui.win.pass })
+    ui.win.scrolls.len() - 1
+}
+
+/// Pixels that a turn of the wheel scrolls.
+priv const TURN: f64 = 60.0
+/// How long bars stay after the last movement, and how long they take to go.
+priv const HOLD: i64 = 1000
+priv const GO: f64 = 180.0
+
+/// Shows something of w by h in a box, scrolled as the user has it, clipped to the box, until
+/// `scroll_end`. Whatever is not in sight need not be declared.
+pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain) -> View {
+    let _ = ui.area(id, b, SCROLLS | PASSIVE)
+    let n = ui.scroll_index(id)
+    let s = ui.win.scrolls[n]
+    s.seen = ui.win.pass
+    s.w = b.w
+    s.h = b.h
+    s.whole_w = w
+    s.whole_h = h
+    let (was_x, was_y) = (s.x, s.y)
+    if ui.win.wheel_to == id && ui.win.wheel.set {
+        let (dx, dy) = (ui.win.wheel.x, ui.win.wheel.y)
+        let sideways = dx == 0.0 && (ui.win.mods & SHIFT != 0 || s.most_y() <= 0.0 && s.most_x() > 0.0)
+        if sideways { dx = dy; dy = 0.0 }
+        if ui.win.wheel.turns {
+            s.rolls = false
+            s.vx = 0.0
+            s.vy = 0.0
+            s.to_x = std.num.clamp(s.to_x + dx * TURN, 0.0, s.most_x())
+            s.to_y = std.num.clamp(s.to_y + dy * TURN, 0.0, s.most_y())
+            s.moved = ui.now
+        } else {
+            let past = std.num.clamp((ui.now - s.pushed).to_f64(), 1.0, 100.0)
+            if dx != 0.0 || dy != 0.0 {
+                // The speed of the last moments, for when the fingers let go.
+                let k = std.num.min(past / 40.0, 1.0)
+                s.vx = s.vx * (1.0 - k) + dx / past * k
+                s.vy = s.vy * (1.0 - k) + dy / past * k
+                s.x = std.num.clamp(s.x + dx, 0.0, s.most_x())
+                s.y = std.num.clamp(s.y + dy, 0.0, s.most_y())
+                s.to_x = s.x
+                s.to_y = s.y
+                s.pushed = ui.now
+                s.moved = ui.now
+                s.rolls = false
+            }
+            if ui.win.wheel.stop {
+                s.rolls = !ui.still && ui.now - s.pushed < 60 && (s.vx.abs() > 0.1 || s.vy.abs() > 0.1)
+                if !s.rolls { s.vx = 0.0; s.vy = 0.0 }
+            }
+        }
+        ui.win.wheel = Wheel {}
+    }
+    s.go(ui.now, ui.still)
+    if s.x != s.to_x || s.y != s.to_y || s.rolls { ui.move_on() }
+    if s.x != was_x || s.y != was_y { s.moved = ui.now }
+    let v = View { id, box: b, x: s.x, y: s.y, w, h, bars, was: ui.c.clip_to(b) }
+    ui.win.scrolls[n] = s
+    v
+}
+
+/// Moves on to now.
+priv fn Scroll.go(mut s: Scroll, now: i64, still: bool) {
+    let past = std.num.clamp((now - s.at).to_f64(), 0.0, 50.0)
+    s.at = now
+    let (mx, my) = (s.most_x(), s.most_y())
+    s.to_x = std.num.clamp(s.to_x, 0.0, mx)
+    s.to_y = std.num.clamp(s.to_y, 0.0, my)
+    if s.rolls {
+        let k = (0.0 - past / 325.0).exp()
+        s.x = std.num.clamp(s.x + s.vx * 325.0 * (1.0 - k), 0.0, mx)
+        s.y = std.num.clamp(s.y + s.vy * 325.0 * (1.0 - k), 0.0, my)
+        s.vx *= k
+        s.vy *= k
+        s.to_x = s.x
+        s.to_y = s.y
+        if s.vx.abs() < 0.02 && s.vy.abs() < 0.02 || (s.x <= 0.0 || s.x >= mx) && (s.y <= 0.0 || s.y >= my) { s.halt() }
+        return
+    }
+    if still { s.x = s.to_x; s.y = s.to_y; return }
+    let k = 1.0 - (0.0 - past / 45.0).exp()
+    s.x = nearer(std.num.clamp(s.x, 0.0, mx), s.to_x, k)
+    s.y = nearer(std.num.clamp(s.y, 0.0, my), s.to_y, k)
+}
+priv fn nearer(from: f64, to: f64, k: f64) -> f64 { if (to - from).abs() < 0.75 { to } else { from + (to - from) * k } }
+
+/// Ends what `scroll` began: no longer clips, and draws the bars.
+pub fn Ui.scroll_end(mut ui: Ui, v: View) {
+    ui.c.clip = v.was
+    if v.bars == .None { return }
+    let n = ui.scroll_index(v.id)
+    if ui.win.scrolls[n].most_y() > 0.5 { ui.bar(v, n, false) }
+    if ui.win.scrolls[n].most_x() > 0.5 { ui.bar(v, n, true) }
+}
+
+/// Where a thumb begins and how long it is, on a track of that length.
+pub fn thumb(offset: f64, most: f64, shown: f64, track: f64, least: f64) -> (f64, f64) {
+    let len = std.num.min(std.num.max(track * shown / std.num.max(shown + most, 1.0), least), track)
+    (if most > 0.0 { (track - len) * std.num.clamp(offset / most, 0.0, 1.0) } else { 0.0 }, len)
+}
+
+priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
+    let l = ui.look.scroll
+    let listing = v.bars == .Listing
+    let thick = if listing { l.listing_width } else { l.bar_width }
+    let wide = std.num.max(l.bar_hover_width, thick)
+    let inner = if listing { l.listing_thumb_width } else { l.bar_width }
+    let (edge, start): (f64, f64) = if v.bars == .Column { (l.column_right_gap, l.column_top_gap) } else { (0.0, 0.0) }
+    let margin = if v.bars == .Strip { l.strip_margin } else { 0.0 }
+    let id = v.id.with(if across { "bar-x" } else { "bar-y" })
+    let held = ui.win.held == id
+    let over = held || ui.win.hot == id
+    let now_thick = if over { wide } else { thick }
+    let inside = if over { std.num.max(wide - std.num.max(thick - inner, 0.0), inner) } else { inner }
+    // Both bars leave the corner free.
+    let s = ui.win.scrolls[n]
+    let corner = if s.most_x() > 0.5 && s.most_y() > 0.5 { thick } else { 0.0 }
+    let zone = if across { box(v.box.x, v.box.bottom() - edge - margin * 2.0 - wide, v.box.w - corner, wide + margin * 2.0) } else { box(v.box.right() - edge - wide, v.box.y + start, wide, v.box.h - start - corner) }
+    let trough = if across { box(zone.x, zone.bottom() - margin - now_thick, zone.w, now_thick) } else { box(zone.right() - now_thick, zone.y, now_thick, zone.h) }
+    let ends = if listing { l.listing_end_inset } else { 0.0 }
+    let track = (if across { trough.w } else { trough.h }) - 2.0 * ends
+    let (most, shown) = if across { (s.most_x(), s.w) } else { (s.most_y(), s.h) }
+    let (from, len) = thumb(if across { s.x } else { s.y }, most, shown, track, l.thumb_min_length)
+
+    let alpha: f64 = 1.0
+    if v.bars != .Plain && v.bars != .Strip && !over {
+        let gone = (ui.now - s.moved - HOLD).to_f64()
+        if gone > 0.0 { alpha = if ui.still { 0.0 } else { std.num.max(1.0 - gone / GO, 0.0) } }
+        if alpha >= 1.0 { ui.again_in(1.0 - gone) } else if alpha > 0.0 { ui.move_on() }
+    } else if v.bars != .Plain && over { s.moved = ui.now }
+
+    let t = ui.area(id, zone, DRAGS)
+    if t.pressed || t.down {
+        let place = (if across { t.x - trough.x } else { t.y - trough.y }) - ends
+        // On the thumb it is held where it was taken; beside it, it comes to the pointer.
+        if t.pressed { ui.win.grab = if place >= from && place < from + len { place - from } else { len / 2.0 } }
+        let to = if track > len { std.num.clamp((place - ui.win.grab) / (track - len), 0.0, 1.0) * most } else { 0.0 }
+        if across { s.x = to; s.to_x = to } else { s.y = to; s.to_y = to }
+        s.rolls = false
+        s.moved = ui.now
+        let (again, _) = thumb(to, most, shown, track, l.thumb_min_length)
+        // The contents were declared where they were before.
+        if again != from { ui.again = true }
+        from = again
+    }
+    ui.win.scrolls[n] = s
+    if alpha <= 0.0 { return }
+    let had = ui.fade(alpha)
+    let strength = if over { if listing { l.listing_hover_opacity } else { l.trough_hover_opacity } } else if listing { l.listing_trough_opacity } else { l.trough_opacity }
+    if v.bars == .Strip {
+        ui.c.fill(zone, ui.look.bg_base)
+        ui.c.frame(trough, strata.ui.color.fade(l.trough_color, l.strip_ring_opacity), l.trough_radius, l.strip_ring_width)
+    }
+    ui.c.fill(trough, strata.ui.color.fade(l.trough_color, strength), l.trough_radius)
+    let place = if across { box(trough.x + ends + from, trough.y + (now_thick - inside) / 2.0, len, inside) } else { box(trough.x + (now_thick - inside) / 2.0, trough.y + ends + from, inside, len) }
+    ui.c.fill(place, l.thumb_color, std.num.min(if listing { inside / 2.0 } else { l.thumb_radius }, inside / 2.0))
+    ui.unfade(had)
+}
+
+/// How far something is scrolled, and how far it can be.
+pub fn Ui.scroll_offset(ui: Ui, id: Id) -> (f64, f64) { for s in ui.win.scrolls { if s.id == id { return (s.to_x, s.to_y) } }; (0.0, 0.0) }
+pub fn Ui.scroll_most(ui: Ui, id: Id) -> (f64, f64) { for s in ui.win.scrolls { if s.id == id { return (s.most_x(), s.most_y()) } }; (0.0, 0.0) }
+/// Whether it moves by itself now.
+pub fn Ui.is_scrolling(ui: Ui, id: Id) -> bool { for s in ui.win.scrolls { if s.id == id { return s.rolls || s.x != s.to_x || s.y != s.to_y } }; false }
+
+/// Scrolls to a place, at once or smoothly. Before the part was ever shown, it opens there.
+pub fn Ui.scroll_to(mut ui: Ui, id: Id, x: f64, y: f64, smooth: bool = false) {
+    let n = ui.scroll_index(id)
+    let s = ui.win.scrolls[n]
+    s.halt()
+    s.to_x = std.num.max(x, 0.0)
+    s.to_y = std.num.max(y, 0.0)
+    if !smooth || ui.still { s.x = s.to_x; s.y = s.to_y } else { s.at = ui.now }
+    ui.win.scrolls[n] = s
+    ui.again = true
+}
+
+/// Scrolls no more than it takes to have a box of the contents in sight, with `margin` around it.
+pub fn Ui.reveal(mut ui: Ui, id: Id, b: Box, margin: f64 = 0.0, smooth: bool = false) {
+    let s = ui.win.scrolls[ui.scroll_index(id)]
+    if s.w <= 0.0 || s.h <= 0.0 { return }
+    let to_x = in_sight(s.to_x, s.w, b.x - margin, b.right() + margin)
+    let to_y = in_sight(s.to_y, s.h, b.y - margin, b.bottom() + margin)
+    if to_x != s.to_x || to_y != s.to_y { ui.scroll_to(id, to_x, to_y, smooth) }
+}
+priv fn in_sight(at: f64, size: f64, from: f64, to: f64) -> f64 { if from < at || to - from > size { from } else if to > at + size { to - size } else { at } }
+
+priv fn Scroll.halt(mut s: Scroll) { s.rolls = false; s.vx = 0.0; s.vy = 0.0; s.to_x = s.x; s.to_y = s.y }
+
+/// Stops something that rolls: a finger was put on it.
+fn Ui.halt(mut ui: Ui, id: Id) { for i in 0..ui.win.scrolls.len() { if ui.win.scrolls[i].id == id && ui.win.scrolls[i].rolls { let s = ui.win.scrolls[i]; s.halt(); ui.win.scrolls[i] = s } } }
+
+/// Page keys and arrows for a part that only scrolls: call it where they are meant for that part.
+pub fn Ui.scroll_keys(mut ui: Ui, id: Id, line: f64 = 40.0) {
+    let s = ui.win.scrolls[ui.scroll_index(id)]
+    let (mx, my) = (s.most_x(), s.most_y())
+    let (x, y) = (s.to_x, s.to_y)
+    if my > 0.0 {
+        if ui.key("Up") { y -= line } else if ui.key("Down") { y += line }
+        else if ui.key("Page Up|Shift+Space") { y -= s.h * 0.9 } else if ui.key("Page Down|Space") { y += s.h * 0.9 }
+        else if ui.key("Home") { y = 0.0 } else if ui.key("End") { y = my }
+    }
+    if mx > 0.0 { if ui.key("Left") { x -= line } else if ui.key("Right") { x += line } }
+    if x != s.to_x || y != s.to_y { ui.scroll_to(id, std.num.clamp(x, 0.0, mx), std.num.clamp(y, 0.0, my), true) }
+}
+
+// ---- lists
+
+/// The rows of a list that are in sight: `first..end`.
+@derive(Copy)
+pub struct Rows { pub first: u64, pub end: u64, pub high: f64, pub top: f64, pub count: u64, pub view: View }
+
+/// Where a row is.
+pub fn Rows.row(r: Rows, i: u64) -> Box { r.view.at(0.0, r.top + i.to_f64() * r.high, r.view.box.w, r.high) }
+/// Which row is at a height of the window.
+pub fn Rows.row_at(r: Rows, y: f64) -> Option<u64> {
+    let (_, v) = r.view.of(0.0, y)
+    if v < r.top { return .None }
+    let i = ((v - r.top) / r.high).to_u64()
+    if i < r.count { .Some(i) } else { .None }
+}
+
+/// A list of rows of the same height, however many: declare those from `first` to `end`, then call
+/// `list_end`. `pad` is the room above the first and below the last.
+pub fn Ui.list(mut ui: Ui, id: Id, b: Box, rows: u64, high: f64, pad: f64 = 0.0, bars: Bars = .Listing) -> Rows {
+    let view = ui.scroll(id, b, b.w, rows.to_f64() * high + pad * 2.0, bars)
+    let first = std.num.min(std.num.max((view.y - pad) / high, 0.0).to_u64(), rows)
+    let end = std.num.min(std.num.max(((view.y + b.h - pad) / high).ceil(), 0.0).to_u64(), rows)
+    Rows { first, end: std.num.max(first, end), high, top: pad, count: rows, view }
+}
+pub fn Ui.list_end(mut ui: Ui, r: Rows) { ui.scroll_end(r.view) }
+/// Scrolls a row of a list into sight.
+pub fn Ui.reveal_row(mut ui: Ui, id: Id, row: u64, high: f64, pad: f64 = 0.0, smooth: bool = false) { ui.reveal(id, box(0.0, pad + row.to_f64() * high, 1.0, high), 0.0, smooth) }

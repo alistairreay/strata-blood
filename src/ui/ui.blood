@@ -1,0 +1,894 @@
+/// The interface kit. A pass declares the whole window: each part draws itself and learns in the
+/// same call what the user does to it. See docs/UI.md.
+namespace strata.ui
+
+// ---- names
+
+/// What a part is known by from one pass to the next.
+@derive(Copy, Eq)
+pub struct Id { pub n: u64 }
+
+pub const NOBODY: Id = Id { n: 0 }
+
+@overflow(wrap)
+priv fn stir(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9e3779b97f4a7c15
+    x ^ (x >> 29)
+}
+
+pub fn id(name: str) -> Id { Id { n: 0x51ab }.with(name) }
+pub fn Id.with(i: Id, name: str) -> Id {
+    let h = i.n
+    let d: [u8] = name
+    for b in d { h = stir(h, b.to_u64() + 1) }
+    Id { n: if h == 0 { 1 } else { h } }
+}
+/// The one of a row.
+pub fn Id.at(i: Id, n: u64) -> Id { let h = stir(i.n ^ 0x2545f491, n + 1); Id { n: if h == 0 { 1 } else { h } } }
+
+// ---- what the user does
+
+/// What comes from the window system, in the window's own pixels.
+pub enum Input {
+    Motion { x: f64, y: f64 },
+    Leave,
+    /// 0 is the left button, 1 the right one, 2 the middle one.
+    Button { n: u32, down: bool },
+    /// Pixels, or turns of a wheel. `stop`: the fingers left the touchpad.
+    Wheel { dx: f64, dy: f64, turns: bool, stop: bool },
+    Finger { x: f64, y: f64, phase: Phase },
+    Pinch { by: f64 },
+    Key { stroke: Stroke },
+    /// From an input method, or a compose sequence: `before` and `after` are bytes around the cursor
+    /// to delete first.
+    Text { text: str, before: u32, after: u32 },
+    Preedit { text: str, cursor: i32 },
+    Paste { clip: Clip },
+    /// Something is dragged over the window: from another one, or this one.
+    DragOver { x: f64, y: f64, kinds: Vec<str>, action: Action, own: bool },
+    DragLeave,
+    Drop { clip: Clip, action: Action },
+    /// What was dragged from here has been dropped, or not.
+    Dragged { action: Action },
+    Active { on: bool },
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq)
+pub enum Action { None, Copy, Move, Link, Ask }
+
+/// Contents of the clipboard, or of a drop.
+pub struct Clip { pub to: Id, pub kind: str, pub bytes: std.bytes.Bytes, pub marked: bool = false }
+pub fn Clip.text(c: Clip) -> str { std.text.from_utf8_lossy(c.bytes.view_of()) }
+
+/// What the user does to an area.
+@derive(Copy)
+pub struct Touch {
+    pub hovered: bool = false,
+    /// The left button went down on it now, is down since, or went up now where it went down.
+    pub pressed: bool = false,
+    pub down: bool = false,
+    pub released: bool = false,
+    /// Went down and up on it.
+    pub clicked: bool = false,
+    /// Which click of a quick row this press or click is: 1, 2, 3.
+    pub count: u32 = 0,
+    /// A context menu is asked for: the right button went down, or a finger stayed.
+    pub right: bool = false,
+    pub middle: bool = false,
+    /// The pointer has moved away from where it went down. `dx` and `dy` say how far since the last
+    /// pass, from the first pixel on.
+    pub dragging: bool = false,
+    pub dx: f64 = 0.0,
+    pub dy: f64 = 0.0,
+    /// The pointer, and where it went down.
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub from_x: f64 = 0.0,
+    pub from_y: f64 = 0.0,
+    pub mods: u32 = 0,
+    pub finger: bool = false,
+}
+
+// What an area may ask for.
+/// It scrolls: takes the wheel, and fingers that move on it.
+pub const SCROLLS: u32 = 1
+/// Every move of the pointer on it is worth a pass.
+pub const TRACKS: u32 = 2
+/// A finger that moves on it drags it, where it would scroll otherwise.
+pub const DRAGS: u32 = 4
+/// It only says whether the pointer is over it, and leaves the rest to those below.
+pub const PASSIVE: u32 = 8
+/// Things can be dropped on it.
+pub const DROPS: u32 = 16
+
+@derive(Copy)
+struct Zone { id: Id, box: Box, layer: u32, flags: u32 }
+
+/// The kinds of layers, and how high they are.
+@derive(Copy, Eq)
+pub enum Layer { Popover, Dialog, Menu, Toast, Tooltip, Drag }
+priv fn Layer.order(l: Layer) -> u32 { match l { .Popover => 10, .Dialog => 100, .Menu => 1000, .Toast => 2000, .Tooltip => 3000, .Drag => 4000 } }
+
+@derive(Copy)
+struct Below { layer: u32, clip: strata.ui.canvas.Area, alpha: f64 }
+
+@derive(Copy)
+struct Ease { id: Id, from: f64, to: f64, since: i64, ms: f64, seen: u32 }
+
+/// Something open: a popover, a dialog, a menu.
+struct Open { id: Id, at: Box, since: i64, back: Id, high: f64 = 0.0, wide: f64 = 0.0, seen: u32 = 0 }
+
+/// What an input method is told about the text that is typed in.
+pub struct Typing { pub at: Box, pub text: str, pub cursor: u64, pub anchor: u64, pub secret: bool }
+
+/// What a pass asks of the window system.
+pub enum Ask {
+    /// As each of several kinds; `marked` for the last selection, which the middle button pastes.
+    Copy { clips: Vec<Clip>, marked: bool },
+    /// The best of these kinds that there is; it comes as `ui.pasted(id)`.
+    Paste { to: Id, kinds: Vec<str>, marked: bool },
+    Drag { drag: Drag },
+    Move, Resize { edge: Cursor }, Minimize, Maximize, Fullscreen, Close,
+    /// The window's own menu.
+    WindowMenu { x: f64, y: f64 },
+    Title { text: str },
+}
+
+/// Something dragged out of the window: what it is as each of several kinds, what may be done with
+/// it, and a picture of it.
+pub struct Drag { pub clips: Vec<Clip>, pub actions: Vec<Action>, pub label: str, pub icon: str = "file-text", pub count: u64 = 1 }
+
+@derive(Copy, Eq)
+pub enum Cursor { Arrow, Text, Hand, Grab, Grabbing, Columns, Rows, Wait, Forbidden, Copy, Move, Link, Cross, Top, Bottom, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight }
+
+/// What the kit remembers of one window.
+struct Win {
+    number: u32,
+    w: f64 = 800.0,
+    h: f64 = 600.0,
+    scale: f64 = 1.0,
+    active: bool = true,
+    queue: Vec<Input> = [],
+    // Areas of the last pass, and those of this one.
+    zones: Vec<Zone> = [],
+    next: Vec<Zone> = [],
+    pass: u32 = 0,
+    // The pointer.
+    x: f64 = -1.0,
+    y: f64 = -1.0,
+    here: bool = false,
+    hot: Id = NOBODY,
+    hot_flags: u32 = 0,
+    /// The highest layer that has anything under the pointer.
+    cover: u32 = 0,
+    wheel_to: Id = NOBODY,
+    held: Id = NOBODY,
+    held_flags: u32 = 0,
+    held_button: u32 = 0,
+    from_x: f64 = 0.0,
+    from_y: f64 = 0.0,
+    last_x: f64 = 0.0,
+    last_y: f64 = 0.0,
+    far: bool = false,
+    press: bool = false,
+    release: bool = false,
+    held_long: bool = false,
+    count: u32 = 0,
+    click_at: i64 = -10000,
+    click_id: Id = NOBODY,
+    finger: Fingers = Fingers {},
+    wheel: Wheel = Wheel {},
+    grab: f64 = 0.0,
+    // Keys.
+    stroke: Option<Stroke> = .None,
+    text: str = "",
+    delete: (u32, u32) = nothing(),
+    preedit: str = "",
+    preedit_at: i32 = -1,
+    mods: u32 = 0,
+    focus: Id = NOBODY,
+    /// It came there by a key: then it is shown.
+    focus_shown: bool = false,
+    /// What has the focus takes the keys that text is edited with.
+    types: bool = false,
+    types_next: bool = false,
+    order: Vec<(Id, u32, bool)> = [],
+    order_next: Vec<(Id, u32, bool)> = [],
+    focus_seen: bool = false,
+    /// Keys go to this layer and those above.
+    keys: u32 = 0,
+    keys_next: u32 = 0,
+    // Things that last.
+    eases: Vec<Ease> = [],
+    opens: Vec<Open> = [],
+    scrolls: Vec<Scroll> = [],
+    edits: Vec<Edit> = [],
+    menus: Vec<OpenMenu> = [],
+    clip: Option<Clip> = .None,
+    drag: Option<Dragging> = .None,
+    dropped: Option<(Clip, Action)> = .None,
+    dragged: Option<Action> = .None,
+    pinch: f64 = 1.0,
+    typing: Option<Typing> = .None,
+    cursor: Cursor = .Arrow,
+    tip: Tip = Tip { id: NOBODY, box: Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } },
+    toasts: Vec<Toast> = [],
+    toast_count: u64 = 0,
+    toasted: Option<str> = .None,
+    // When there is something to do without input.
+    due: i64 = NEVER,
+    moves: bool = false,
+}
+/// What the wheel or the fingers on a touchpad did since the last pass.
+@derive(Copy)
+struct Wheel { x: f64 = 0.0, y: f64 = 0.0, turns: bool = false, stop: bool = false, set: bool = false }
+
+priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
+
+/// A finger: where it is, whether it scrolls, and how fast.
+@derive(Copy)
+struct Fingers { on: bool = false, since: i64 = 0, scrolls: bool = false, pressed: bool = false, x: f64 = 0.0, y: f64 = 0.0 }
+
+struct Dragging { x: f64, y: f64, kinds: Vec<str>, action: Action, own: bool }
+priv fn nothing() -> (u32, u32) { (0, 0) }
+struct Tip { id: Id, box: Box, text: str = "", since: i64 = 0, wait: i64 = 0, keep: bool = false, gone: bool = false }
+
+pub struct Ui {
+    pub look: Look,
+    /// Draws; the shorthands of `Ui` are the same with less to write.
+    pub c: strata.ui.canvas.Canvas = strata.ui.canvas.Canvas.new(),
+    /// The size of the window that is being declared, and the time in ms.
+    pub w: f64 = 0.0,
+    pub h: f64 = 0.0,
+    pub now: i64 = 0,
+    /// Nothing moves by itself: the user, or the desktop, wants less motion.
+    pub still: bool = false,
+    pub asks: Vec<Ask> = [],
+    /// Whether a screen reader wants to know what there is.
+    pub listened: bool = false,
+    pub nodes: Vec<Node> = [],
+    win: Win,
+    wins: Vec<Win> = [],
+    layer: u32 = 0,
+    below: Vec<Below> = [],
+    again: bool = false,
+}
+
+pub fn Ui.new(move look: Look) -> Ui {
+    let ui = Ui { look: move look, win: Win { number: 0 } }
+    ui.still = !ui.look.animations
+    ui
+}
+
+/// Replaces the look, and draws everything anew.
+pub fn Ui.set_look(mut ui: Ui, move look: Look) { ui.look = move look; ui.still = !ui.look.animations }
+
+// ---- a pass
+
+/// Queues what happened in a window.
+pub fn Ui.push(mut ui: Ui, window: u32, move i: Input) {
+    if ui.win.number == window { ui.win.queue.push(move i); return }
+    for n in 0..ui.wins.len() { if ui.wins[n].number == window { ui.wins[n].queue.push(move i); return } }
+}
+
+/// Makes a window the one that is spoken of.
+pub fn Ui.enter(mut ui: Ui, window: u32) {
+    if ui.win.number == window { return }
+    let other = Win { number: window }
+    for n in 0..ui.wins.len() { if ui.wins[n].number == window { other = ui.wins.try_remove(n) ?? other; break } }
+    let had = std.mem.replace(mut ui.win, other)
+    if had.number != 0 { ui.wins.push(move had) }
+}
+
+/// Forgets a window.
+pub fn Ui.leave(mut ui: Ui, window: u32) {
+    ui.wins.retain { w => w.number != window }
+    if ui.win.number == window { ui.win = Win { number: 0 } }
+}
+
+/// Whether the window has anything to do now. The pointer moving within one area is no reason for a
+/// pass, unless that area wants to know.
+pub fn Ui.wants(mut ui: Ui, window: u32, now: i64) -> bool {
+    ui.enter(window)
+    if now >= ui.win.due || ui.win.pass == 0 { return true }
+    if ui.win.queue.is_empty() { return false }
+    let quiet = ui.win.held == NOBODY && ui.win.drag.is_none()
+    if quiet { for i in ui.win.queue { if !(i is .Motion { .. }) { quiet = false; break } } }
+    if !quiet { return true }
+    let (x, y) = (ui.win.x, ui.win.y)
+    if ui.win.queue[ui.win.queue.len() - 1] is .Motion { x: mx, y: my } { x = mx; y = my }
+    let (hot, flags, _) = ui.win.find(x, y)
+    if !ui.win.here || hot != ui.win.hot || flags & TRACKS != 0 { return true }
+    ui.win.x = x
+    ui.win.y = y
+    ui.win.queue.clear()
+    false
+}
+
+/// When the window wants a pass without anything happening; a time that never comes when it does not.
+pub fn Ui.due(mut ui: Ui, window: u32) -> i64 { ui.enter(window); if ui.win.queue.is_empty() { ui.win.due } else { 0 } }
+/// Whether that pass is one of a movement, best made when the screen is ready for the next picture.
+pub fn Ui.moves(ui: Ui) -> bool { ui.win.moves }
+
+/// Starts a pass over a window of that size, in its own pixels. It takes what is queued, up to one
+/// press or key.
+pub fn Ui.begin(mut ui: Ui, window: u32, w: f64, h: f64, scale: f64, now: i64) {
+    ui.enter(window)
+    ui.now = now
+    ui.w = w
+    ui.h = h
+    ui.win.w = w
+    ui.win.h = h
+    ui.win.scale = scale
+    ui.win.pass += 1
+    ui.win.due = NEVER
+    ui.win.moves = false
+    ui.again = false
+    ui.layer = 0
+    ui.below.clear()
+    ui.nodes.clear()
+    ui.win.next.clear()
+    ui.win.order_next.clear()
+    ui.win.keys_next = 0
+    ui.win.types_next = false
+    ui.win.focus_seen = false
+    ui.win.typing = .None
+    ui.win.cursor = .Arrow
+    ui.take()
+    ui.c.begin((w * scale + 0.5).floor().to_i32(), (h * scale + 0.5).floor().to_i32(), scale)
+}
+
+/// Ends the pass. True when another one must follow before the window is shown: what is on the
+/// screen then never lags behind what the user did.
+pub fn Ui.end(mut ui: Ui) -> bool needs { strata.ui.Kit } {
+    ui.show_tip()
+    ui.show_toasts()
+    ui.tab()
+    ui.c.finish()
+    let had = std.mem.replace(mut ui.win.zones, std.mem.take(mut ui.win.next))
+    ui.win.next = move had
+    let order = std.mem.replace(mut ui.win.order, std.mem.take(mut ui.win.order_next))
+    ui.win.order_next = move order
+    if ui.win.keys != ui.win.keys_next { ui.win.keys = ui.win.keys_next; ui.again = true }
+    ui.win.types = ui.win.types_next
+    // Whatever had the focus is gone.
+    if ui.win.focus != NOBODY && !ui.win.focus_seen { ui.win.focus = NOBODY; ui.win.types = false }
+    if ui.win.release { ui.win.held = NOBODY; ui.win.held_flags = 0; ui.win.held_button = 0 }
+    let was = ui.win.hot
+    ui.win.locate()
+    if ui.win.hot != was { ui.again = true }
+    ui.win.last_x = ui.win.x
+    ui.win.last_y = ui.win.y
+    ui.win.dropped = .None
+    ui.win.dragged = .None
+    ui.win.clip = .None
+    ui.win.wheel = Wheel {}
+    ui.win.pinch = 1.0
+    ui.win.press = false
+    ui.win.release = false
+    ui.win.held_long = false
+    ui.win.stroke = .None
+    ui.win.text = ""
+    ui.win.delete = (0, 0)
+    ui.forget()
+    ui.c.pictures.tidy()
+    ui.again || !ui.win.queue.is_empty()
+}
+
+/// Asks for another pass: this one changed something that an earlier part of it showed.
+pub fn Ui.again(mut ui: Ui) { ui.again = true }
+/// Asks for a pass in that many ms, or before.
+pub fn Ui.again_in(mut ui: Ui, ms: f64) { ui.win.due = std.num.min(ui.win.due, ui.now + ms.to_i64()) }
+fn Ui.move_on(mut ui: Ui) { ui.win.moves = true; ui.again_in(8.0) }
+
+/// What was not declared for some passes is dropped.
+priv fn Ui.forget(mut ui: Ui) {
+    if ui.win.pass % 64 != 0 { return }
+    let pass = ui.win.pass
+    ui.win.eases.retain { e => e.seen + 32 > pass }
+    if ui.win.scrolls.len() > 32 { ui.win.scrolls.retain { s => s.seen + 32 > pass } }
+    if ui.win.edits.len() > 8 { ui.win.edits.retain { e => e.seen + 32 > pass } }
+}
+
+/// The topmost area at a place, its flags, and the highest layer there.
+priv fn Win.find(w: Win, x: f64, y: f64) -> (Id, u32, u32) {
+    let (hot, flags, top) = (NOBODY, 0u32, 0u32)
+    for z in w.zones {
+        if !z.box.has(x, y) { continue }
+        if z.layer > top { top = z.layer; hot = NOBODY; flags = 0 }
+        if z.layer == top && z.flags & PASSIVE == 0 { hot = z.id; flags = z.flags }
+    }
+    (hot, flags, top)
+}
+
+priv fn Win.locate(mut w: Win) {
+    if !w.here { w.hot = NOBODY; w.hot_flags = 0; w.cover = 0; w.wheel_to = NOBODY; return }
+    let (hot, flags, top) = w.find(w.x, w.y)
+    w.hot = hot
+    w.hot_flags = flags
+    w.cover = top
+    // The wheel goes to the innermost part that can still move that way.
+    let (dx, dy) = (w.wheel.x, w.wheel.y)
+    let to = NOBODY
+    for z in w.zones {
+        if z.layer != top || z.flags & SCROLLS == 0 || !z.box.has(w.x, w.y) { continue }
+        let takes = !w.wheel.set || dx == 0.0 && dy == 0.0 || z.flags & PASSIVE == 0
+        for s in w.scrolls { if s.id == z.id && !takes { takes = s.moves(dx, dy) || (w.mods & SHIFT != 0 || s.most_y() <= 0.0) && s.moves(dy, 0.0) } }
+        if takes || to == NOBODY { to = z.id }
+    }
+    w.wheel_to = to
+}
+
+priv const FAR: f64 = 8.0
+priv const LONG: i64 = 500
+
+/// Takes what is queued until something that a part must answer to by itself.
+priv fn Ui.take(mut ui: Ui) {
+    let now = ui.now
+    while !ui.win.queue.is_empty() {
+        let .Some(i) = ui.win.queue.try_remove(0) else { break }
+        let stop = true
+        match i {
+            .Motion { x, y } => { ui.win.go(x, y); stop = false },
+            .Leave => { if ui.win.held == NOBODY { ui.win.here = false }; stop = false },
+            .Button { n, down } => ui.pushed(n, down),
+            .Wheel { dx, dy, turns, stop: over } => {
+                let w = ui.win.wheel
+                ui.win.wheel = Wheel { x: w.x + dx, y: w.y + dy, turns: turns || w.turns, stop: over || w.stop, set: true }
+                stop = false
+            },
+            .Finger { x, y, phase } => stop = ui.finger(x, y, phase),
+            .Pinch { by } => { ui.win.pinch *= by; stop = false },
+            .Key { stroke } => { ui.win.stroke = .Some(stroke); ui.win.mods = stroke.mods; if stroke.types() { ui.win.text = character(stroke.text) }; ui.hide_tip() },
+            .Text { text, before, after } => { ui.win.text = text.clone(); ui.win.delete = (before, after) },
+            .Preedit { text, cursor } => { ui.win.preedit = text.clone(); ui.win.preedit_at = cursor },
+            .Paste { clip } => ui.win.clip = .Some(copy_of(clip)),
+            .DragOver { x, y, kinds, action, own } => {
+                ui.win.here = true
+                ui.win.x = x
+                ui.win.y = y
+                ui.win.drag = .Some(Dragging { x, y, kinds: kinds.clone(), action, own })
+                stop = false
+            },
+            .DragLeave => { ui.win.drag = .None; ui.win.here = false; stop = false },
+            .Drop { clip, action } => { ui.win.dropped = .Some((copy_of(clip), action)); ui.win.drag = .None },
+            .Dragged { action } => { ui.win.dragged = .Some(action); ui.win.held = NOBODY },
+            .Active { on } => { ui.win.active = on; if !on { ui.win.mods = 0; ui.hide_tip() }; stop = false },
+        }
+        if stop { break }
+    }
+    ui.win.locate()
+    // A finger that stays is a right click.
+    let f = ui.win.finger
+    if f.on && !f.scrolls && !f.pressed {
+        if now - f.since >= LONG {
+            ui.win.held_long = true
+            ui.win.held = ui.win.hot
+            ui.win.held_button = 1
+            ui.win.finger.pressed = true
+        } else { ui.win.due = std.num.min(ui.win.due, f.since + LONG) }
+    }
+}
+
+priv fn copy_of(c: Clip) -> Clip { Clip { to: c.to, kind: c.kind.clone(), bytes: c.bytes.clone(), marked: c.marked } }
+
+priv fn Win.go(mut w: Win, x: f64, y: f64) {
+    w.x = x
+    w.y = y
+    w.here = true
+    if w.held != NOBODY && ((x - w.from_x).abs() > FAR || (y - w.from_y).abs() > FAR) { w.far = true }
+}
+
+priv fn Ui.pushed(mut ui: Ui, n: u32, down: bool) {
+    ui.win.locate()
+    ui.hide_tip()
+    if down {
+        let hot = ui.win.hot
+        ui.win.press = true
+        ui.win.held = hot
+        ui.win.held_flags = ui.win.hot_flags
+        ui.win.held_button = n
+        ui.win.far = false
+        let near = (ui.win.x - ui.win.from_x).abs() < 6.0 && (ui.win.y - ui.win.from_y).abs() < 6.0
+        ui.win.count = if n == 0 && hot == ui.win.click_id && near && ui.now - ui.win.click_at < 400 { ui.win.count % 3 + 1 } else { 1 }
+        ui.win.click_at = ui.now
+        ui.win.click_id = hot
+        ui.win.from_x = ui.win.x
+        ui.win.from_y = ui.win.y
+        ui.win.last_x = ui.win.x
+        ui.win.last_y = ui.win.y
+        for (id, layer, press) in ui.win.order { if press && id == hot && layer >= ui.win.keys { ui.win.focus = hot; ui.win.focus_shown = false; ui.win.types = false } }
+    } else if n == ui.win.held_button { ui.win.release = true }
+}
+
+/// One finger is the pointer: a tap clicks, a stay asks for the menu, and a move scrolls what
+/// scrolls, or drags what is dragged. Answers whether the pass must look at it first.
+priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase) -> bool {
+    match phase {
+        .Down => {
+            ui.win.go(x, y)
+            ui.win.locate()
+            ui.win.finger = Fingers { on: true, since: ui.now, x, y }
+            ui.halt(ui.win.wheel_to)
+            if ui.win.hot_flags & DRAGS != 0 { ui.win.finger.pressed = true; ui.pushed(0, true) }
+            true
+        },
+        .Move => {
+            let f = ui.win.finger
+            if !f.on { return false }
+            if !f.pressed && !f.scrolls && ((x - f.x).abs() > FAR || (y - f.y).abs() > FAR) {
+                if ui.win.wheel_to != NOBODY { ui.win.finger.scrolls = true } else { ui.win.finger.pressed = true; ui.pushed(0, true) }
+            }
+            if ui.win.finger.scrolls {
+                let w = ui.win.wheel
+                ui.win.wheel = Wheel { x: w.x + ui.win.finger.x - x, y: w.y + ui.win.finger.y - y, stop: w.stop, set: true }
+                ui.win.finger.x = x
+                ui.win.finger.y = y
+                return false
+            }
+            ui.win.go(x, y)
+            false
+        },
+        .Up => {
+            let f = ui.win.finger
+            ui.win.finger = Fingers {}
+            if !f.on { return false }
+            if f.scrolls { ui.win.wheel.stop = true; ui.win.wheel.set = true; ui.win.queue.push(.Leave); return true }
+            if f.pressed { ui.win.release = true; ui.win.queue.push(.Leave); return true }
+            ui.pushed(0, true)
+            ui.win.queue.push(.Button { n: 0, down: false })
+            ui.win.queue.push(.Leave)
+            true
+        },
+        .Cancel => { ui.win.finger = Fingers {}; ui.win.held = NOBODY; ui.win.here = false; true },
+    }
+}
+
+// ---- areas
+
+/// Declares an area and answers what the user does to it. What is declared later lies above.
+pub fn Ui.area(mut ui: Ui, id: Id, b: Box, flags: u32 = 0) -> Touch {
+    let seen = ui.c.visible(b)
+    if !seen.empty() { ui.win.next.push(Zone { id, box: seen, layer: ui.layer, flags }) }
+    let w = ui.win
+    let t = Touch { x: w.x, y: w.y, mods: w.mods }
+    if flags & PASSIVE != 0 { t.hovered = w.here && w.cover <= ui.layer && seen.has(w.x, w.y); return t }
+    let mine = w.held == id
+    t.hovered = w.hot == id && (mine || w.held == NOBODY)
+    if !mine { return t }
+    t.from_x = w.from_x
+    t.from_y = w.from_y
+    t.count = w.count
+    t.finger = w.finger.on
+    if w.held_button == 0 {
+        t.pressed = w.press
+        t.down = !w.release
+        t.released = w.release
+        t.clicked = w.release && w.hot == id && !w.far
+        t.dragging = w.far
+        t.dx = w.x - w.last_x
+        t.dy = w.y - w.last_y
+    } else if w.press || w.held_long {
+        t.right = w.held_button == 1
+        t.middle = w.held_button == 2
+    }
+    t
+}
+
+/// Whether the pointer is in a box, with nothing of a higher layer in between.
+pub fn Ui.over(ui: Ui, b: Box) -> bool { ui.win.here && ui.win.cover <= ui.layer && ui.c.visible(b).has(ui.win.x, ui.win.y) }
+
+/// Whether the button that went down on an area is still down.
+pub fn Ui.holds(ui: Ui, id: Id) -> bool { ui.win.held == id }
+/// The pointer.
+pub fn Ui.pointer(ui: Ui) -> (f64, f64) { (ui.win.x, ui.win.y) }
+/// Modifiers that were down when something last happened.
+pub fn Ui.mods(ui: Ui) -> u32 { ui.win.mods }
+/// What the pointer looks like in this pass.
+pub fn Ui.cursor(mut ui: Ui, c: Cursor) { ui.win.cursor = c }
+/// Whether the window is the one in front.
+pub fn Ui.active(ui: Ui) -> bool { ui.win.active }
+/// How much two fingers on a touchpad spread since the last pass; 1 when they did not.
+pub fn Ui.pinch(ui: Ui) -> f64 { ui.win.pinch }
+/// Turns of the wheel over an area that keeps them for itself (`SCROLLS`): with Ctrl to zoom, say.
+pub fn Ui.wheel(mut ui: Ui, id: Id) -> (f64, f64) {
+    if ui.win.wheel_to != id { return (0.0, 0.0) }
+    let w = ui.win.wheel
+    ui.win.wheel = Wheel {}
+    if w.turns { (w.x, w.y) } else { (w.x / 40.0, w.y / 40.0) }
+}
+
+// ---- focus and keys
+
+/// Takes part in Tab, and with `press` is focused by a press as well. Answers whether it has the
+/// focus.
+pub fn Ui.focusable(mut ui: Ui, id: Id, press: bool = true) -> bool {
+    ui.win.order_next.push((id, ui.layer, press))
+    if ui.win.focus == id { ui.win.focus_seen = true; return true }
+    false
+}
+pub fn Ui.focus(mut ui: Ui, id: Id, shown: bool = false) {
+    if ui.win.focus != id { ui.again = true; ui.win.types = false }
+    ui.win.focus = id
+    ui.win.focus_shown = shown
+    ui.win.focus_seen = true
+}
+pub fn Ui.unfocus(mut ui: Ui) { if ui.win.focus != NOBODY { ui.again = true }; ui.win.focus = NOBODY; ui.win.types = false }
+pub fn Ui.has_focus(ui: Ui, id: Id) -> bool { ui.win.focus == id }
+pub fn Ui.focused(ui: Ui) -> Id { ui.win.focus }
+/// Whether a ring belongs around it: it got the focus by the keyboard.
+pub fn Ui.ring(ui: Ui, id: Id) -> bool { ui.win.focus == id && ui.win.focus_shown && ui.win.active }
+/// Whether text is being typed somewhere.
+pub fn Ui.is_typing(ui: Ui) -> bool { ui.win.types }
+
+/// The key that was pressed in this pass, if no one took it and it is not one for the text that is
+/// being typed. `ui.take_key()` takes it.
+pub fn Ui.stroke(ui: Ui) -> Option<Stroke> {
+    if ui.layer < ui.win.keys { return .None }
+    let .Some(s) = ui.win.stroke else { return .None }
+    if ui.win.types && s.edits() { return .None }
+    .Some(s)
+}
+pub fn Ui.take_key(mut ui: Ui) { ui.win.stroke = .None; ui.win.text = "" }
+
+/// Whether this shortcut was pressed; it is taken then. Several can stand for one: "Enter|Space".
+pub fn Ui.key(mut ui: Ui, keys: str) -> bool {
+    let .Some(s) = ui.stroke() else { return false }
+    for one in keys.split("|") {
+        if chord(one) is .Some(c) { if s.is(c) { ui.take_key(); return true } }
+    }
+    false
+}
+
+/// The same for what has the focus, before anyone else gets it.
+pub fn Ui.own_key(mut ui: Ui, id: Id, keys: str) -> bool {
+    if ui.win.focus != id { return false }
+    let had = ui.win.types
+    ui.win.types = false
+    let out = ui.key(keys)
+    ui.win.types = had
+    out
+}
+
+/// Text typed in this pass that no one took: for finding things by their first letters.
+pub fn Ui.typed(mut ui: Ui) -> str {
+    if ui.win.types || ui.layer < ui.win.keys || ui.win.text.is_empty() { return "" }
+    ui.win.stroke = .None
+    std.mem.take(mut ui.win.text)
+}
+
+/// Whether a key is one that text is edited with.
+priv fn Stroke.edits(s: Stroke) -> bool {
+    if s.types() { return true }
+    let c = s.chord()
+    if c.mods & (ALT | SUPER) != 0 { return false }
+    match c.sym {
+        BACKSPACE | DELETE | LEFT | RIGHT | HOME | END => true,
+        'a' | 'c' | 'x' | 'v' | 'z' | 'y' => c.mods & CTRL != 0,
+        INSERT => c.mods != 0,
+        _ => false,
+    }
+}
+
+/// Tab goes to the next part, Shift+Tab back.
+priv fn Ui.tab(mut ui: Ui) {
+    let .Some(s) = ui.win.stroke else { return }
+    let c = s.chord()
+    if c.sym != TAB || c.mods & (CTRL | ALT | SUPER) != 0 { return }
+    let all: Vec<Id> = []
+    for (id, layer, _) in ui.win.order_next { if layer >= ui.win.keys_next { all.push(id) } }
+    if all.is_empty() { return }
+    let n = all.len()
+    let at = n
+    for i in 0..n { if all[i] == ui.win.focus { at = i } }
+    let next = if c.mods & SHIFT != 0 { if at == 0 || at == n { n - 1 } else { at - 1 } } else if at == n { 0 } else { (at + 1) % n }
+    ui.focus(all[next], true)
+}
+
+// ---- layers and clips
+
+/// What follows lies over all of a lower kind, until `layer_end`. With `keys` it is the only one that
+/// gets them.
+pub fn Ui.layer(mut ui: Ui, kind: Layer, keys: bool = false) {
+    ui.below.push(Below { layer: ui.layer, clip: ui.c.clip, alpha: ui.c.alpha })
+    ui.layer = std.num.max(kind.order(), ui.layer + 1)
+    if keys { ui.win.keys_next = std.num.max(ui.win.keys_next, ui.layer) }
+    ui.c.raise()
+    ui.c.alpha = 1.0
+    ui.c.clip = strata.ui.canvas.Area { x0: 0, y0: 0, x1: ui.c.w, y1: ui.c.h }
+}
+pub fn Ui.layer_end(mut ui: Ui) {
+    let .Some(b) = ui.below.try_pop() else { return }
+    ui.c.lower(ui.layer)
+    ui.layer = b.layer
+    ui.c.clip = b.clip
+    ui.c.alpha = b.alpha
+}
+
+/// Only what is in the box shows, until `unclip` with what this answered.
+pub fn Ui.clip(mut ui: Ui, b: Box) -> strata.ui.canvas.Area { ui.c.clip_to(b) }
+pub fn Ui.unclip(mut ui: Ui, was: strata.ui.canvas.Area) { ui.c.clip = was }
+/// Fades what follows until `unfade` with what this answered.
+pub fn Ui.fade(mut ui: Ui, alpha: f64) -> f64 { let had = ui.c.alpha; ui.c.alpha = had * std.num.clamp(alpha, 0.0, 1.0); had }
+pub fn Ui.unfade(mut ui: Ui, was: f64) { ui.c.alpha = was }
+/// Whether any of a box can be seen.
+pub fn Ui.sees(ui: Ui, b: Box) -> bool { !ui.c.visible(b).empty() }
+
+// ---- drawing
+
+pub fn Ui.fill(mut ui: Ui, b: Box, color: u32, radius: f64 = 0.0) { ui.c.fill(b, color, radius) }
+/// A line inside the box's edges.
+pub fn Ui.frame(mut ui: Ui, b: Box, color: u32, radius: f64 = 0.0, line: f64 = 1.0) { ui.c.frame(b, color, radius, line) }
+pub fn Ui.lines(mut ui: Ui, b: Box, points: Vec<f64>, color: u32, width: f64 = 1.0) { ui.c.lines(b, points, color, width) }
+pub fn Ui.shadow(mut ui: Ui, b: Box, blur: f64, down: f64 = 0.0, radius: f64 = 0.0) { ui.c.shadow(b, ui.look.shadow, blur, down, radius) }
+pub fn Ui.gradient(mut ui: Ui, b: Box, from: u32, to: u32, down: bool = false, radius: f64 = 0.0) { ui.c.gradient(b, from, to, down, radius) }
+/// Text from (x, y), its top left. Answers where it ends.
+pub fn Ui.text(mut ui: Ui, x: f64, y: f64, s: str, st: Style) -> f64 needs { Kit } { ui.c.text(x, y, s, st) }
+/// One line in a box, in the middle of its height; cut with "…" if it is too long, in the middle of
+/// the text if `middle`. Answers how wide it is.
+pub fn Ui.label(mut ui: Ui, b: Box, s: str, st: Style, align: Align = .Start, middle: bool = false) -> f64 needs { Kit } { ui.c.label(b, s, st, align, middle) }
+/// Text in as many lines as it takes, or `max`. Answers its height.
+pub fn Ui.paragraph(mut ui: Ui, b: Box, s: str, st: Style, with: Lines = Lines {}) -> f64 needs { Kit } { ui.c.paragraph(b.x, b.y, b.w, s, st, with) }
+pub fn Ui.paragraph_height(mut ui: Ui, w: f64, s: str, st: Style, with: Lines = Lines {}) -> f64 needs { Kit } { ui.c.paragraph_height(w, s, st, with) }
+pub fn Ui.text_width(mut ui: Ui, s: str, st: Style) -> f64 needs { Kit } { ui.c.width(s, st) }
+/// An icon in the middle of a box; `size` 0 is the look's middle one.
+pub fn Ui.icon(mut ui: Ui, b: Box, name: str, color: u32, size: f64 = 0.0) needs { Kit } { ui.c.icon_in(b, if size > 0.0 { size } else { ui.look.icon_md }, name, color) }
+/// The same in the icon's own colours, if it has any; `alpha` fades it.
+pub fn Ui.color_icon(mut ui: Ui, b: Box, name: str, color: u32, size: f64 = 0.0) needs { Kit } { ui.c.icon_in(b, if size > 0.0 { size } else { ui.look.icon_md }, name, color, if ui.look.dark { .Dark } else { .Light }) }
+/// A picture that was given to `ui.c.pictures`, as wide and high as the box.
+pub fn Ui.picture(mut ui: Ui, b: Box, id: u32, radius: f64 = 0.0) { ui.c.picture(b, id, radius) }
+/// The largest box in `b` with the sides of a picture of w by h; with `larger` false it is no larger
+/// than the picture itself.
+pub fn fit(b: Box, w: f64, h: f64, larger: bool = true) -> Box {
+    if w <= 0.0 || h <= 0.0 { return box(b.x, b.y, 0.0, 0.0) }
+    let k = std.num.min(b.w / w, b.h / h)
+    if !larger { k = std.num.min(k, 1.0) }
+    b.center(std.num.max((w * k).round(), 1.0), std.num.max((h * k).round(), 1.0))
+}
+
+/// The ring around what has the focus.
+pub fn Ui.focus_ring(mut ui: Ui, id: Id, b: Box, radius: f64) { if ui.ring(id) { ui.c.frame(b.inset(-2.0), ui.look.border_focus, radius + 2.0, 2.0) } }
+
+// ---- motion
+
+/// How a movement speeds up and slows down.
+@derive(Copy, Eq)
+pub enum Curve { Linear, Out, InOut, Back }
+
+pub fn Curve.at(c: Curve, t: f64) -> f64 {
+    match c {
+        .Linear => t,
+        .Out => { let u = 1.0 - t; 1.0 - u * u * u },
+        .InOut => if t < 0.5 { 4.0 * t * t * t } else { let u = 2.0 - 2.0 * t; 1.0 - u * u * u / 2.0 },
+        .Back => { let u = t - 1.0; 1.0 + 2.70158 * u * u * u + 1.70158 * u * u },
+    }
+}
+
+/// Moves towards `target` and answers where it is; it begins there, or at `from`. It asks for passes
+/// only while it moves.
+pub fn Ui.ease(mut ui: Ui, id: Id, target: f64, ms: f64 = 120.0, curve: Curve = .Out, from: Option<f64> = .None) -> f64 {
+    if ui.still || ms <= 0.0 { return target }
+    let pass = ui.win.pass
+    let at = ui.win.eases.len()
+    for i in 0..at { if ui.win.eases[i].id == id { at = i; break } }
+    if at == ui.win.eases.len() { ui.win.eases.push(Ease { id, from: from ?? target, to: target, since: ui.now, ms, seen: pass }) }
+    let e = ui.win.eases[at]
+    // What was away for a while starts anew.
+    if e.seen + 2 < pass { e = Ease { id, from: from ?? target, to: target, since: ui.now, ms, seen: pass } }
+    let v = e.place(ui.now, curve)
+    if e.to != target { e = Ease { id, from: v, to: target, since: ui.now, ms, seen: pass } }
+    e.seen = pass
+    ui.win.eases[at] = e
+    if ui.now - e.since < e.ms.to_i64() && e.from != e.to { ui.move_on() }
+    e.place(ui.now, curve)
+}
+priv fn Ease.place(e: Ease, now: i64, curve: Curve) -> f64 {
+    let t = std.num.clamp((now - e.since).to_f64() / e.ms, 0.0, 1.0)
+    if t >= 1.0 { e.to } else { e.from + (e.to - e.from) * curve.at(t) }
+}
+/// Between two colours, as far as an ease has come.
+pub fn Ui.ease_color(mut ui: Ui, id: Id, on: bool, off_color: u32, on_color: u32, ms: f64 = 100.0) -> u32 {
+    let t = ui.ease(id, if on { 1.0 } else { 0.0 }, ms)
+    if t <= 0.0 { off_color } else if t >= 1.0 { on_color } else { strata.ui.color.blend(off_color, on_color, t) }
+}
+/// Goes round from 0 to 1 in that time, for as long as it is called.
+pub fn Ui.cycle(mut ui: Ui, ms: f64) -> f64 {
+    if ui.still { return 0.0 }
+    ui.move_on()
+    (ui.now % ms.to_i64()).to_f64() / ms
+}
+
+// ---- things that are open
+
+/// Opens a popover, dialog or menu; `at` is what it belongs to. What it shows is up to the call of
+/// the same id in each pass.
+pub fn Ui.open(mut ui: Ui, id: Id, at: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }) {
+    if ui.is_open(id) { return }
+    ui.win.opens.push(Open { id, at, since: ui.now, back: ui.win.focus, seen: ui.win.pass })
+    ui.hide_tip()
+    ui.again = true
+}
+pub fn Ui.close(mut ui: Ui, id: Id) {
+    for i in 0..ui.win.opens.len() {
+        if ui.win.opens[i].id != id { continue }
+        let back = ui.win.opens[i].back
+        // Those opened from within it go too.
+        ui.win.opens.truncate(i)
+        ui.win.focus = back
+        ui.win.focus_seen = true
+        ui.again = true
+        return
+    }
+}
+pub fn Ui.toggle_open(mut ui: Ui, id: Id, at: Box) { if ui.is_open(id) { ui.close(id) } else { ui.open(id, at) } }
+pub fn Ui.is_open(ui: Ui, id: Id) -> bool { for o in ui.win.opens { if o.id == id { return true } }; false }
+/// Whether anything is.
+pub fn Ui.any_open(ui: Ui) -> bool { !ui.win.opens.is_empty() }
+fn Ui.place_of(ui: Ui, id: Id) -> Option<u64> { for i in 0..ui.win.opens.len() { if ui.win.opens[i].id == id { return .Some(i) } }; .None }
+
+// ---- the clipboard, and what is dragged
+
+/// Copies text.
+pub fn Ui.copy_text(mut ui: Ui, text: str, marked: bool = false) {
+    let clips: Vec<Clip> = []
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(text)
+    clips.push(Clip { to: NOBODY, kind: "text/plain;charset=utf-8", bytes: move b })
+    ui.asks.push(.Copy { clips: move clips, marked })
+}
+/// Copies something as each of several kinds.
+pub fn Ui.copy_as(mut ui: Ui, move clips: Vec<Clip>) { ui.asks.push(.Copy { clips: move clips, marked: false }) }
+/// Asks for what was copied, as the first of these kinds that there is; for text if none is given.
+/// It comes with `ui.pasted(id)` in one of the next passes.
+pub fn Ui.paste(mut ui: Ui, id: Id, move kinds: Vec<str> = [], marked: bool = false) {
+    if kinds.is_empty() { kinds = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] }
+    ui.asks.push(.Paste { to: id, kinds: move kinds, marked })
+}
+pub fn Ui.pasted(mut ui: Ui, id: Id) -> Option<Clip> {
+    if ui.win.clip is .Some(c) { if c.to != id { return .None } } else { return .None }
+    std.mem.replace(mut ui.win.clip, .None)
+}
+
+/// Starts to drag something: call it when a touch is `dragging`, once.
+pub fn Ui.drag(mut ui: Ui, move d: Drag) { ui.win.held = NOBODY; ui.asks.push(.Drag { drag: move d }) }
+/// Whether something is dragged over the window, and as what kinds.
+pub fn Ui.dragged_over(ui: Ui) -> bool { ui.win.drag.is_some() }
+pub fn Ui.drag_has(ui: Ui, kind: str) -> bool { match ui.win.drag { .Some(d) => d.kinds.contains(kind), .None => false } }
+/// Whether it comes from this program.
+pub fn Ui.drag_is_own(ui: Ui) -> bool { match ui.win.drag { .Some(d) => d.own, .None => false } }
+/// Whether what is dragged is over an area that was declared with `DROPS`, and what would be done.
+pub fn Ui.drop_over(ui: Ui, id: Id) -> Option<Action> { match ui.win.drag { .Some(d) => if ui.win.hot == id && ui.win.hot_flags & DROPS != 0 { .Some(d.action) } else { .None }, .None => .None } }
+/// What was dropped on it now.
+pub fn Ui.dropped(mut ui: Ui, id: Id) -> Option<(Clip, Action)> {
+    if ui.win.dropped.is_none() || ui.win.hot != id { return .None }
+    std.mem.replace(mut ui.win.dropped, .None)
+}
+/// What became of the thing dragged from here, once it is over.
+pub fn Ui.drag_over(ui: Ui) -> Option<Action> { ui.win.dragged }
+
+// ---- accessibility
+
+@derive(Copy, Eq)
+pub enum Role { Window, Group, Label, Button, Toggle, Check, Radio, Slider, Field, List, Row, Menu, MenuItem, Dialog, Tab, Tabs, Tree, Table, Cell, Header, Image, Link, Progress, Scroll, Alert, Heading }
+
+// What is so about a node.
+pub const CHECKED: u32 = 1
+pub const SELECTED: u32 = 2
+pub const DISABLED: u32 = 4
+pub const EXPANDED: u32 = 8
+pub const FOCUSED: u32 = 16
+pub const EDITABLE: u32 = 32
+pub const SECRET: u32 = 64
+
+/// What a screen reader is told about a part.
+pub struct Node { pub id: Id, pub role: Role, pub name: str, pub box: Box, pub flags: u32 = 0, pub value: str = "", pub depth: u32 = 0 }
+
+/// Tells a screen reader what is there. Controls do it themselves; it costs nothing while no one
+/// listens.
+pub fn Ui.say(mut ui: Ui, id: Id, role: Role, name: str, b: Box, flags: u32 = 0, value: str = "") {
+    if !ui.listened { return }
+    ui.nodes.push(Node { id, role, name: name.clone(), box: b, flags: flags | (if ui.win.focus == id { FOCUSED } else { 0 }), value: value.clone(), depth: ui.layer })
+}
