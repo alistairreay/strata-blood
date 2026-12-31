@@ -42,6 +42,8 @@ enum Body {
     Loading,
     Picture,
     Text,
+    /// Markdown and the like as a formatted page.
+    Document,
     /// What is in an archive, and the question for the password of one.
     Members,
     Locked,
@@ -108,6 +110,7 @@ struct Panel {
     // Each has one or none.
     eyes: Vec<Eye> = [],
     sheets: Vec<Sheet> = [],
+    documents: Vec<strata.view.doc.Page> = [],
     trees: Vec<Tree> = [],
     films: Vec<strata.preview.Film> = [],
     logs: Vec<strata.preview.Log> = [],
@@ -116,6 +119,10 @@ struct Panel {
     moves: bool = false,
     /// The user has started the animation.
     play: bool = false,
+    /// Whether the user wants the page of a document or its source: until another file is shown.
+    as_page: Option<bool> = .None,
+    /// Whether its body was drawn in the last pass.
+    visible: bool = false,
 
     /// From the last pass: whether there was room for it, where its body was, and how large pictures can be.
     open: bool = false,
@@ -128,17 +135,19 @@ struct Panel {
     facts_at: i64 = 0,
     seek: Seek = Seek {},
     lock: Lock = Lock {},
+    /// The buttons in the header that belong to what is shown.
+    buttons: Vec<str> = [],
 }
 
 /// The bar for searching.
-struct Seek { on: bool = false, words: str = "", last: str = "" }
+struct Seek { on: bool = false, words: str = "", last: str = "",
+    /// What is searched in is another text now.
+    fresh: bool = false }
 
 /// Takes away what is shown, and gives back its memory.
 fn Panel.clear_body(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel } {
     s.cancel(mut helper)
-    while s.eyes.try_pop() is .Some(e) { let eye = e; eye.close(mut all) }
-    s.sheets.clear()
-    s.trees.clear()
+    s.shut(mut all)
     s.lock.forget()
     s.moves = false
     s.play = false
@@ -165,6 +174,7 @@ fn Panel.show(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
     if other {
         s.clear_body(mut helper, mut all)
         s.serial += 1
+        s.as_page = .None
         s.seek = Seek { last: s.seek.last.clone() }
     }
     s.next = .None
@@ -187,7 +197,7 @@ priv fn Panel.load(mut s: Panel, mut helper: strata.preview.Previews, now: i64) 
     s.wanted = true
     s.since = now
     // Until the new one has come, the old one stays.
-    if s.eyes.is_empty() && s.sheets.is_empty() && s.trees.is_empty() && s.body != .Locked { s.body = .Loading }
+    if s.body is .Nothing | .Card | .Failed(_) | .Unfetched { s.body = .Loading }
 }
 
 /// Shows nothing, and still follows.
@@ -340,6 +350,7 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
     match move answer {
         .Picture(p) => {
             s.sheets.clear()
+            s.documents.clear()
             s.moves = p.moves
             let fresh = s.eyes.is_empty()
             if fresh { s.eyes.push(Eye {}) }
@@ -349,6 +360,14 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         },
         .Text(d) => {
             while s.eyes.try_pop() is .Some(x) { let eye = x; eye.close(mut all) }
+            s.documents.clear()
+            if d.shape == .Blocks {
+                s.sheets.clear()
+                s.documents.push(strata.view.doc.Page.new(d))
+                s.body = .Document
+                s.resume()
+                return
+            }
             let log = false
             let path: Vec<u8> = []
             if s.shown is .Some(x) { log = !x.path.is_empty() && strata.preview.doc.is_log(x.name); path = x.path.clone() }
@@ -356,6 +375,7 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
             s.sheets.push(Sheet.new(d, wrap))
             s.body = .Text
             if log { s.logs.push(strata.preview.Log.new(path)); s.sheets[0].to_end = true }
+            s.resume()
         },
         .Failed(why) => match why {
             .Cancelled => {},
@@ -373,6 +393,7 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         .Members(m) => {
             while s.eyes.try_pop() is .Some(x) { let eye = x; eye.close(mut all) }
             s.sheets.clear()
+            s.documents.clear()
             s.trees.clear()
             s.trees.push(Tree.new(m))
             s.lock.words.zeroize()
@@ -382,6 +403,9 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         _ => { s.body = .Card },
     }
 }
+
+/// The same file has come again, or the other view of it: the bar for searching goes on.
+priv fn Panel.resume(mut s: Panel) { if s.seek.on { s.seek.fresh = true } }
 
 /// The kind of archive that is shown, "" for anything else. Those on servers aren't fetched for this.
 fn Panel.archive(s: Panel) -> str {
@@ -406,7 +430,7 @@ fn Panel.fetched(mut s: Panel, file: Result<Vec<u8>, str>, now: i64) {
 }
 
 /// Asks for what the last pass has shown to be needed.
-fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, mut away: Away, types: strata.fs.Types, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, strata.remote.Glib, std.sys.Threads } {
+fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, mut away: Away, types: strata.fs.Types, with: Begins, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, strata.remote.Glib, std.sys.Threads } {
     if s.again <= now { s.again = std.i64.MAX; s.wanted = true }
     let (w, h) = (s.place_w, s.place_h)
     // A panel without room asks for nothing.
@@ -425,16 +449,7 @@ fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, mut away: Away, 
             s.fetch = away.fetch(it, way)
             return
         }
-        let kind = s.archive()
-        if !kind.is_empty() {
-            let word: Vec<u8> = s.lock.used.clone() ?? []
-            s.job = helper.ask(path, strata.preview.Request { kind: .Members, ext: kind, extra: strata.preview.bytes_of(word), flags: if s.lock.used.is_some() { strata.preview.WITH_PASSWORD } else { 0 } })
-            strata.view.ask.wipe(mut word)
-            return
-        }
-        s.job = helper.ask(path, strata.preview.Request {
-            kind: .Show, ext, width, height, extra: strata.preview.bytes_of(it.name), flags: if !it.path.is_empty() && strata.preview.doc.is_log(it.name) { strata.preview.FROM_END } else { 0 },
-        })
+        s.begin(mut helper, it, path, width, height, with)
         return
     }
     if s.eyes.is_empty() { return }

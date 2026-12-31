@@ -14,7 +14,8 @@ and the doc comments of `src/fs/browser` for everything a tab knows and does.
 | `ask` | dialogs: conflicts, deleting, errors, properties, customizing folders, compressing, connecting to servers, drives, open with, passwords | `conflict_dialog`, `error_dialog`, `properties`, `customize`, `compress`, `connect_server`, `drive_dialogs`, `mount_prompts`, `open_with`, `missing_tools`, `open_failed`, `rename_failed` |
 | `find` | the palette (commands, folders, search in subfolders), the filter, jumping by letters, sequences of keys, the 10xer mode's keys, the list of shortcuts | `palette`, `filter`, `shortcuts`, `tenxer`, `window_keys` |
 | `settings` | the settings dialog, all pages; the look of the program made from the settings | `settings_dialog`, `appearance`, `theme`, `interface_font` |
-| `peek` | the preview beside the files (images and text), thumbnails for `files` | `preview`, `peek`, `thumbnails`, `details` |
+| `doc` | Markdown, HTML and rich text as a page, for `peek` | `document_view` in `strata-components`, `preview/document`, `preview/viewer` |
+| `peek` | the preview beside the files, thumbnails for `files` | `preview`, `peek`, `thumbnails`, `details` |
 
 What widgets look like, to the pixel, is in `strata-components` and `strata-kit`. `strata-gallery` shows how they are used.
 
@@ -46,6 +47,20 @@ remember it with whatever you derive from them. `strata.view.settings` makes the
 
 Texts go through `strata.words` (`t`, `tf`, `count`) with the original's keys, which are the English texts. Text in
 `data/locales` that nothing uses is a hint that something is missing.
+
+## Kinds of previews
+
+`peek` does what all previews have in common: following the files, fetching from servers, the header with the name, "open" and "close",
+the bar for searching. What makes one kind is in `src/view/peek/kinds.blood`, one line for each kind in every function: what is asked
+of the helper (`Panel.begin`), what is drawn (`draw`), the header's buttons (`Panel.tools`, `use_tool`), searching (`Panel.hits`, `find`,
+`find_step`, `find_end`), keys (`pressed` while the files have the keyboard, `command` for commands), and what happens when another file is shown
+(`Panel.shut`), when nobody sees the panel (`Panel.in_sight`) and before the file is opened elsewhere (`leaves`). Its top says how to add
+one. The kinds themselves are folders of their own: `doc` for Markdown, HTML and rich text as pages, `play` for sound and video,
+`pdf`. They know nothing of the panel.
+
+A document has two views, the page and its source. A file begins with the one that the setting `render_documents_by_default` says;
+the button in the header changes it for this file only, until another one is shown. `Request.flags` has `AS_PAGE` for the page; when there
+can't be one the helper answers with the source and a warning that says why, and there is no button.
 
 ## Speed
 

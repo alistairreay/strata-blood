@@ -1,0 +1,178 @@
+/// Where kinds of previews come in. The panel does what all have in common: it follows the files, fetches what is on a
+/// server, draws the header with the name, "open" and "close", and has the bar for searching. What makes a kind is here,
+/// a line for each in every function:
+///
+/// 1. `Body` has a variant for it, and `Panel` a list with none or one of its state (`eyes`, `sheets`, `documents`).
+/// 2. `Panel.begin` asks the helper for the file, or gives it to the kind itself. What the helper answers comes to
+///    `Panel.land`, which sets `Panel.body` when there is something to show; until then the last preview stays.
+/// 3. `draw` shows it, `Panel.tools` and `use_tool` are its buttons in the header, `Panel.hits`, `find`, `find_step` and
+///    `find_end` its part of the bar for searching, `pressed` and `command` its keys. Each is optional.
+/// 4. `Panel.shut` gives back what it holds: another file is shown, the panel or the window was closed. `Panel.in_sight` hears
+///    when nobody sees the panel any more, or again. `leaves` is called before the file is opened in its program.
+/// 5. Background work goes into `Panel.fds`, `Panel.due` and `Panel.go_on` in `peek.blood`.
+///
+/// In all of them `app.win.peek.panel` is the panel, `Panel.shown` the file, and `Panel.id` what has the keyboard while the
+/// preview is read with the keys.
+namespace strata.view.peek
+
+/// A button in the header. The icons are those of `ui.icon`.
+struct Tool { id: str, icon: str, tip: str, on: bool = false, enabled: bool = true, place: Place = .Before }
+/// From left to right: the ones at the very front, "find", what waits, those before "open", "open", those after it, "close".
+@derive(Copy, Eq)
+enum Place { Front, Before, After }
+
+/// What was found by the bar for searching: how many, and which of them is shown, from 0.
+@derive(Copy)
+struct Hits { total: u64 = 0, at: Option<u64> = .None, partial: bool = false }
+
+/// The settings that previews begin with.
+@derive(Copy)
+struct Begins { wrap: bool = true, pages: bool = true }
+
+/// Asks for the file `path`, which the panel was told to show. `width` and `height` are the pixels there are for it.
+fn Panel.begin(mut s: Panel, mut helper: strata.preview.Previews, it: Shown, path: [u8], width: u32, height: u32, with: Begins) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let list = s.archive()
+    if !list.is_empty() {
+        let word: Vec<u8> = s.lock.used.clone() ?? []
+        s.job = helper.ask(path, strata.preview.Request { kind: .Members, ext: list, extra: strata.preview.bytes_of(word), flags: if s.lock.used.is_some() { strata.preview.WITH_PASSWORD } else { 0 } })
+        strata.view.ask.wipe(mut word)
+        return
+    }
+    // What is on a server is shown as it is written: the pictures that belong to it aren't here.
+    let log = !it.path.is_empty() && strata.preview.doc.is_log(it.name)
+    let page = strata.preview.doc.written(it.name) is .Some(how) && (how is .Rich || (s.as_page ?? with.pages) && !it.path.is_empty())
+    if s.as_page is .None { s.as_page = .Some(with.pages) }
+    s.job = helper.ask(path, strata.preview.Request {
+        kind: .Show, ext: strata.preview.extension(it.name), width, height, extra: strata.preview.bytes_of(it.name),
+        flags: if log { strata.preview.FROM_END } else if page { strata.preview.AS_PAGE } else { 0 },
+    })
+}
+
+/// Shows what is below the header.
+fn draw(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    match app.win.peek.panel.body {
+        .Nothing => {
+            let st = ui.look.ui.in_color(ui.look.text_muted)
+            let _ = ui.label(b, strata.words.t("No preview for this selection"), st, .Center)
+        },
+        .Loading => {
+            let _ = ui.focusable(id)
+            if ui.now - app.win.peek.panel.since >= PATIENCE { ui.spinner(b, ui.look.icon_lg) }
+        },
+        .Picture => picture(mut ui, mut app, id, b),
+        .Text => text(mut ui, mut app, id, b),
+        .Document => document(mut ui, mut app, id, b),
+        .Members => show_tree(mut ui, mut app, id, b),
+        .Locked => show_lock(mut ui, mut app, id, b),
+        .Card => card(mut ui, mut app, id, b),
+        .Unfetched => if message(mut ui, id, b, strata.words.t("Preview unavailable"), app.win.peek.panel.trouble, true) { open_shown(mut ui, mut app) },
+        .Failed(why) => {
+            let lists = app.win.peek.panel.lists()
+            let file = if app.win.peek.panel.shown is .Some(it) { !it.e.is_folder() && !lists } else { false }
+            let trouble = app.peek.helper.trouble()
+            if message(mut ui, id, b, strata.words.t("Preview unavailable"), if lists { archive_reason(why, trouble) } else { reason(why, trouble) }, file) { open_shown(mut ui, mut app) }
+        },
+    }
+}
+
+/// The buttons of what is shown, from left to right.
+fn Panel.tools(s: Panel, with: Begins) -> Vec<Tool> needs { strata.sys.Sys } {
+    let out: Vec<Tool> = []
+    if s.has_two_views() {
+        let page = s.body is .Document
+        out.push(Tool { id: "view", icon: if page { "file-code" } else { "file-text" }, tip: strata.words.t(if page { "View source" } else { "View rendered" }), place: .Front })
+    }
+    match s.body {
+        .Picture if !s.eyes.is_empty() => out.push(Tool { id: "turn", icon: "rotate-cw", tip: strata.words.t("Rotate right") }),
+        .Text if !s.sheets.is_empty() => out.push(Tool { id: "wrap", icon: "wrap-text", tip: strata.words.t("Toggle word wrap"), on: with.wrap, place: .After }),
+        _ => {},
+    }
+    out
+}
+/// One of them was pressed.
+fn use_tool(mut ui: strata.ui.Ui, mut app: strata.view.App, which: str) needs { strata.ui.Kit, std.sys.Threads } {
+    match which {
+        "view" => { app.win.peek.panel.as_page = .Some(!(app.win.peek.panel.body is .Document)); app.win.peek.panel.wanted = true; app.win.peek.panel.since = ui.now },
+        "turn" => app.win.peek.panel.eyes[0].turn(),
+        "wrap" => {
+            app.saved.now.preview_text_wrap = !app.saved.now.preview_text_wrap
+            for i in 0..app.win.peek.panel.sheets.len() { app.win.peek.panel.sheets[i].set_wrap(app.saved.now.preview_text_wrap) }
+            app.save(mut ui)
+        },
+        _ => {},
+    }
+    ui.again()
+}
+
+/// Whether the file can be shown as a page and as it is written.
+fn Panel.has_two_views(s: Panel) -> bool {
+    let .Some(it) = s.shown else { return false }
+    if it.path.is_empty() || !(strata.preview.doc.written(it.name) is .Some(.Markdown | .Html)) { return false }
+    // The warning says why there is no page.
+    s.body is .Document || s.body is .Text && !s.sheets.is_empty() && s.sheets[0].doc.warnings.is_empty()
+}
+
+// ---- searching
+
+/// What was found, or nothing when there is nothing to search in.
+fn Panel.hits(s: Panel) -> Option<Hits> {
+    match s.body {
+        .Text if !s.sheets.is_empty() && !s.sheets[0].doc.text.is_empty() => .Some(Hits { total: s.sheets[0].found.len(), at: s.sheets[0].at_match, partial: s.sheets[0].doc.clipped }),
+        .Document if !s.documents.is_empty() => .Some(Hits { total: s.documents[0].found.len(), at: s.documents[0].at_match }),
+        _ => .None,
+    }
+}
+/// Other words are searched for: the first match from what is in sight on is shown.
+fn Panel.find(mut s: Panel, ui: strata.ui.Ui, words: str) {
+    match s.body {
+        .Text => { let from = s.sheets[0].top(ui, s.id()); s.sheets[0].find(words, from) },
+        .Document => s.documents[0].find(words),
+        _ => {},
+    }
+}
+/// The next one is shown, or the one before.
+fn Panel.find_step(mut s: Panel, forward: bool) {
+    match s.body { .Text => s.sheets[0].find_step(forward), .Document => s.documents[0].find_step(forward), _ => {} }
+}
+/// The bar was closed.
+fn Panel.find_end(mut s: Panel) {
+    match s.body { .Text => s.sheets[0].find_end(), .Document => s.documents[0].find_end(), _ => {} }
+}
+
+// ---- keys
+
+/// A key while the files have the keyboard, before anything else reads it. True when it was one for the preview. While
+/// the preview has it, `draw` reads keys with `ui.own_key`.
+fn pressed(mut _ui: strata.ui.Ui, mut _app: strata.view.App, _p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit } { false }
+
+/// A command, wherever the keyboard is; `inside` when it is in the panel.
+fn command(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command, inside: bool) -> bool needs { strata.ui.Kit } {
+    let id = app.win.peek.panel.id()
+    match c {
+        .ScrollPreviewDown | .ScrollPreviewUp => {
+            if !(app.win.peek.panel.body is .Text | .Document) { return false }
+            let (x, y) = ui.scroll_offset(id)
+            ui.scroll_to(id, x, y + (if c is .ScrollPreviewDown { 1.0 } else { -1.0 }) * 40.0, true)
+            true
+        },
+        .PdfZoomReset => { if !inside || app.win.peek.panel.eyes.is_empty() || !app.win.peek.panel.eyes[0].reset() { return false }; ui.again(); true },
+        .MediaPlayPause => play(mut ui, mut app),
+        _ => false,
+    }
+}
+
+// ---- coming and going
+
+/// Another file is shown, or none.
+fn Panel.shut(mut s: Panel, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys } {
+    while s.eyes.try_pop() is .Some(e) { let eye = e; eye.close(mut all) }
+    s.sheets.clear()
+    s.documents.clear()
+    s.trees.clear()
+}
+
+/// The panel is in sight or isn't: the shelf lies in its place, the window became too narrow. Not called when it was closed.
+fn Panel.in_sight(mut _s: Panel, _on: bool) {}
+
+/// The file is about to be opened in its program.
+fn leaves(mut _ui: strata.ui.Ui, mut _app: strata.view.App) {}
