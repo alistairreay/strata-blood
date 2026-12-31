@@ -1,0 +1,55 @@
+namespace strata.fs
+
+priv const HOME_LUKS: str = "CRYPT-LUKS2-11111111111111111111111111111111-root"
+priv const VAULT_LUKS: str = "CRYPT-LUKS2-22222222222222222222222222222222-vault"
+
+/// What of these mounts is encrypted, with a `/sys/dev/block` of devices, their mappings, and what is below.
+priv fn t_encrypted(mounts: str) -> str needs { strata.sys.Sys } {
+    let sys = t_dir()
+    let devices: Vec<(str, str, str)> = [
+        ("8:2", "", ""), ("8:17", "", ""), ("253:0", HOME_LUKS, "8:2"), ("253:3", VAULT_LUKS, "8:17"), ("253:4", "LVM-homedata", "253:0"), ("253:5", "LVM-vaultdata", "253:3"),
+        ("253:6", "CRYPT-VERITY-33333333333333333333333333333333-usr", "8:17"), ("253:7", VAULT_LUKS, "8:17"),
+    ]
+    for (device, uuid, below) in devices {
+        strata.sys.make_dirs("$sys/$device/slaves")
+        if uuid != "" { strata.sys.make_dirs("$sys/$device/dm"); t_write("$sys/$device/dm/uuid", "$uuid\n") }
+        if below != "" { t_link("$sys/$below", "$sys/$device/slaves/$below") }
+    }
+    let nodes: Vec<(Vec<u8>, u32, u32)> = [(std.bytes.of_str("/dev/mapper/pool"), 253, 7)]
+    let out: Vec<str> = []
+    for p in Mounts.parse(std.bytes.of_str(mounts)).encrypted("/home/me", std.bytes.of_str(sys), nodes) { out.push(std.text.from_utf8_lossy(p)) }
+    t_clean(std.bytes.of_str(sys))
+    std.text.join(out, " ")
+}
+
+test "volumes that are encrypted apart from the home folder" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let plain = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n"
+        let luks = "22 1 253:0 / / rw - ext4 /dev/mapper/root rw\n"
+        let vault = "30 22 253:3 / /run/media/me/vault rw - ext4 /dev/mapper/vault rw\n"
+        assert t_encrypted("$plain$vault") == "/run/media/me/vault"
+        assert t_encrypted("$luks$vault") == "/run/media/me/vault"
+        // A logical volume on another container, but not one on that of the home folder.
+        assert t_encrypted("${luks}30 22 253:4 / /data rw - xfs /dev/mapper/homedata rw\n31 22 253:5 / /srv/vault rw - xfs /dev/mapper/vaultdata rw\n") == "/srv/vault"
+        // Btrfs shows a number of its own.
+        assert t_encrypted("${plain}30 22 0:40 /@ /mnt/pool rw - btrfs /dev/mapper/pool rw\n") == "/mnt/pool"
+        assert t_encrypted("${luks}30 22 253:3 / /home rw - ext4 /dev/mapper/vault rw\n") == ""
+        assert t_encrypted("${plain}${vault}31 22 0:40 /@ /mnt/pool rw - btrfs /dev/mapper/pool rw\n") == "/mnt/pool /run/media/me/vault"
+        assert t_encrypted("${plain}30 22 253:6 / /usr ro - erofs /dev/mapper/usr ro\n31 22 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n32 22 0:50 / /mnt/share rw - cifs //server/share rw\n") == ""
+        // Another mount covers it.
+        assert t_encrypted("$plain${vault}31 22 8:17 / /run/media/me/vault rw - ext4 /dev/sdb1 rw\n") == ""
+    }
+}
+
+test "folders that a program decrypts" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let plain = "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n"
+        assert t_encrypted("${plain}40 22 0:60 / /home/me/My\\040Vault rw - fuse.gocryptfs /home/me/.vault rw\n41 22 0:61 / /mnt/cry rw - fuse.cryfs cryfs@/srv/cry rw\n44 22 0:64 / /home/me/Private rw - ecryptfs /home/me/.Private rw\n")
+            == "/home/me/My Vault /home/me/Private /mnt/cry"
+        assert t_encrypted("${plain}40 22 0:60 / /home rw - ecryptfs /.home rw\n41 40 0:61 / /home/me rw - ecryptfs /home/.ecryptfs/me/.Private rw\n") == ""
+        assert t_encrypted("${plain}40 22 0:60 / /mnt/ssh rw - fuse.sshfs me@host: rw\n41 22 0:61 / /mnt/pool rw - fuse.mergerfs pool rw\n") == ""
+        // One in a drive that is encrypted itself; and a disk for /home under a home folder that is decrypted.
+        assert t_encrypted("${plain}30 22 253:3 / /mnt/drive rw - ext4 /dev/mapper/vault rw\n40 30 0:60 / /mnt/drive/vault rw - fuse.gocryptfs /mnt/drive/.vault rw\n") == "/mnt/drive /mnt/drive/vault"
+        assert t_encrypted("${plain}30 22 253:3 / /home rw - ext4 /dev/mapper/vault rw\n40 30 0:60 / /home/me rw - ecryptfs /home/.ecryptfs/me/.Private rw\n") == ""
+    }
+}

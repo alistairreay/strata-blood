@@ -1,0 +1,89 @@
+/// Encrypted volumes that are opened and locked apart from the home folder. What the program notes
+/// about the files on one is kept on the volume itself, so that locking it locks the notes too.
+namespace strata.fs
+
+/// Deeper than any real pile of partitions, RAID, LVM and encryption.
+priv const MOST_LAYERS: u32 = 8
+
+/// Where such volumes are mounted, in order: mappings of dm-crypt that neither the home folder nor
+/// the system is on, and folders that programs like gocryptfs decrypt, unless the home folder is
+/// in one. Looks into `/sys`, so not for the main thread. `nodes` are numbers of devices that needn't
+/// be asked for.
+pub fn Mounts.encrypted(m: Mounts, home: [u8], sys: [u8] = b"/sys/dev/block", nodes: Vec<(Vec<u8>, u32, u32)> = []) -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    let system: Vec<Vec<u8>> = []
+    for path in [home, b"/"] {
+        let best = std.u64.MAX
+        for i in 0..m.all.len() {
+            // What decrypts is stored on the volume below it.
+            if m.all[i].decrypts() || !path_within(path, m.all[i].point) { continue }
+            if best == std.u64.MAX || m.all[i].point.len() >= m.all[best].point.len() { best = i }
+        }
+        if best != std.u64.MAX { m.all[best].layers(sys, nodes, mut system) }
+    }
+    for i in 0..m.all.len() {
+        let point = m.all[i].point.view_of()
+        // Another one may be mounted over it.
+        let hidden = false
+        for k in i + 1..m.all.len() { if m.all[k].point.view_of().eq(point) { hidden = true } }
+        if hidden { continue }
+        let mine = false
+        if m.all[i].decrypts() { mine = !path_within(home, point) } else {
+            let own: Vec<Vec<u8>> = []
+            m.all[i].layers(sys, nodes, mut own)
+            mine = own.any(|l| !system.any(|s| s == l))
+        }
+        if mine { out.push(point.to_vec()) }
+    }
+    out.sort_by(|a, b| std.bytes.cmp(a, b))
+    out
+}
+
+pub fn Mount.decrypts(m: Mount) -> bool { m.kind is "fuse.gocryptfs" | "fuse.cryfs" | "fuse.securefs" | "fuse.encfs" | "ecryptfs" }
+
+/// The encrypting mappings that a mounted disk is on.
+pub fn Mount.layers(m: Mount, sys: [u8], nodes: Vec<(Vec<u8>, u32, u32)>, mut out: Vec<Vec<u8>>) needs { strata.sys.Sys } {
+    if !std.bytes.starts_with(m.source, "/dev/") || m.source.view_of().eq("/dev/fuse") || is_virtual(m.kind) || m.kind == "squashfs" || (m.kind != "fuseblk" && is_remote_kind(m.kind)) { return }
+    let (major, minor) = (m.major, m.minor)
+    if major == 0 {
+        // Btrfs has numbers of its own.
+        let known = false
+        for n in nodes { if n.0 == m.source { known = true; major = n.1; minor = n.2 } }
+        let s = strata.sys.Stat.empty()
+        if !known {
+            if strata.sys.stat(strata.sys.AT_FDCWD, m.source, 0, mut s) != 0 || s.mode & 0o170000 != 0o060000 { return }
+            major = s.rdev_major
+            minor = s.rdev_minor
+        }
+    }
+    collect_layers(join_path(sys, "$major:$minor"), MOST_LAYERS, mut out)
+}
+priv fn collect_layers(node: [u8], depth: u32, mut out: Vec<Vec<u8>>) needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, join_path(node, "dm/uuid"), mut d) == 0 {
+        let id: Vec<u8> = std.bytes.of_str(std.text.trim(std.text.from_utf8_lossy(d.view_of())))
+        // The other kinds only check what they read.
+        if std.bytes.starts_with(id, "CRYPT-") && !std.bytes.starts_with(id, "CRYPT-VERITY") && !std.bytes.starts_with(id, "CRYPT-INTEGRITY") && !out.any(|o| o == id) { out.push(id) }
+    }
+    if depth == 0 { return }
+    let below = join_path(node, "slaves")
+    let dir = strata.sys.open_read(strata.sys.AT_FDCWD, below, strata.sys.o_directory())
+    if dir < 0 { return }
+    let names: Vec<Vec<u8>> = []
+    strata.sys.each_name(dir) { n => names.push(join_path(below, n)) }
+    let _ = strata.sys.Sys.close(dir)
+    for n in names { collect_layers(n, depth - 1, mut out) }
+}
+
+/// The folder of this user for notes on a volume, or -1. It is `name` in the volume's root, and nothing
+/// that is put there later in its place is written to. Close it soon: it keeps the volume busy.
+pub fn open_notes(root: [u8], make: bool) -> i32 needs { strata.sys.Sys } {
+    let mounts = Mounts.read()
+    let id = match mounts.of(root) { .Some(m) => if m.point.view_of().eq(root) { m.id } else { return -1 }, .None => return -1 }
+    let fd = strata.desktop.own_folder(join_path(root, ".strata-${strata.sys.Sys.geteuid()}"), make)
+    if fd < 0 { return -1 }
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(fd, "", strata.sys.AT_EMPTY_PATH, mut s) == 0 && s.mnt_id == id { return fd }
+    let _ = strata.sys.Sys.close(fd)
+    -1
+}

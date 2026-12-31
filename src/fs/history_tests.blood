@@ -1,0 +1,128 @@
+namespace strata.fs
+
+priv const WEEK: u64 = 604800
+
+/// Opens a history whose file has been read.
+priv fn t_history(file: str) -> History needs { strata.sys.Sys, std.sys.Threads } {
+    let h = History.open(std.bytes.of_str(file))
+    h.wait()
+    h.take(0)
+    h
+}
+priv fn t_paths(paths: Vec<Vec<u8>>) -> str {
+    let out: Vec<str> = []
+    for p in paths { out.push(std.text.from_utf8_lossy(p)) }
+    std.text.join(out, " ")
+}
+
+test "visits are kept, also those in folders whose names aren't UTF-8" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        let file = "$dir/state/history.json"
+        let raw: Vec<u8> = b"/tmp/non-utf8-\xff".to_vec()
+        let h = t_history(file)
+        assert h.due() == std.i64.MAX
+        h.visit(raw, WEEK)
+        h.visit("relative", WEEK)
+        assert h.due() < std.i64.MAX
+        h.close()
+        let h = t_history(file)
+        assert h.best("", "", WEEK) == [raw.clone()]
+        h.close()
+        let text = t_read(file)
+        assert std.text.from_utf8_lossy(text) == "{\"version\":1,\"entries\":[{\"uri\":\"file:///tmp/non-utf8-%FF\",\"rank\":1.0,\"last_accessed\":604800}]}"
+        for bad in ["not json", "{\"version\":99,\"entries\":[{\"uri\":\"file:///a\",\"rank\":1.0,\"last_accessed\":1}]}", "{\"version\":1,\"entries\":[{\"uri\":\"file:///a\",\"rank\":0.0,\"last_accessed\":1}]}"] {
+            t_write(file, std.bytes.of_str(bad))
+            let h = t_history(file)
+            assert h.best("", "", 0).is_empty()
+            h.close()
+        }
+        t_clean(std.bytes.of_str(dir))
+    }
+}
+
+test "often and lately visited folders come first" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        let h = t_history("$dir/h.json")
+        let now = 10 * WEEK
+        for _ in 0..20 { h.visit("/work/alpha-freq", now - WEEK) }
+        h.visit("/work/beta", now - 100)
+        h.visit("/work/alpha-last", now - 10)
+        assert t_paths(h.best("", "", now)) == "/work/alpha-freq /work/alpha-last /work/beta"
+        assert t_paths(h.recent("", "")) == "/work/alpha-last /work/beta /work/alpha-freq"
+        assert t_paths(h.recent("alpha", "")) == "/work/alpha-last /work/alpha-freq"
+        assert h.recent("zzz", "").is_empty()
+        let v = h.within("/work", now)
+        assert v.near("/work/alpha-last", 5).0 > 0.0 && v.near("/elsewhere/x", 5).0 == 0.0
+        h.close()
+        // The open folder takes no place from the others.
+        let h = t_history("$dir/h2.json")
+        for i in 0..100 { h.visit(std.bytes.of_str("/work/other-$i"), i) }
+        h.visit("/work/current", 100)
+        for list in [h.best("", "/work/current", 200), h.recent("", "/work/current")] {
+            assert list.len() == 100 && !list.any(|p| p.view_of().eq("/work/current")) && list.any(|p| p.view_of().eq("/work/other-0"))
+        }
+        h.close()
+        t_clean(std.bytes.of_str(dir))
+    }
+}
+
+test "jumping to a folder with words" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        let h = t_history("$dir/h.json")
+        let now = 10 * WEEK
+        h.visit("/home/me/dev/strata", now - 10)
+        for _ in 0..30 { h.visit("/home/me/dev/strata/src", now - 10); h.visit("/home/me/stratagem", now - 10); h.visit("/home/me/notes/strata-notes", now - 10) }
+        assert h.best("strata", "", now)[0] == std.bytes.of_str("/home/me/dev/strata")
+        assert t_paths(h.best("strata dev", "", now)) == "/home/me/dev/strata /home/me/dev/strata/src"
+        assert h.best("strata !notes", "", now).len() == 3
+        assert t_paths(h.best("^/home/me/notes", "", now)) == "/home/me/notes/strata-notes"
+        assert !h.best("sta", "", now).is_empty() && h.best("'sta", "", now).is_empty()
+        assert t_paths(h.recent("notes strata", "")) == "/home/me/notes/strata-notes"
+        h.close()
+        t_clean(std.bytes.of_str(dir))
+    }
+}
+
+test "few are kept, and old habits fade" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let all: Vec<Visited> = []
+        for i in 0..1100u64 { join_visit(mut all, Visited { path: std.bytes.of_str("/f/$i"), rank: 1.0, last: i * 1000 }) }
+        prune(mut all, 1_100_000)
+        assert all.len() == 1000 && all.any(|v| v.path == std.bytes.of_str("/f/1099")) && !all.any(|v| v.path == std.bytes.of_str("/f/5"))
+        let all: Vec<Visited> = [Visited { path: std.bytes.of_str("/a"), rank: 10000.0, last: 1 }, Visited { path: std.bytes.of_str("/b"), rank: 1.0, last: 1 }]
+        prune(mut all, 1)
+        assert all.len() == 1 && all[0].rank < 9000.0
+    }
+}
+
+test "folders on an encrypted volume are noted on it" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        let h = t_history("$dir/h.json")
+        let volume = std.bytes.of_str("$dir/vault")
+        h.visit("/work/plain", 10)
+        h.visit(std.bytes.of_str("$dir/vault/docs"), 20)
+        h.volumes([volume.clone()])
+        assert h.diaries.len() == 2 && h.diaries[0].visits.len() == 1 && h.diaries[1].visits.len() == 1
+        h.visit(std.bytes.of_str("$dir/vault/taxes"), 30)
+        assert h.diaries[1].visits.len() == 2 && h.best("", "", 40).len() == 3
+        let text = diary_text(h.diaries[1].visits, volume)
+        assert text == "{\"version\":1,\"entries\":[{\"uri\":\"docs\",\"rank\":1.0,\"last_accessed\":20},{\"uri\":\"taxes\",\"rank\":1.0,\"last_accessed\":30}]}"
+        h.volumes([])
+        assert t_paths(h.best("", "", 40)) == "/work/plain"
+        h.close()
+        assert std.text.from_utf8_lossy(t_read("$dir/h.json")) == "{\"version\":1,\"entries\":[{\"uri\":\"file:///work/plain\",\"rank\":1.0,\"last_accessed\":10}]}"
+        // The volume may be mounted somewhere else the next time.
+        let (first, second) = (std.bytes.of_str("/run/media/me/DATA"), std.bytes.of_str("/run/media/me/DATA1"))
+        let text = std.bytes.of_str(diary_text([Visited { path: first.clone(), rank: 1.0, last: 1 }, Visited { path: join_path(first, b"a:b \xff"), rank: 2.5, last: 1 }, Visited { path: std.bytes.of_str("/elsewhere"), rank: 1.0, last: 1 }], first))
+        let back = parse_diary(text, second)
+        assert back.len() == 2 && back[0].path == second && back[1].path == join_path(second, b"a:b \xff") && back[1].rank == 2.5
+        assert parse_diary(text, "").is_empty()
+        let absolute = std.bytes.of_str("{\"version\":1,\"entries\":[{\"uri\":\"file:///run/media/me/DATA/docs\",\"rank\":1.0,\"last_accessed\":1},{\"uri\":\"../outside\",\"rank\":1.0,\"last_accessed\":1}]}")
+        assert parse_diary(absolute, first).len() == 1 && parse_diary(absolute, second).is_empty() && parse_diary(absolute, "").len() == 1
+        t_clean(std.bytes.of_str(dir))
+    }
+}

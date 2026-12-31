@@ -1,0 +1,301 @@
+/// The folders that were visited, how often and when: for jumping to one, and to put results in them
+/// first. Folders on encrypted volumes are kept in a file on the volume, and forgotten when it goes.
+namespace strata.fs
+
+priv struct Visited { path: Vec<u8>, rank: f64, last: u64 }
+
+priv const MOST_VISITED: u64 = 1000
+priv const MOST_SHOWN: u64 = 100
+priv const MOST_RANK: f64 = 10000.0
+/// Visits are saved together after this many milliseconds.
+priv const SAVE_VISITS_AFTER: i64 = 1000
+priv const VISITS_NAME: str = "navigation-history.json"
+
+/// One file with visited folders.
+priv struct Diary {
+    /// The volume that it is on, or empty for the one of the user.
+    root: Vec<u8> = [],
+    visits: Vec<Visited> = [],
+    /// Its file was read. Before that nothing is written, or what is in it would be lost.
+    loaded: bool = false,
+    /// When it is to be saved, `std.i64.MAX` when nothing changed.
+    due: i64 = std.i64.MAX,
+}
+
+priv linear struct DiaryJob { root: Vec<u8>, file: Vec<u8>, save: Option<Vec<Visited>>, mail: std.sync.Shared<std.sync.Mutex<Vec<(Vec<u8>, Vec<Visited>)>>>, ready: i32 }
+
+pub linear struct History {
+    priv file: Vec<u8>,
+    priv diaries: Vec<Diary>,
+    priv mail: std.sync.Shared<std.sync.Mutex<Vec<(Vec<u8>, Vec<Visited>)>>>,
+    priv ready: i32,
+    /// They come one after the other, so that an older state never replaces a newer one.
+    priv thread: Vec<std.sys.Thread<()>>,
+}
+
+pub fn history_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(join_path(state_home(), "strata"), VISITS_NAME) }
+
+/// Starts to read the file. Visits count from now on.
+pub fn History.open(file: [u8]) -> History needs { strata.sys.Sys, std.sys.Threads } {
+    let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let h = History { file: file.to_vec(), diaries: [Diary {}], mail: std.sync.Shared.new_mutex([]), ready, thread: Vec.new_linear() }
+    h.work([], .None)
+    h
+}
+pub fn History.fds(h: History) -> Vec<i32> { [h.ready] }
+/// When to call `take` at the latest.
+pub fn History.due(h: History) -> i64 {
+    let at = std.i64.MAX
+    for d in h.diaries { if d.loaded { at = std.num.min(at, d.due) } }
+    at
+}
+
+/// Reads or saves a diary on a thread.
+priv fn History.work(mut h: History, root: [u8], move save: Option<Vec<Visited>>) needs { strata.sys.Sys, std.sys.Threads } {
+    h.wait()
+    let job = DiaryJob { root: root.to_vec(), file: h.file.clone(), save, mail: h.mail.share(), ready: h.ready }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("history"), stack_bytes: .Some(262144) }, { move j => do_diary(move j) }) {
+        .Ok(t) => h.thread.push_linear(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; do_diary(move arg) },
+    }
+}
+/// Waits for the thread that reads or saves.
+pub fn History.wait(mut h: History) { while true { let t = h.thread.pop_linear() catch { _ => break }; t.join() } }
+
+priv fn do_diary(move j: DiaryJob) needs { strata.sys.Sys } {
+    let DiaryJob { root, file, save, mail, ready } = move j
+    match save {
+        .Some(list) => save_diary(root, file, list),
+        .None => {
+            let list = read_diary(root, file)
+            std.sync.Shared.with_mutex(mail, { mut m => m.push((root, list)) })
+            ring(ready)
+        },
+    }
+    std.sync.Shared.release_mutex(move mail)
+}
+priv fn read_diary(root: [u8], file: [u8]) -> Vec<Visited> needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if root.is_empty() { let _ = read_file(file, mut d) } else {
+        let dir = open_notes(root, false)
+        if dir < 0 { return [] }
+        let _ = strata.sys.read_at(dir, VISITS_NAME, mut d)
+        let _ = strata.sys.Sys.close(dir)
+    }
+    parse_diary(d.view_of(), root)
+}
+/// One that can't be written is only kept in memory.
+priv fn save_diary(root: [u8], file: [u8], list: Vec<Visited>) needs { strata.sys.Sys } {
+    let text = diary_text(list, root)
+    if root.is_empty() {
+        if parent_path(file) is .Some(p) { strata.sys.make_dirs(std.text.from_utf8_lossy(p)) }
+        let _ = save_file(file, text)
+        return
+    }
+    let dir = open_notes(root, true)
+    if dir < 0 { return }
+    // Through the open folder: the volume may go, and something else come in its place.
+    let _ = save_file("/proc/self/fd/$dir/$VISITS_NAME", text)
+    let _ = strata.sys.Sys.close(dir)
+}
+
+priv fn parse_diary(d: [u8], root: [u8]) -> Vec<Visited> {
+    let out: Vec<Visited> = diary_entries(d, root) catch { _ => [] }
+    prune(mut out, 0)
+    out
+}
+priv fn diary_entries(d: [u8], root: [u8]) -> Vec<Visited> fails { std.json.Bad } {
+    let out: Vec<Visited> = []
+    let c = std.json.Cursor.new(d)
+    if c.u64_or("version", 0)? != 1 { return out }
+    let list = c.field("entries")?
+    while list.next_elem()? is .Some(e) {
+        let rank = e.field("rank")?.as_f64()?
+        let last = e.field("last_accessed")?.as_u64()?
+        if !(rank > 0.0) || rank > 1.0e300 { continue }
+        if stored_folder(e.field("uri")?.as_str()?, root) is .Some(path) { join_visit(mut out, Visited { path, rank, last }) }
+    }
+    out
+}
+/// Files on volumes name folders from the volume's root, for it may be mounted elsewhere tomorrow.
+priv fn stored_folder(uri: str, root: [u8]) -> Option<Vec<u8>> {
+    if uri.contains("://") {
+        let .Some(path) = path_of_uri(uri) else { return .None }
+        return if root.is_empty() || path_within(path, root) { .Some(path) } else { .None }
+    }
+    if root.is_empty() { return .None }
+    let .Some(below) = unescape(uri) else { return .None }
+    if below.is_empty() { return .Some(root.to_vec()) }
+    for part in std.text.split(std.text.from_utf8_lossy(below), "/") { if part is "" | "." | ".." { return .None } }
+    .Some(join_path(root, below))
+}
+priv fn diary_text(list: Vec<Visited>, root: [u8]) -> str {
+    let out = "{\"version\":1,\"entries\":["
+    let first = true
+    for v in list {
+        let uri = if root.is_empty() { file_uri(v.path) } else {
+            if !path_within(v.path, root) { continue }
+            escape_all(v.path[std.num.min(root.len() + 1, v.path.len())..v.path.len()])
+        }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"uri\":\"$uri\",\"rank\":")
+        out.push_f64_shortest(v.rank)
+        out.push(",\"last_accessed\":${v.last}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn join_visit(mut all: Vec<Visited>, move v: Visited) {
+    for i in 0..all.len() { if all[i].path == v.path { all[i].rank += v.rank; all[i].last = std.num.max(all[i].last, v.last); return } }
+    all.push(v)
+}
+/// How much a folder counts now: visits of the last hour four times, of the day twice.
+priv fn weight(v: Visited, now: u64) -> f64 {
+    let age = std.u64.saturating_sub(now, v.last)
+    v.rank * (if age < 3600 { 4.0 } else if age < 86400 { 2.0 } else if age < 604800 { 0.5 } else { 0.25 })
+}
+priv fn prune(mut all: Vec<Visited>, now: u64) {
+    let sum: f64 = 0.0
+    for v in all { sum += v.rank }
+    if sum > MOST_RANK {
+        for v in mut all { v.rank *= 0.9 * MOST_RANK / sum }
+        all.retain(|v| v.rank >= 1.0)
+    }
+    if all.len() <= MOST_VISITED { return }
+    all.sort_by(|a, b| { let (x, y) = (weight(a, now), weight(b, now)); if x != y { if x > y { Ordering.Less } else { Ordering.Greater } } else { b.last.cmp(a.last) } })
+    all.truncate(MOST_VISITED)
+}
+
+/// The volume a folder is on: the innermost one.
+priv fn History.diary_of(h: History, path: [u8]) -> u64 {
+    let best: u64 = 0
+    for i in 1..h.diaries.len() { if path_within(path, h.diaries[i].root) && h.diaries[i].root.len() > h.diaries[best].root.len() { best = i } }
+    best
+}
+
+/// A folder was opened; `now` in seconds since 1970.
+pub fn History.visit(mut h: History, path: [u8], now: u64) needs { strata.sys.Sys } {
+    if path.is_empty() || path[0] != '/' { return }
+    let i = h.diary_of(path)
+    join_visit(mut h.diaries[i].visits, Visited { path: path.to_vec(), rank: 1.0, last: now })
+    prune(mut h.diaries[i].visits, now)
+    h.diaries[i].due = std.num.min(h.diaries[i].due, strata.sys.now_ms() + SAVE_VISITS_AFTER)
+}
+
+/// These encrypted volumes are open; see `Mounts.encrypted`.
+pub fn History.volumes(mut h: History, roots: Vec<Vec<u8>>) needs { strata.sys.Sys, std.sys.Threads } {
+    let now = strata.sys.now_ms()
+    let i: u64 = 1
+    while i < h.diaries.len() {
+        if roots.any(|r| r == h.diaries[i].root) { i += 1; continue }
+        let _ = h.diaries.remove(i) catch { std.NotFound { .. } => break }
+    }
+    for r in roots {
+        if h.diaries.any(|d| d.root == r) { continue }
+        h.diaries.push(Diary { root: r.clone() })
+        let to = h.diaries.len() - 1
+        // Folders that were noted before the volume had a file of its own.
+        let (stay, go): (Vec<Visited>, Vec<Visited>) = ([], [])
+        for v in std.mem.take(mut h.diaries[0].visits) { if h.diary_of(v.path) == to { go.push(v.clone()) } else { stay.push(v.clone()) } }
+        h.diaries[0].visits = stay
+        if !go.is_empty() { h.diaries[0].due = now; h.diaries[to].due = now }
+        h.diaries[to].visits = go
+        h.work(r, .None)
+    }
+}
+
+/// Takes what was read, and saves what is due.
+pub fn History.take(mut h: History, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    hush(h.ready)
+    let come = std.sync.Shared.with_mutex(h.mail, { mut m => std.mem.take(mut m) })
+    for (root, list) in move come {
+        for d in mut h.diaries {
+            if d.root != root || d.loaded { continue }
+            d.loaded = true
+            let early = std.mem.replace(mut d.visits, list.clone())
+            for v in move early { join_visit(mut d.visits, v) }
+            prune(mut d.visits, 0)
+        }
+        // From before the volume was known.
+        if root.is_empty() && h.diaries.len() > 1 {
+            let stay: Vec<Visited> = []
+            for v in std.mem.take(mut h.diaries[0].visits) {
+                let i = h.diary_of(v.path)
+                if i == 0 { stay.push(v.clone()); continue }
+                join_visit(mut h.diaries[i].visits, v.clone())
+                h.diaries[i].due = now
+                h.diaries[0].due = now
+            }
+            h.diaries[0].visits = stay
+        }
+    }
+    for i in 0..h.diaries.len() { if h.diaries[i].loaded && h.diaries[i].due <= now { h.save(i) } }
+}
+priv fn History.save(mut h: History, i: u64) needs { strata.sys.Sys, std.sys.Threads } {
+    h.diaries[i].due = std.i64.MAX
+    h.work(h.diaries[i].root.clone(), .Some(h.diaries[i].visits.clone()))
+}
+
+/// Saves what isn't saved yet.
+pub fn History.close(move h: History) needs { strata.sys.Sys, std.sys.Threads } {
+    let all = h
+    all.wait()
+    all.take(std.i64.MIN)
+    for i in 0..all.diaries.len() { if all.diaries[i].loaded && all.diaries[i].due != std.i64.MAX { all.save(i) } }
+    all.wait()
+    let History { mail, ready, thread, .. } = move all
+    thread.drain_with({ move t => t.join() })
+    std.sync.Shared.release_mutex(move mail)
+    let _ = strata.sys.Sys.close(ready)
+}
+
+/// The visited folders for a text, the most and latest visited first. `skip` is the one that is open.
+pub fn History.best(h: History, text: str, skip: [u8], now: u64) -> Vec<Vec<u8>> { h.find(text, skip, now, false) }
+/// The same by the time of the last visit.
+pub fn History.recent(h: History, text: str, skip: [u8]) -> Vec<Vec<u8>> { h.find(text, skip, 0, true) }
+
+priv fn History.find(h: History, text: str, skip: [u8], now: u64, by_time: bool) -> Vec<Vec<u8>> {
+    let folded = std.text.trim(std.text.from_utf8_lossy(fold_search(text)))
+    let terms = strata.fs.search.parse_terms(folded)
+    let all = folded == ""
+    let none = terms.want.is_empty() && terms.avoid.is_empty()
+    if none && !all { return [] }
+    let room = strata.fs.search.Room {}
+    let hits: Vec<(i64, u64, u64, u64)> = []
+    for d in 0..h.diaries.len() {
+        for i in 0..h.diaries[d].visits.len() {
+            let v: view Visited = h.diaries[d].visits[i]
+            if v.path.view_of().eq(skip) { continue }
+            let often = weight(v, now)
+            let points: i64 = 0
+            if !all {
+                let path = fold_search(v.path)
+                let name = path.len() - base_name(path).len()
+                points = terms.score(path, name, mut room)
+                if points < 0 { continue }
+                points += std.f64.trunc(std.num.min(std.f64.log1p(often) * 256.0, 2000.0)).to_i64()
+                // The name itself comes first, however rarely it is visited.
+                if path[name..path.len()].eq(folded) { points += 1i64 << 24 }
+            } else { points = std.f64.trunc(often * 1000.0).to_i64() }
+            hits.push((if by_time { 0 } else { points }, v.last, d, i))
+        }
+    }
+    hits.sort_by(|a, b| {
+        if a.0 != b.0 { return b.0.cmp(a.0) }
+        if a.1 != b.1 { return b.1.cmp(a.1) }
+        std.bytes.cmp(h.diaries[a.2].visits[a.3].path, h.diaries[b.2].visits[b.3].path)
+    })
+    hits.truncate(MOST_SHOWN)
+    let out: Vec<Vec<u8>> = []
+    for x in hits { out.push(h.diaries[x.2].visits[x.3].path.clone()) }
+    out
+}
+
+/// How often the folders below `root` were visited, to rank results with.
+pub fn History.within(h: History, root: [u8], now: u64) -> strata.fs.search.Visits {
+    let out: Vec<(Vec<u8>, f64)> = []
+    for d in h.diaries { for v in d.visits { if v.path.len() > root.len() && path_within(v.path, root) { out.push((v.path.clone(), weight(v, now))) } } }
+    strata.fs.search.Visits.new(out)
+}

@@ -1,0 +1,161 @@
+/// Times and memory of reading, sorting, filtering and searching. Run it with `tools/bench-fs`.
+namespace strata.fs.bench
+
+priv fn print(line: str) needs { strata.sys.Sys } { let _ = strata.sys.put(1, std.bytes.of_str("$line\n")) }
+priv fn say(what: str, n: f64, unit: str, digits: u64 = 1) needs { strata.sys.Sys } {
+    let line = what.clone()
+    while line.len() < 58 { line.push(" ") }
+    print("$line ${std.text.fmt_f64_fixed(n, digits)} $unit")
+}
+priv fn now() -> f64 needs { strata.sys.Sys } { std.perf.now_ns().to_f64() / 1_000_000.0 }
+
+priv fn pages(s: str) -> f64 { (std.text.parse_u64(s) catch { _ => 0 }).to_f64() }
+/// Memory that is in use and this program's own, in bytes.
+priv fn memory() -> f64 needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.malloc_trim(0)
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, "/proc/self/statm", mut d) != 0 { return 0.0 }
+    let v = std.text.split(std.text.from_utf8_lossy(d.view_of()), " ")
+    (pages(v[1]) - pages(v[2])) * 4096.0
+}
+
+pub fn run(args: Vec<str>) needs { strata.sys.Sys, std.sys.Threads } {
+    if args.len() > 0 { folder(args[0]) }
+    if args.len() > 1 { tree(args[1]) }
+    paths(1_000_000)
+}
+
+priv struct Load { list: strata.fs.Listing, ids: Vec<u32>, first: f64, whole: f64, batches: u64 }
+
+/// As a column does it: batches are put in their places as they come.
+priv fn load(mut files: strata.fs.Files, path: str, o: strata.fs.LoadOptions) -> Load needs { strata.sys.Sys, std.sys.Threads } {
+    let at = strata.fs.Location.local(path)
+    let l = Load { list: strata.fs.Listing.new(at.clone()), ids: [], first: 0.0, whole: 0.0, batches: 0 }
+    let start = now()
+    let id = files.load(at, o)
+    while true {
+        let _ = strata.sys.wait(files.fds()[0], 1000, strata.sys.POLLIN)
+        for e in move files.take(strata.sys.now_ms()) {
+            if e.id() != id { continue }
+            match move e {
+                .Batch { listing, .. } => {
+                    let from = l.list.len().to_u32()
+                    l.list.append(listing)
+                    let fresh: Vec<u32> = []
+                    for i in from..l.list.len().to_u32() { fresh.push(i) }
+                    let _ = strata.fs.merge(l.list, o.order, files.types, mut l.ids, fresh)
+                    l.batches += 1
+                    if l.batches == 1 { l.first = now() - start }
+                },
+                .Done { .. } => { l.whole = now() - start; return l },
+                .Failed { .. } => { print("The folder can't be read"); return l },
+                _ => {},
+            }
+        }
+    }
+    l
+}
+
+priv fn folder(path: str) needs { strata.sys.Sys, std.sys.Threads } {
+    let files = strata.fs.Files.new(strata.fs.Types.read())
+    let before = memory()
+    let l = load(mut files, path, strata.fs.LoadOptions { most: 10_000_000 })
+    let used = memory() - before
+    let n = l.list.len()
+    let batches = l.batches
+    print("\n$path: $n entries")
+    let (first, whole) = (1.0e9f64, 1.0e9f64)
+    for _ in 0..5 {
+        let l = load(mut files, path, strata.fs.LoadOptions { most: 10_000_000 })
+        first = std.num.min(first, l.first)
+        whole = std.num.min(whole, l.whole)
+    }
+    say("first rows, by name", first, "ms")
+    say("all of them, sorted by name ($batches batches)", whole, "ms")
+    say("memory for an entry with its name and its row", used / n.to_f64(), "bytes")
+    let sized = load(mut files, path, strata.fs.LoadOptions { most: 10_000_000, order: strata.fs.Order { key: .Size } })
+    say("all of them, sorted by size", sized.whole, "ms")
+    for (name, key) in [("name", strata.fs.SortKey.Name), ("size", strata.fs.SortKey.Size), ("type", strata.fs.SortKey.Type), ("modified", strata.fs.SortKey.Modified)] {
+        let best: f64 = 1.0e9
+        for _ in 0..5 {
+            let ids = sized.list.ids()
+            let t = now()
+            strata.fs.sort(sized.list, strata.fs.Order { key }, files.types, mut ids)
+            best = std.num.min(best, now() - t)
+        }
+        say("sort again by $name", best, "ms")
+    }
+    for q in ["9", "entry-05", "*.png", "enrty-01234"] {
+        let best: f64 = 1.0e9
+        let count: u64 = 0
+        for _ in 0..5 {
+            let t = now()
+            if strata.fs.Filter.new(q) is .Some(f) {
+                let filter = f
+                count = 0
+                for e in l.list.entries { if filter.matches(l.list.name_of(e)) { count += 1 } }
+            }
+            best = std.num.min(best, now() - t)
+        }
+        say("filter by \"$q\" ($count left)", best, "ms")
+    }
+    files.close()
+}
+
+/// Asks, and waits for the answer after all is read. Answers the times of the first and the last.
+priv fn ask(mut s: strata.fs.search.Search, id: u64, query: str) -> (f64, f64, u64) needs { strata.sys.Sys, std.sys.Threads } {
+    let t = now()
+    s.ask(id, query)
+    let first: f64 = 0.0
+    while true {
+        let _ = strata.sys.wait(s.fds()[0], 1000, strata.sys.POLLIN)
+        for f in s.take() {
+            if f.id != id || f.query != query { continue }
+            if first == 0.0 && f.list.len() > 0 { first = now() - t }
+            if !f.building { return (first, now() - t, f.count) }
+        }
+    }
+    (0.0, 0.0, 0)
+}
+
+priv fn tree(path: str) needs { strata.sys.Sys, std.sys.Threads } {
+    let activity = strata.fs.Activity.new()
+    let s = strata.fs.search.Search.new(activity)
+    let before = memory()
+    let id = s.open(strata.fs.search.Scope { roots: [std.bytes.of_str(path)], hidden: true, limits: strata.fs.search.Limits { entries: std.u64.MAX, budget: std.i64.MAX } }, .Fuzzy)
+    let (first, whole, _) = ask(mut s, id, "read")
+    let n = s.count(id)
+    print("\n$path: $n files and folders")
+    say("first results while folders are read", first, "ms")
+    say("all folders read and searched", whole, "ms")
+    say("memory for one of them", (memory() - before) / n.to_f64(), "bytes")
+    for q in ["r", "readme", "lib so", "src/main", "zqxj"] {
+        let (_, t, count) = ask(mut s, id, q)
+        say("search \"$q\" ($count results)", t, "ms", 2)
+    }
+    s.close()
+    activity.release()
+}
+
+/// Paths that exist nowhere, for how long the search itself takes.
+priv fn paths(n: u64) needs { strata.sys.Sys, std.sys.Threads } {
+    let before = memory()
+    let t = now()
+    let made = strata.fs.search.Sample.new(n)
+    print("\n$n paths in memory")
+    say("made in", now() - t, "ms")
+    say("memory for a path", (memory() - before) / n.to_f64(), "bytes")
+    for (name, ranking) in [("everywhere", 0u32), ("folder filter", 1u32), ("words in paths", 2u32)] {
+        for q in ["r", "report", "report 2019", "projects/inv", "rprt", "zqxj"] {
+            let best: f64 = 1.0e9
+            let count: u64 = 0
+            for _ in 0..5 {
+                let t = now()
+                count = made.ask(q, ranking)
+                best = std.num.min(best, now() - t)
+            }
+            say("$name \"$q\" ($count results)", best, "ms", 2)
+        }
+    }
+    made.release()
+}
