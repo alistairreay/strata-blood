@@ -74,7 +74,8 @@ fingers beside it. Rows of a menu that are `large` stand beside each other at it
 buttons. `ui.flick()` is how fast a finger was that has just let go, `ui.is_touched()` whether one is there.
 
 A `Slide` is something that comes in from an edge and goes back: `go(open)`, `pull(t, by, speed)` with the area that the finger moves,
-and `place(ui, id, ms)` tells from 0 to 1 how far it is in sight.
+and `place(ui, id, ms)` tells from 0 to 1 how far it is in sight. `ui.shade()` darkens the window behind it, all at
+once: a shade that changes with every picture has all of the window painted anew each time.
 
 The pointer moving within one area makes no pass. For a list with thousands of rows declare one area for the list with
 `TRACKS`, or one per visible row; `ui.over(b)` says whether the pointer is in a box. `ui.holds(id)`, `ui.pointer()`, `ui.mods()`,
