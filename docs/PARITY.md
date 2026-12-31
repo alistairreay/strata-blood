@@ -253,7 +253,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The shelf: files are put on it, dragged onto it and from it, copied or moved to where one is, with taken names. Compared side by side
 - [x] The user's own actions: rows in the menu and in "Actions", the question before, how they run, the list of jobs with progress, details, failures, clearing. Compared side by side. The text of a job can't be marked and copied
 - [x] A terminal in a folder, also on an SSH server
-- [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, TAR.GZ and TAR, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
+- [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, 7Z, TAR.GZ and TAR, with and without a password, cancelling, the keys of the 10xer mode, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
 - [x] Files and folders out of an archive that were chosen in its preview: beside it, or to a folder that is asked for (Ctrl+E), with the password from the preview. "Extract here" was compared by the files that both leave; Ctrl+E was only tried by itself, as the original asks in a window with its files, and here a path is typed
 - [ ] Dragging them out of the preview onto a folder; telling two files of one name in an archive apart (both come out)
 - [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
@@ -284,6 +284,29 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] About: no row for the commit and no mark for previews; the links lead to this port
 - [~] Thumbnails of encrypted volumes are removed from the system disk; never tried with a real volume
 - [>] Rows for plugins, the file chooser, documents, sound and video, units: hidden, their values stay
+
+### Dialogs (src/view/ask)
+
+Looked at beside the program 1.5.1 (`tools/pair`) unless a line says otherwise. Where the source is newer, it counts.
+
+- [x] Taken names while copying, moving and packing: replace, keep both, skip, merge, for one or for all; which answer has the keyboard first
+- [~] Both files are compared in two lines of this program's own, with size and date
+- [x] Deleting for good, emptying the trash and restoring: how much it is, also on servers, and that nothing brings it back. Return presses the button that has the keyboard, which is Cancel where nobody asked for deleting. The trash was only tried here: the original's shows nothing without GVfs's own
+- [x] Errors with what can be done about them; several failures in one; a dialog over another
+- [x] Properties: of files, folders, several items and the trash, on this machine and on WebDAV, FTP and SSH servers; sizes counted meanwhile; permissions, which are saved at once; the owner and group; what opens it; size and camera of pictures
+- [~] After a permission is saved the keyboard stays on it; in 1.5.1 it sometimes goes to the cross. "Pin" isn't offered for Network, which is in the sidebar already
+- [ ] Details of documents, PDF, sound and films in Properties
+- [~] Customizing: colours, icons, emoji, back to the default. The colours were compared, the picker for a colour of one's own and that for emoji weren't
+- [x] Compressing: name, format, password, a taken name; the password of an archive that is locked, right and wrong
+- [x] "Connect to server", from the menu of Network: the address, the warning about connections that aren't encrypted, name and password, a wrong one, the key of an SSH server. With real servers on this machine
+- [x] Open With: programs for the type and all others, searched, with their icons; "always" makes one the default
+- [~] Drives: properties, unlocking, formatting with its last question, programs that keep one busy. Only with a stand-in for UDisks2 and by tests, not beside the original
+- [~] Programs that are missing: what is offered and the command that installs them. Only by tests
+- [~] "Move to…" and "Copy to…" ask for the folder in a field that completes paths; the original opens its file chooser, which isn't in the first build
+- [x] By keyboard only: Tab, Return, Escape, Left and Right between the buttons, the outline that only keys bring; the same in 10xer mode
+- [~] The arrows that nothing else takes move to the nearest control in the original, from the colours down to the icons for instance; here only Tab goes there
+- [x] Short buttons are at least 72 wide, and the main button of an error is blue, as in the source; 1.5.1 has narrower ones
+- [x] Passwords: overwritten when their dialog goes away, never in what a screen reader gets nor in a log
 
 ## Packages
 
