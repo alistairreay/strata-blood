@@ -1,0 +1,1344 @@
+/// Tokens to a tree. Types are read past: they mean nothing when a plugin runs. Names are bound to
+/// their locals right here, so the compiler knows of each whether it is shared or changed.
+namespace strata.plugin.luau
+
+priv const E_NIL: u8 = 0
+priv const E_TRUE: u8 = 1
+priv const E_FALSE: u8 = 2
+/// a: index in `nums`
+priv const E_NUM: u8 = 3
+/// a: string
+priv const E_STR: u8 = 4
+priv const E_DOTS: u8 = 5
+/// a: index in `funcs`
+priv const E_FUNC: u8 = 6
+/// a: index in `locals`
+priv const E_LOCAL: u8 = 7
+/// a: string
+priv const E_GLOBAL: u8 = 8
+/// a: object, b: string
+priv const E_FIELD: u8 = 9
+/// a: object, b: key
+priv const E_INDEX: u8 = 10
+/// a: function, b: list of arguments, c: how many
+priv const E_CALL: u8 = 11
+/// a: object, b: list of the name and the arguments, c: how many arguments
+priv const E_METHOD: u8 = 12
+/// a: list of kind, key, value; b: how many times three
+priv const E_TABLE: u8 = 13
+/// a: operand
+priv const E_NOT: u8 = 14
+priv const E_MINUS: u8 = 15
+priv const E_LEN: u8 = 16
+/// a, b: operands, c: operator
+priv const E_BINARY: u8 = 17
+/// a: condition, b, c
+priv const E_IF: u8 = 18
+/// a: list of parts, b: how many
+priv const E_INTERP: u8 = 19
+/// a: what is in parentheses: only its first value
+priv const E_GROUP: u8 = 20
+
+priv const B_ADD: u32 = 0
+priv const B_SUB: u32 = 1
+priv const B_MUL: u32 = 2
+priv const B_DIV: u32 = 3
+priv const B_IDIV: u32 = 4
+priv const B_MOD: u32 = 5
+priv const B_POW: u32 = 6
+priv const B_CAT: u32 = 7
+priv const B_NE: u32 = 8
+priv const B_EQ: u32 = 9
+priv const B_LT: u32 = 10
+priv const B_LE: u32 = 11
+priv const B_GT: u32 = 12
+priv const B_GE: u32 = 13
+priv const B_AND: u32 = 14
+priv const B_OR: u32 = 15
+priv const B_NONE: u32 = 16
+priv const B_LEFT: [u8; 17] = [6, 6, 7, 7, 7, 7, 10, 5, 3, 3, 3, 3, 3, 3, 2, 1, 0]
+priv const B_RIGHT: [u8; 17] = [6, 6, 7, 7, 7, 7, 9, 4, 3, 3, 3, 3, 3, 3, 2, 1, 0]
+
+/// a: first local, b: how many, c: list of values, d: how many
+priv const S_LOCAL: u8 = 0
+/// a: local, b: function
+priv const S_LOCAL_FUNC: u8 = 1
+/// a: list of targets, b: how many, c: list of values, d: how many
+priv const S_ASSIGN: u8 = 2
+/// a: target, b: value, c: operator
+priv const S_COMPOUND: u8 = 3
+/// a: expression
+priv const S_CALL: u8 = 4
+/// a: block
+priv const S_DO: u8 = 5
+/// a: condition, b: block
+priv const S_WHILE: u8 = 6
+priv const S_REPEAT: u8 = 7
+/// a: condition, b: block, c: block or `NOTHING`
+priv const S_IF: u8 = 8
+/// a: local, b: list of from, to, step or `NOTHING`; c: block
+priv const S_FOR: u8 = 9
+/// a: first local, b: how many, c: list of values, d: how many; the block follows the values
+priv const S_FOR_IN: u8 = 10
+/// a: list, b: how many
+priv const S_RETURN: u8 = 11
+priv const S_BREAK: u8 = 12
+priv const S_CONTINUE: u8 = 13
+priv const S_NONE: u8 = 14
+
+priv const NOTHING: u32 = 0xffff_ffff
+
+@derive(Copy)
+struct Ex { kind: u8, line: u32, a: u32 = 0, b: u32 = 0, c: u32 = 0 }
+@derive(Copy)
+struct St { kind: u8, line: u32, a: u32 = 0, b: u32 = 0, c: u32 = 0, d: u32 = 0 }
+@derive(Copy)
+struct Block { at: u32, count: u32, end: u32 }
+
+@derive(Copy)
+struct Local {
+    name: u32,
+    /// The function it belongs to.
+    owner: u32,
+    /// The local of the same name outside of it, + 1.
+    shadows: u32,
+    /// A function inside of `owner` uses it.
+    shared: bool = false,
+    /// It is assigned to after its declaration.
+    changed: bool = false,
+    /// What the compiler found out: its register, or its value when that never changes.
+    reg: u8 = 0,
+    fixed: bool = false,
+    val: u64 = 0,
+}
+
+@derive(Copy)
+struct Function {
+    params: u32,
+    nparams: u32,
+    vararg: bool,
+    body: u32,
+    name: u32,
+    line: u32,
+}
+
+/// A mistake in the source; the parser has the words for it.
+@derive(Copy)
+struct Bad {}
+
+struct Parser {
+    lex: Lexer,
+    strs: Strings,
+    now: Token = Token {},
+    prev: Token = Token {},
+    exprs: Vec<Ex> = [],
+    stats: Vec<St> = [],
+    blocks: Vec<Block> = [],
+    lists: Vec<u32> = [],
+    /// Lists while they are being read.
+    heap: Vec<u32> = [],
+    nums: Vec<f64> = [],
+    locals: Vec<Local> = [],
+    /// The local + 1 that a name stands for now, by string.
+    named: Vec<u32> = [],
+    scope: Vec<u32> = [],
+    funcs: Vec<Function> = [],
+    /// The function that is being read, whether it has `...`, and how many loops are around.
+    owner: u32 = 0,
+    vararg: bool = true,
+    loops: u32 = 0,
+    depth: u32 = 0,
+    suspect_line: u32 = 0,
+    suspect_kind: u8 = 0,
+    problem: str = "",
+    problem_line: u32 = 0,
+}
+
+@cold
+fn Parser.fault(mut p: Parser, line: u32, move text: str) -> Bad {
+    p.problem = text
+    p.problem_line = line
+    Bad {}
+}
+
+fn Parser.step(mut p: Parser) {
+    p.prev = p.now
+    p.now = p.lex.token()
+}
+
+fn Parser.ahead(mut p: Parser) -> Token {
+    let pos = p.lex.pos
+    let line = p.lex.line
+    let line_at = p.lex.line_at
+    let braces = p.lex.braces.clone()
+    let t = p.lex.token()
+    p.lex.pos = pos
+    p.lex.line = line
+    p.lex.line_at = line_at
+    p.lex.braces = braces
+    t
+}
+
+fn Parser.enter(mut p: Parser, what: str) fails { Bad } {
+    p.depth += 1
+    if p.depth > 1000 { fail p.fault(p.now.line, "Exceeded allowed recursion depth; simplify your $what to make the code compile") }
+}
+
+/// The text of a token as a string.
+fn Parser.word(mut p: Parser, t: Token) -> u32 { p.strs.intern(p.lex.src.view_range(t.at.to_u64(), t.at.to_u64() + t.len.to_u64())) }
+
+fn Parser.is_word(p: Parser, t: Token, w: str) -> bool {
+    t.kind == T_NAME && std.bytes.eq(p.lex.src.view_range(t.at.to_u64(), t.at.to_u64() + t.len.to_u64()), w)
+}
+
+/// A name without anything that can go wrong, for messages.
+fn Parser.shown(p: Parser, n: u32) -> str { std.Vec.into_str_lossy(p.strs.get(n).to_vec()) }
+
+fn Parser.expr(mut p: Parser, move e: Ex) -> u32 {
+    p.exprs.push(e)
+    (p.exprs.len() - 1).to_u32()
+}
+fn Parser.stat(mut p: Parser, move s: St) -> u32 {
+    p.stats.push(s)
+    (p.stats.len() - 1).to_u32()
+}
+
+/// Moves what lies on `heap` from `from` on to `lists`.
+fn Parser.list(mut p: Parser, from: u64) -> u32 {
+    let at = p.lists.len().to_u32()
+    for i in from..p.heap.len() { p.lists.push(p.heap[i]) }
+    p.heap.truncate(from)
+    at
+}
+
+fn Parser.expect(mut p: Parser, kind: u8, context: str) fails { Bad } {
+    if p.now.kind == kind {
+        p.step()
+        return
+    }
+    let got = p.lex.describe(p.now)
+    let want = name_of_kind(kind)
+    fail p.fault(p.now.line, if context.is_empty() { "Expected $want, got $got" } else { "Expected $want when parsing $context, got $got" })
+}
+
+/// The end of what `open` began.
+fn Parser.close(mut p: Parser, kind: u8, open: Token, extra: str) fails { Bad } {
+    if p.now.kind == kind {
+        p.step()
+        return
+    }
+    let got = p.lex.describe(p.now)
+    let want = name_of_kind(kind)
+    let from = name_of_kind(open.kind)
+    let at = if p.now.line == open.line { "column ${open.col + 1}" } else { "line ${open.line}" }
+    fail p.fault(p.now.line, "Expected $want (to close $from at $at), got $got$extra")
+}
+
+/// `end` or `until`; remembers where indentation did not fit, to name that when an `end` is missing.
+fn Parser.close_block(mut p: Parser, kind: u8, open: Token) fails { Bad } {
+    if p.now.kind == kind {
+        if p.now.line != open.line && p.now.col != open.col && p.suspect_line < open.line {
+            p.suspect_line = open.line
+            p.suspect_kind = open.kind
+        }
+        p.step()
+        return
+    }
+    let extra = if p.suspect_line > open.line { "; did you forget to close ${name_of_kind(p.suspect_kind)} at line ${p.suspect_line}?" } else { "" }
+    p.close(kind, open, extra)?
+}
+
+fn Parser.name(mut p: Parser, context: str) -> u32 fails { Bad } {
+    if p.now.kind != T_NAME {
+        let got = p.lex.describe(p.now)
+        fail p.fault(p.now.line, if context.is_empty() { "Expected identifier, got $got" } else { "Expected identifier when parsing $context, got $got" })
+    }
+    let n = p.word(p.now)
+    p.step()
+    n
+}
+
+fn Parser.declare(mut p: Parser, name: u32) -> u32 {
+    while p.named.len() <= name.to_u64() { p.named.push(0) }
+    let n = p.locals.len().to_u32()
+    p.locals.push(Local { name, owner: p.owner, shadows: p.named[name.to_u64()] })
+    p.named[name.to_u64()] = n + 1
+    p.scope.push(n)
+    n
+}
+fn Parser.leave(mut p: Parser, scope: u64) {
+    while p.scope.len() > scope {
+        let n = p.scope[p.scope.len() - 1]
+        let l = p.locals[n.to_u64()]
+        p.named[l.name.to_u64()] = l.shadows
+        p.scope.truncate(p.scope.len() - 1)
+    }
+}
+
+/// A name in an expression.
+fn Parser.variable(mut p: Parser, name: u32, line: u32) -> u32 {
+    let l = if name.to_u64() < p.named.len() { p.named[name.to_u64()] } else { 0 }
+    if l == 0 { return p.expr(Ex { kind: E_GLOBAL, line, a: name }) }
+    if p.locals[l.to_u64() - 1].owner != p.owner { p.locals[l.to_u64() - 1].shared = true }
+    p.expr(Ex { kind: E_LOCAL, line, a: l - 1 })
+}
+
+priv fn ends_block(k: u8) -> bool { k == T_EOF || k == K_ELSE || k == K_ELSEIF || k == K_END || k == K_UNTIL }
+
+fn Parser.block(mut p: Parser) -> u32 fails { Bad } {
+    let scope = p.scope.len()
+    let b = p.open_block()?
+    p.leave(scope)
+    b
+}
+
+/// A block whose locals stay, as `until` needs them.
+fn Parser.open_block(mut p: Parser) -> u32 fails { Bad } {
+    let from = p.heap.len()
+    while !ends_block(p.now.kind) {
+        let depth = p.depth
+        p.enter("block")?
+        let s = p.statement()?
+        p.depth = depth
+        if p.now.kind == ';' { p.step() }
+        let k = p.stats[s.to_u64()].kind
+        if k != S_NONE { p.heap.push(s) }
+        if k == S_BREAK || k == S_CONTINUE || k == S_RETURN { break }
+    }
+    let count = (p.heap.len() - from).to_u32()
+    let at = p.list(from)
+    p.blocks.push(Block { at, count, end: p.now.line })
+    (p.blocks.len() - 1).to_u32()
+}
+
+fn Parser.statement(mut p: Parser) -> u32 fails { Bad } {
+    let start = p.now
+    match start.kind {
+        K_IF => p.if_statement()?,
+        K_WHILE => {
+            p.step()
+            let cond = p.expression(0)?
+            let open = p.now
+            p.expect(K_DO, "while loop")?
+            p.loops += 1
+            let body = p.block()?
+            p.loops -= 1
+            p.close_block(K_END, open)?
+            p.stat(St { kind: S_WHILE, line: start.line, a: cond, b: body })
+        },
+        K_DO => {
+            p.step()
+            let body = p.block()?
+            p.close_block(K_END, start)?
+            p.stat(St { kind: S_DO, line: start.line, a: body })
+        },
+        K_FOR => p.for_statement()?,
+        K_REPEAT => {
+            p.step()
+            let scope = p.scope.len()
+            p.loops += 1
+            let body = p.open_block()?
+            p.loops -= 1
+            p.close_block(K_UNTIL, start)?
+            let cond = p.expression(0)?
+            p.leave(scope)
+            p.stat(St { kind: S_REPEAT, line: start.line, a: cond, b: body })
+        },
+        K_FUNCTION => p.function_statement()?,
+        K_LOCAL => p.local_statement(start, false)?,
+        K_RETURN => {
+            p.step()
+            let from = p.heap.len()
+            if !ends_block(p.now.kind) && p.now.kind != ';' { p.expressions()? }
+            let count = (p.heap.len() - from).to_u32()
+            let at = p.list(from)
+            p.stat(St { kind: S_RETURN, line: start.line, a: at, b: count })
+        },
+        K_BREAK => {
+            p.step()
+            if p.loops == 0 { fail p.fault(start.line, "break statement must be inside a loop") }
+            p.stat(St { kind: S_BREAK, line: start.line })
+        },
+        T_ATTR | T_ATTRS => {
+            p.attributes()?
+            if p.now.kind == K_FUNCTION { return p.function_statement()? }
+            if p.now.kind == K_LOCAL { return p.local_statement(start, true)? }
+            fail p.fault(p.now.line, "Expected 'function', 'local function', 'declare function' or a function type declaration after attribute, but got ${p.lex.describe(p.now)} instead")
+        },
+        _ => p.other_statement(start)?,
+    }
+}
+
+fn Parser.other_statement(mut p: Parser, start: Token) -> u32 fails { Bad } {
+    let e = p.primary(true)?
+    let ex = p.exprs[e.to_u64()]
+    if ex.kind == E_CALL || ex.kind == E_METHOD { return p.stat(St { kind: S_CALL, line: ex.line, a: e }) }
+    if p.now.kind == ',' || p.now.kind == '=' {
+        let from = p.heap.len()
+        p.target(e, start.line)?
+        p.heap.push(e)
+        while p.now.kind == ',' {
+            p.step()
+            let at = p.now.line
+            let more = p.primary(true)?
+            p.target(more, at)?
+            p.heap.push(more)
+        }
+        p.expect('=', "assignment")?
+        let n = (p.heap.len() - from).to_u32()
+        let targets = p.list(from)
+        p.expressions()?
+        let d = (p.heap.len() - from).to_u32()
+        let values = p.list(from)
+        return p.stat(St { kind: S_ASSIGN, line: start.line, a: targets, b: n, c: values, d })
+    }
+    if p.now.kind >= T_ADD_TO && p.now.kind <= T_CAT_TO {
+        let op = (p.now.kind - T_ADD_TO).to_u32()
+        p.target(e, start.line)?
+        p.step()
+        let v = p.expression(0)?
+        return p.stat(St { kind: S_COMPOUND, line: start.line, a: e, b: v, c: op })
+    }
+    // Words that mean something only here.
+    if p.prev.at == start.at && start.kind == T_NAME {
+        if p.is_word(start, "type") { return p.type_statement()? }
+        if p.is_word(start, "export") && p.is_word(p.now, "type") {
+            p.step()
+            return p.type_statement()?
+        }
+        if p.is_word(start, "continue") {
+            if p.loops == 0 { fail p.fault(start.line, "continue statement must be inside a loop") }
+            return p.stat(St { kind: S_CONTINUE, line: start.line, a: p.locals.len().to_u32() })
+        }
+    }
+    fail p.fault(start.line, "Incomplete statement: expected assignment or a function call")
+}
+
+/// Checks that something can be assigned to, and notes that it is.
+fn Parser.target(mut p: Parser, e: u32, line: u32) fails { Bad } {
+    let ex = p.exprs[e.to_u64()]
+    match ex.kind {
+        E_LOCAL => { p.locals[ex.a.to_u64()].changed = true },
+        E_GLOBAL | E_FIELD | E_INDEX => {},
+        _ => { fail p.fault(line, "Assigned expression must be a variable or a field") },
+    }
+}
+
+fn Parser.if_statement(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    p.step()
+    let cond = p.expression(0)?
+    let open = p.now
+    p.expect(K_THEN, "if statement")?
+    let yes = p.block()?
+    let no = NOTHING
+    if p.now.kind == K_ELSEIF {
+        let depth = p.depth
+        p.enter("elseif")?
+        let end = p.now.line
+        let s = p.if_statement()?
+        p.depth = depth
+        p.lists.push(s)
+        p.blocks.push(Block { at: (p.lists.len() - 1).to_u32(), count: 1, end })
+        no = (p.blocks.len() - 1).to_u32()
+    } else {
+        if p.now.kind == K_ELSE {
+            open = p.now
+            p.step()
+            no = p.block()?
+        }
+        p.close_block(K_END, open)?
+    }
+    p.stat(St { kind: S_IF, line, a: cond, b: yes, c: no })
+}
+
+fn Parser.for_statement(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    p.step()
+    let from = p.heap.len()
+    let name = p.name("variable name")?
+    p.maybe_type()?
+    let scope = p.scope.len()
+    if p.now.kind == '=' {
+        p.step()
+        let a = p.expression(0)?
+        p.expect(',', "index range")?
+        let b = p.expression(0)?
+        let c = NOTHING
+        if p.now.kind == ',' {
+            p.step()
+            c = p.expression(0)?
+        }
+        let open = p.now
+        p.expect(K_DO, "for loop")?
+        p.lists.push(a)
+        p.lists.push(b)
+        p.lists.push(c)
+        let at = (p.lists.len() - 3).to_u32()
+        p.loops += 1
+        let l = p.declare(name)
+        let body = p.block()?
+        p.loops -= 1
+        p.leave(scope)
+        p.close_block(K_END, open)?
+        return p.stat(St { kind: S_FOR, line, a: l, b: at, c: body })
+    }
+    let names: Vec<u32> = [name]
+    while p.now.kind == ',' {
+        p.step()
+        names.push(p.name("variable name")?)
+        p.maybe_type()?
+    }
+    p.expect(K_IN, "for loop")?
+    p.expressions()?
+    let d = (p.heap.len() - from).to_u32()
+    let values = p.list(from)
+    // The place of the block.
+    p.lists.push(0)
+    let open = p.now
+    p.expect(K_DO, "for loop")?
+    p.loops += 1
+    let first = p.locals.len().to_u32()
+    for n in names { let _ = p.declare(n) }
+    let body = p.block()?
+    p.loops -= 1
+    p.leave(scope)
+    p.close_block(K_END, open)?
+    p.lists[(values + d).to_u64()] = body
+    p.stat(St { kind: S_FOR_IN, line, a: first, b: names.len().to_u32(), c: values, d })
+}
+
+fn Parser.function_statement(mut p: Parser) -> u32 fails { Bad } {
+    let open = p.now
+    p.step()
+    let line = p.now.line
+    let name = p.name("function name")?
+    let target = p.variable(name, line)
+    let method = false
+    let depth = p.depth
+    while p.now.kind == '.' {
+        p.step()
+        let at = p.now.line
+        name = p.name("field name")?
+        target = p.expr(Ex { kind: E_FIELD, line: at, a: target, b: name })
+        p.enter("function name")?
+    }
+    p.depth = depth
+    if p.now.kind == ':' {
+        p.step()
+        let at = p.now.line
+        name = p.name("method name")?
+        target = p.expr(Ex { kind: E_FIELD, line: at, a: target, b: name })
+        method = true
+    }
+    let f = p.function(method, open, name, NOTHING)?
+    p.target(target, open.line)?
+    p.lists.push(target)
+    p.lists.push(f)
+    let at = (p.lists.len() - 2).to_u32()
+    p.stat(St { kind: S_ASSIGN, line: open.line, a: at, b: 1, c: at + 1, d: 1 })
+}
+
+fn Parser.local_statement(mut p: Parser, start: Token, attributed: bool) -> u32 fails { Bad } {
+    let line = p.now.line
+    p.step()
+    if p.now.kind == K_FUNCTION {
+        let open = p.now
+        // The `end` stands below `local`.
+        if open.line == start.line { open.col = start.col }
+        p.step()
+        let name = p.name("variable name")?
+        let l = p.locals.len().to_u32()
+        let f = p.function(false, open, name, name)?
+        return p.stat(St { kind: S_LOCAL_FUNC, line, a: l, b: f })
+    }
+    if attributed { fail p.fault(p.now.line, "Expected 'function' after local declaration with attribute, but got ${p.lex.describe(p.now)} instead") }
+    let from = p.heap.len()
+    let names: Vec<u32> = []
+    while true {
+        names.push(p.name("variable name")?)
+        p.maybe_type()?
+        if p.now.kind != ',' { break }
+        p.step()
+    }
+    if p.now.kind == '=' {
+        p.step()
+        p.expressions()?
+    }
+    let d = (p.heap.len() - from).to_u32()
+    let values = p.list(from)
+    let first = p.locals.len().to_u32()
+    for n in names { let _ = p.declare(n) }
+    p.stat(St { kind: S_LOCAL, line, a: first, b: names.len().to_u32(), c: values, d })
+}
+
+/// Parameters and body. `local` is the name of the function where it knows itself.
+fn Parser.function(mut p: Parser, method: bool, open: Token, name: u32, local: u32) -> u32 fails { Bad } {
+    if p.now.kind == '<' { p.generics(false)? }
+    let paren = p.now
+    p.expect('(', "function")?
+    let names: Vec<u32> = []
+    let vararg = false
+    if p.now.kind != ')' {
+        while true {
+            if p.now.kind == T_DOT3 {
+                p.step()
+                vararg = true
+                if p.now.kind == ':' {
+                    p.step()
+                    if p.now.kind == T_NAME && p.ahead().kind == T_DOT3 { p.step(); p.step() } else { p.type_()? }
+                }
+                break
+            }
+            names.push(p.name("variable name")?)
+            p.maybe_type()?
+            if p.now.kind != ',' { break }
+            p.step()
+        }
+    }
+    p.close(')', paren, "")?
+    if p.now.kind == ':' || p.now.kind == T_ARROW {
+        if p.now.kind == T_ARROW { fail p.fault(p.now.line, "Function return type annotations are written after ':' instead of '->'") }
+        p.step()
+        p.return_type()?
+        if p.now.kind == ',' { fail p.fault(p.now.line, "Expected a statement, got ','; did you forget to wrap the list of return types in parentheses?") }
+    }
+    if local != NOTHING { let _ = p.declare(local) }
+    let owner = p.owner
+    let outer_vararg = p.vararg
+    let loops = p.loops
+    let scope = p.scope.len()
+    let me = p.funcs.len().to_u32()
+    p.funcs.push(Function { params: 0, nparams: 0, vararg, body: 0, name, line: open.line })
+    p.owner = me
+    p.vararg = vararg
+    p.loops = 0
+    let params = p.locals.len().to_u32()
+    if method {
+        let own = p.strs.intern("self")
+        let _ = p.declare(own)
+    }
+    for n in names { let _ = p.declare(n) }
+    let nparams = p.locals.len().to_u32() - params
+    let body = p.block()?
+    p.leave(scope)
+    p.owner = owner
+    p.vararg = outer_vararg
+    p.loops = loops
+    p.close_block(K_END, open)?
+    p.funcs[me.to_u64()] = Function { params, nparams, vararg, body, name, line: open.line }
+    p.expr(Ex { kind: E_FUNC, line: open.line, a: me })
+}
+
+/// Expressions between commas, to `heap`.
+fn Parser.expressions(mut p: Parser) fails { Bad } {
+    while true {
+        let e = p.expression(0)?
+        p.heap.push(e)
+        if p.now.kind != ',' { return }
+        p.step()
+        if p.now.kind == ')' { fail p.fault(p.now.line, "Expected expression after ',' but got ')' instead") }
+    }
+}
+
+priv fn binary_of(k: u8) -> u32 {
+    match k {
+        '+' => B_ADD,
+        '-' => B_SUB,
+        '*' => B_MUL,
+        '/' => B_DIV,
+        T_IDIV => B_IDIV,
+        '%' => B_MOD,
+        '^' => B_POW,
+        T_DOT2 => B_CAT,
+        T_NE => B_NE,
+        T_EQ => B_EQ,
+        '<' => B_LT,
+        T_LE => B_LE,
+        '>' => B_GT,
+        T_GE => B_GE,
+        K_AND => B_AND,
+        K_OR => B_OR,
+        _ => B_NONE,
+    }
+}
+
+/// `&&`, `||` and `!=` are named for those who come from elsewhere.
+fn Parser.foreign(mut p: Parser, limit: u8) fails { Bad } {
+    let k = p.now.kind
+    if k != '&' && k != '|' && k != '!' { return }
+    let next = p.ahead()
+    if next.line != p.now.line || next.col != p.now.col + 1 { return }
+    if k == '&' && next.kind == '&' && limit < 2 { fail p.fault(p.now.line, "Unexpected '&&'; did you mean 'and'?") }
+    if k == '|' && next.kind == '|' && limit < 1 { fail p.fault(p.now.line, "Unexpected '||'; did you mean 'or'?") }
+    if k == '!' && next.kind == '=' && limit < 3 { fail p.fault(p.now.line, "Unexpected '!='; did you mean '~='?") }
+}
+
+fn Parser.expression(mut p: Parser, limit: u8) -> u32 fails { Bad } {
+    let depth = p.depth
+    p.enter("expression")?
+    let line = p.now.line
+    if p.now.kind == '!' { fail p.fault(line, "Unexpected '!'; did you mean 'not'?") }
+    let unary: u8 = match p.now.kind { K_NOT => E_NOT, '-' => E_MINUS, '#' => E_LEN, _ => 0 }
+    let e: u32 = 0
+    if unary != 0 {
+        p.step()
+        let a = p.expression(8)?
+        e = p.expr(Ex { kind: unary, line, a })
+    } else {
+        e = p.simple()?
+        if p.now.kind == T_COLONS {
+            p.step()
+            p.type_()?
+        }
+    }
+    while true {
+        let op = binary_of(p.now.kind)
+        if op == B_NONE {
+            p.foreign(limit)?
+            break
+        }
+        if B_LEFT[op.to_u64()] <= limit { break }
+        p.step()
+        let right = p.expression(B_RIGHT[op.to_u64()])?
+        e = p.expr(Ex { kind: E_BINARY, line, a: e, b: right, c: op })
+        p.enter("expression")?
+    }
+    p.depth = depth
+    e
+}
+
+fn Parser.simple(mut p: Parser) -> u32 fails { Bad } {
+    let t = p.now
+    let line = t.line
+    match t.kind {
+        K_NIL => { p.step(); p.expr(Ex { kind: E_NIL, line }) },
+        K_TRUE => { p.step(); p.expr(Ex { kind: E_TRUE, line }) },
+        K_FALSE => { p.step(); p.expr(Ex { kind: E_FALSE, line }) },
+        K_FUNCTION => {
+            p.step()
+            p.function(false, t, NAMELESS, NOTHING)?
+        },
+        T_NUMBER => {
+            let .Some(x) = read_literal(p.lex.src.view_range(t.at.to_u64(), t.at.to_u64() + t.len.to_u64())) else { fail p.fault(line, "Malformed number") }
+            p.step()
+            p.nums.push(x)
+            p.expr(Ex { kind: E_NUM, line, a: (p.nums.len() - 1).to_u32() })
+        },
+        T_RAW | T_QUOTED | T_WHOLE => p.string()?,
+        T_PART => p.interpolated()?,
+        T_BROKEN => fail p.fault(line, "Malformed string; did you forget to finish it?"),
+        T_BRACES => fail p.fault(line, "Double braces are not permitted within interpolated strings; did you mean '\\{'?"),
+        T_DOT3 => {
+            if !p.vararg { fail p.fault(line, "Cannot use '...' outside of a vararg function") }
+            p.step()
+            p.expr(Ex { kind: E_DOTS, line })
+        },
+        '{' => p.table()?,
+        K_IF => p.if_expression()?,
+        T_ATTR | T_ATTRS => {
+            p.attributes()?
+            if p.now.kind != K_FUNCTION { fail p.fault(line, "Expected 'function' declaration after attribute, but got ${p.lex.describe(p.now)} instead") }
+            let open = p.now
+            p.step()
+            p.function(false, open, NAMELESS, NOTHING)?
+        },
+        _ => p.primary(false)?,
+    }
+}
+
+fn Parser.if_expression(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    p.step()
+    let cond = p.expression(0)?
+    p.expect(K_THEN, "if then else expression")?
+    let yes = p.expression(0)?
+    let no: u32 = 0
+    if p.now.kind == K_ELSEIF {
+        let depth = p.depth
+        p.enter("expression")?
+        no = p.if_expression()?
+        p.depth = depth
+    } else {
+        p.expect(K_ELSE, "if then else expression")?
+        no = p.expression(0)?
+    }
+    p.expr(Ex { kind: E_IF, line, a: cond, b: yes, c: no })
+}
+
+fn Parser.primary(mut p: Parser, statement: bool) -> u32 fails { Bad } {
+    let line = p.now.line
+    let e: u32 = 0
+    if p.now.kind == '(' {
+        let open = p.now
+        p.step()
+        let inner = p.expression(0)?
+        p.close(')', open, if p.now.kind == '=' { "; did you mean to use '{' when defining a table?" } else { "" })?
+        e = p.expr(Ex { kind: E_GROUP, line, a: inner })
+    } else {
+        let name = p.name("expression")?
+        e = p.variable(name, line)
+    }
+    let depth = p.depth
+    while true {
+        let t = p.now
+        match t.kind {
+            '.' => {
+                p.step()
+                let at = p.now.line
+                let name = p.name("")?
+                e = p.expr(Ex { kind: E_FIELD, line: at, a: e, b: name })
+            },
+            '[' => {
+                p.step()
+                let key = p.expression(0)?
+                p.close(']', t, "")?
+                e = p.expr(Ex { kind: E_INDEX, line, a: e, b: key })
+            },
+            ':' => {
+                p.step()
+                let at = p.now.line
+                let name = p.name("method name")?
+                if p.now.kind == '<' && p.ahead().kind == '<' { p.instantiate()? }
+                e = p.arguments(e, name, at)?
+            },
+            '(' => {
+                if !statement && p.prev.end_line != t.line { fail p.ambiguous() }
+                e = p.arguments(e, NOTHING, p.prev.end_line)?
+            },
+            '{' | T_RAW | T_QUOTED => { e = p.arguments(e, NOTHING, p.prev.end_line)? },
+            '<' => {
+                if p.ahead().kind != '<' { break }
+                p.instantiate()?
+            },
+            _ => { break },
+        }
+        p.enter("expression")?
+    }
+    p.depth = depth
+    e
+}
+
+fn Parser.ambiguous(mut p: Parser) -> Bad {
+    p.fault(p.now.line, "Ambiguous syntax: this looks like an argument list for a function call, but could also be a start of new statement; use ';' to separate statements")
+}
+
+/// The arguments of a call of `f`, or of its method `name`.
+fn Parser.arguments(mut p: Parser, f: u32, name: u32, line: u32) -> u32 fails { Bad } {
+    let from = p.heap.len()
+    if name != NOTHING { p.heap.push(name) }
+    match p.now.kind {
+        '(' => {
+            if p.prev.end_line != p.now.line { fail p.ambiguous() }
+            let open = p.now
+            p.step()
+            if p.now.kind != ')' { p.expressions()? }
+            p.close(')', open, "")?
+        },
+        '{' => { let e = p.table()?; p.heap.push(e) },
+        T_RAW | T_QUOTED => { let e = p.string()?; p.heap.push(e) },
+        _ => {
+            if name != NOTHING && p.now.line != p.prev.end_line { fail p.fault(line, "Expected function call arguments after '('") }
+            fail p.fault(line, "Expected '(', '{' or <string> when parsing function call, got ${p.lex.describe(p.now)}")
+        },
+    }
+    let count = (p.heap.len() - from).to_u32()
+    let at = p.list(from)
+    if name != NOTHING { return p.expr(Ex { kind: E_METHOD, line, a: f, b: at, c: count - 1 }) }
+    p.expr(Ex { kind: E_CALL, line, a: f, b: at, c: count })
+}
+
+fn Parser.table(mut p: Parser) -> u32 fails { Bad } {
+    let open = p.now
+    p.expect('{', "table literal")?
+    let from = p.heap.len()
+    while p.now.kind != '}' {
+        let indent = p.now.col
+        if p.now.kind == '[' {
+            let bracket = p.now
+            p.step()
+            let key = p.expression(0)?
+            p.close(']', bracket, "")?
+            p.expect('=', "table field")?
+            let val = p.expression(0)?
+            p.heap.push(1)
+            p.heap.push(key)
+            p.heap.push(val)
+        } else if p.now.kind == T_NAME && p.ahead().kind == '=' {
+            let line = p.now.line
+            let name = p.name("table field")?
+            p.step()
+            let key = p.expr(Ex { kind: E_STR, line, a: name })
+            let val = p.expression(0)?
+            let v = p.exprs[val.to_u64()]
+            if v.kind == E_FUNC { p.funcs[v.a.to_u64()].name = name }
+            p.heap.push(1)
+            p.heap.push(key)
+            p.heap.push(val)
+        } else {
+            let val = p.expression(0)?
+            p.heap.push(0)
+            p.heap.push(0)
+            p.heap.push(val)
+        }
+        if p.now.kind == ',' || p.now.kind == ';' {
+            p.step()
+        } else if (p.now.kind == '[' || p.now.kind == T_NAME) && p.now.col == indent {
+            fail p.fault(p.now.line, "Expected ',' after table constructor element")
+        } else {
+            break
+        }
+    }
+    p.close('}', open, "")?
+    let count = ((p.heap.len() - from) / 3).to_u32()
+    let at = p.list(from)
+    p.expr(Ex { kind: E_TABLE, line: open.line, a: at, b: count })
+}
+
+/// The bytes that a literal stands for; false when an escape in it is wrong.
+priv fn unescape(b: [u8], mut out: Vec<u8>) -> bool {
+    let i: u64 = 0
+    let n = b.len()
+    while i < n {
+        if b[i] != '\\' {
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i == n { return false }
+        let c = b[i]
+        i += 1
+        match c {
+            '\n' => { out.push('\n') },
+            '\r' => {
+                out.push('\n')
+                if i < n && b[i] == '\n' { i += 1 }
+            },
+            0 => { return false },
+            'x' => {
+                if i + 2 > n { return false }
+                let hi = hex_digit(b[i])
+                let lo = hex_digit(b[i + 1])
+                if hi > 15 || lo > 15 { return false }
+                out.push(hi * 16 + lo)
+                i += 2
+            },
+            'z' => { while i < n && is_blank(b[i]) { i += 1 } },
+            'u' => {
+                if i + 3 > n || b[i] != '{' || b[i + 1] == '}' { return false }
+                i += 1
+                let code: u32 = 0
+                let digits: u64 = 0
+                while i < n && b[i] != '}' {
+                    let d = hex_digit(b[i])
+                    digits += 1
+                    if d > 15 || digits > 16 { return false }
+                    if code < 0x110000 { code = code * 16 + d.to_u32() }
+                    i += 1
+                }
+                if i == n || code >= 0x110000 { return false }
+                i += 1
+                push_utf8(mut out, code)
+            },
+            'a' => { out.push(7) },
+            'b' => { out.push(8) },
+            'f' => { out.push(12) },
+            'n' => { out.push(10) },
+            'r' => { out.push(13) },
+            't' => { out.push(9) },
+            'v' => { out.push(11) },
+            _ => {
+                if !is_digit(c) {
+                    out.push(c)
+                    continue
+                }
+                let code = (c - '0').to_u32()
+                let k: u64 = 1
+                while k < 3 && i < n && is_digit(b[i]) {
+                    code = code * 10 + (b[i] - '0').to_u32()
+                    i += 1
+                    k += 1
+                }
+                if code > 255 { return false }
+                out.push(code.to_u8())
+            },
+        }
+    }
+    true
+}
+
+/// A character of any code below 2^21, surrogates too, as Luau writes it.
+priv fn push_utf8(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 {
+        out.push(c.to_u8())
+    } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// The string of the token at hand.
+fn Parser.literal(mut p: Parser) -> Option<u32> {
+    let t = p.now
+    let raw = p.lex.src.view_range(t.at.to_u64(), t.at.to_u64() + t.len.to_u64())
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    if t.kind == T_RAW {
+        // The first line break is not part of it, and all are "\n".
+        let i: u64 = 0
+        if raw.len() > 1 && raw[0] == '\r' && raw[1] == '\n' { i = 2 } else if raw.len() > 0 && raw[0] == '\n' { i = 1 }
+        while i < raw.len() {
+            if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' { i += 1 }
+            out.push(raw[i])
+            i += 1
+        }
+    } else if !unescape(raw, mut out) {
+        return .None
+    }
+    .Some(p.strs.intern(out.view_of()))
+}
+
+fn Parser.string(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    let .Some(s) = p.literal() else { fail p.fault(line, "String literal contains malformed escape sequence") }
+    p.step()
+    p.expr(Ex { kind: E_STR, line, a: s })
+}
+
+fn Parser.interpolated(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    let from = p.heap.len()
+    while true {
+        let t = p.now
+        let .Some(s) = p.literal() else { fail p.fault(line, "Interpolated string literal contains malformed escape sequence") }
+        p.step()
+        if s != EMPTY {
+            let e = p.expr(Ex { kind: E_STR, line: t.line, a: s })
+            p.heap.push(e)
+        }
+        if t.kind == T_END { break }
+        if p.now.kind == T_MIDDLE || p.now.kind == T_END { fail p.fault(t.line, "Malformed interpolated string, expected expression inside '{}'") }
+        if p.now.kind == T_BROKEN { fail p.fault(t.line, "Malformed interpolated string; did you forget to add a '`'?") }
+        let e = p.expression(0)?
+        p.heap.push(e)
+        match p.now.kind {
+            T_MIDDLE | T_END => {},
+            T_BRACES => { fail p.fault(t.line, "Double braces are not permitted within interpolated strings; did you mean '\\{'?") },
+            T_BROKEN | T_EOF => {
+                let missing = if p.lex.braces.is_empty() { "`" } else { "}" }
+                fail p.fault(p.prev.line, "Malformed interpolated string; did you forget to add a '$missing'?")
+            },
+            _ => { fail p.fault(t.line, "Malformed interpolated string, got ${p.lex.describe(p.now)}") },
+        }
+    }
+    let count = (p.heap.len() - from).to_u32()
+    let at = p.list(from)
+    p.expr(Ex { kind: E_INTERP, line, a: at, b: count })
+}
+
+fn Parser.attributes(mut p: Parser) fails { Bad } {
+    let seen: Vec<u32> = []
+    while p.now.kind == T_ATTR || p.now.kind == T_ATTRS {
+        if p.now.kind == T_ATTR {
+            let line = p.now.line
+            let name = p.strs.intern(p.lex.src.view_range(p.now.at.to_u64() + 1, (p.now.at + p.now.len).to_u64()))
+            p.attribute(name, line, mut seen)?
+            p.step()
+            continue
+        }
+        let open = p.now
+        p.step()
+        if p.now.kind == ']' { fail p.fault(open.line, "Attribute list cannot be empty") }
+        while true {
+            let line = p.now.line
+            let name = p.name("attribute name")?
+            if p.now.kind == '(' || p.now.kind == '{' || p.now.kind == T_RAW || p.now.kind == T_QUOTED {
+                let from = p.heap.len()
+                let nothing = p.expr(Ex { kind: E_NIL, line })
+                let _ = p.arguments(nothing, NOTHING, line)?
+                p.heap.truncate(from)
+            }
+            p.attribute(name, line, mut seen)?
+            if p.now.kind != ',' { break }
+            p.step()
+        }
+        p.close(']', open, "")?
+    }
+}
+fn Parser.attribute(mut p: Parser, name: u32, line: u32, mut seen: Vec<u32>) fails { Bad } {
+    let known: [str; 4] = ["checked", "native", "deprecated", "debugnoinline"]
+    let ok = false
+    for k in known { if std.bytes.eq(p.strs.get(name), k) { ok = true } }
+    if name == EMPTY { fail p.fault(line, "Attribute name is missing") }
+    let shown = p.shown(name)
+    if !ok { fail p.fault(line, "Invalid attribute '@$shown'") }
+    if seen.contains(name) { fail p.fault(line, "Cannot duplicate attribute '@$shown'") }
+    seen.push(name)
+}
+
+// Types, from here on: read and forgotten.
+
+fn Parser.maybe_type(mut p: Parser) fails { Bad } {
+    if p.now.kind != ':' { return }
+    p.step()
+    p.type_()?
+}
+
+/// What follows `type`.
+fn Parser.type_statement(mut p: Parser) -> u32 fails { Bad } {
+    let line = p.now.line
+    if p.now.kind == K_FUNCTION {
+        let open = p.now
+        p.step()
+        let name = p.name("type function name")?
+        // Runs in the type checker only.
+        let _ = p.function(false, open, name, NOTHING)?
+        return p.stat(St { kind: S_NONE, line })
+    }
+    let _ = p.name("type name")?
+    if p.now.kind == '<' { p.generics(true)? }
+    p.expect('=', "type alias")?
+    p.type_()?
+    p.stat(St { kind: S_NONE, line })
+}
+
+/// `<T, U..., V = string>`
+fn Parser.generics(mut p: Parser, defaults: bool) fails { Bad } {
+    let open = p.now
+    p.step()
+    let packs = false
+    while p.now.kind != '>' {
+        let line = p.now.line
+        let _ = p.name("")?
+        if p.now.kind == T_DOT3 {
+            packs = true
+            p.step()
+            if defaults && p.now.kind == '=' {
+                p.step()
+                p.type_or_pack()?
+            }
+        } else {
+            if packs { fail p.fault(line, "Generic types come before generic type packs") }
+            if defaults && p.now.kind == '=' {
+                p.step()
+                p.type_()?
+            }
+        }
+        if p.now.kind != ',' { break }
+        p.step()
+        if p.now.kind == '>' { fail p.fault(p.now.line, "Expected type after ',' but got '>' instead") }
+    }
+    p.close('>', open, "")?
+}
+
+/// `<<A, B>>` behind a function.
+fn Parser.instantiate(mut p: Parser) fails { Bad } {
+    let open = p.now
+    p.step()
+    p.type_arguments()?
+    p.close('>', open, "")?
+}
+
+fn Parser.type_arguments(mut p: Parser) fails { Bad } {
+    let open = p.now
+    p.step()
+    while p.now.kind != '>' {
+        p.type_or_pack()?
+        if p.now.kind != ',' { break }
+        p.step()
+    }
+    p.close('>', open, "")?
+}
+
+fn Parser.type_or_pack(mut p: Parser) fails { Bad } {
+    if p.pack()? { return }
+    if p.now.kind == '(' {
+        // Either `(A, B)`, a list, or the start of a type.
+        p.simple_type(true)?
+        p.type_rest()?
+        return
+    }
+    p.type_()?
+}
+
+/// `...T` or `T...`; false when neither is there.
+fn Parser.pack(mut p: Parser) -> bool fails { Bad } {
+    if p.now.kind == T_DOT3 {
+        p.step()
+        p.type_()?
+        return true
+    }
+    if p.now.kind == T_NAME && p.ahead().kind == T_DOT3 {
+        p.step()
+        p.step()
+        return true
+    }
+    false
+}
+
+fn Parser.type_(mut p: Parser) fails { Bad } {
+    let depth = p.depth
+    p.enter("type annotation")?
+    if p.now.kind != '|' && p.now.kind != '&' { p.simple_type(false)? }
+    p.type_rest()?
+    p.depth = depth
+}
+
+fn Parser.type_rest(mut p: Parser) fails { Bad } {
+    let line = p.now.line
+    let either = false
+    let both = false
+    while true {
+        match p.now.kind {
+            '|' => { p.step(); p.simple_type(false)?; either = true },
+            '?' => { p.step(); either = true },
+            '&' => { p.step(); p.simple_type(false)?; both = true },
+            T_DOT3 => { fail p.fault(p.now.line, "Unexpected '...' after type annotation") },
+            _ => { break },
+        }
+    }
+    if either && both { fail p.fault(line, "Mixing union and intersection types is not allowed; consider wrapping in parentheses.") }
+}
+
+fn Parser.simple_type(mut p: Parser, list_ok: bool) fails { Bad } {
+    let depth = p.depth
+    p.enter("type annotation")?
+    let t = p.now
+    match t.kind {
+        K_NIL | K_TRUE | K_FALSE => { p.step() },
+        T_RAW | T_QUOTED => {
+            if p.literal() is .None { fail p.fault(t.line, "String literal contains malformed escape sequence") }
+            p.step()
+        },
+        T_PART | T_WHOLE => { fail p.fault(t.line, "Interpolated string literals cannot be used as types") },
+        T_BROKEN => { fail p.fault(t.line, "Malformed string; did you forget to finish it?") },
+        T_ATTR | T_ATTRS => { fail p.fault(t.line, "attributes are not allowed in declaration context") },
+        T_NAME => {
+            p.step()
+            if p.now.kind == '.' {
+                p.step()
+                let _ = p.name("field name")?
+            } else if p.now.kind == T_DOT3 {
+                fail p.fault(p.now.line, "Unexpected '...' after type name; type pack is not allowed in this context")
+            } else if p.is_word(t, "typeof") {
+                let open = p.now
+                p.expect('(', "typeof type")?
+                let _ = p.expression(0)?
+                p.close(')', open, "")?
+                p.depth = depth
+                return
+            }
+            if p.now.kind == '<' { p.type_arguments()? }
+        },
+        '{' => { p.table_type()? },
+        '(' | '<' => { p.function_type(list_ok)? },
+        K_FUNCTION => { fail p.fault(t.line, "Using 'function' as a type annotation is not supported, consider replacing with a function type annotation e.g. '(...any) -> ...any'") },
+        _ => { fail p.fault(p.prev.end_line, "Expected type, got ${p.lex.describe(t)}") },
+    }
+    p.depth = depth
+}
+
+fn Parser.table_type(mut p: Parser) fails { Bad } {
+    let open = p.now
+    p.step()
+    while p.now.kind != '}' {
+        if p.now.kind == T_NAME && (p.is_word(p.now, "read") || p.is_word(p.now, "write")) {
+            let next = p.ahead().kind
+            if next != ':' && next != ',' && next != '}' && next != ';' && next != '.' && next != '<' && next != '?' && next != '|' && next != '&' { p.step() }
+        }
+        if p.now.kind == '[' {
+            let bracket = p.now
+            p.step()
+            p.type_()?
+            p.close(']', bracket, "")?
+            p.expect(':', "table field")?
+            p.type_()?
+        } else if p.now.kind == T_NAME && p.ahead().kind == ':' {
+            p.step()
+            p.step()
+            p.type_()?
+        } else {
+            // `{T}`
+            p.type_()?
+            break
+        }
+        if p.now.kind != ',' && p.now.kind != ';' { break }
+        p.step()
+    }
+    p.close('}', open, "")?
+}
+
+/// `(A, b: B, ...C) -> D`, `(A)`, or a list where one may be.
+fn Parser.function_type(mut p: Parser, list_ok: bool) fails { Bad } {
+    let generic = p.now.kind == '<'
+    if generic { p.generics(false)? }
+    let open = p.now
+    p.expect('(', "function parameters")?
+    let (count, named) = p.type_list()?
+    p.close(')', open, "")?
+    if p.now.kind == ':' && !list_ok && (generic || named || count != 1) { fail p.fault(p.now.line, "Return types in function type annotations are written after '->' instead of ':'") }
+    if p.now.kind == T_ARROW {
+        p.step()
+        p.return_type()?
+        return
+    }
+    if generic || named {
+        p.expect(T_ARROW, "function type")?
+        return
+    }
+    if count == 1 || list_ok { return }
+    if count == 0 { fail p.fault(open.line, "Expected '->' after '()' when parsing function type; did you mean 'nil'?") }
+    p.expect(T_ARROW, "function type")?
+}
+
+/// How many types lie before a `)`, and whether one has a name. A pack counts as two.
+fn Parser.type_list(mut p: Parser) -> (u32, bool) fails { Bad } {
+    let count: u32 = 0
+    let named = false
+    if p.now.kind == ')' { return (0, false) }
+    while true {
+        if p.pack()? { return (count + 2, named) }
+        if p.now.kind == T_NAME && p.ahead().kind == ':' {
+            p.step()
+            p.step()
+            named = true
+        }
+        p.type_()?
+        count += 1
+        if p.now.kind != ',' { break }
+        p.step()
+        if p.now.kind == ')' { fail p.fault(p.now.line, "Expected type after ',' but got ')' instead") }
+    }
+    (count, named)
+}
+
+fn Parser.return_type(mut p: Parser) fails { Bad } {
+    let depth = p.depth
+    p.enter("type annotation")?
+    if p.now.kind == '(' {
+        let open = p.now
+        p.step()
+        let (count, named) = p.type_list()?
+        p.close(')', open, "")?
+        if p.now.kind == T_ARROW {
+            p.step()
+            p.return_type()?
+        } else if named {
+            p.expect(T_ARROW, "function type")?
+        } else if count == 1 {
+            p.type_rest()?
+        }
+    } else if !p.pack()? {
+        p.type_()?
+    }
+    p.depth = depth
+}

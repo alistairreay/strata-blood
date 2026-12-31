@@ -1,0 +1,418 @@
+/// Source text to tokens.
+namespace strata.plugin.luau
+
+// Tokens of one character are that character.
+priv const T_EOF: u8 = 0
+priv const T_NAME: u8 = 128
+priv const T_NUMBER: u8 = 129
+priv const T_RAW: u8 = 130
+priv const T_QUOTED: u8 = 131
+/// `a{, }b{, }c`, and a whole string in backticks without braces.
+priv const T_PART: u8 = 132
+priv const T_MIDDLE: u8 = 133
+priv const T_END: u8 = 134
+priv const T_WHOLE: u8 = 135
+priv const T_BROKEN: u8 = 136
+priv const T_BRACES: u8 = 137
+priv const T_EQ: u8 = 138
+priv const T_LE: u8 = 139
+priv const T_GE: u8 = 140
+priv const T_NE: u8 = 141
+priv const T_DOT2: u8 = 142
+priv const T_DOT3: u8 = 143
+priv const T_ARROW: u8 = 144
+priv const T_COLONS: u8 = 145
+priv const T_IDIV: u8 = 146
+priv const T_ADD_TO: u8 = 147
+priv const T_SUB_TO: u8 = 148
+priv const T_MUL_TO: u8 = 149
+priv const T_DIV_TO: u8 = 150
+priv const T_IDIV_TO: u8 = 151
+priv const T_MOD_TO: u8 = 152
+priv const T_POW_TO: u8 = 153
+priv const T_CAT_TO: u8 = 154
+priv const T_ATTR: u8 = 155
+priv const T_ATTRS: u8 = 156
+priv const T_COMMENT: u8 = 157
+priv const T_STRAY: u8 = 158
+
+priv const K_AND: u8 = 160
+priv const K_BREAK: u8 = 161
+priv const K_DO: u8 = 162
+priv const K_ELSE: u8 = 163
+priv const K_ELSEIF: u8 = 164
+priv const K_END: u8 = 165
+priv const K_FALSE: u8 = 166
+priv const K_FOR: u8 = 167
+priv const K_FUNCTION: u8 = 168
+priv const K_IF: u8 = 169
+priv const K_IN: u8 = 170
+priv const K_LOCAL: u8 = 171
+priv const K_NIL: u8 = 172
+priv const K_NOT: u8 = 173
+priv const K_OR: u8 = 174
+priv const K_REPEAT: u8 = 175
+priv const K_RETURN: u8 = 176
+priv const K_THEN: u8 = 177
+priv const K_TRUE: u8 = 178
+priv const K_UNTIL: u8 = 179
+priv const K_WHILE: u8 = 180
+
+priv const KEYWORDS: [str; 21] = [
+    "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",
+]
+
+@derive(Copy)
+struct Token {
+    kind: u8 = 0,
+    /// From 1; a string over several lines ends on another.
+    line: u32 = 1,
+    end_line: u32 = 1,
+    col: u32 = 0,
+    end_col: u32 = 0,
+    /// The text of a name, number or string, without its quotes.
+    at: u32 = 0,
+    len: u32 = 0,
+}
+
+struct Lexer {
+    src: Vec<u8> = [],
+    pos: u64 = 0,
+    line: u32 = 1,
+    line_at: u64 = 0,
+    /// The open braces inside of strings in backticks: true ends a part of the string.
+    braces: Vec<bool> = [],
+}
+
+@inline
+fn Lexer.peek(l: Lexer, ahead: u64) -> u8 {
+    let i = l.pos + ahead
+    if i < l.src.len() { l.src[i] } else { 0 }
+}
+
+@inline
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+@inline
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+@inline
+priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+@inline
+priv fn is_word(c: u8) -> bool { is_letter(c) || is_digit(c) || c == '_' }
+
+/// Steps over any character and counts lines.
+fn Lexer.any(mut l: Lexer) {
+    if l.peek(0) == '\n' {
+        l.line += 1
+        l.line_at = l.pos + 1
+    }
+    l.pos += 1
+}
+
+/// At `[` or `]`: how many `=` lie between it and the next one; -1 when none follows. Steps up to
+/// the second bracket.
+fn Lexer.level(mut l: Lexer) -> i64 {
+    let c = l.peek(0)
+    l.pos += 1
+    let n: i64 = 0
+    while l.peek(0) == '=' {
+        l.pos += 1
+        n += 1
+    }
+    if l.peek(0) == c { n } else { -n - 1 }
+}
+
+/// The rest of `[==[ ... ]==]`; false when it never ends.
+fn Lexer.long(mut l: Lexer, level: i64, mut t: Token) -> bool {
+    l.pos += 1
+    t.at = l.pos.to_u32()
+    while l.pos < l.src.len() {
+        if l.peek(0) == ']' {
+            if l.level() == level {
+                l.pos += 1
+                t.len = (l.pos - level.to_u64() - 2).to_u32() - t.at
+                return true
+            }
+        } else {
+            l.any()
+        }
+    }
+    false
+}
+
+fn Lexer.escaped(mut l: Lexer) {
+    l.pos += 1
+    match l.peek(0) {
+        '\r' => {
+            l.pos += 1
+            if l.peek(0) == '\n' { l.any() }
+        },
+        0 => {},
+        'z' => {
+            l.pos += 1
+            while is_blank(l.peek(0)) { l.any() }
+        },
+        _ => { l.any() },
+    }
+}
+
+/// A piece of a string in backticks, from `pos` on.
+fn Lexer.piece(mut l: Lexer, open: u8, last: u8, mut t: Token) -> u8 {
+    t.at = l.pos.to_u32()
+    while true {
+        match l.peek(0) {
+            '`' => {
+                t.len = l.pos.to_u32() - t.at
+                l.pos += 1
+                return last
+            },
+            0 | '\r' | '\n' => { return T_BROKEN },
+            '\\' => {
+                if l.peek(1) == 'u' && l.peek(2) == '{' { l.pos += 3 } else { l.escaped() }
+            },
+            '{' => {
+                l.braces.push(true)
+                if l.peek(1) == '{' {
+                    l.pos += 2
+                    return T_BRACES
+                }
+                t.len = l.pos.to_u32() - t.at
+                l.pos += 1
+                return open
+            },
+            _ => { l.pos += 1 },
+        }
+    }
+    T_BROKEN
+}
+
+fn Lexer.keyword(l: Lexer, at: u64, end: u64) -> u8 {
+    let n = end - at
+    if n < 2 || n > 8 { return T_NAME }
+    let word = l.src.view_range(at, end)
+    let k: u64 = 0
+    while k < 21 {
+        let w: [u8] = KEYWORDS[k]
+        if w.len() == n && w[0] == word[0] && std.bytes.eq(w, word) { return K_AND + k.to_u8() }
+        k += 1
+    }
+    T_NAME
+}
+
+fn Lexer.number(mut l: Lexer) {
+    l.pos += 1
+    while is_digit(l.peek(0)) || l.peek(0) == '.' || l.peek(0) == '_' { l.pos += 1 }
+    if l.peek(0) == 'e' || l.peek(0) == 'E' {
+        l.pos += 1
+        if l.peek(0) == '+' || l.peek(0) == '-' { l.pos += 1 }
+    }
+    while is_word(l.peek(0)) { l.pos += 1 }
+}
+
+/// `one` character, or `two` when `=` follows.
+fn Lexer.maybe_eq(mut l: Lexer, one: u8, two: u8) -> u8 {
+    l.pos += 1
+    if l.peek(0) == '=' {
+        l.pos += 1
+        return two
+    }
+    one
+}
+
+fn Lexer.token(mut l: Lexer) -> Token {
+    while true {
+        while is_blank(l.peek(0)) { l.any() }
+        if l.peek(0) == '-' && l.peek(1) == '-' {
+            let t = Token { line: l.line, col: (l.pos - l.line_at).to_u32() }
+            l.pos += 2
+            if l.peek(0) == '[' {
+                let level = l.level()
+                if level >= 0 {
+                    if l.long(level, mut t) { continue }
+                    t.kind = T_COMMENT
+                    t.end_line = l.line
+                    return t
+                }
+            }
+            while l.pos < l.src.len() && l.peek(0) != '\n' && l.peek(0) != '\r' { l.pos += 1 }
+            continue
+        }
+        break
+    }
+    let t = Token { line: l.line, col: (l.pos - l.line_at).to_u32(), at: l.pos.to_u32() }
+    let c = l.peek(0)
+    t.kind = match c {
+        0 => T_EOF,
+        '-' => {
+            if l.peek(1) == '>' { l.pos += 2; T_ARROW } else { l.maybe_eq('-', T_SUB_TO) }
+        },
+        '[' => {
+            let from = l.pos
+            let level = l.level()
+            if level >= 0 {
+                if l.long(level, mut t) { T_RAW } else { T_BROKEN }
+            } else if level == -1 {
+                l.pos = from + 1
+                '['
+            } else {
+                T_BROKEN
+            }
+        },
+        '{' => {
+            l.pos += 1
+            if !l.braces.is_empty() { l.braces.push(false) }
+            '{'
+        },
+        '}' => {
+            l.pos += 1
+            if (l.braces.try_pop() ?? false) { l.piece(T_MIDDLE, T_END, mut t) } else { '}' }
+        },
+        '=' => l.maybe_eq('=', T_EQ),
+        '<' => l.maybe_eq('<', T_LE),
+        '>' => l.maybe_eq('>', T_GE),
+        '~' => l.maybe_eq('~', T_NE),
+        '+' => l.maybe_eq('+', T_ADD_TO),
+        '*' => l.maybe_eq('*', T_MUL_TO),
+        '%' => l.maybe_eq('%', T_MOD_TO),
+        '^' => l.maybe_eq('^', T_POW_TO),
+        '/' => {
+            if l.peek(1) == '/' {
+                l.pos += 1
+                l.maybe_eq(T_IDIV, T_IDIV_TO)
+            } else {
+                l.maybe_eq('/', T_DIV_TO)
+            }
+        },
+        '"' | '\'' => {
+            l.pos += 1
+            t.at = l.pos.to_u32()
+            let kind = T_QUOTED
+            while l.peek(0) != c {
+                match l.peek(0) {
+                    0 | '\r' | '\n' => { kind = T_BROKEN; break },
+                    '\\' => { l.escaped() },
+                    _ => { l.pos += 1 },
+                }
+            }
+            if kind == T_QUOTED {
+                t.len = l.pos.to_u32() - t.at
+                l.pos += 1
+            }
+            kind
+        },
+        '`' => {
+            l.pos += 1
+            l.piece(T_PART, T_WHOLE, mut t)
+        },
+        '.' => {
+            if l.peek(1) == '.' {
+                if l.peek(2) == '.' { l.pos += 3; T_DOT3 }
+                else if l.peek(2) == '=' { l.pos += 3; T_CAT_TO }
+                else { l.pos += 2; T_DOT2 }
+            } else if is_digit(l.peek(1)) {
+                l.number()
+                t.len = l.pos.to_u32() - t.at
+                T_NUMBER
+            } else {
+                l.pos += 1
+                '.'
+            }
+        },
+        ':' => {
+            if l.peek(1) == ':' { l.pos += 2; T_COLONS } else { l.pos += 1; ':' }
+        },
+        '(' | ')' | ']' | ';' | ',' | '#' | '?' | '&' | '|' | '!' => { l.pos += 1; c },
+        '@' => {
+            if l.peek(1) == '[' {
+                l.pos += 2
+                T_ATTRS
+            } else {
+                l.pos += 1
+                while is_word(l.peek(0)) { l.pos += 1 }
+                t.len = l.pos.to_u32() - t.at
+                T_ATTR
+            }
+        },
+        _ => {
+            if is_digit(c) {
+                l.number()
+                t.len = l.pos.to_u32() - t.at
+                T_NUMBER
+            } else if is_letter(c) || c == '_' {
+                while is_word(l.peek(0)) { l.pos += 1 }
+                t.len = l.pos.to_u32() - t.at
+                l.keyword(t.at.to_u64(), l.pos)
+            } else {
+                // A character that no program has, whole when it is one of UTF-8.
+                l.pos += 1
+                while (l.peek(0) & 0xc0) == 0x80 { l.pos += 1 }
+                t.len = l.pos.to_u32() - t.at
+                T_STRAY
+            }
+        },
+    }
+    if t.kind == T_EOF && l.pos < l.src.len() {
+        // A zero byte ends the text for the original too, but it says so.
+        l.pos = l.src.len()
+    }
+    t.end_line = l.line
+    t.end_col = (l.pos - l.line_at).to_u32()
+    t
+}
+
+/// A token as messages show it.
+fn Lexer.describe(l: Lexer, t: Token) -> str {
+    let body: str = std.Vec.into_str_lossy(l.src.view_range(t.at.to_u64(), t.at.to_u64() + t.len.to_u64()).to_vec())
+    match t.kind {
+        T_RAW | T_QUOTED => "\"$body\"",
+        T_PART => "`$body{",
+        T_MIDDLE => "}$body{",
+        T_END => "}$body`",
+        T_WHOLE => "`$body`",
+        T_NUMBER | T_NAME | T_ATTR => "'$body'",
+        T_BROKEN => "malformed string",
+        T_BRACES => "'{{', which is invalid (did you mean '\\{'?)",
+        T_COMMENT => "unfinished comment",
+        T_STRAY => {
+            if t.len == 1 { return "'$body'" }
+            let d = std.bytes.decode_utf8_at(l.src.view_of(), t.at.to_u64()) catch { std.Malformed { .. } => return "invalid UTF-8 sequence" }
+            let code: u32 = d.c
+            let hex: Vec<u8> = []
+            hex.push_hex(code.to_u64(), 0, .Lower)
+            "Unicode character U+${hex.into_str_lossy()}"
+        },
+        k => name_of_kind(k),
+    }
+}
+
+/// A kind of token as messages show it.
+priv fn name_of_kind(k: u8) -> str {
+    match k {
+        T_EOF => "<eof>",
+        T_EQ => "'=='",
+        T_LE => "'<='",
+        T_GE => "'>='",
+        T_NE => "'~='",
+        T_DOT2 => "'..'",
+        T_DOT3 => "'...'",
+        T_ARROW => "'->'",
+        T_COLONS => "'::'",
+        T_IDIV => "'//'",
+        T_ADD_TO => "'+='",
+        T_SUB_TO => "'-='",
+        T_MUL_TO => "'*='",
+        T_DIV_TO => "'/='",
+        T_IDIV_TO => "'//='",
+        T_MOD_TO => "'%='",
+        T_POW_TO => "'^='",
+        T_CAT_TO => "'..='",
+        T_ATTRS => "'@['",
+        T_NAME => "identifier",
+        T_RAW | T_QUOTED => "string",
+        T_NUMBER => "number",
+        _ => {
+            if k >= K_AND { return "'${KEYWORDS[(k - K_AND).to_u64()]}'" }
+            let one: Vec<u8> = [k]
+            "'${one.into_str_lossy()}'"
+        },
+    }
+}

@@ -1,0 +1,482 @@
+/// Luau, the language that plugins are written in: a parser, a compiler to register code and an
+/// interpreter for it, with the standard library that a sandboxed plugin may use. The language and
+/// its messages are those of Luau 0.709, the version that the original runs plugins with.
+///
+/// Everything a script makes lies in vectors of the `Vm` and is named by an index, so a mistake in
+/// here ends in a trap of this process and never in foreign memory.
+namespace strata.plugin.luau
+
+/// Why running stopped.
+@derive(Copy, Eq)
+pub enum Throw {
+    /// An error of the script; its value is in `Vm.thrown`.
+    Lua
+    /// Out of time, or no longer wanted. No `pcall` of the script holds this up.
+    Abort
+    /// A coroutine hands over to the one that resumed it.
+    Yield
+}
+
+// A value is 64 bits. Everything below `NIL` is a number, as it is in memory; the rest is what
+// would be NaNs with a payload, with the kind in the upper 16 bits and an index in the lower 32.
+pub const NIL: u64 = 0xfff9_0000_0000_0000
+pub const FALSE: u64 = 0xfff9_0000_0000_0001
+pub const TRUE: u64 = 0xfff9_0000_0000_0002
+/// In the hidden first slot of a `for`: walk the table in the second one.
+priv const WALK: u64 = 0xfff9_0000_0000_0003
+/// The same, over 1, 2, 3 up to the first nil.
+priv const COUNT: u64 = 0xfff9_0000_0000_0004
+pub const STR: u64 = 0xfffa_0000_0000_0000
+pub const TABLE: u64 = 0xfffb_0000_0000_0000
+pub const FUNC: u64 = 0xfffc_0000_0000_0000
+/// A function of ours, by number.
+pub const NATIVE: u64 = 0xfffd_0000_0000_0000
+pub const BUFFER: u64 = 0xfffe_0000_0000_0000
+priv const THREAD: u64 = 0xfffe_0001_0000_0000
+priv const VECTOR: u64 = 0xfffe_0002_0000_0000
+priv const PROXY: u64 = 0xfffe_0003_0000_0000
+/// A local that a closure shares and that changes: never seen by a script.
+priv const CELL: u64 = 0xffff_0000_0000_0000
+priv const TAG: u64 = 0xffff_0000_0000_0000
+priv const TAG2: u64 = 0xffff_ffff_0000_0000
+priv const LOW: u64 = 0xffff_ffff
+
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+@inline
+pub fn is_num(v: u64) -> bool { v < NIL }
+@inline
+pub fn num(v: u64) -> f64 { std.f64.from_bits(v) }
+/// For a number that arithmetic made: it is no NaN of the kinds above.
+@inline
+pub fn of_num(x: f64) -> u64 { std.f64.to_bits(x) }
+/// For a number from outside.
+pub fn of_any_num(x: f64) -> u64 { if x != x { 0x7ff8_0000_0000_0000 } else { std.f64.to_bits(x) } }
+@inline
+pub fn of_int(x: u64) -> u64 { std.f64.to_bits(x.to_f64()) }
+@inline
+pub fn of_bool(b: bool) -> u64 { if b { TRUE } else { FALSE } }
+@inline
+pub fn of_str(id: u32) -> u64 { STR | id.to_u64() }
+@inline
+pub fn of_table(id: u32) -> u64 { TABLE | id.to_u64() }
+@inline
+pub fn is_str(v: u64) -> bool { (v & TAG) == STR }
+@inline
+pub fn is_table(v: u64) -> bool { (v & TAG) == TABLE }
+@inline
+pub fn is_buffer(v: u64) -> bool { (v & TAG2) == BUFFER }
+pub fn is_func(v: u64) -> bool { (v & TAG) == FUNC || (v & TAG) == NATIVE }
+/// nil and false.
+@inline
+pub fn falsy(v: u64) -> bool { (v ^ NIL) < 2 }
+@inline
+pub fn id(v: u64) -> u32 { v.to_u32() }
+@inline
+priv fn ix(v: u64) -> u64 { v & LOW }
+
+priv const LIVE: u32 = 1
+priv const FREE: u32 = 2
+
+@derive(Copy)
+struct Str { at: u32, len: u32, hash: u32, state: u32 }
+
+/// Every string once, so that two are the same when their numbers are. The bytes lie behind each
+/// other in one vector; what is dead goes when the garbage is collected.
+pub struct Strings {
+    priv bytes: Vec<u8> = [],
+    priv all: Vec<Str> = [],
+    /// Number + 1 by hash, at most half full.
+    priv table: Vec<u32> = [],
+    priv free: Vec<u32> = [],
+    priv used: u64 = 0,
+    priv seed: u64 = 0,
+}
+
+/// The number of the empty string; those before are the strings of one byte.
+pub const EMPTY: u32 = 256
+
+@overflow(wrap)
+fn Strings.hash(s: Strings, b: [u8]) -> u32 {
+    let n = b.len()
+    let h: u64 = s.seed ^ (n * 0x9e37_79b9_7f4a_7c15)
+    let i: u64 = 0
+    while i + 8 <= n {
+        h = (h ^ std.bytes.load_u64_le(b, i)) * 0xff51_afd7_ed55_8ccd
+        h ^= h >> 32
+        i += 8
+    }
+    if i + 4 <= n {
+        h = (h ^ std.bytes.load_u32_le(b, i).to_u64()) * 0xc4ce_b9fe_1a85_ec53
+        h ^= h >> 29
+        i += 4
+    }
+    while i < n {
+        h = (h ^ b[i].to_u64()) * 0x100_0000_01b3
+        i += 1
+    }
+    h ^= h >> 32
+    h.to_u32()
+}
+
+pub fn Strings.new(seed: u64) -> Strings {
+    let s = Strings { seed }
+    s.table = Vec.filled(1024, 0)
+    for i in 0..256u32 {
+        let one: [u8; 1] = [i.to_u8()]
+        let _ = s.intern(one)
+    }
+    let none: Vec<u8> = []
+    let _ = s.intern(none)
+    s
+}
+
+pub fn Strings.get(s: Strings, n: u32) -> [u8] {
+    let e = s.all[n.to_u64()]
+    s.bytes.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64())
+}
+@inline
+pub fn Strings.len(s: Strings, n: u32) -> u64 { s.all[n.to_u64()].len.to_u64() }
+
+/// Where the string would be in the table, or the free place for it.
+fn Strings.find(s: Strings, hash: u32, b: [u8]) -> (u64, u32) {
+    let mask = s.table.len() - 1
+    let i = hash.to_u64() & mask
+    while true {
+        let n = s.table[i]
+        if n == 0 { return (i, 0) }
+        let e = s.all[n.to_u64() - 1]
+        if e.hash == hash && e.len.to_u64() == b.len() && std.bytes.eq(s.bytes.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64()), b) { return (i, n) }
+        i = (i + 1) & mask
+    }
+    (0, 0)
+}
+
+fn Strings.add(mut s: Strings, place: u64, at: u64, len: u64, hash: u32) -> u32 {
+    let e = Str { at: at.to_u32(), len: len.to_u32(), hash, state: 0 }
+    let n = if s.free.try_pop() is .Some(old) {
+        s.all[old.to_u64()] = e
+        old
+    } else {
+        s.all.push(e)
+        (s.all.len() - 1).to_u32()
+    }
+    s.table[place] = n + 1
+    s.used += 1
+    if s.used * 2 > s.table.len() { s.rebuild(s.table.len() * 2) }
+    n
+}
+
+fn Strings.rebuild(mut s: Strings, size: u64) {
+    s.table.clear()
+    s.table = Vec.filled(size, 0)
+    let mask = size - 1
+    for n in 0..s.all.len() {
+        let e = s.all[n]
+        if e.state == FREE { continue }
+        let i = e.hash.to_u64() & mask
+        while s.table[i] != 0 { i = (i + 1) & mask }
+        s.table[i] = (n + 1).to_u32()
+    }
+}
+
+pub fn Strings.intern(mut s: Strings, b: [u8]) -> u32 {
+    let hash = s.hash(b)
+    let (place, n) = s.find(hash, b)
+    if n != 0 { return n - 1 }
+    let at = s.bytes.len()
+    s.bytes.push_bytes(b)
+    s.add(place, at, b.len(), hash)
+}
+
+/// The string of the bytes from `at`, which the caller just put at the end.
+fn Strings.close(mut s: Strings, at: u64) -> u32 {
+    let end = s.bytes.len()
+    let hash = s.hash(s.bytes.view_range(at, end))
+    let (place, n) = s.find(hash, s.bytes.view_range(at, end))
+    if n != 0 {
+        s.bytes.truncate(at)
+        return n - 1
+    }
+    s.add(place, at, end - at, hash)
+}
+
+/// Bytes `from..to` of string `n` as a string.
+pub fn Strings.part(mut s: Strings, n: u32, from: u64, to: u64) -> u32 {
+    let e = s.all[n.to_u64()]
+    if to <= from { return EMPTY }
+    let a = e.at.to_u64() + from
+    let len = to - from
+    if len == 1 { return s.bytes[a].to_u32() }
+    if len == e.len.to_u64() { return n }
+    let hash = s.hash(s.bytes.view_range(a, a + len))
+    let (place, old) = s.find(hash, s.bytes.view_range(a, a + len))
+    if old != 0 { return old - 1 }
+    let at = s.bytes.len()
+    s.copy_up(a, len)
+    s.add(place, at, len, hash)
+}
+
+/// Appends a copy of bytes that are already in the heap.
+fn Strings.copy_up(mut s: Strings, from: u64, len: u64) {
+    let at = s.bytes.len()
+    s.bytes.resize_u8(at + len, 0)
+    s.bytes.copy_within(at, from, len)
+}
+
+/// Drops what is not marked and moves the rest together.
+fn Strings.sweep(mut s: Strings) {
+    let live: u64 = 0
+    let dead: u64 = 0
+    for n in 0..s.all.len() {
+        let e = s.all[n]
+        if e.state == FREE { continue }
+        if e.state == LIVE || n <= EMPTY.to_u64() {
+            live += e.len.to_u64()
+            s.all[n].state = 0
+        } else {
+            s.all[n].state = FREE
+            s.free.push(n.to_u32())
+            dead += 1
+        }
+    }
+    if dead == 0 && live == s.bytes.len() { return }
+    let to: Vec<u8> = Vec.with_capacity(live + live / 4 + 4096)
+    let used: u64 = 0
+    for n in 0..s.all.len() {
+        let e = s.all[n]
+        if e.state == FREE { continue }
+        let at = to.len()
+        to.push_bytes(s.bytes.view_range(e.at.to_u64(), e.at.to_u64() + e.len.to_u64()))
+        s.all[n].at = at.to_u32()
+        used += 1
+    }
+    s.bytes = to
+    s.used = used
+    let size: u64 = 1024
+    while size < used * 3 { size *= 2 }
+    s.rebuild(size)
+}
+
+@derive(Copy)
+pub struct Node { key: u64, val: u64 }
+
+/// A table: values for 1, 2, 3 ... in `list`, all others in the order they came in `nodes`.
+/// The last value of `list` is never nil, and `nodes` never has the key behind it, so the length
+/// is always that of `list`.
+pub struct Table {
+    list: Vec<u64> = [],
+    nodes: Vec<Node> = [],
+    /// Place in `nodes` + 1 by hash, at most half full; only there when it helps.
+    priv index: Vec<u32> = [],
+    /// The number of the metatable + 1.
+    meta: u32 = 0,
+    readonly: bool = false,
+    /// `nodes` has a number among its keys.
+    priv numbers: bool = false,
+    /// How long `list` was before nils were taken off its end, so that a walk that clears the
+    /// table as it goes finds its way.
+    priv was: u32 = 0,
+    priv state: u32 = 0,
+}
+
+priv const SMALL: u64 = 8
+
+@inline
+@overflow(wrap)
+priv fn mix(key: u64) -> u64 {
+    let h = key * 0x9e37_79b9_7f4a_7c15
+    h ^ (h >> 32)
+}
+
+/// The place of the key in `nodes`, or `NONE`.
+pub fn Table.find(t: Table, key: u64) -> u64 {
+    let n = t.nodes.len()
+    if n <= SMALL {
+        let i: u64 = 0
+        while i < n {
+            if t.nodes[i].key == key { return i }
+            i += 1
+        }
+        return NONE
+    }
+    let mask = t.index.len() - 1
+    let i = mix(key) & mask
+    while true {
+        let e = t.index[i]
+        if e == 0 { return NONE }
+        if t.nodes[e.to_u64() - 1].key == key { return e.to_u64() - 1 }
+        i = (i + 1) & mask
+    }
+    NONE
+}
+
+/// The value of a key that is no number.
+@inline
+pub fn Table.at(t: Table, key: u64) -> u64 {
+    let i = t.find(key)
+    if i == NONE { NIL } else { t.nodes[i].val }
+}
+
+/// The value of any key.
+@overflow(wrap)
+pub fn Table.get(t: Table, key: u64) -> u64 {
+    if is_num(key) {
+        let n = num(key)
+        let i = n.to_i32()
+        if (i.to_u32() - 1).to_u64() < t.list.len() && i.to_f64() == n { return t.list[(i - 1).to_u64()] }
+        if !t.numbers { return NIL }
+        return t.at(if n == 0.0 { 0 } else { key })
+    }
+    t.at(key)
+}
+
+fn Table.reindex(mut t: Table) {
+    let size: u64 = 32
+    while size < t.nodes.len() * 3 { size *= 2 }
+    t.index = Vec.filled(size, 0)
+    let mask = size - 1
+    for n in 0..t.nodes.len() {
+        let i = mix(t.nodes[n].key) & mask
+        while t.index[i] != 0 { i = (i + 1) & mask }
+        t.index[i] = (n + 1).to_u32()
+    }
+}
+
+/// Takes out the nodes without a value.
+fn Table.tidy(mut t: Table) {
+    let to: u64 = 0
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.val == NIL { continue }
+        t.nodes[to] = n
+        to += 1
+    }
+    t.nodes.truncate(to)
+    if to > SMALL { t.reindex() } else { t.index = [] }
+}
+
+/// Bytes a table has asked for.
+fn Table.bytes(t: Table) -> u64 {
+    96 + t.list.cap() * 8 + t.nodes.cap() * 16 + t.index.cap() * 4
+}
+
+/// Sets a key that is not in `list` nor the next of it. Returns how many bytes that took.
+fn Table.put_node(mut t: Table, key: u64, val: u64) -> u64 {
+    let i = t.find(key)
+    if i != NONE {
+        t.nodes[i].val = val
+        return 0
+    }
+    if val == NIL { return 0 }
+    let before = t.nodes.cap() * 16 + t.index.cap() * 4
+    let n = t.nodes.len()
+    if n == t.nodes.cap() && n >= 4 {
+        let dead: u64 = 0
+        for k in 0..n { if t.nodes[k].val == NIL { dead += 1 } }
+        if dead * 4 >= n { t.tidy() }
+    }
+    t.nodes.push(Node { key, val })
+    if is_num(key) { t.numbers = true }
+    let len = t.nodes.len()
+    if len > SMALL {
+        if len * 2 > t.index.len() {
+            t.reindex()
+        } else {
+            let mask = t.index.len() - 1
+            let p = mix(key) & mask
+            while t.index[p] != 0 { p = (p + 1) & mask }
+            t.index[p] = len.to_u32()
+        }
+    }
+    let after = t.nodes.cap() * 16 + t.index.cap() * 4
+    if after > before { after - before } else { 0 }
+}
+
+/// Puts a value behind the list, and what `nodes` has for the places after it.
+pub fn Table.push(mut t: Table, val: u64) -> u64 {
+    let before = t.list.cap()
+    t.list.push(val)
+    if t.numbers {
+        while true {
+            let i = t.find(of_int(t.list.len() + 1))
+            if i == NONE || t.nodes[i].val == NIL { break }
+            t.list.push(t.nodes[i].val)
+            t.nodes[i].val = NIL
+        }
+    }
+    (t.list.cap() - before) * 8
+}
+
+/// Takes nils off the end of the list.
+fn Table.trim(mut t: Table) {
+    let n = t.list.len()
+    if n.to_u32() > t.was { t.was = n.to_u32() }
+    while n > 0 && t.list[n - 1] == NIL { n -= 1 }
+    t.list.truncate(n)
+}
+
+/// Sets any key but nil and NaN. Returns how many bytes that took.
+@overflow(wrap)
+pub fn Table.set(mut t: Table, key: u64, val: u64) -> u64 {
+    if is_num(key) {
+        let n = num(key)
+        let i = n.to_i32()
+        let len = t.list.len()
+        let p = (i.to_u32() - 1).to_u64()
+        if p <= len && i.to_f64() == n {
+            if p < len {
+                t.list[p] = val
+                if val == NIL && p + 1 == len { t.trim() }
+                return 0
+            }
+            if val == NIL { return if t.numbers { t.put_node(key, NIL) } else { 0 } }
+            return t.push(val)
+        }
+        return t.put_node(if n == 0.0 { 0 } else { key }, val)
+    }
+    t.put_node(key, val)
+}
+
+/// The place after `at` of a walk over the whole table, with its key and value. A place is an
+/// index into `list`, or into `nodes` with bit 32 set.
+pub fn Table.walk(t: Table, at: u64) -> Option<(u64, u64, u64)> {
+    let p = at
+    if p >> 32 == 0 {
+        while p < t.list.len() {
+            let v = t.list[p]
+            p += 1
+            if v != NIL { return .Some((p, of_int(p), v)) }
+        }
+        p = 1u64 << 32
+    }
+    let i = p & LOW
+    while i < t.nodes.len() {
+        let n = t.nodes[i]
+        i += 1
+        if n.val != NIL { return .Some(((1u64 << 32) | i, n.key, n.val)) }
+    }
+    .None
+}
+
+/// The place that `key` has in a walk, for `next`.
+fn Table.place_of(t: Table, key: u64) -> Option<u64> {
+    if key == NIL { return .Some(0) }
+    if is_num(key) {
+        let n = num(key)
+        let i = n.to_i32()
+        if i > 0 && i.to_f64() == n && i.to_u64() <= std.num.max(t.list.len(), t.was.to_u64()) { return .Some(std.num.min(i.to_u64(), t.list.len())) }
+    }
+    let i = t.find(if key == 0x8000_0000_0000_0000 { 0 } else { key })
+    if i == NONE { return .None }
+    .Some((1u64 << 32) | (i + 1))
+}
+
+/// The keys and values as a script would walk them, for whoever reads a table from outside.
+pub fn Table.count(t: Table) -> u64 {
+    let n: u64 = 0
+    for v in t.list { if v != NIL { n += 1 } }
+    for e in t.nodes { if e.val != NIL { n += 1 } }
+    n
+}
+priv const W_MODE: u64 = 0

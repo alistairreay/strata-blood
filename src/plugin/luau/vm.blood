@@ -1,0 +1,495 @@
+/// What a running interpreter consists of, and the collection of its garbage.
+namespace strata.plugin.luau
+
+/// A function as compiled: its code, and what a closure of it takes along.
+@derive(Copy)
+struct Proto {
+    code: u32,
+    params: u32,
+    vararg: bool,
+    /// Registers it needs.
+    stack: u32,
+    /// Its name as a string, or `NAMELESS`.
+    name: u32,
+    /// Where its captures start in `Program.caps`, and how many there are.
+    caps: u32,
+    ncaps: u32,
+    /// The name of its file, for messages.
+    source: u32,
+}
+priv const NAMELESS: u32 = 0xffff_ffff
+
+/// Everything that was compiled. Functions stay for as long as the interpreter does.
+pub struct Program {
+    priv code: Vec<u64> = [],
+    priv consts: Vec<u64> = [],
+    priv protos: Vec<Proto> = [],
+    /// Register, or number of the capture of the surrounding function with bit 16 set.
+    priv caps: Vec<u32> = [],
+    /// The line from an instruction on, in the order of the instructions.
+    priv lines: Vec<Line> = [],
+}
+@derive(Copy)
+struct Line { pc: u32, line: u32 }
+
+fn Program.line_at(p: Program, pc: u64) -> u32 {
+    let a: u64 = 0
+    let b = p.lines.len()
+    while b - a > 1 {
+        let m = (a + b) / 2
+        if p.lines[m].pc.to_u64() <= pc { a = m } else { b = m }
+    }
+    if a < p.lines.len() { p.lines[a].line } else { 0 }
+}
+
+struct Closure {
+    proto: u32,
+    state: u32,
+    ups: Vec<u64>,
+}
+/// `Closure.proto` of a function of ours that remembers something: this plus its number.
+priv const OURS: u32 = 0x8000_0000
+
+@derive(Copy)
+struct Cell { val: u64, state: u32 }
+
+pub struct Buffer {
+    pub data: Vec<u8> = [],
+    priv state: u32 = 0,
+}
+
+@derive(Copy)
+struct Vector { x: f32, y: f32, z: f32, state: u32 }
+
+@derive(Copy)
+struct Proxy { meta: u32, state: u32 }
+
+/// A call that is going on.
+@derive(Copy)
+struct Frame {
+    /// Where to go on when what it called has returned.
+    pc: u32,
+    cl: u32,
+    base: u32,
+    /// Where its results go, and how many are wanted (`MANY`: all, up to `Vm.top`).
+    ret: u32,
+    want: u32,
+    /// Extra arguments, right below `base`.
+    extra: u32,
+    kind: u32,
+}
+priv const MANY: u32 = 0xffff_ffff
+/// `Frame.kind`: a function of the script, `pcall`, or `xpcall` with its handler at `ret`.
+priv const PLAIN: u32 = 0
+priv const PCALL: u32 = 1
+priv const XPCALL: u32 = 2
+
+@derive(Copy, Eq)
+enum Life { Suspended, Running, Normal, Finished, Failed }
+
+/// A coroutine that is not the running one keeps its stack here.
+struct Thread {
+    stack: Vec<u64> = [],
+    frames: Vec<Frame> = [],
+    life: Life = .Suspended,
+    top: u64 = 0,
+    /// Where the results of the `yield` that it stopped in go.
+    at: u64 = 0,
+    want: u32 = 0,
+    started: bool = false,
+    /// How deep our own functions were nested when it was resumed.
+    nest: u32 = 0,
+    state: u32 = 0,
+}
+
+/// The time a hook has. The host stops the clock while it reads files or runs programs.
+pub struct Budget {
+    /// When computing must end, in nanoseconds of `std.perf.now_ns`; 0 is never.
+    pub until: u64 = 0,
+    /// The same with all waiting, which nothing stops.
+    pub wall: u64 = 0,
+    /// For the message.
+    pub ms: u64 = 0,
+    pub wall_ms: u64 = 0,
+    /// Readable when the work is no longer wanted; -1 for none.
+    pub cancel: i32 = -1,
+}
+
+/// Why `Throw.Abort`.
+@derive(Copy, Eq)
+pub enum Stop { Running, Cancelled, TimedOut { ms: u64 } }
+
+pub struct Vm {
+    pub strs: Strings,
+    pub prog: Program = Program {},
+    pub stack: Vec<u64> = [],
+    priv frames: Vec<Frame> = [],
+    /// The first free place on the stack for a function of ours.
+    pub top: u64 = 0,
+    pub tabs: Vec<Table> = [],
+    priv tabs_free: Vec<u32> = [],
+    priv funcs: Vec<Closure> = [],
+    priv funcs_free: Vec<u32> = [],
+    priv cells: Vec<Cell> = [],
+    priv cells_free: Vec<u32> = [],
+    pub bufs: Vec<Buffer> = [],
+    priv bufs_free: Vec<u32> = [],
+    priv vectors: Vec<Vector> = [],
+    priv proxies: Vec<Proxy> = [],
+    priv threads: Vec<Thread> = [],
+    priv threads_free: Vec<u32> = [],
+    /// The running coroutine; 0 is the main one.
+    priv current: u32 = 0,
+    /// The table that globals of scripts go to, and the one behind it with the library.
+    pub globals: u32 = 0,
+    pub library: u32 = 0,
+    /// The metatable of all strings + 1, and of all vectors.
+    priv string_meta: u32 = 0,
+    priv vector_meta: u32 = 0,
+    /// The value of the last error.
+    pub thrown: u64 = NIL,
+    /// Where it was thrown, when nothing caught it.
+    pub trace: str = "",
+    /// Values that the host holds on to.
+    pub held: Vec<u64> = [],
+    priv held_free: Vec<u32> = [],
+    /// Values on their way from one coroutine to another.
+    priv mail: Vec<u64> = [],
+    priv gray: Vec<u64> = [],
+    /// Bytes in use besides strings, and the count at which to collect garbage.
+    priv bytes: u64 = 0,
+    priv collect_at: u64 = 1_048_576,
+    pub limit: u64 = 33_554_432,
+    /// The last error was for want of memory.
+    pub starved: bool = false,
+    /// Instructions until the clock is looked at.
+    priv fuel: i64 = 0,
+    pub budget: Budget = Budget {},
+    pub stopped: Stop = .Running,
+    /// How deep our own functions call back into scripts.
+    priv nest: u32 = 0,
+    /// The function of ours that runs, for its messages.
+    priv running: u32 = 0,
+    /// The method that `running` was called as.
+    priv method: u32 = NAMELESS,
+    priv random: u64 = 0,
+    /// Words of the interpreter itself.
+    priv words: Vec<u32> = [],
+    pub host: strata.plugin.host.Host,
+}
+
+/// Bytes in use, by and large.
+@inline
+pub fn Vm.used(vm: Vm) -> u64 { vm.bytes + vm.strs.bytes.len() }
+
+pub fn Vm.text(vm: Vm, v: u64) -> [u8] { vm.strs.get(id(v)) }
+
+pub fn Vm.new_table(mut vm: Vm) -> u32 {
+    vm.bytes += 96
+    if vm.tabs_free.try_pop() is .Some(n) {
+        vm.tabs[n.to_u64()].state = 0
+        return n
+    }
+    vm.tabs.push(Table {})
+    (vm.tabs.len() - 1).to_u32()
+}
+
+fn Vm.new_func(mut vm: Vm, proto: u32, move ups: Vec<u64>) -> u64 {
+    vm.bytes += 48 + ups.len() * 8
+    let c = Closure { proto, state: 0, ups }
+    if vm.funcs_free.try_pop() is .Some(n) {
+        vm.funcs[n.to_u64()] = c
+        return FUNC | n.to_u64()
+    }
+    vm.funcs.push(c)
+    FUNC | (vm.funcs.len() - 1)
+}
+
+/// One of our functions together with values it remembers.
+fn Vm.new_ours(mut vm: Vm, native: u32, move ups: Vec<u64>) -> u64 { vm.new_func(OURS | native, move ups) }
+
+fn Vm.new_cell(mut vm: Vm, val: u64) -> u64 {
+    vm.bytes += 16
+    let c = Cell { val, state: 0 }
+    if vm.cells_free.try_pop() is .Some(n) {
+        vm.cells[n.to_u64()] = c
+        return CELL | n.to_u64()
+    }
+    vm.cells.push(c)
+    CELL | (vm.cells.len() - 1)
+}
+
+pub fn Vm.new_buffer(mut vm: Vm, move data: Vec<u8>) -> u64 {
+    vm.bytes += 48 + data.len()
+    let b = Buffer { data }
+    if vm.bufs_free.try_pop() is .Some(n) {
+        vm.bufs[n.to_u64()] = b
+        return BUFFER | n.to_u64()
+    }
+    vm.bufs.push(b)
+    BUFFER | (vm.bufs.len() - 1)
+}
+
+/// Vectors are values: the same three numbers are the same vector.
+fn Vm.new_vector(mut vm: Vm, x: f32, y: f32, z: f32) -> u64 {
+    let free = NONE
+    for i in 0..vm.vectors.len() {
+        let v = vm.vectors[i]
+        if v.state == FREE { free = i; continue }
+        if v.x == x && v.y == y && v.z == z { return VECTOR | i }
+    }
+    vm.bytes += 16
+    let v = Vector { x, y, z, state: 0 }
+    if free != NONE {
+        vm.vectors[free] = v
+        return VECTOR | free
+    }
+    vm.vectors.push(v)
+    VECTOR | (vm.vectors.len() - 1)
+}
+
+fn Vm.new_proxy(mut vm: Vm, meta: u32) -> u64 {
+    vm.bytes += 16
+    vm.proxies.push(Proxy { meta, state: 0 })
+    PROXY | (vm.proxies.len() - 1)
+}
+
+fn Vm.new_thread(mut vm: Vm) -> u32 {
+    vm.bytes += 256
+    if vm.threads_free.try_pop() is .Some(n) {
+        vm.threads[n.to_u64()] = Thread {}
+        return n
+    }
+    vm.threads.push(Thread {})
+    (vm.threads.len() - 1).to_u32()
+}
+
+/// A string value of these bytes.
+pub fn Vm.string(mut vm: Vm, b: [u8]) -> u64 { of_str(vm.strs.intern(b)) }
+
+/// Sets a field of a table of the host.
+pub fn Vm.set_field(mut vm: Vm, t: u32, name: str, val: u64) {
+    let k = vm.string(name)
+    vm.set_raw(t, k, val)
+}
+pub fn Vm.field(mut vm: Vm, t: u32, name: str) -> u64 {
+    let k = vm.string(name)
+    vm.tabs[t.to_u64()].at(k)
+}
+@inline
+pub fn Vm.set_raw(mut vm: Vm, t: u32, key: u64, val: u64) {
+    vm.bytes += vm.tabs[t.to_u64()].set(key, val)
+}
+
+/// Keeps a value from the collector until `release`.
+pub fn Vm.hold(mut vm: Vm, v: u64) -> u32 {
+    if vm.held_free.try_pop() is .Some(n) {
+        vm.held[n.to_u64()] = v
+        return n
+    }
+    vm.held.push(v)
+    (vm.held.len() - 1).to_u32()
+}
+pub fn Vm.release(mut vm: Vm, n: u32) {
+    vm.held[n.to_u64()] = NIL
+    vm.held_free.push(n)
+}
+
+fn Vm.mark(mut vm: Vm, v: u64) {
+    if v < STR { return }
+    let i = ix(v)
+    match v >> 48 {
+        0xfffa => { if vm.strs.all[i].state == 0 { vm.strs.all[i].state = LIVE } },
+        0xfffb => { if vm.tabs[i].state == 0 { vm.tabs[i].state = LIVE; vm.gray.push(v) } },
+        0xfffc => { if vm.funcs[i].state == 0 { vm.funcs[i].state = LIVE; vm.gray.push(v) } },
+        0xfffe => {
+            if (v & TAG2) == BUFFER {
+                if vm.bufs[i].state == 0 { vm.bufs[i].state = LIVE }
+            } else if (v & TAG2) == THREAD {
+                if vm.threads[i].state == 0 { vm.threads[i].state = LIVE; vm.gray.push(v) }
+            } else if (v & TAG2) == VECTOR {
+                if vm.vectors[i].state == 0 { vm.vectors[i].state = LIVE }
+            } else if vm.proxies[i].state == 0 {
+                vm.proxies[i].state = LIVE
+                if vm.proxies[i].meta != 0 { vm.mark(of_table(vm.proxies[i].meta - 1)) }
+            }
+        },
+        0xffff => { if vm.cells[i].state == 0 { vm.cells[i].state = LIVE; vm.gray.push(v) } },
+        _ => {},
+    }
+}
+
+/// Whether something that can die was not marked.
+fn Vm.is_dead(vm: Vm, v: u64) -> bool {
+    if v < STR { return false }
+    let i = ix(v)
+    match v >> 48 {
+        0xfffb => vm.tabs[i].state != LIVE,
+        0xfffc => vm.funcs[i].state != LIVE,
+        0xfffe => {
+            if (v & TAG2) == BUFFER { vm.bufs[i].state != LIVE }
+            else if (v & TAG2) == THREAD { vm.threads[i].state != LIVE }
+            else if (v & TAG2) == VECTOR { false }
+            else { vm.proxies[i].state != LIVE }
+        },
+        _ => false,
+    }
+}
+
+/// How far up the running stack values lie.
+fn Vm.extent(vm: Vm) -> u64 {
+    let end = vm.top
+    let i = vm.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = vm.frames[i]
+        if f.kind == PLAIN {
+            end = std.num.max(end, f.base.to_u64() + vm.prog.protos[vm.funcs[f.cl.to_u64()].proto.to_u64()].stack.to_u64())
+            break
+        }
+    }
+    std.num.min(end, vm.stack.len())
+}
+
+/// Finds everything in use and frees the rest. Only called where every value in use lies on a
+/// stack, in a table, or in `held`.
+pub fn Vm.collect(mut vm: Vm) {
+    vm.gray.clear()
+    let weak: Vec<u32> = []
+    let end = vm.extent()
+    for i in 0..end { vm.mark(vm.stack[i]) }
+    for i in 0..vm.prog.consts.len() { vm.mark(vm.prog.consts[i]) }
+    for i in 0..vm.prog.protos.len() {
+        let p = vm.prog.protos[i]
+        if p.name != NAMELESS { vm.mark(of_str(p.name)) }
+        vm.mark(of_str(p.source))
+    }
+    for i in 0..vm.frames.len() { if vm.frames[i].kind == PLAIN { vm.mark(FUNC | vm.frames[i].cl.to_u64()) } }
+    for i in 0..vm.held.len() { vm.mark(vm.held[i]) }
+    for i in 0..vm.mail.len() { vm.mark(vm.mail[i]) }
+    for i in 0..vm.words.len() { vm.mark(of_str(vm.words[i])) }
+    vm.mark(vm.thrown)
+    vm.mark(of_table(vm.globals))
+    vm.mark(of_table(vm.library))
+    if vm.string_meta != 0 { vm.mark(of_table(vm.string_meta - 1)) }
+    if vm.vector_meta != 0 { vm.mark(of_table(vm.vector_meta - 1)) }
+    if vm.method != NAMELESS { vm.mark(of_str(vm.method)) }
+    // The one that runs, and those that wait for it to finish.
+    for i in 0..vm.threads.len() {
+        if vm.threads[i].state != FREE && (vm.threads[i].life == .Normal || vm.threads[i].life == .Running) { vm.mark(THREAD | i) }
+    }
+    while vm.gray.try_pop() is .Some(v) {
+        let i = ix(v)
+        match v >> 48 {
+            0xfffb => {
+                let weak_keys = false
+                let weak_vals = false
+                let meta = vm.tabs[i].meta
+                if meta != 0 {
+                    vm.mark(of_table(meta - 1))
+                    let mode = vm.tabs[meta.to_u64() - 1].at(of_str(vm.words[W_MODE]))
+                    if is_str(mode) {
+                        for b in vm.strs.get(id(mode)) {
+                            if b == 'k' { weak_keys = true }
+                            if b == 'v' { weak_vals = true }
+                        }
+                        if weak_keys || weak_vals { weak.push(i.to_u32()) }
+                    }
+                }
+                for k in 0..vm.tabs[i].list.len() {
+                    let x = vm.tabs[i].list[k]
+                    if !weak_vals || is_str(x) { vm.mark(x) }
+                }
+                for k in 0..vm.tabs[i].nodes.len() {
+                    let n = vm.tabs[i].nodes[k]
+                    // The key of a value that is gone stays until the table is tidied: a walk may
+                    // stand on it.
+                    if !weak_keys || is_str(n.key) { vm.mark(n.key) }
+                    if !weak_vals || is_str(n.val) { vm.mark(n.val) }
+                }
+            },
+            0xfffc => { for k in 0..vm.funcs[i].ups.len() { vm.mark(vm.funcs[i].ups[k]) } },
+            0xfffe => {
+                for k in 0..vm.threads[i].stack.len() { vm.mark(vm.threads[i].stack[k]) }
+                for k in 0..vm.threads[i].frames.len() { if vm.threads[i].frames[k].kind == PLAIN { vm.mark(FUNC | vm.threads[i].frames[k].cl.to_u64()) } }
+            },
+            _ => { vm.mark(vm.cells[i].val) },
+        }
+    }
+    for t in weak {
+        let i = t.to_u64()
+        for k in 0..vm.tabs[i].list.len() { if vm.is_dead(vm.tabs[i].list[k]) { vm.tabs[i].list[k] = NIL } }
+        vm.tabs[i].trim()
+        for k in 0..vm.tabs[i].nodes.len() {
+            let n = vm.tabs[i].nodes[k]
+            if vm.is_dead(n.key) || vm.is_dead(n.val) { vm.tabs[i].nodes[k].val = NIL }
+        }
+        vm.tabs[i].tidy()
+    }
+    let bytes: u64 = vm.prog.code.cap() * 8 + vm.prog.consts.cap() * 8 + vm.prog.lines.cap() * 8 + vm.stack.cap() * 8
+    for i in 0..vm.tabs.len() {
+        let s = vm.tabs[i].state
+        if s == FREE { continue }
+        if s == LIVE {
+            vm.tabs[i].state = 0
+            bytes += vm.tabs[i].bytes()
+        } else {
+            vm.tabs[i] = Table { state: FREE }
+            vm.tabs_free.push(i.to_u32())
+        }
+    }
+    for i in 0..vm.funcs.len() {
+        let s = vm.funcs[i].state
+        if s == FREE { continue }
+        if s == LIVE {
+            vm.funcs[i].state = 0
+            bytes += 48 + vm.funcs[i].ups.len() * 8
+        } else {
+            vm.funcs[i] = Closure { proto: 0, state: FREE, ups: [] }
+            vm.funcs_free.push(i.to_u32())
+        }
+    }
+    for i in 0..vm.cells.len() {
+        let s = vm.cells[i].state
+        if s == FREE { continue }
+        if s == LIVE {
+            vm.cells[i].state = 0
+            bytes += 16
+        } else {
+            vm.cells[i] = Cell { val: NIL, state: FREE }
+            vm.cells_free.push(i.to_u32())
+        }
+    }
+    for i in 0..vm.bufs.len() {
+        let s = vm.bufs[i].state
+        if s == FREE { continue }
+        if s == LIVE {
+            vm.bufs[i].state = 0
+            bytes += 48 + vm.bufs[i].data.len()
+        } else {
+            vm.bufs[i] = Buffer { state: FREE }
+            vm.bufs_free.push(i.to_u32())
+        }
+    }
+    for i in 0..vm.vectors.len() {
+        if vm.vectors[i].state != FREE { vm.vectors[i].state = if vm.vectors[i].state == LIVE { 0 } else { FREE } }
+    }
+    for i in 0..vm.proxies.len() { vm.proxies[i].state = 0 }
+    for i in 0..vm.threads.len() {
+        let s = vm.threads[i].state
+        if s == FREE { continue }
+        if s == LIVE {
+            vm.threads[i].state = 0
+            bytes += 256 + vm.threads[i].stack.len() * 8
+        } else {
+            vm.threads[i] = Thread { state: FREE, life: .Finished }
+            vm.threads_free.push(i.to_u32())
+        }
+    }
+    vm.strs.sweep()
+    vm.bytes = bytes
+    let used = vm.used()
+    // Twice what is in use, but well before the limit.
+    vm.collect_at = std.num.max(std.num.min(used * 2, (used + vm.limit) / 2), 1 << 20)
+    if vm.collect_at < used + (64 << 10) { vm.collect_at = used + (64 << 10) }
+}

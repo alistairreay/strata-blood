@@ -1,0 +1,359 @@
+/// Numbers from text and to text, as Luau and C's printf write them.
+namespace strata.plugin.luau
+
+priv fn hex_digit(c: u8) -> u8 {
+    if is_digit(c) { return c - '0' }
+    let l = c | 32
+    if l >= 'a' && l <= 'z' { l - 'a' + 10 } else { 99 }
+}
+
+/// `text` without case.
+priv fn is_name(b: [u8], text: str) -> bool {
+    let t: [u8] = text
+    if b.len() != t.len() { return false }
+    for i in 0..t.len() { if (b[i] | 32) != t[i] { return false } }
+    true
+}
+
+/// What `tonumber` makes of a text: a decimal or hexadecimal number between blanks.
+pub fn read_number(text: [u8]) -> Option<f64> {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && is_blank(text[a]) { a += 1 }
+    while b > a && is_blank(text[b - 1]) { b -= 1 }
+    let minus = false
+    if a < b && (text[a] == '-' || text[a] == '+') {
+        minus = text[a] == '-'
+        a += 1
+    }
+    if a == b { return .None }
+    let x = if b - a > 2 && text[a] == '0' && (text[a + 1] | 32) == 'x' { read_hex(text[a + 2..b])? } else { read_decimal(text[a..b])? }
+    .Some(if minus { -x } else { x })
+}
+
+priv fn read_hex(b: [u8]) -> Option<f64> {
+    let x: f64 = 0.0
+    let n: u64 = 0
+    let i: u64 = 0
+    let any = false
+    let scale: i32 = 0
+    let dot = false
+    while i < b.len() {
+        if b[i] == '.' && !dot {
+            dot = true
+            i += 1
+            continue
+        }
+        let d = hex_digit(b[i])
+        if d > 15 { break }
+        any = true
+        if n < 1u64 << 56 && x == 0.0 { n = n * 16 + d.to_u64() } else { x = (if x == 0.0 { n.to_f64() } else { x }) * 16.0 + d.to_f64() }
+        if dot { scale -= 4 }
+        i += 1
+    }
+    if !any { return .None }
+    if x == 0.0 { x = n.to_f64() }
+    if i < b.len() && (b[i] | 32) == 'p' {
+        i += 1
+        let minus = false
+        if i < b.len() && (b[i] == '-' || b[i] == '+') { minus = b[i] == '-'; i += 1 }
+        let e: i32 = 0
+        let from = i
+        while i < b.len() && is_digit(b[i]) {
+            if e < 10000 { e = e * 10 + (b[i] - '0').to_i32() }
+            i += 1
+        }
+        if i == from { return .None }
+        scale += if minus { -e } else { e }
+    }
+    if i != b.len() { return .None }
+    if scale == 0 { return .Some(x) }
+    .Some(x * std.f64.exp2(scale.to_f64()))
+}
+
+priv fn read_decimal(b: [u8]) -> Option<f64> {
+    if is_name(b, "inf") || is_name(b, "infinity") { return .Some(std.f64.INFINITY) }
+    if is_name(b, "nan") { return .Some(std.f64.NAN) }
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < b.len() && is_digit(b[i]) {
+        if i < 18 { n = n * 10 + (b[i] - '0').to_u64() }
+        i += 1
+    }
+    if i == b.len() && i <= 15 { return .Some(n.to_f64()) }
+    // The reader of `std` wants digits on both sides of the point.
+    let s: Vec<u8> = Vec.with_capacity(b.len() + 2)
+    if i == 0 { s.push('0') }
+    s.push_bytes(b[0..i])
+    let digits = i
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        s.push('.')
+        let from = i
+        while i < b.len() && is_digit(b[i]) { i += 1 }
+        s.push_bytes(b[from..i])
+        if i == from { s.push('0') }
+        digits += i - from
+    }
+    if digits == 0 { return .None }
+    if i < b.len() && (b[i] | 32) == 'e' {
+        i += 1
+        s.push('e')
+        if i < b.len() && (b[i] == '-' || b[i] == '+') {
+            if b[i] == '-' { s.push('-') }
+            i += 1
+        }
+        let from = i
+        while i < b.len() && is_digit(b[i]) { i += 1 }
+        if i == from { return .None }
+        s.push_bytes(b[from..i])
+    }
+    if i != b.len() { return .None }
+    let x: f64 = std.num.parse_f64_bytes(s.view_of()) catch { std.Malformed { .. } => return .None }
+    .Some(x)
+}
+
+/// A number literal of the language, which may have `_` in it.
+priv fn read_literal(b: [u8]) -> Option<f64> {
+    let s: Vec<u8> = []
+    for c in b { if c != '_' { s.push(c) } }
+    if s.len() > 2 && s[0] == '0' && ((s[1] | 32) == 'x' || (s[1] | 32) == 'b') {
+        let base: u64 = if (s[1] | 32) == 'x' { 16 } else { 2 }
+        let n: u64 = 0
+        for c in s[2..s.len()] {
+            let d = hex_digit(c).to_u64()
+            if d >= base { return .None }
+            n = if n > (std.u64.MAX - d) / base { std.u64.MAX } else { n * base + d }
+        }
+        return .Some(n.to_f64())
+    }
+    if is_letter(s[0]) || is_blank(s[0]) { return .None }
+    read_decimal(s.view_of())
+}
+
+/// A number the way `tostring` writes it: the fewest digits that read back as the same.
+pub fn push_num(mut out: Vec<u8>, x: f64) {
+    if x != x { out.push_str("nan"); return }
+    if x == std.f64.INFINITY { out.push_str("inf"); return }
+    if x == std.f64.NEG_INFINITY { out.push_str("-inf"); return }
+    if std.f64.abs(x) < 9007199254740992.0 && std.f64.trunc(x) == x {
+        if x == 0.0 {
+            out.push_str(if std.f64.to_bits(x) == 0 { "0" } else { "-0" })
+            return
+        }
+        out.push_i64(x.to_i64())
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    // Digits and the place of the point, out of `1.5e-7`, `0.1` or `100.0`.
+    let digits: Vec<u8> = []
+    let point: i64 = 0
+    let seen = false
+    let exp: i64 = 0
+    let b: [u8] = s
+    let i: u64 = 0
+    if b[0] == '-' {
+        out.push('-')
+        i = 1
+    }
+    while i < b.len() {
+        let c = b[i]
+        if c == '.' {
+            seen = true
+        } else if c == 'e' {
+            let minus = b[i + 1] == '-'
+            i += 1
+            while i < b.len() {
+                if is_digit(b[i]) { exp = exp * 10 + (b[i] - '0').to_i64() }
+                i += 1
+            }
+            if minus { exp = -exp }
+        } else {
+            if !seen { point += 1 }
+            if c == '0' && digits.is_empty() { point -= 1 } else { digits.push(c) }
+        }
+        i += 1
+    }
+    point += exp
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { let _ = digits.try_pop() }
+    let n = digits.len().to_i64()
+    if point >= -5 && point <= 21 {
+        if point <= 0 {
+            out.push_str("0.")
+            for _ in 0..(-point) { out.push('0') }
+            out.push_bytes(digits.view_of())
+        } else if point >= n {
+            out.push_bytes(digits.view_of())
+            for _ in 0..(point - n) { out.push('0') }
+        } else {
+            out.push_bytes(digits[0..point.to_u64()])
+            out.push('.')
+            out.push_bytes(digits[point.to_u64()..digits.len()])
+        }
+        return
+    }
+    out.push(digits[0])
+    if n > 1 {
+        out.push('.')
+        out.push_bytes(digits[1..digits.len()])
+    }
+    push_exponent(mut out, point - 1, 'e')
+}
+
+priv fn push_exponent(mut out: Vec<u8>, e: i64, letter: u8) {
+    out.push(letter)
+    out.push(if e < 0 { '-' } else { '+' })
+    let v = if e < 0 { -e } else { e }
+    if v < 10 { out.push('0') }
+    out.push_i64(v)
+}
+
+/// All decimal digits of a finite `x` that is not negative, and where the point is: the number is
+/// `0.DIGITS` times ten to that. None at all for 0.
+priv fn exact(x: f64, mut digits: Vec<u8>) -> i64 {
+    digits.clear()
+    if x == 0.0 { return 0 }
+    let bits = std.f64.to_bits(x)
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    let m = bits & 0xf_ffff_ffff_ffff
+    if e == 0 { e = 1 } else { m |= 1u64 << 52 }
+    e -= 1075
+    while m & 1 == 0 {
+        m = m >> 1
+        e += 1
+    }
+    // m * 2^e, or m * 5^-e with the point moved: whole numbers in limbs of nine digits.
+    let limbs: Vec<u64> = [m % 1_000_000_000, m / 1_000_000_000 % 1_000_000_000, m / 1_000_000_000_000_000_000]
+    let left = if e < 0 { -e } else { e }
+    while left > 0 {
+        let step = std.num.min(left, if e < 0 { 12 } else { 29 })
+        let by: u64 = 1
+        for _ in 0..step { by *= if e < 0 { 5 } else { 2 } }
+        let carry: u64 = 0
+        for i in 0..limbs.len() {
+            let v = limbs[i] * by + carry
+            limbs[i] = v % 1_000_000_000
+            carry = v / 1_000_000_000
+        }
+        if carry > 0 { limbs.push(carry) }
+        left -= step
+    }
+    let i = limbs.len()
+    while i > 0 {
+        i -= 1
+        let by: u64 = 100_000_000
+        while by > 0 {
+            let d = (limbs[i] / by % 10).to_u8()
+            if d != 0 || !digits.is_empty() { digits.push('0' + d) }
+            by = by / 10
+        }
+    }
+    digits.len().to_i64() + (if e < 0 { e } else { 0 })
+}
+
+/// Cuts to `keep` digits, to the nearest and to even in the middle. Returns the new point.
+priv fn round_to(mut digits: Vec<u8>, point: i64, keep: i64) -> i64 {
+    if keep >= digits.len().to_i64() { return point }
+    if keep < 0 {
+        digits.clear()
+        return point
+    }
+    let k = keep.to_u64()
+    let up = digits[k] > '5'
+    if digits[k] == '5' {
+        for i in k + 1..digits.len() { if digits[i] != '0' { up = true } }
+        if !up && k > 0 && (digits[k - 1] - '0') % 2 == 1 { up = true }
+    }
+    digits.truncate(k)
+    if !up { return point }
+    let i = k
+    while i > 0 {
+        i -= 1
+        if digits[i] < '9' {
+            digits[i] += 1
+            return point
+        }
+        digits[i] = '0'
+    }
+    digits.clear()
+    digits.push('1')
+    for _ in 0..k { digits.push('0') }
+    if k > 0 { let _ = digits.try_pop() }
+    point + 1
+}
+
+/// `%f`, without the sign.
+priv fn push_fixed(mut out: Vec<u8>, x: f64, decimals: u64, alt: bool) {
+    let digits: Vec<u8> = []
+    let point = exact(x, mut digits)
+    point = round_to(mut digits, point, point + decimals.to_i64())
+    if digits.is_empty() { point = 0 }
+    if point <= 0 { out.push('0') }
+    for i in 0..std.num.max(point, 0) { out.push(if i.to_u64() < digits.len() { digits[i.to_u64()] } else { '0' }) }
+    if decimals > 0 || alt { out.push('.') }
+    for i in 0..decimals.to_i64() {
+        let at = point + i
+        out.push(if at >= 0 && at.to_u64() < digits.len() { digits[at.to_u64()] } else { '0' })
+    }
+}
+
+/// `%e`, without the sign.
+priv fn push_sci(mut out: Vec<u8>, x: f64, decimals: u64, alt: bool, letter: u8) {
+    let digits: Vec<u8> = []
+    let point = exact(x, mut digits)
+    point = round_to(mut digits, point, decimals.to_i64() + 1)
+    if digits.is_empty() { point = 1 }
+    out.push(if digits.is_empty() { '0' } else { digits[0] })
+    if decimals > 0 || alt { out.push('.') }
+    for i in 1..decimals + 1 { out.push(if i < digits.len() { digits[i] } else { '0' }) }
+    push_exponent(mut out, point - 1, letter)
+}
+
+/// `%g`, without the sign.
+priv fn push_general(mut out: Vec<u8>, x: f64, precision: u64, alt: bool, letter: u8) {
+    let keep = std.num.max(precision, 1).to_i64()
+    let digits: Vec<u8> = []
+    let point = exact(x, mut digits)
+    point = round_to(mut digits, point, keep)
+    if digits.is_empty() { point = 1 }
+    if alt { while digits.len().to_i64() < keep { digits.push('0') } } else { while digits.len() > 0 && digits[digits.len() - 1] == '0' { let _ = digits.try_pop() } }
+    let n = digits.len().to_i64()
+    if point - 1 < -4 || point - 1 >= keep {
+        out.push(if n == 0 { '0' } else { digits[0] })
+        if n > 1 || alt { out.push('.') }
+        if n > 1 { out.push_bytes(digits[1..digits.len()]) }
+        push_exponent(mut out, point - 1, letter)
+        return
+    }
+    if point <= 0 {
+        out.push('0')
+        if n > 0 || alt { out.push('.') }
+        for _ in 0..(-point) { out.push('0') }
+        out.push_bytes(digits.view_of())
+        return
+    }
+    for i in 0..point { out.push(if i < n { digits[i.to_u64()] } else { '0' }) }
+    if n > point || alt { out.push('.') }
+    if n > point { out.push_bytes(digits[point.to_u64()..digits.len()]) }
+}
+
+/// `%a`, without the sign.
+priv fn push_hex_float(mut out: Vec<u8>, x: f64, upper: bool) {
+    let bits = std.f64.to_bits(x)
+    let e = ((bits >> 52) & 0x7ff).to_i64()
+    let m = bits & 0xf_ffff_ffff_ffff
+    out.push_str(if upper { "0X" } else { "0x" })
+    out.push(if e == 0 { '0' } else { '1' })
+    let shown = m
+    let width: u64 = 13
+    while width > 0 && shown & 15 == 0 { shown = shown >> 4; width -= 1 }
+    if width > 0 {
+        out.push('.')
+        out.push_hex(shown, width, if upper { .Upper } else { .Lower })
+    }
+    let exp = if e == 0 { if m == 0 { 0 } else { -1022 } } else { e - 1023 }
+    out.push(if upper { 'P' } else { 'p' })
+    out.push(if exp < 0 { '-' } else { '+' })
+    out.push_i64(if exp < 0 { -exp } else { exp })
+}

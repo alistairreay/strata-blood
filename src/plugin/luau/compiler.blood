@@ -1,0 +1,1057 @@
+/// The tree to code for a machine with registers. An instruction is 64 bits: the operation, `a`,
+/// `b` and `c` of 8 bits each, and `d` of 32.
+///
+/// A local lives in a register. One that a function inside uses and that changes lives in a cell,
+/// and its register holds the cell; any other shared local is simply copied into the closure.
+/// So nothing needs to be closed when a block ends.
+namespace strata.plugin.luau
+
+priv const O_MOVE: u64 = 0
+priv const O_LOADK: u64 = 1
+priv const O_LOADNIL: u64 = 2
+priv const O_GETUP: u64 = 3
+priv const O_GETUPCELL: u64 = 4
+priv const O_SETUPCELL: u64 = 5
+priv const O_NEWCELL: u64 = 6
+priv const O_GETCELL: u64 = 7
+priv const O_SETCELL: u64 = 8
+priv const O_GETGLOBAL: u64 = 9
+priv const O_SETGLOBAL: u64 = 10
+priv const O_GETFIELD: u64 = 11
+priv const O_SETFIELD: u64 = 12
+priv const O_GETINDEX: u64 = 13
+priv const O_SETINDEX: u64 = 14
+priv const O_SELF: u64 = 15
+/// The seven operations of numbers, on registers and with a constant on the right.
+priv const O_ADD: u64 = 16
+priv const O_ADDK: u64 = 23
+priv const O_KSUB: u64 = 30
+priv const O_KMUL: u64 = 31
+priv const O_KDIV: u64 = 32
+priv const O_CONCAT: u64 = 33
+priv const O_NOT: u64 = 34
+priv const O_NEG: u64 = 35
+priv const O_LEN: u64 = 36
+priv const O_JUMP: u64 = 37
+priv const O_JUMPIF: u64 = 38
+priv const O_JUMPIFNOT: u64 = 39
+/// Compare and jump; the odd ones jump when it does not hold.
+priv const O_JEQ: u64 = 40
+priv const O_JLT: u64 = 42
+priv const O_JLE: u64 = 44
+/// The same with a constant, whose number is in `b` and `c`.
+priv const O_JEQK: u64 = 46
+priv const O_JLTK: u64 = 48
+priv const O_JLEK: u64 = 50
+priv const O_JGTK: u64 = 52
+priv const O_JGEK: u64 = 54
+priv const O_NEWTABLE: u64 = 56
+priv const O_SETLIST: u64 = 57
+priv const O_CLOSURE: u64 = 58
+priv const O_CALL: u64 = 59
+priv const O_RETURN: u64 = 60
+priv const O_VARARG: u64 = 61
+priv const O_FORPREP: u64 = 62
+priv const O_FORLOOP: u64 = 63
+priv const O_FORGPREP: u64 = 64
+priv const O_FORGLOOP: u64 = 65
+priv const O_FORGTEST: u64 = 66
+priv const O_FALSESKIP: u64 = 67
+priv const O_INTERP: u64 = 68
+priv const O_GETN: u64 = 69
+priv const O_SETN: u64 = 70
+priv const O_JUMPBACK: u64 = 71
+
+/// In `b` or `c`: as many as there are.
+priv const OPEN: u64 = 255
+
+struct Loop { breaks: u32 = 0, continues: u32 = 0 }
+
+/// Locals that a `continue` jumps over must not be used in the condition of its `repeat`.
+@derive(Copy)
+struct Skipped { from: u32, owner: u32, line: u32 }
+
+struct Making {
+    func: u32 = 0,
+    code: Vec<u64> = [],
+    lines: Vec<Line> = [],
+    line: u32 = 0,
+    /// The first free register, and the most that were in use.
+    top: u32 = 0,
+    high: u32 = 0,
+    nlocals: u32 = 0,
+    ups: Vec<u32> = [],
+    loops: Vec<Loop> = [],
+    /// For each loop, the first local that a `continue` in it skipped, or `NOTHING`.
+    skips: Vec<Skipped> = [],
+}
+
+struct Compiler {
+    p: Parser,
+    prog: Program,
+    known: Map<u64, u32> = Map.new(),
+    source: u32 = 0,
+    f: Making = Making {},
+    outer: Vec<Making> = [],
+    skipped: Vec<Skipped> = [],
+}
+
+priv fn ins(op: u64, a: u64, b: u64, c: u64) -> u64 { op | (a << 8) | (b << 16) | (c << 24) }
+
+fn Compiler.fault(mut c: Compiler, move text: str) -> Bad { c.p.fault(c.f.line, text) }
+
+fn Compiler.at_line(mut c: Compiler, line: u32) { c.f.line = line }
+
+fn Compiler.emit(mut c: Compiler, i: u64) -> u32 {
+    let n = c.f.lines.len()
+    let at = c.f.code.len().to_u32()
+    if n == 0 || c.f.lines[n - 1].line != c.f.line { c.f.lines.push(Line { pc: at, line: c.f.line }) }
+    c.f.code.push(i)
+    at
+}
+
+/// A jump whose target comes later, in front of others with the same one.
+fn Compiler.jump(mut c: Compiler, i: u64, list: u32) -> u32 { c.emit(i | (list.to_u64() << 32)) + 1 }
+
+/// Sends a list of jumps to `target`.
+@overflow(wrap)
+fn Compiler.land(mut c: Compiler, list: u32, target: u32) {
+    let at = list
+    while at != 0 {
+        let i = c.f.code[at.to_u64() - 1]
+        let next = (i >> 32).to_u32()
+        c.f.code[at.to_u64() - 1] = (i & LOW) | ((target - at).to_u64() << 32)
+        at = next
+    }
+}
+fn Compiler.here(c: Compiler) -> u32 { c.f.code.len().to_u32() }
+fn Compiler.land_here(mut c: Compiler, list: u32) { c.land(list, c.here()) }
+
+/// Both lists in one.
+fn Compiler.join(mut c: Compiler, a: u32, b: u32) -> u32 {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    let at = a
+    while true {
+        let next = (c.f.code[at.to_u64() - 1] >> 32).to_u32()
+        if next == 0 { break }
+        at = next
+    }
+    c.f.code[at.to_u64() - 1] |= b.to_u64() << 32
+    a
+}
+
+@overflow(wrap)
+fn Compiler.back(mut c: Compiler, op: u64, target: u32) {
+    let at = c.here() + 1
+    let _ = c.emit(op | ((target - at).to_u64() << 32))
+}
+
+fn Compiler.take(mut c: Compiler, n: u32) -> u32 fails { Bad } {
+    let r = c.f.top
+    c.f.top += n
+    if c.f.top > 250 { fail c.fault("Out of registers when trying to allocate $n registers: exceeded limit 255") }
+    if c.f.top > c.f.high { c.f.high = c.f.top }
+    r
+}
+
+fn Compiler.konst(mut c: Compiler, v: u64) -> u32 {
+    let old = c.known.get(v) ?? NOTHING
+    if old != NOTHING { return old }
+    let n = c.prog.consts.len().to_u32()
+    c.prog.consts.push(v)
+    c.known.put(v, n)
+    n
+}
+
+fn Compiler.load(mut c: Compiler, dst: u32, v: u64) {
+    let k = c.konst(v)
+    let _ = c.emit(ins(O_LOADK, dst.to_u64(), 0, 0) | (k.to_u64() << 32))
+}
+
+fn Compiler.emit3(mut c: Compiler, op: u64, a: u32, b: u32, d: u32) { let _ = c.emit(ins(op, a.to_u64(), b.to_u64(), d.to_u64())) }
+
+fn Compiler.ex(c: Compiler, e: u32) -> Ex { c.p.exprs[e.to_u64()] }
+fn Compiler.item(c: Compiler, list: u32, i: u32) -> u32 { c.p.lists[(list + i).to_u64()] }
+
+/// The value of an expression that is always the same.
+fn Compiler.constant(c: Compiler, e: u32) -> Option<u64> {
+    let x = c.ex(e)
+    match x.kind {
+        E_NIL => .Some(NIL),
+        E_TRUE => .Some(TRUE),
+        E_FALSE => .Some(FALSE),
+        E_NUM => .Some(of_num(c.p.nums[x.a.to_u64()])),
+        E_STR => .Some(of_str(x.a)),
+        E_LOCAL => {
+            let l = c.p.locals[x.a.to_u64()]
+            if l.fixed { .Some(l.val) } else { .None }
+        },
+        E_GROUP => c.constant(x.a),
+        E_NOT => .Some(of_bool(falsy(c.constant(x.a)?))),
+        E_MINUS => {
+            let v = c.constant(x.a)?
+            if is_num(v) { .Some(of_num(-num(v))) } else { .None }
+        },
+        E_BINARY => {
+            if x.c > B_POW { return .None }
+            let a = c.constant(x.a)?
+            if !is_num(a) { return .None }
+            let b = c.constant(x.b)?
+            if !is_num(b) { return .None }
+            .Some(of_any_num(arith(x.c, num(a), num(b))))
+        },
+        _ => .None,
+    }
+}
+
+priv fn arith(op: u32, a: f64, b: f64) -> f64 {
+    match op {
+        0 => a + b,
+        1 => a - b,
+        2 => a * b,
+        3 => a / b,
+        4 => std.f64.floor(a / b),
+        5 => modulo(a, b),
+        _ => power(a, b),
+    }
+}
+@inline
+priv fn modulo(a: f64, b: f64) -> f64 { a - std.f64.floor(a / b) * b }
+priv fn power(a: f64, b: f64) -> f64 {
+    if b == 2.0 { return a * a }
+    if b == 0.5 { return std.f64.sqrt(a) }
+    std.f64.pow(a, b)
+}
+
+fn Compiler.is_open(c: Compiler, e: u32) -> bool {
+    let k = c.ex(e).kind
+    k == E_CALL || k == E_METHOD || k == E_DOTS
+}
+
+priv fn boxed(l: Local) -> bool { l.shared && l.changed }
+
+/// The number of a local of a surrounding function among what this one takes along.
+fn Compiler.upvalue(mut c: Compiler, l: u32) -> u32 fails { Bad } {
+    for i in 0..c.f.ups.len() { if c.f.ups[i] == l { return i.to_u32() } }
+    if c.f.ups.len() >= 200 { fail c.fault("Out of upvalue registers when trying to allocate ${c.p.shown(c.p.locals[l.to_u64()].name)}: exceeded limit 200") }
+    c.f.ups.push(l)
+    (c.f.ups.len() - 1).to_u32()
+}
+
+fn Compiler.check_skipped(mut c: Compiler, l: u32) fails { Bad } {
+    for i in 0..c.skipped.len() {
+        let s = c.skipped[i]
+        if l >= s.from && c.p.locals[l.to_u64()].owner == s.owner {
+            fail c.fault("Local ${c.p.shown(c.p.locals[l.to_u64()].name)} used in the repeat..until condition is undefined because continue statement on line ${s.line} jumps over it")
+        }
+    }
+}
+
+/// Puts the value of `e` into register `dst`. `fresh` says that nothing else uses `dst` yet, so it
+/// may hold something else on the way.
+fn Compiler.place(mut c: Compiler, e: u32, dst: u32, fresh: bool) fails { Bad } {
+    if c.constant(e) is .Some(v) {
+        c.load(dst, v)
+        return
+    }
+    let x = c.ex(e)
+    let top = c.f.top
+    let d = dst.to_u64()
+    match x.kind {
+        E_GROUP => { c.place(x.a, dst, fresh)? },
+        E_DOTS => {
+            c.at_line(x.line)
+            let _ = c.emit(ins(O_VARARG, d, 1, 0))
+        },
+        E_FUNC => { c.closure(x.a, dst)? },
+        E_LOCAL => {
+            c.check_skipped(x.a)?
+            let l = c.p.locals[x.a.to_u64()]
+            if l.owner == c.f.func {
+                if boxed(l) { c.emit3(O_GETCELL, dst, l.reg.to_u32(), 0) } else if l.reg.to_u32() != dst { c.emit3(O_MOVE, dst, l.reg.to_u32(), 0) }
+            } else {
+                let u = c.upvalue(x.a)?
+                c.emit3(if boxed(l) { O_GETUPCELL } else { O_GETUP }, dst, u, 0)
+            }
+        },
+        E_GLOBAL => {
+            c.at_line(x.line)
+            let k = c.konst(of_str(x.a))
+            let _ = c.emit(ins(O_GETGLOBAL, d, 0, 0) | (k.to_u64() << 32))
+        },
+        E_FIELD => {
+            let o = c.any(x.a)?
+            c.at_line(x.line)
+            let k = c.konst(of_str(x.b))
+            let _ = c.emit(ins(O_GETFIELD, d, o.to_u64(), 0) | (k.to_u64() << 32))
+        },
+        E_INDEX => {
+            let o = c.any(x.a)?
+            let key = c.constant(x.b) ?? NIL
+            if is_str(key) {
+                c.at_line(x.line)
+                let k = c.konst(key)
+                let _ = c.emit(ins(O_GETFIELD, d, o.to_u64(), 0) | (k.to_u64() << 32))
+            } else if whole(key) is .Some(n) {
+                c.at_line(x.line)
+                let _ = c.emit(ins(O_GETN, d, o.to_u64(), 0) | (n << 32))
+            } else {
+                let k = c.any(x.b)?
+                c.at_line(x.line)
+                c.emit3(O_GETINDEX, dst, o, k)
+            }
+        },
+        E_CALL | E_METHOD => { c.call(e, dst, fresh, 1)? },
+        E_TABLE => { c.table(x, dst, fresh)? },
+        E_NOT | E_MINUS | E_LEN => {
+            let a = c.any(x.a)?
+            c.at_line(x.line)
+            c.emit3(if x.kind == E_NOT { O_NOT } else if x.kind == E_MINUS { O_NEG } else { O_LEN }, dst, a, 0)
+        },
+        E_IF => {
+            if c.constant(x.a) is .Some(v) {
+                c.place(if falsy(v) { x.c } else { x.b }, dst, fresh)?
+            } else {
+                let r = if fresh { dst } else { c.take(1)? }
+                let no = c.branch(x.a, false)?
+                c.place(x.b, r, true)?
+                let end = c.jump(O_JUMP, 0)
+                c.land_here(no)
+                c.place(x.c, r, true)?
+                c.land_here(end)
+                if r != dst { c.emit3(O_MOVE, dst, r, 0) }
+            }
+        },
+        E_INTERP => {
+            let first = c.f.top
+            for i in 0..x.b {
+                let r = c.take(1)?
+                c.place(c.item(x.a, i), r, true)?
+            }
+            c.at_line(x.line)
+            c.emit3(O_INTERP, dst, first, x.b)
+        },
+        _ => { c.binary(e, x, dst, fresh)? },
+    }
+    c.f.top = top
+}
+
+/// A whole number from 1 on that fits an instruction.
+priv fn whole(v: u64) -> Option<u64> {
+    if !is_num(v) { return .None }
+    let n = num(v)
+    if n < 1.0 || n > 2147483647.0 || std.f64.floor(n) != n { return .None }
+    .Some(n.to_u64())
+}
+
+fn Compiler.binary(mut c: Compiler, e: u32, x: Ex, dst: u32, fresh: bool) fails { Bad } {
+    let d = dst.to_u64()
+    if x.c <= B_POW {
+        let kb = c.constant(x.b) ?? NIL
+        let ka = c.constant(x.a) ?? NIL
+        if is_num(kb) {
+            let a = c.any(x.a)?
+            c.at_line(x.line)
+            let k = c.konst(kb)
+            let _ = c.emit(ins(O_ADDK + x.c.to_u64(), d, a.to_u64(), 0) | (k.to_u64() << 32))
+        } else if is_num(ka) && x.c >= B_SUB && x.c <= B_DIV {
+            let b = c.any(x.b)?
+            c.at_line(x.line)
+            let k = c.konst(ka)
+            let _ = c.emit(ins(O_KSUB + x.c.to_u64() - 1, d, b.to_u64(), 0) | (k.to_u64() << 32))
+        } else {
+            let a = c.any(x.a)?
+            let b = c.any(x.b)?
+            c.at_line(x.line)
+            c.emit3(O_ADD + x.c.to_u64(), dst, a, b)
+        }
+        return
+    }
+    match x.c {
+        B_CAT => {
+            // `a .. b .. c` is made in one go.
+            let first = c.f.top
+            let count: u32 = 0
+            let at = e
+            while true {
+                let y = c.ex(at)
+                let r = c.take(1)?
+                count += 1
+                if y.kind != E_BINARY || y.c != B_CAT || count > 200 {
+                    c.place(at, r, true)?
+                    break
+                }
+                c.place(y.a, r, true)?
+                at = y.b
+            }
+            c.at_line(x.line)
+            c.emit3(O_CONCAT, dst, first, count)
+        },
+        B_AND | B_OR => {
+            let left = c.constant(x.a)
+            if left is .Some(v) {
+                // The left side decides already.
+                c.place(if falsy(v) == (x.c == B_AND) { x.a } else { x.b }, dst, fresh)?
+                return
+            }
+            let r = if fresh { dst } else { c.take(1)? }
+            c.place(x.a, r, true)?
+            let end = c.jump(ins(if x.c == B_AND { O_JUMPIFNOT } else { O_JUMPIF }, r.to_u64(), 0, 0), 0)
+            c.place(x.b, r, true)?
+            c.land_here(end)
+            if r != dst { c.emit3(O_MOVE, dst, r, 0) }
+        },
+        _ => {
+            let yes = c.branch(e, true)?
+            let _ = c.emit(ins(O_FALSESKIP, d, 0, 0))
+            c.land_here(yes)
+            c.load(dst, TRUE)
+        },
+    }
+}
+
+/// A register that holds the value of `e`: that of the local, or a new one.
+fn Compiler.any(mut c: Compiler, e: u32) -> u32 fails { Bad } {
+    let x = c.ex(e)
+    if x.kind == E_GROUP && !c.is_open(x.a) { return c.any(x.a)? }
+    if x.kind == E_LOCAL {
+        let l = c.p.locals[x.a.to_u64()]
+        if l.owner == c.f.func && !boxed(l) && !l.fixed {
+            c.check_skipped(x.a)?
+            return l.reg.to_u32()
+        }
+    }
+    let r = c.take(1)?
+    c.place(e, r, true)?
+    r
+}
+
+/// Code that jumps when the truth of `e` is `when`, and goes on otherwise. Returns the jumps.
+fn Compiler.branch(mut c: Compiler, e: u32, when: bool) -> u32 fails { Bad } {
+    if c.constant(e) is .Some(v) {
+        if falsy(v) == when { return 0 }
+        return c.jump(O_JUMP, 0)
+    }
+    let x = c.ex(e)
+    let top = c.f.top
+    if x.kind == E_GROUP { return c.branch(x.a, when)? }
+    if x.kind == E_NOT { return c.branch(x.a, !when)? }
+    if x.kind == E_BINARY && (x.c == B_AND || x.c == B_OR) {
+        if when == (x.c == B_OR) {
+            // Either side is enough to jump.
+            let a = c.branch(x.a, when)?
+            let b = c.branch(x.b, when)?
+            return c.join(b, a)
+        }
+        let skip = c.branch(x.a, !when)?
+        let jumps = c.branch(x.b, when)?
+        c.land_here(skip)
+        return jumps
+    }
+    if x.kind == E_BINARY && x.c >= B_NE && x.c <= B_GE {
+        let flip: u64 = if when { 0 } else { 1 }
+        let list: u32 = 0
+        let ka = c.constant(x.a)
+        let kb = c.constant(x.b)
+        if x.c == B_EQ || x.c == B_NE {
+            if x.c == B_NE { flip = 1 - flip }
+            let left = x.a
+            let k = kb
+            if ka is .Some(_) { left = x.b; k = ka }
+            let done = false
+            if k is .Some(v) {
+                let n = c.konst(v).to_u64()
+                if n < 65536 {
+                    let a = c.any(left)?
+                    c.at_line(x.line)
+                    list = c.jump(O_JEQK + flip | (a.to_u64() << 8) | (n << 16), 0)
+                    done = true
+                }
+            }
+            if !done {
+                let a = c.any(x.a)?
+                let b = c.any(x.b)?
+                c.at_line(x.line)
+                list = c.jump(ins(O_JEQ + flip, a.to_u64(), b.to_u64(), 0), 0)
+            }
+            c.f.top = top
+            return list
+        }
+        let k = kb ?? ka ?? NIL
+        let n = if is_num(k) { c.konst(k).to_u64() } else { 65536 }
+        if n < 65536 {
+            let left = kb is .Some(_)
+            let op = match x.c {
+                B_LT => if left { O_JLTK } else { O_JGTK },
+                B_LE => if left { O_JLEK } else { O_JGEK },
+                B_GT => if left { O_JGTK } else { O_JLTK },
+                _ => if left { O_JGEK } else { O_JLEK },
+            }
+            let a = c.any(if left { x.a } else { x.b })?
+            c.at_line(x.line)
+            list = c.jump(op + flip | (a.to_u64() << 8) | (n << 16), 0)
+        } else {
+            let a = c.any(x.a)?
+            let b = c.any(x.b)?
+            c.at_line(x.line)
+            let op = if x.c == B_LT || x.c == B_GT { O_JLT } else { O_JLE }
+            let swap = x.c == B_GT || x.c == B_GE
+            list = c.jump(ins(op + flip, (if swap { b } else { a }).to_u64(), (if swap { a } else { b }).to_u64(), 0), 0)
+        }
+        c.f.top = top
+        return list
+    }
+    let r = c.any(e)?
+    c.f.top = top
+    c.jump(ins(if when { O_JUMPIF } else { O_JUMPIFNOT }, r.to_u64(), 0, 0), 0)
+}
+
+/// Calls with `want` results (`OPEN`: all) from register `dst` on. With more than one, `dst` must
+/// be the last register in use.
+fn Compiler.call(mut c: Compiler, e: u32, dst: u32, fresh: bool, want: u64) fails { Bad } {
+    let x = c.ex(e)
+    let top = c.f.top
+    let f = if fresh && dst + 1 == top { dst } else { c.take(1)? }
+    let list = x.b
+    if x.kind == E_METHOD {
+        let o = c.any(x.a)?
+        c.f.top = f + 1
+        let _ = c.take(1)?
+        c.at_line(x.line)
+        let k = c.konst(of_str(c.item(list, 0)))
+        let _ = c.emit(ins(O_SELF, f.to_u64(), o.to_u64(), 0) | (k.to_u64() << 32))
+        list += 1
+    } else {
+        c.place(x.a, f, true)?
+    }
+    let open = c.arguments(list, x.c)?
+    let count = if open { OPEN } else { (c.f.top - f - 1).to_u64() }
+    c.at_line(x.line)
+    let _ = c.emit(ins(O_CALL, f.to_u64(), count, want))
+    c.f.top = top
+    if want == 1 && f != dst { c.emit3(O_MOVE, dst, f, 0) }
+}
+
+/// Expressions into the next registers. True when the last one left as many values as it has.
+fn Compiler.arguments(mut c: Compiler, list: u32, count: u32) -> bool fails { Bad } {
+    for i in 0..count {
+        let e = c.item(list, i)
+        if i + 1 == count && c.is_open(e) {
+            c.open(e)?
+            return true
+        }
+        let r = c.take(1)?
+        c.place(e, r, true)?
+    }
+    false
+}
+
+/// All values of a call or of `...` from the first free register on.
+fn Compiler.open(mut c: Compiler, e: u32) fails { Bad } {
+    let x = c.ex(e)
+    let top = c.f.top
+    let r = c.take(1)?
+    if x.kind == E_DOTS {
+        c.at_line(x.line)
+        let _ = c.emit(ins(O_VARARG, r.to_u64(), OPEN, 0))
+    } else {
+        c.call(e, r, true, OPEN)?
+    }
+    c.f.top = top
+}
+
+/// Exactly `want` values into the next registers.
+fn Compiler.values(mut c: Compiler, list: u32, count: u32, want: u32) -> u32 fails { Bad } {
+    let first = c.f.top
+    for i in 0..count {
+        let e = c.item(list, i)
+        if i >= want {
+            // Only for what it does.
+            let top = c.f.top
+            if c.constant(e) is .None {
+                let r = c.take(1)?
+                c.place(e, r, true)?
+            }
+            c.f.top = top
+            continue
+        }
+        if i + 1 == count && want > count && c.is_open(e) {
+            let rest = want - i
+            let r = c.take(1)?
+            let x = c.ex(e)
+            if x.kind == E_DOTS {
+                c.at_line(x.line)
+                let _ = c.emit(ins(O_VARARG, r.to_u64(), rest.to_u64(), 0))
+            } else {
+                c.call(e, r, true, rest.to_u64())?
+            }
+            let _ = c.take(rest - 1)?
+            return first
+        }
+        let r = c.take(1)?
+        c.place(e, r, true)?
+    }
+    if want > count {
+        let r = c.take(want - count)?
+        c.emit3(O_LOADNIL, r, want - count, 0)
+    }
+    first
+}
+
+fn Compiler.table(mut c: Compiler, x: Ex, dst: u32, fresh: bool) fails { Bad } {
+    let r = if fresh { dst } else { c.take(1)? }
+    let fields: u32 = 0
+    let items: u32 = 0
+    for i in 0..x.b { if c.item(x.a, i * 3) == 0 { items += 1 } else { fields += 1 } }
+    c.at_line(x.line)
+    let _ = c.emit(ins(O_NEWTABLE, r.to_u64(), std.num.min(fields, 255).to_u64(), 0) | (items.to_u64() << 32))
+    let first = c.f.top
+    let pending: u32 = 0
+    let done: u32 = 0
+    for i in 0..x.b {
+        let e = c.item(x.a, i * 3 + 2)
+        if c.item(x.a, i * 3) == 0 {
+            if i + 1 == x.b && c.is_open(e) {
+                c.open(e)?
+                let _ = c.emit(ins(O_SETLIST, r.to_u64(), first.to_u64(), OPEN) | ((done + 1).to_u64() << 32))
+                pending = 0
+                break
+            }
+            let v = c.take(1)?
+            c.place(e, v, true)?
+            pending += 1
+            if pending == 32 {
+                let _ = c.emit(ins(O_SETLIST, r.to_u64(), first.to_u64(), pending.to_u64()) | ((done + 1).to_u64() << 32))
+                done += pending
+                pending = 0
+                c.f.top = first
+            }
+            continue
+        }
+        let top = c.f.top
+        let key = c.item(x.a, i * 3 + 1)
+        let known = c.constant(key) ?? NIL
+        if is_str(known) {
+            let v = c.any(e)?
+            let k = c.konst(known)
+            let _ = c.emit(ins(O_SETFIELD, v.to_u64(), r.to_u64(), 0) | (k.to_u64() << 32))
+        } else {
+            let k = c.any(key)?
+            let v = c.any(e)?
+            c.at_line(c.ex(key).line)
+            c.emit3(O_SETINDEX, v, r, k)
+        }
+        c.f.top = top
+    }
+    if pending > 0 { let _ = c.emit(ins(O_SETLIST, r.to_u64(), first.to_u64(), pending.to_u64()) | ((done + 1).to_u64() << 32)) }
+    if r != dst { c.emit3(O_MOVE, dst, r, 0) }
+}
+
+/// Compiles function `n` and the instruction that makes a closure of it.
+fn Compiler.closure(mut c: Compiler, n: u32, dst: u32) fails { Bad } {
+    let line = c.f.line
+    let mine = std.mem.replace(mut c.f, Making { func: n })
+    c.outer.push(mine)
+    let proto = c.body(n)?
+    let done = std.mem.replace(mut c.f, c.outer.pop() ?? Making {})
+    c.f.line = line
+    let at = c.prog.caps.len()
+    // What it takes along may come from further out still.
+    let caps: Vec<u32> = []
+    for l in done.ups {
+        let own = c.p.locals[l.to_u64()]
+        if own.owner == c.f.func { caps.push(own.reg.to_u32()) } else { caps.push(c.upvalue(l)? | 0x10000) }
+    }
+    c.prog.protos[proto.to_u64()].caps = at.to_u32()
+    c.prog.protos[proto.to_u64()].ncaps = caps.len().to_u32()
+    c.prog.caps.append_copy(caps)
+    c.at_line(c.p.funcs[n.to_u64()].line)
+    let _ = c.emit(ins(O_CLOSURE, dst.to_u64(), 0, 0) | (proto.to_u64() << 32))
+}
+
+/// The code of a function, for which `f` is fresh.
+fn Compiler.body(mut c: Compiler, n: u32) -> u32 fails { Bad } {
+    let fun = c.p.funcs[n.to_u64()]
+    c.f.line = fun.line
+    for i in 0..fun.nparams {
+        let r = c.take(1)?
+        c.settle(fun.params + i, r)?
+    }
+    c.block(fun.body)?
+    c.at_line(c.p.blocks[fun.body.to_u64()].end)
+    let _ = c.emit(ins(O_RETURN, 0, 0, 0))
+    let at = c.prog.code.len().to_u32()
+    for i in 0..c.f.lines.len() {
+        let l = c.f.lines[i]
+        c.prog.lines.push(Line { pc: l.pc + at, line: l.line })
+    }
+    c.prog.code.append_copy(c.f.code)
+    c.prog.protos.push(Proto { code: at, params: fun.nparams, vararg: fun.vararg, stack: c.f.high + 2, name: fun.name, caps: 0, ncaps: 0, source: c.source })
+    (c.prog.protos.len() - 1).to_u32()
+}
+
+/// Gives a local its register, which already holds its value.
+fn Compiler.settle(mut c: Compiler, l: u32, r: u32) fails { Bad } {
+    c.p.locals[l.to_u64()].reg = r.to_u8()
+    c.f.nlocals += 1
+    if c.f.nlocals > 200 { fail c.fault("Out of local registers when trying to allocate ${c.p.shown(c.p.locals[l.to_u64()].name)}: exceeded limit 200") }
+    if boxed(c.p.locals[l.to_u64()]) { c.emit3(O_NEWCELL, r, r, 0) }
+}
+
+fn Compiler.block(mut c: Compiler, b: u32) fails { Bad } {
+    let top = c.f.top
+    let locals = c.f.nlocals
+    let block = c.p.blocks[b.to_u64()]
+    for i in 0..block.count { c.statement(c.item(block.at, i))? }
+    c.f.top = top
+    c.f.nlocals = locals
+}
+
+fn Compiler.statement(mut c: Compiler, n: u32) fails { Bad } {
+    let s = c.p.stats[n.to_u64()]
+    let top = c.f.top
+    c.at_line(s.line)
+    match s.kind {
+        S_LOCAL => {
+            c.local(s)?
+            return
+        },
+        S_LOCAL_FUNC => {
+            let r = c.take(1)?
+            // The function takes the register along as it is, so a cell must be there before.
+            let l = c.p.locals[s.a.to_u64()]
+            if boxed(l) {
+                c.settle(s.a, r)?
+                let f = c.take(1)?
+                c.place(s.b, f, true)?
+                c.emit3(O_SETCELL, f, r, 0)
+                c.f.top = r + 1
+            } else {
+                c.settle(s.a, r)?
+                c.place(s.b, r, true)?
+            }
+            return
+        },
+        S_ASSIGN => { c.assign(s)? },
+        S_COMPOUND => { c.compound(s)? },
+        S_CALL => {
+            let r = c.take(1)?
+            c.call(s.a, r, true, 0)?
+        },
+        S_DO => { c.block(s.a)? },
+        S_WHILE => {
+            let start = c.here()
+            let out = c.branch(s.a, false)?
+            c.f.loops.push(Loop {})
+            c.block(s.b)?
+            let l = c.f.loops.pop() ?? Loop {}
+            c.land(l.continues, start)
+            c.at_line(s.line)
+            c.back(O_JUMPBACK, start)
+            c.land_here(out)
+            c.land_here(l.breaks)
+        },
+        S_REPEAT => {
+            let start = c.here()
+            let locals = c.f.nlocals
+            c.f.loops.push(Loop {})
+            c.f.skips.push(Skipped { from: NOTHING, owner: c.f.func, line: 0 })
+            let block = c.p.blocks[s.b.to_u64()]
+            for i in 0..block.count { c.statement(c.item(block.at, i))? }
+            let l = c.f.loops.pop() ?? Loop {}
+            let skip = c.f.skips.pop() ?? Skipped { from: NOTHING, owner: 0, line: 0 }
+            c.land_here(l.continues)
+            if skip.from != NOTHING { c.skipped.push(skip) }
+            c.at_line(c.ex(s.a).line)
+            let out = c.branch(s.a, true)?
+            if skip.from != NOTHING { let _ = c.skipped.pop() ?? skip }
+            c.back(O_JUMPBACK, start)
+            c.land_here(out)
+            c.land_here(l.breaks)
+            c.f.nlocals = locals
+        },
+        S_IF => {
+            if c.constant(s.a) is .Some(v) {
+                if !falsy(v) { c.block(s.b)? } else if s.c != NOTHING { c.block(s.c)? }
+            } else {
+                let no = c.branch(s.a, false)?
+                c.block(s.b)?
+                if s.c != NOTHING {
+                    let end = c.jump(O_JUMP, 0)
+                    c.land_here(no)
+                    c.block(s.c)?
+                    c.land_here(end)
+                } else {
+                    c.land_here(no)
+                }
+            }
+        },
+        S_FOR => { c.count(s)? },
+        S_FOR_IN => { c.each(s)? },
+        S_RETURN => {
+            if s.b == 1 && !c.is_open(c.item(s.a, 0)) {
+                let r = c.any(c.item(s.a, 0))?
+                c.at_line(s.line)
+                let _ = c.emit(ins(O_RETURN, r.to_u64(), 1, 0))
+            } else {
+                let first = c.f.top
+                let open = c.arguments(s.a, s.b)?
+                c.at_line(s.line)
+                let _ = c.emit(ins(O_RETURN, first.to_u64(), if open { OPEN } else { s.b.to_u64() }, 0))
+            }
+        },
+        S_BREAK => {
+            let n = c.f.loops.len() - 1
+            let j = c.jump(O_JUMP, 0)
+            c.f.loops[n].breaks = c.join(j, c.f.loops[n].breaks)
+        },
+        S_CONTINUE => {
+            let n = c.f.loops.len() - 1
+            let j = c.jump(O_JUMP, 0)
+            c.f.loops[n].continues = c.join(j, c.f.loops[n].continues)
+            let k = c.f.skips.len()
+            if k > 0 && c.f.skips[k - 1].from == NOTHING {
+                c.f.skips[k - 1].from = s.a
+                c.f.skips[k - 1].line = s.line
+            }
+        },
+        _ => {},
+    }
+    c.f.top = top
+}
+
+fn Compiler.local(mut c: Compiler, s: St) fails { Bad } {
+    // Locals that never change and are plain values need no register.
+    if s.b == s.d || (s.b == 1 && s.d == 0) {
+        let all = true
+        for i in 0..s.b {
+            if c.p.locals[(s.a + i).to_u64()].changed || (s.d > 0 && c.constant(c.item(s.c, i)) is .None) { all = false }
+        }
+        if all {
+            for i in 0..s.b {
+                let v = if s.d > 0 { c.constant(c.item(s.c, i)) ?? NIL } else { NIL }
+                c.p.locals[(s.a + i).to_u64()].fixed = true
+                c.p.locals[(s.a + i).to_u64()].val = v
+            }
+            return
+        }
+    }
+    let first = c.values(s.c, s.d, s.b)?
+    c.f.top = first + s.b
+    for i in 0..s.b { c.settle(s.a + i, first + i)? }
+}
+
+/// `for i = a, b, c`
+fn Compiler.count(mut c: Compiler, s: St) fails { Bad } {
+    // The limit, the step and the number itself.
+    let regs = c.take(3)?
+    c.place(c.item(s.b, 0), regs + 2, true)?
+    c.place(c.item(s.b, 1), regs, true)?
+    if c.item(s.b, 2) == NOTHING { c.load(regs + 1, of_num(1.0)) } else { c.place(c.item(s.b, 2), regs + 1, true)? }
+    c.at_line(s.line)
+    let out = c.jump(ins(O_FORPREP, regs.to_u64(), 0, 0), 0)
+    let start = c.here()
+    let locals = c.f.nlocals
+    // The loop counts on when its body changes the local.
+    if c.p.locals[s.a.to_u64()].changed {
+        let r = c.take(1)?
+        c.emit3(O_MOVE, r, regs + 2, 0)
+        c.settle(s.a, r)?
+    } else {
+        c.settle(s.a, regs + 2)?
+    }
+    c.f.loops.push(Loop {})
+    c.block(s.c)?
+    let l = c.f.loops.pop() ?? Loop {}
+    c.land_here(l.continues)
+    c.at_line(s.line)
+    c.back(ins(O_FORLOOP, regs.to_u64(), 0, 0), start)
+    c.land_here(out)
+    c.land_here(l.breaks)
+    c.f.nlocals = locals
+}
+
+/// `for a, b in c`
+fn Compiler.each(mut c: Compiler, s: St) fails { Bad } {
+    let regs = c.values(s.c, s.d, 3)?
+    c.f.top = regs + 3
+    let vars = c.take(std.num.max(s.b, 3))?
+    c.f.top = vars + s.b
+    c.at_line(s.line)
+    let check = c.jump(ins(O_FORGPREP, regs.to_u64(), 0, 0), 0)
+    let start = c.here()
+    let locals = c.f.nlocals
+    for i in 0..s.b { c.settle(s.a + i, vars + i)? }
+    c.f.loops.push(Loop {})
+    c.block(c.item(s.c, s.d))?
+    let l = c.f.loops.pop() ?? Loop {}
+    c.land_here(l.continues)
+    c.land_here(check)
+    c.at_line(s.line)
+    c.back(ins(O_FORGLOOP, regs.to_u64(), s.b.to_u64(), 0), start)
+    c.back(ins(O_FORGTEST, regs.to_u64(), 0, 0), start)
+    c.land_here(l.breaks)
+    c.f.nlocals = locals
+}
+
+/// Where an assignment goes.
+@derive(Copy)
+struct Target { kind: u8, a: u32 = 0, b: u32 = 0, line: u32 = 0 }
+priv const G_LOCAL: u8 = 0
+priv const G_CELL: u8 = 1
+priv const G_UPCELL: u8 = 2
+priv const G_GLOBAL: u8 = 3
+priv const G_FIELD: u8 = 4
+priv const G_INDEX: u8 = 5
+priv const G_N: u8 = 6
+
+/// Computes what lies left of `=`. With `apart`, registers of locals are copied, because the same
+/// statement may change them.
+fn Compiler.target(mut c: Compiler, e: u32, apart: bool) -> Target fails { Bad } {
+    let x = c.ex(e)
+    match x.kind {
+        E_LOCAL => {
+            let l = c.p.locals[x.a.to_u64()]
+            if l.owner != c.f.func { return Target { kind: G_UPCELL, a: c.upvalue(x.a)?, line: x.line } }
+            Target { kind: if boxed(l) { G_CELL } else { G_LOCAL }, a: l.reg.to_u32(), line: x.line }
+        },
+        E_GLOBAL => Target { kind: G_GLOBAL, a: c.konst(of_str(x.a)), line: x.line },
+        E_FIELD => {
+            let o = c.apart(x.a, apart)?
+            Target { kind: G_FIELD, a: o, b: c.konst(of_str(x.b)), line: x.line }
+        },
+        _ => {
+            let o = c.apart(x.a, apart)?
+            let key = c.constant(x.b) ?? NIL
+            if is_str(key) { return Target { kind: G_FIELD, a: o, b: c.konst(key), line: x.line } }
+            if whole(key) is .Some(n) { return Target { kind: G_N, a: o, b: n.to_u32(), line: x.line } }
+            let k = c.apart(x.b, apart)?
+            Target { kind: G_INDEX, a: o, b: k, line: x.line }
+        },
+    }
+}
+fn Compiler.apart(mut c: Compiler, e: u32, apart: bool) -> u32 fails { Bad } {
+    if !apart { return c.any(e)? }
+    let r = c.take(1)?
+    c.place(e, r, true)?
+    r
+}
+
+fn Compiler.store(mut c: Compiler, t: Target, v: u32) {
+    c.at_line(t.line)
+    let a = t.a.to_u64()
+    let val = v.to_u64()
+    let i = match t.kind {
+        G_LOCAL => { if t.a == v { return }; ins(O_MOVE, a, val, 0) },
+        G_CELL => ins(O_SETCELL, val, a, 0),
+        G_UPCELL => ins(O_SETUPCELL, val, a, 0),
+        G_GLOBAL => ins(O_SETGLOBAL, val, 0, 0) | (a << 32),
+        G_FIELD => ins(O_SETFIELD, val, a, 0) | (t.b.to_u64() << 32),
+        G_N => ins(O_SETN, val, a, 0) | (t.b.to_u64() << 32),
+        _ => ins(O_SETINDEX, val, a, t.b.to_u64()),
+    }
+    let _ = c.emit(i)
+}
+
+fn Compiler.assign(mut c: Compiler, s: St) fails { Bad } {
+    if s.b == 1 && s.d == 1 {
+        let t = c.target(c.item(s.a, 0), false)?
+        let e = c.item(s.c, 0)
+        if t.kind == G_LOCAL {
+            c.place(e, t.a, false)?
+        } else {
+            let v = c.any(e)?
+            c.store(t, v)
+        }
+        return
+    }
+    let targets: Vec<Target> = []
+    for i in 0..s.b { targets.push(c.target(c.item(s.a, i), true)?) }
+    let first = c.values(s.c, s.d, s.b)?
+    c.f.top = first + s.b
+    for i in 0..s.b { if targets[i.to_u64()].kind != G_LOCAL { c.store(targets[i.to_u64()], first + i) } }
+    for i in 0..s.b { if targets[i.to_u64()].kind == G_LOCAL { c.store(targets[i.to_u64()], first + i) } }
+}
+
+/// `a += b`: the target is computed once.
+fn Compiler.compound(mut c: Compiler, s: St) fails { Bad } {
+    let t = c.target(s.a, false)?
+    let dst = if t.kind == G_LOCAL { t.a } else { c.take(1)? }
+    let d = dst.to_u64()
+    let old = if s.c == B_CAT { c.take(1)? } else { dst }
+    c.at_line(t.line)
+    let o = old.to_u64()
+    match t.kind {
+        G_LOCAL => { if old != dst { c.emit3(O_MOVE, old, dst, 0) } },
+        G_CELL => { c.emit3(O_GETCELL, old, t.a, 0) },
+        G_UPCELL => { c.emit3(O_GETUPCELL, old, t.a, 0) },
+        G_GLOBAL => { let _ = c.emit(ins(O_GETGLOBAL, o, 0, 0) | (t.a.to_u64() << 32)) },
+        G_FIELD => { let _ = c.emit(ins(O_GETFIELD, o, t.a.to_u64(), 0) | (t.b.to_u64() << 32)) },
+        G_N => { let _ = c.emit(ins(O_GETN, o, t.a.to_u64(), 0) | (t.b.to_u64() << 32)) },
+        _ => { c.emit3(O_GETINDEX, old, t.a, t.b) },
+    }
+    if s.c == B_CAT {
+        let count: u32 = 1
+        let at = s.b
+        while true {
+            let y = c.ex(at)
+            let r = c.take(1)?
+            count += 1
+            if y.kind != E_BINARY || y.c != B_CAT || count > 200 {
+                c.place(at, r, true)?
+                break
+            }
+            c.place(y.a, r, true)?
+            at = y.b
+        }
+        c.at_line(s.line)
+        c.emit3(O_CONCAT, dst, old, count)
+    } else {
+        let k = c.constant(s.b) ?? NIL
+        if is_num(k) {
+            let n = c.konst(k)
+            c.at_line(s.line)
+            let _ = c.emit(ins(O_ADDK + s.c.to_u64(), d, d, 0) | (n.to_u64() << 32))
+        } else {
+            let r = c.any(s.b)?
+            c.at_line(s.line)
+            c.emit3(O_ADD + s.c.to_u64(), dst, dst, r)
+        }
+    }
+    if t.kind != G_LOCAL { c.store(t, dst) }
+}
+
+/// Compiles a file. The message of a mistake begins with where it is.
+pub fn Vm.compile(mut vm: Vm, move source: Vec<u8>, name: str) -> Result<u32, str> {
+    let display = vm.strs.intern(name)
+    let strs = std.mem.replace(mut vm.strs, Strings {})
+    let p = Parser { lex: Lexer { src: source }, strs }
+    if p.lex.src.len() > 2 && p.lex.src[0] == '#' && p.lex.src[1] == '!' { while p.lex.src[p.lex.pos] != '\n' && p.lex.pos + 1 < p.lex.src.len() { p.lex.pos += 1 } }
+    let c = Compiler { p, prog: std.mem.replace(mut vm.prog, Program {}), source: display }
+    let before = c.prog.protos.len()
+    let made = c.file()
+    let Compiler { p: read, prog, .. } = move c
+    let Parser { strs: back, problem, problem_line, .. } = move read
+    vm.strs = back
+    vm.prog = prog
+    vm.bytes += (vm.prog.protos.len() - before) * 64
+    match made {
+        .Some(proto) => .Ok(proto),
+        .None => .Err("$name:$problem_line: $problem"),
+    }
+}
+
+/// The whole file as a function without parameters, or none when `p.problem` says why.
+fn Compiler.file(mut c: Compiler) -> Option<u32> {
+    let n = c.whole_file() catch { Bad { .. } => NOTHING }
+    if n == NOTHING { .None } else { .Some(n) }
+}
+fn Compiler.whole_file(mut c: Compiler) -> u32 fails { Bad } {
+    c.p.funcs.push(Function { params: 0, nparams: 0, vararg: true, body: 0, name: NAMELESS, line: 1 })
+    c.p.step()
+    let body = c.p.block()?
+    if c.p.now.kind != T_EOF { c.p.expect(T_EOF, "")? }
+    c.p.funcs[0].body = body
+    c.body(0)?
+}
