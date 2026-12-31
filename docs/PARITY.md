@@ -1,6 +1,14 @@
 # Parity with Strata 1.5.1 (c311f006)
 
-`[x]` works and is tested · `[~]` works in part · `[ ]` missing · `[-]` left out on purpose
+`[x]` works and is tested · `[~]` works in part · `[ ]` missing · `[>]` left for a later build · `[-]` left out on purpose
+
+The first build is the file manager with previews of images and text. These wait for a later one; what was
+written of them is on the branch named:
+
+- `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
+- `[>]` Previews of Markdown as a page, PDF, office documents, sheets, 3D models and routes (`later-documents`)
+- `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW; archive listings (`later-media`)
+- `[>]` The file chooser for other programs (XDG portal), with windows that belong to another program's
 
 <!-- Each owner keeps the section of their folder. One line per feature, as a user would name it. -->
 

@@ -9,6 +9,14 @@ The original is in `/home/user/strata`. Its `docs/*.md` say what a feature does,
 `tests/qa` scenarios say what exactly. Port behaviour, not structure: 480,000 lines of Rust should become
 a fraction of that here.
 
+## Scope of the first build
+
+The whole file manager, with previews of images and text. Left for later: Luau plugins, previews of documents,
+PDF, audio and video, and the file chooser for other programs (see the top of `docs/PARITY.md`). Settings that
+belong to them are read and written back unchanged. The sandbox for previews stays: images from strangers
+are read in it. Two machines set the pace: a desktop with Hyprland, and an iPad 3 (ARMv7, Cortex-A9, 1 GB,
+GLES2, 2048x1536, touch), where 60 frames a second is the goal.
+
 ## Rules
 
 1. **No toolkit, no big libraries at start.** The program links only libc. Everything else (libxkbcommon,
