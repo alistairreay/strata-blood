@@ -56,12 +56,29 @@ This fetches the Blood compiler (140 MB) for the build only and runs the tests.
 The compiler keeps a cache in `~/.cache/blood`, which you can delete.
 
 The program is called `strata`, like the original's, and `strata-blood` takes
-the place of the packages `strata` and `strata-bin`: pacman asks before it
-removes one of those. Your settings stay. To remove it again,
+the place of the packages `strata`, `strata-bin` and `strata-rc-bin`: pacman
+asks before it removes one of those. Your settings stay. To remove it again,
 `sudo pacman -R strata-blood`.
 
 Phones, network shares and drives need `gvfs` and `udisks2`, as with the
 original; pacman lists what else is optional.
+
+### As your file manager
+
+Installing it changes no defaults. To have it open the folders that other
+programs open:
+
+    xdg-mime default io.github.lgse.Strata.desktop inode/directory
+
+And for "show in folder" of browsers and others:
+
+    install -Dm644 -t ~/.local/share/dbus-1/services /usr/share/strata/io.github.lgse.Strata.FileManager1.service
+
+Omarchy's own shortcut is changed in `~/.config/hypr/bindings.lua`, as the
+[original's README](https://github.com/lgse/strata#make-strata-the-omarchy-file-manager)
+describes.
+
+### Releases
 
 `.github/workflows/package.yml` builds the packages for all three architectures
 on GitHub when a version is tagged or when it is started by hand, and adds them
