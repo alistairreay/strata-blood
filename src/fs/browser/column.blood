@@ -99,6 +99,10 @@ pub struct Column {
     /// Which entries pass the filter, and up to which number that is known.
     priv hits: Bits,
     priv tried: u64 = 0,
+    /// The same for what a chooser shows.
+    sieve: Option<Sieve> = .None,
+    priv let_in: Bits,
+    priv sifted: u64 = 0,
     /// The number of the type of each entry, as far as groups needed it.
     priv kinds: Vec<u32> = [],
     priv want: Want = .Nothing,
@@ -158,7 +162,7 @@ pub fn order_in(at: strata.fs.Location, order: strata.fs.Order) -> strata.fs.Ord
 }
 
 pub fn Column.new(move at: strata.fs.Location, id: u64, order: strata.fs.Order, show_hidden: bool, grouping: bool, move want: Want) -> Column {
-    Column { list: strata.fs.Listing.new(at), id, order, show_hidden, grouping, sel: Selection.new(), keys: Keys.new(), hits: Bits.new(), want, asked: Bits.new(), counted: Bits.new(), measured: Bits.new(), stale: Bits.new() }
+    Column { list: strata.fs.Listing.new(at), id, order, show_hidden, grouping, sel: Selection.new(), keys: Keys.new(), hits: Bits.new(), let_in: Bits.new(), want, asked: Bits.new(), counted: Bits.new(), measured: Bits.new(), stale: Bits.new() }
 }
 
 pub fn Column.at(c: Column) -> view strata.fs.Location from { c } { c.list.folder }
@@ -191,7 +195,9 @@ pub fn Column.locations(c: Column, ids: [u32]) -> Vec<strata.fs.Location> {
 pub fn Column.find(c: Column, at: strata.fs.Location) -> Option<u32> { find_key(c.list, key_in(c.list.folder, at)) }
 
 @inline
-priv fn Column.visible(c: Column, id: u32) -> bool { c.show_hidden || !c.list.entries[id.to_u64()].hidden() }
+priv fn Column.visible(c: Column, id: u32) -> bool { (c.show_hidden || !c.list.entries[id.to_u64()].hidden()) && c.lets(id) }
+@inline
+priv fn Column.lets(c: Column, id: u32) -> bool { c.sieve.is_none() || c.let_in.has(id) }
 /// Whether `id` has a row.
 pub fn Column.shows(c: Column, id: u32) -> bool {
     id != NONE && !c.list.is_gone(id) && c.visible(id) && (c.filter.is_none() || c.hits.has(id))
@@ -219,9 +225,10 @@ priv fn Column.everything(mut c: Column) -> Vec<u32> {
 
 priv fn Column.lay_out(mut c: Column, move all: Vec<u32>, types: strata.fs.Types) {
     c.revision += 1
+    c.sift(types)
     c.try_names()
     c.all.clear()
-    let whole = c.filter.is_none()
+    let whole = c.filter.is_none() && c.sieve.is_none()
     if whole && !c.show_hidden {
         for id in all { if c.list.entries[id.to_u64()].hidden() { whole = false; break } }
     }
@@ -248,6 +255,37 @@ priv fn Column.try_names(mut c: Column) {
     }
     c.tried = c.list.len()
     c.filter = .Some(f)
+}
+
+/// Looks at the entries that came since the last time.
+priv fn Column.sift(mut c: Column, types: strata.fs.Types) {
+    let .Some(s) = std.mem.take(mut c.sieve) else { return }
+    for i in c.sifted..c.list.len() {
+        let id = i.to_u32()
+        if !c.list.is_gone(id) { c.let_in.put(id, s.lets(c.list, id, types)) }
+    }
+    c.sifted = c.list.len()
+    c.sieve = .Some(s)
+}
+
+/// Shows only what a chooser asks for.
+pub fn Column.set_sieve(mut c: Column, move sieve: Option<Sieve>, types: strata.fs.Types) {
+    if c.sieve == sieve { return }
+    let automatic = c.sel.automatic
+    c.sieve = sieve
+    c.let_in.clear()
+    c.sifted = 0
+    c.sift(types)
+    let row = c.cursor_row()
+    let all = c.everything()
+    c.lay_out(move all, types)
+    if row is .Some(r) && c.cursor_row().is_none() {
+        // The one in its row has the cursor, but isn't selected if the last one was chosen.
+        let next = if c.rows.is_empty() { NONE } else { c.rows[std.num.min(r, c.rows.len() - 1)] }
+        if automatic && next != NONE { c.rest(next); return }
+        let ids = c.sel.listed(c.rows)
+        c.sel.set(ids, next, next, false)
+    } else { c.sel.prune(c.rows) }
 }
 
 priv fn Column.kind_of(c: Column, id: u32, types: strata.fs.Types) -> u32 { types.id(c.list.entries[id.to_u64()].kind, c.list.name(id)) }
@@ -453,6 +491,8 @@ priv fn Column.renumbered(mut c: Column) {
     c.kinds.clear()
     c.hits.clear()
     c.tried = 0
+    c.let_in.clear()
+    c.sifted = 0
     c.asked.clear()
     c.counted.clear()
     c.measured.clear()
@@ -598,6 +638,8 @@ priv fn Column.pursue(mut c: Column, all: bool, fresh: bool = false) {
                 if all && !c.patient { c.lost = .Some(keys[0].clone()) } else { c.want = .These(keys) }
                 return
             }
+            ids.retain { id => c.lets(id) }
+            if ids.is_empty() { if all && !c.patient { c.lost = .Some(keys[0].clone()) } else { c.want = .These(keys) }; return }
             if !c.patient { for id in ids { if !c.visible(id) { c.found_hidden = true } } }
             if fresh || c.sel.count() != ids.len() || c.sel.cursor != ids[0] {
                 c.sel.set(ids, ids[0], ids[0], false)
@@ -807,6 +849,11 @@ pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.
     for id in e.renamed {
         if id.to_u64() < c.kinds.len() { c.kinds[id.to_u64()] = c.kind_of(id, types) }
         c.retry(id)
+    }
+    if c.sieve is .Some(s) {
+        // What has another name or is something else now may be let in or not.
+        for id in e.renamed { if id.to_u64() < c.sifted && !c.list.is_gone(id) { c.let_in.put(id, s.lets(c.list, id, types)) } }
+        for id in e.renewed { if id.to_u64() < c.sifted && !c.list.is_gone(id) { c.let_in.put(id, s.lets(c.list, id, types)) } }
     }
     for id in e.renewed {
         c.asked.put(id, false)
