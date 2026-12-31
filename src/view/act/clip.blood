@@ -1,0 +1,110 @@
+/// The clipboard: files that are copied or cut here, and those that other programs have in it.
+/// What was cut stays dimmed as long as it is in the clipboard.
+namespace strata.view.act
+
+@derive(Copy, Eq)
+pub enum Mark { None, Cut, Copied }
+
+/// What was copied here last, while it is still in the clipboard.
+struct Marks {
+    items: Vec<strata.fs.Location> = [],
+    /// The same by their text: a path begins with `/`, no address does.
+    priv known: std.Map<Vec<u8>, bool>,
+    cut: bool = false,
+    /// The clipboard is known to have them, or is still being told.
+    priv there: bool = false,
+    priv since: i64 = 0,
+}
+fn Marks.new() -> Marks { Marks { known: std.Map.new() } }
+
+/// How long the compositor may take to say that the clipboard is ours.
+priv const TELLING: i64 = 2000
+
+fn Marks.set(mut m: Marks, move items: Vec<strata.fs.Location>, cut: bool, now: i64) {
+    m.known = std.Map.new()
+    for i in items { m.known.insert(i.text.clone(), true) }
+    m.items = items
+    m.cut = cut
+    m.there = false
+    m.since = now
+}
+fn Marks.clear(mut m: Marks) { m.set([], false, 0) }
+
+/// `have`: the clipboard has files from here. Answers whether the marks went away.
+fn Marks.check(mut m: Marks, have: bool, now: i64) -> bool {
+    if m.items.is_empty() { return false }
+    if have { m.there = true; return false }
+    if !m.there && now - m.since < TELLING { return false }
+    m.clear()
+    true
+}
+
+/// Items have been moved. Answers what is left of those that were cut, when it was some of them.
+fn Marks.moved(m: Marks, gone: [strata.fs.Location]) -> Option<Vec<strata.fs.Location>> {
+    if !m.cut || m.items.is_empty() { return .None }
+    let away: std.Map<Vec<u8>, bool> = std.Map.new()
+    for g in gone { away.insert(g.text.clone(), true) }
+    let out: Vec<strata.fs.Location> = []
+    for i in m.items { if !away.contains(i.text) { out.push(i.clone()) } }
+    if out.len() == m.items.len() { .None } else { .Some(out) }
+}
+
+/// Whether this row was cut or copied. When `app.act.cut_count` is 0 no row was cut.
+pub fn mark(app: strata.view.App, at: strata.fs.Location) -> Mark {
+    if app.act.marks.items.is_empty() || !app.act.marks.known.contains(at.text) { return .None }
+    if app.act.marks.cut { .Cut } else { .Copied }
+}
+
+/// Puts files into the clipboard, for here and for other programs.
+fn put_files(mut ui: strata.ui.Ui, mut app: strata.view.App, move items: Vec<strata.fs.Location>, cut: bool) {
+    if items.is_empty() { return }
+    ui.copy_as(clips_of(items, cut))
+    app.act.marks.set(items, cut, ui.now)
+    app.act.cut_count = if cut { app.act.marks.items.len() } else { 0 }
+}
+/// Files as other programs take them: to copy, or to be dragged.
+pub fn clips_of(items: [strata.fs.Location], cut: bool) -> Vec<strata.ui.Clip> {
+    let uris: Vec<str> = Vec.with_capacity(items.len())
+    let names: Vec<str> = Vec.with_capacity(items.len())
+    for i in items { uris.push(i.to_uri()); names.push(i.display()) }
+    strata.ui.file_clips(uris, cut, std.text.join(names, "\n"))
+}
+
+fn put_text(mut ui: strata.ui.Ui, mut app: strata.view.App, text: str) {
+    ui.copy_text(text)
+    app.act.forget_marks()
+}
+fn State.forget_marks(mut s: State) { s.marks.clear(); s.cut_count = 0 }
+
+/// The clipboard has nothing any more that was copied here.
+fn unyank(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool {
+    if app.act.marks.items.is_empty() { return false }
+    ui.asks.push(.Uncopy)
+    app.act.forget_marks()
+    true
+}
+
+/// After a move: what was cut and is somewhere else now can't be moved again. The rest stays cut.
+fn have_moved(mut ui: strata.ui.Ui, mut app: strata.view.App, gone: [strata.fs.Location]) {
+    let .Some(left) = app.act.marks.moved(gone) else { return }
+    if left.is_empty() { let _ = unyank(mut ui, mut app) } else { put_files(mut ui, mut app, left, true) }
+}
+
+/// What a path is as text. One that isn't UTF-8 can only be written down as a URI.
+fn path_text(i: Item) -> str {
+    let .Some(p) = i.at.path() else { return i.at.display() }
+    let out = p.to_str() catch { std.Malformed { .. } => i.at.to_uri() }
+    if i.is_folder() && !out.ends_with("/") { out.push("/") }
+    out
+}
+fn paths_text(items: [Item]) -> str { let out: Vec<str> = []; for i in items { out.push(path_text(i)) }; std.text.join(out, "\n") }
+fn names_text(items: [Item]) -> str { let out: Vec<str> = []; for i in items { out.push(i.name.clone()) }; std.text.join(out, "\n") }
+
+const PICTURES: [str; 5] = ["image/png", "image/jpeg", "image/webp", "image/bmp", "image/gif"]
+fn picture_kinds() -> Vec<str> { let out: Vec<str> = []; for p in PICTURES { out.push(p.clone()) }; out }
+
+/// Whether anything can be pasted there: files, or a picture into a folder of this machine.
+fn may_paste(ui: strata.ui.Ui, s: Scene) -> bool {
+    if s.at.is_trash() || s.at.is_recent() || s.away || s.read_only { return false }
+    ui.can_paste(strata.ui.file_kinds()) || (!s.at.remote && ui.can_paste(picture_kinds()))
+}

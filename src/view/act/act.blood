@@ -1,41 +1,131 @@
 /// What is done with files: opening, copying, moving, the trash, undo, the clipboard, menus, transfers.
 namespace strata.view.act
 
-pub struct State {}
+/// What a dialog that is open is about.
+enum About {
+    Run { tab: u64, path: Vec<u8> },
+}
+
+/// What becomes of items that are put into a folder.
+@derive(Copy, Eq)
+pub enum How { Copy, Move, Link }
+
+pub struct State {
+    /// How many items are cut, so that rows needn't ask when none is.
+    pub cut_count: u64 = 0,
+    marks: Marks,
+    servers: Servers,
+    crew: Crew,
+    /// Programs that were started from here and may have ended.
+    started: Vec<i32> = [],
+    menu: Option<Opened> = .None,
+    /// Dialogs that wait for an answer, by their number.
+    asked: Vec<(u64, About)> = [],
+}
+
+pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new() } }
+pub fn State.close(move s: State) needs { strata.sys.Sys } {
+    let State { servers, crew, .. } = move s
+    servers.close()
+    crew.close()
+}
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
-pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {}
+pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } { show_menu(mut ui, mut app) }
 
 /// Does a command if it is one of this part's and can be done now.
-pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
+pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    match c {
+        .Copy | .Yank => { let .Some(s) = scene_to_copy(app) else { return false }; if s.items.is_empty() || s.away { return false }; act(mut ui, mut app, s, "copy") },
+        .Cut | .YankCut => { let .Some(s) = scene_to_copy(app) else { return false }; act(mut ui, mut app, s, "cut") },
+        .Unyank => unyank(mut ui, mut app),
+        .CopyPath | .CopyAsPath => copy_text(mut ui, mut app, "copy-path"),
+        .CopyAsName => copy_text(mut ui, mut app, "copy-name"),
+        .Terminal => { let .Some(at) = terminal_place(app) else { return false }; open_terminal_at(mut app, app.win.tabs[app.win.at].number, at); true },
+        .ActionsTerminal => { let .Some(s) = scene_here(app) else { return false }; open_terminal_at(mut app, s.tab, s.at); true },
+        _ => false,
+    }
+}
+
+priv fn copy_text(mut ui: strata.ui.Ui, mut app: strata.view.App, action: str) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(s) = scene_here(app) else { return false }
+    if s.items.is_empty() {
+        let c = app.win.tabs[app.win.at].b.columns[s.depth]
+        let .Some(row) = c.cursor() else { return false }
+        s.items = items_of(c, [row])
+    }
+    act(mut ui, mut app, s, action)
+}
+
+/// The one folder that is selected, or the one its column shows.
+priv fn terminal_place(app: strata.view.App) -> Option<strata.fs.Location> {
+    let .Some(s) = scene_here(app) else { return .None }
+    if s.items.len() == 1 && s.items[0].is_folder() { .Some(s.items[0].at.clone()) } else { .Some(s.at.clone()) }
+}
+
+fn open_terminal_at(mut app: strata.view.App, tab: u64, at: strata.fs.Location) needs { strata.sys.Sys, std.sys.Threads } {
+    match shell_at(at) {
+        .Ok(what) => { let _ = app.act.crew.send(tab, .Terminal { what, preferred: preferred_terminal(app.saved.now) }) },
+        .Err(why) => trouble(mut app, tab, strata.words.t("Unable to open terminal"), why),
+    }
+}
+
+/// Asks before a file is run that may be anything.
+fn ask_to_run(mut app: strata.view.App, tab: u64, i: Item) needs { strata.sys.Sys } {
+    let .Some(path) = i.path() else { return }
+    let n = app.ask.ask(tab, .Say(strata.view.ask.Say {
+        title: strata.words.t("Run this program?"), summary: i.name.clone(), icon: "terminal", danger: true,
+        text: [strata.words.t1("“%{name}” is an executable file. Only run programs you trust.", "name", i.name)],
+        buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Run"), icon: "play" }], focus: 1,
+    }))
+    app.act.asked.push((n, .Run { tab, path }))
+}
 
 /// What its background work is waited for with, when it wants to be called at the latest, and that
 /// call: it answers whether anything shown has changed.
-pub fn fds(app: strata.view.App) -> Vec<i32> { [] }
-pub fn due(app: strata.view.App) -> i64 { std.i64.MAX }
-pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
+pub fn fds(app: strata.view.App) -> Vec<i32> {
+    let out = app.act.servers.files.fds()
+    out.push(app.act.crew.ready)
+    out
+}
+pub fn due(app: strata.view.App) -> i64 { app.act.servers.files.due() }
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, std.sys.Threads } {
+    let changed = hear_servers(mut app, now)
+    if app.act.marks.check(ui.clip_own && ui.can_paste([strata.ui.COPIED_FILES.clone()]), ui.now) { app.act.cut_count = 0; changed = true }
+    for (_, tab, back) in move app.act.crew.take() {
+        changed = true
+        match move back {
+            .Nothing => {},
+            .Started(pid) => app.act.started.push(pid),
+            .Trouble(title, why) => trouble(mut app, tab, title, why),
+        }
+    }
+    strata.sys.child.reap(mut app.act.started)
+    let at: u64 = 0
+    while at < app.act.asked.len() {
+        let .Some(a) = app.ask.answer(app.act.asked[at].0) else { at += 1; continue }
+        let .Some(one) = app.act.asked.try_remove(at) else { break }
+        changed = true
+        answered(mut ui, mut app, one.1, a)
+    }
+    changed
+}
+
+priv fn answered(mut ui: strata.ui.Ui, mut app: strata.view.App, move about: About, move a: strata.view.ask.Answer) needs { strata.ui.Kit, std.sys.Threads } {
+    match move about {
+        .Run { tab, path } => if a is .Button(1, _) { let _ = app.act.crew.send(tab, .Program { path, preferred: preferred_terminal(app.saved.now) }) },
+    }
+}
 
 /// Something from `strata.fs.Files` that was for no tab.
 pub fn hear(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: strata.fs.Event) needs { strata.ui.Kit, std.sys.Threads } {}
 
-/// A browser asks for what only servers know, or what has to be read out of files.
-pub fn look_up(mut app: strata.view.App, tab: u64, move asks: Vec<strata.fs.browser.Ask>) needs { strata.sys.Sys, std.sys.Threads } {
-    for a in asks {
-        for n in 0..app.win.tabs.len() {
-            if app.win.tabs[n].number != tab { continue }
-            let why = strata.fs.browser.Failure { message: strata.words.t("This place can’t be opened yet"), not_mounted: true }
-            let now = strata.sys.now_ms()
-            match a {
-                .Load { id, .. } => app.win.tabs[n].b.answer(.Failed { id, why }, now, app.files.types),
-                .Check { id, .. } => app.win.tabs[n].b.answer(.Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} }, now, app.files.types),
-                .Measure { id, .. } | .Fill { id, .. } => app.win.tabs[n].b.answer(.FillDone { id, complete: false }, now, app.files.types),
-                _ => {},
-            }
-        }
-    }
-}
-
 /// Something happened in the browser of the tab at `n`.
 pub fn went(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, move e: strata.fs.browser.Event) needs { strata.ui.Kit, std.sys.Threads } {
-    if e is .Rejected { why, .. } { ui.toast(why.message, danger: true) }
+    let tab = app.win.tabs[n].number
+    match move e {
+        .Rejected { why, .. } => ui.toast(why.message, danger: true),
+        .Open(at) => open_files(mut app, tab, [at]),
+        _ => {},
+    }
 }

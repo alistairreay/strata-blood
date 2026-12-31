@@ -1,0 +1,120 @@
+/// The context menus: opening them, and doing what was chosen.
+namespace strata.view.act
+
+priv const MENU: str = "files-menu"
+/// Rows are at least as wide as GTK's native file menus, less the menu's edges.
+priv const LEAST: f64 = 294.0
+
+priv struct Opened {
+    s: Scene,
+    /// What opens all of the items by default, when that is one program.
+    app: str = "",
+    /// The names of the templates, as the menu numbered them.
+    templates: Vec<Vec<u8>> = [],
+}
+
+/// Opens the menu of a row, or of the folder's blank space with `.None`, under a place of the window.
+pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Option<u32>, x: f64, y: f64) needs { strata.sys.Sys, std.sys.Threads } {
+    let s = (match row { .Some(r) => scene_at(app, depth, r), .None => scene_of(app, depth) }) ?? return
+    let t = app.win.at
+    if app.win.tabs[t].b.active != depth { let _ = app.win.tabs[t].b.focus(depth) }
+    strata.view.files.focus(mut ui, app)
+    let groups = if s.away { unreachable_rows(app.keys, s.items.len(), app.saved.now.show_hidden) }
+        else if s.items.is_empty() { ground_rows(app.keys, ground_of(ui, app, s)) }
+        else { item_rows(app.keys, facts_of(app, s)) }
+    let header: Vec<str> = if s.items.is_empty() { [s.at.display_name(), compact(s.at, app.home)] } else { item_header(s.items, app.home) }
+    ui.open_menu(strata.ui.id(MENU), x, y, joined(groups), header: header, least: (LEAST * ui.look.ui_compact.size / 13.0).round())
+    app.act.menu = .Some(Opened { s })
+}
+
+/// The menu of a place in the sidebar, or of a folder that is pinned there.
+pub fn place_menu(mut ui: strata.ui.Ui, mut app: strata.view.App, at: strata.fs.Location, x: f64, y: f64) needs { strata.sys.Sys, std.sys.Threads } {
+    let tab = if app.win.tabs.is_empty() { 0 } else { app.win.tabs[app.win.at].number }
+    let items: Vec<strata.ui.MenuItem> = [row(app.keys, "folder-in-tab"), strata.ui.line()]
+    if at.is_network_root() { items.push(row(app.keys, "connect")) }
+    items.push(row(app.keys, "unpin"))
+    if !at.remote { items.push(row(app.keys, "customize")) }
+    items.push(row(app.keys, "folder-properties"))
+    if at.is_trash_root() { items.push(strata.ui.line()); items.push(row(app.keys, "empty-trash", danger: true)) }
+    ui.open_menu(strata.ui.id(MENU), x, y, items, least: (230.0 * ui.look.ui_compact.size / 13.0).round())
+    app.act.menu = .Some(Opened { s: Scene { tab, depth: 0, items: [folder_item(at)], at: at.clone() } })
+}
+
+priv fn facts_of(app: strata.view.App, s: Scene) -> Facts {
+    Facts {
+        folder: .Some(s.at.clone()), filtering: s.filtering, can_create: s.can_create() && !s.filtering, read_only: s.read_only, can_trash: s.can_trash, can_delete: s.can_delete,
+        previews: has_preview(app, s.items[0]), remote: s.items.all(|i| on_server(i.at) && !i.at.is_administrator()), items: s.items.clone(),
+    }
+}
+priv fn ground_of(ui: strata.ui.Ui, app: strata.view.App, s: Scene) -> Ground needs { strata.sys.Sys } {
+    Ground {
+        has_entries: s.has_entries, can_create: s.can_create(), can_paste: may_paste(ui, s), has_files: ui.can_paste(strata.ui.file_kinds()), hidden_shown: app.saved.now.show_hidden,
+        administrator: app.win.tabs[app.win.at].b.options.administrator, at: s.at.clone(),
+    }
+}
+
+/// Pictures and text can be looked at, and what may turn out to be text.
+priv fn has_preview(app: strata.view.App, i: Item) -> bool {
+    if !i.entry.is_file() { return false }
+    let kind = app.files.types.of_name(i.at.name() ?? [])
+    kind.starts_with("image/") || kind == "application/octet-stream" || app.files.types.is_a(kind, "text/plain")
+}
+
+/// Shows the open menu and does what was chosen in it.
+fn show_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.act.menu is .None { return }
+    let id = strata.ui.id(MENU)
+    let .Some(action) = ui.menu(id) else { return }
+    let .Some(m) = std.mem.replace(mut app.act.menu, .None) else { return }
+    let Opened { s, .. } = move m
+    if !act(mut ui, mut app, s, action) { ui.toast(strata.words.t("Unable to complete operation"), danger: true) }
+}
+
+/// Does one of the actions of the menus. False when it can't be done.
+fn act(mut ui: strata.ui.Ui, mut app: strata.view.App, move s: Scene, action: str) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let t = tab_at(app, s.tab) ?? return false
+    match action {
+        "copy" => { put_files(mut ui, mut app, places_of(s.items), false); true },
+        "cut" => cut(mut ui, mut app, s),
+        "copy-path" => { put_text(mut ui, mut app, paths_text(s.about())); true },
+        "copy-name" => { put_text(mut ui, mut app, names_text(s.about())); true },
+        "open" => { open_items(mut ui, mut app, s); true },
+        "run" => { ask_to_run(mut app, s.tab, s.items[0]); true },
+        "terminal" => { open_terminal_at(mut app, s.tab, s.about()[0].at); true },
+        "open-in-tab" => { for i in s.about() { if i.is_folder() { app.todo.push(.NewTab { to: i.at.clone(), behind: false }) } }; true },
+        "open-in-window" => { for i in s.about() { if i.is_folder() { app.todo.push(.NewWindow { to: i.at.clone() }) } }; true },
+        "open-as-administrator" => {
+            let .Some(to) = s.at.as_administrator() else { return false }
+            app.win.tabs[t].b.go_to(to)
+            true
+        },
+        "open-file-location" => {
+            let .Some(up) = s.items[0].at.parent() else { return false }
+            let _ = app.win.tabs[t].b.reveal(up, [s.items[0].at.clone()], app.files.types)
+            true
+        },
+        "select-all" => app.run(mut ui, .SelectAll),
+        "refresh" => { app.win.tabs[t].b.refresh(s.depth); true },
+        "hidden" => app.run(mut ui, .HiddenFiles),
+        "preview" => { went(mut ui, mut app, t, .Preview { at: s.items[0].at.clone(), automatic: false }); true },
+        _ => false,
+    }
+}
+
+/// The items, or the folder when there are none.
+fn Scene.about(s: Scene) -> Vec<Item> needs { strata.sys.Sys } { if s.items.is_empty() { [folder_item(s.at)] } else { s.items.clone() } }
+
+priv fn cut(mut ui: strata.ui.Ui, mut app: strata.view.App, s: Scene) -> bool needs { strata.sys.Sys } {
+    if s.items.is_empty() || s.away || !s.items.all(|i| can_remove(i.at)) { return false }
+    if refuse_read_only(mut app, s) { return true }
+    put_files(mut ui, mut app, places_of(s.items), true)
+    true
+}
+
+/// Says that the folder takes no changes, if that is so.
+fn refuse_read_only(mut app: strata.view.App, s: Scene) -> bool needs { strata.sys.Sys } {
+    if !s.read_only { return false }
+    trouble(mut app, s.tab, strata.words.t("Unable to complete operation"), strata.words.t1("%{name}: This location is read-only.", "name", s.at.display_name()))
+    true
+}
+fn trouble(mut app: strata.view.App, tab: u64, title: str, text: str) { app.ask.tell(tab, strata.view.ask.Trouble { title: title.clone(), text: text.clone() }) }

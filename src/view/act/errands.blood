@@ -1,0 +1,119 @@
+/// What the disk or another program has to answer before something opens: each on a thread of its
+/// own, so that a folder that hangs holds up nothing else.
+namespace strata.view.act
+
+enum Errand {
+    Terminal { what: Shell, preferred: str },
+    /// Runs a program or script itself.
+    Program { path: Vec<u8>, preferred: str },
+    /// Opens files with the programs for them.
+    Open { files: Vec<strata.fs.Location> },
+}
+
+enum Back {
+    Nothing,
+    /// A program with this number runs now.
+    Started(i32),
+    /// A title and what is wrong.
+    Trouble(str, str),
+}
+
+priv struct Mail {
+    back: Vec<(u64, u64, Back)> = [],
+    /// Threads that were still at it when the crew was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, id: u64, tab: u64, errand: Errand }
+
+linear struct Crew {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when something came back.
+    ready: i32,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u64 = 0,
+}
+
+fn Crew.new() -> Crew needs { strata.sys.Sys } {
+    let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    Crew { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), ready, threads: Vec.new_linear() }
+}
+
+/// Answers the number that comes back with the answer. `tab` is where its errors are shown.
+fn Crew.send(mut c: Crew, tab: u64, move errand: Errand) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    c.last += 1
+    let h = Hand { mail: c.mail.share(), ready: c.ready, id: c.last, tab, errand }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("errand"), stack_bytes: .Some(262144) }, { move h => go(move h) }) {
+        .Ok(t) => c.threads.push_linear(move t),
+        .Err(e) => {
+            // No thread to be had: the answer is that it didn't work.
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, id, .. } = move arg
+            std.sync.Shared.with_mutex(mail, { mut m => m.back.push((id, tab, .Trouble(strata.words.t("Unable to open item"), strata.words.error(strata.sys.EAGAIN)))) })
+            ring(c.ready)
+            std.sync.Shared.release_mutex_with(move mail, { move m => shut(move m) })
+        },
+    }
+    c.last
+}
+
+fn Crew.take(mut c: Crew) -> Vec<(u64, u64, Back)> needs { strata.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(c.ready, mut b)
+    let out: Vec<(u64, u64, Back)> = std.sync.Shared.with_mutex(c.mail, { mut m => std.mem.take(mut m.back) })
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !c.threads.is_empty_linear() {
+        let t = c.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut c.threads, move still)
+    old.drain_with({ move t => t.join() })
+    out
+}
+
+/// Doesn't wait for what is still going on.
+fn Crew.close(move c: Crew) needs { strata.sys.Sys } {
+    let Crew { mail, threads, .. } = move c
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    std.sync.Shared.release_mutex_with(move mail, { move m => shut(move m) })
+}
+
+/// The last to go. When that is a thread that was left behind, it can't wait for itself, so it sleeps
+/// until the program ends.
+priv fn shut(move m: Mail) needs { strata.sys.Sys } {
+    let Mail { left, .. } = move m
+    while !left.is_empty_linear() {
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+    }
+    left.drain_with({ move t => t.join() })
+}
+
+priv fn ring(fd: i32) needs { strata.sys.Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(fd, one)
+}
+
+priv fn go(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, id, tab, errand } = move h
+    let back = errand.run()
+    std.sync.Shared.with_mutex(mail, { mut m => m.back.push((id, tab, back)) })
+    ring(ready)
+    std.sync.Shared.release_mutex_with(move mail, { move m => shut(move m) })
+}
+
+priv fn Errand.run(move e: Errand) -> Back needs { strata.sys.Sys } {
+    match move e {
+        .Terminal { what, preferred } => open_terminal(what, preferred).told("Unable to open terminal"),
+        .Program { path, preferred } => run_program(path, preferred).told("Unable to run program"),
+        .Open { files } => .Trouble(strata.words.t("Unable to open file"), strata.words.t("No application is registered for this file")),
+    }
+}
+
+/// A program that was to be started: its number, or why it wasn't.
+struct Start { pid: i32 = 0, why: str = "" }
+fn Start.told(s: Start, title: str) -> Back needs { strata.sys.Sys } { if s.why.is_empty() { .Started(s.pid) } else { .Trouble(strata.words.t(title), s.why.clone()) } }
