@@ -22,8 +22,6 @@ pub linear struct State {
     pins: Vec<(u64, Vec<strata.fs.Pin>, Option<strata.fs.SaveError>)> = [],
     /// How many prompts there have been.
     prompts: u64 = 0,
-    /// What a prompt has made; its name isn't asked for again.
-    made: Option<strata.fs.Location> = .None,
 }
 
 /// What belongs to one window: `app.win.find`.
@@ -47,6 +45,8 @@ pub struct Here {
     lookup: Lookup = Lookup {},
     /// The filter to go back to when a search ends.
     saved: Option<str> = .None,
+    /// Whether the 10xer mode was on in the last pass.
+    tenxer: Option<bool> = .None,
 }
 
 pub fn State.new(activity: strata.fs.Activity) -> State needs { strata.sys.Sys, std.sys.Threads } {
@@ -65,14 +65,32 @@ pub struct Marks {
     pub enter: u32 = strata.fs.browser.NONE,
     /// Rows have a second line with their folder: see `below`.
     pub paths: bool = false,
+    /// What names are searched for: with the search in subfolders, or in the 10xer mode.
+    priv terms: strata.fs.search.Terms = strata.fs.search.Terms {},
+    /// The letters that `/` looks for. Every place in the name is one.
+    priv letters: Vec<u32> = [],
 }
 pub fn marks(app: strata.view.App, depth: u64) -> Marks {
     let t: view strata.view.Tab = app.win.tabs[app.win.at]
-    if !t.filter.open || t.filter.depth != depth { return Marks {} }
-    Marks { enter: t.filter.enter(t.b), paths: t.b.finds(depth) && t.mode == strata.view.Mode.Columns && app.saved.now.filter_include_subfolders }
+    let out = Marks {}
+    if app.win.find.lookup.lit { out.letters = strata.fs.browser.search_letters(app.win.find.lookup.text) }
+    if !t.filter.open || t.filter.depth != depth { return out }
+    out.enter = t.filter.enter(t.b)
+    out.paths = t.b.finds(depth) && t.mode == strata.view.Mode.Columns && if t.filter.quiet { t.filter.forced } else { app.saved.now.filter_include_subfolders }
+    if (t.filter.forced || app.keys.map == strata.desktop.keys.Map.Tenxer) && !t.filter.is_blank() { out.terms = strata.fs.search.parse_terms(t.filter.text.trim()) }
+    out
 }
 /// The parts of a name that were searched for, as bytes from and to. Nothing without a search.
-pub fn Marks.hits(m: Marks, name: str) -> Vec<(u64, u64)> { [] }
+pub fn Marks.hits(m: Marks, name: str, path: str = "") -> Vec<(u64, u64)> {
+    if !m.letters.is_empty() { return places_of(std.bytes.of_str(name), m.letters) }
+    if m.terms.want.is_empty() { return [] }
+    // A term may be found in the folder, which isn't the name's business.
+    let text = if path.ends_with(name) { path } else { name }
+    let at = text.len() - name.len()
+    let out: Vec<(u64, u64)> = []
+    for (a, z) in m.terms.marked(std.bytes.of_str(text), at) { if z > at { out.push((std.num.max(a, at) - at, z - at)) } }
+    out
+}
 
 // ---- for the footer
 
@@ -80,17 +98,54 @@ pub fn Marks.hits(m: Marks, name: str) -> Vec<(u64, u64)> { [] }
 /// this is called twice. Cuts what it needs off the right of `b`.
 pub fn pills(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box, right: bool) needs { strata.ui.Kit } {
     if right {
-        if app.keys.map == strata.desktop.keys.Map.Tenxer { let _ = pill(mut ui, mut b, "10X") }
+        if app.keys.map == strata.desktop.keys.Map.Tenxer {
+            let at = pill(mut ui, mut b, "10X")
+            ui.say(strata.ui.id("mark").with("10X"), .Label, strata.words.t1("%{mode} (experimental feature, under active development)", "mode", strata.words.t("10xer mode")), at)
+        }
         if app.win.find.armed is .Some(a) { app.win.find.mark = pill(mut ui, mut b, a.mark) }
         return
     }
     if app.win.find.flash != "" { said(mut ui, mut b, "flash", app.win.find.flash) }
+    if app.keys.map == strata.desktop.keys.Map.Tenxer && range_of(app) is .Some(r) {
+        if r == strata.fs.browser.Extend.Remove { said(mut ui, mut b, "range", strata.words.t("UNSET"), strata.words.t("Visual unset")) }
+        else { said(mut ui, mut b, "range", strata.words.t("VISUAL"), strata.words.t("Visual select")) }
+    }
+    let t: view strata.view.Tab = app.win.tabs[app.win.at]
+    if !t.filter.shows(t.b) { return }
+    if !t.filter.forced && app.keys.map != strata.desktop.keys.Map.Tenxer { return }
+    let text = if t.filter.forced { "${strata.words.t("search:")} ${t.filter.text}" } else { "${strata.words.t("filter:")} ${t.filter.text}" }
+    said(mut ui, mut b, "filter", text, text, MARK)
+    if t.filter.forced && t.b.active < t.b.columns.len() && t.b.columns[t.b.active].cursor() is .Some(id) { show_hit(mut ui, mut b, below(app, t.b.active, id)) }
 }
-priv fn said(mut ui: strata.ui.Ui, mut b: strata.ui.Box, name: str, text: str) needs { strata.ui.Kit } {
+/// At most so many letters of the filter, and of the folder that a result is in.
+priv const MARK: f64 = 40.0
+priv const FOLDER: f64 = 60.0
+priv fn range_of(app: strata.view.App) -> Option<strata.fs.browser.Extend> {
+    let t: view strata.view.Tab = app.win.tabs[app.win.at]
+    if t.b.active < t.b.columns.len() { t.b.columns[t.b.active].keys.range } else { .None }
+}
+/// Where the result with the cursor is, at the left.
+priv fn show_hit(mut ui: strata.ui.Ui, mut b: strata.ui.Box, path: str) needs { strata.ui.Kit } {
+    let st = ui.look.small.in_color(ui.look.text_muted)
+    let cut = path.rfind("/") ?? 0
+    if cut + 1 >= path.len() { cut = 0 }
+    let (folder, name) = ("${path[0..cut]}", "${path[cut..path.len()]}")
+    let all = b.w
+    let (a, z) = (std.num.min((ui.text_width(folder, st) + 0.5).ceil(), FOLDER * 0.6 * st.size), (ui.text_width(name, st) + 0.5).ceil())
+    let w = std.num.min(a + z, std.num.max(all, 0.0))
+    let at = b.cut_left(w, ui.look.lg)
+    // Both give way in proportion when there is no room.
+    let first = if a + z > 0.0 { (a * w / (a + z)).floor() } else { 0.0 }
+    if first > 0.0 { let _ = ui.label(at.trim(right: w - first), folder, st) }
+    let _ = ui.label(at.trim(left: first), name, st, .Start, true)
+    ui.say(strata.ui.id("foot").with("hit"), .Label, path, at)
+}
+priv fn said(mut ui: strata.ui.Ui, mut b: strata.ui.Box, name: str, text: str, reads: str = "", most: f64 = 0.0) needs { strata.ui.Kit } {
     let st = ui.look.small.in_color(ui.look.text_base)
-    let at = b.cut_right(std.num.min((ui.text_width(text, st) + 0.5).ceil(), std.num.max(b.w, 0.0)), ui.look.lg)
+    let w = std.num.min((ui.text_width(text, st) + 0.5).ceil(), std.num.max(b.w, 0.0))
+    let at = b.cut_right(if most > 0.0 { std.num.min(w, (most * 0.6 * st.size).ceil()) } else { w }, ui.look.lg)
     let _ = ui.label(at, text, st)
-    ui.say(strata.ui.id("foot").with(name), .Label, text, at)
+    ui.say(strata.ui.id("foot").with(name), .Label, if reads.is_empty() { text } else { reads }, at)
 }
 /// Whether the sidebar shows which key goes where: after `g`.
 pub fn shows_places(app: strata.view.App) -> bool { if app.win.find.armed is .Some(a) { a.chord == .Go || a.chord == .PreviewTop } else { false } }
@@ -115,6 +170,7 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
         .Search => { toggle_palette(mut ui, mut app, .Files); true },
         .Reference => { toggle_shortcuts(mut ui, mut app); true },
         .JumpToFolder => { toggle_palette(mut ui, mut app, .Folders); true },
+        .TenxerMode => { app.saved.now.tenxer_mode = !app.saved.now.tenxer_mode; app.save(mut ui); true },
         _ => false,
     }
 }
@@ -147,6 +203,7 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
     for number in app.windows() {
         app.turn_to(mut ui, number)
         if app.win.tabs.is_empty() { continue }
+        if follow_mode(mut ui, mut app) { changed = true }
         note_visits(mut app)
         if app.win.find.flash != "" && app.win.find.flash_until == 0 { app.win.find.flash_until = now + FLASH; changed = true }
         else if app.win.find.flash != "" && app.win.find.flash_until <= now { app.win.find.flash = ""; changed = true }
@@ -154,7 +211,6 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
         descend(mut ui, mut app)
     }
     app.turn_to(mut ui, here)
-    forget_made(mut app)
     end_lost(mut app)
     app.find.desk.start()
     changed

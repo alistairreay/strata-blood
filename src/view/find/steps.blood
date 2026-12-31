@@ -8,7 +8,13 @@ pub enum Chord { Go, Copy, Sort, Action, FolderAction, Tabs, Shelf, BookmarkSet,
 struct Line { keys: str, says: str }
 
 /// A sequence whose first key was pressed.
-struct Armed { chord: Chord, mark: str, lines: Vec<Line> }
+struct Armed {
+    chord: Chord,
+    mark: str,
+    lines: Vec<Line>,
+    /// The user's own actions, as they were then.
+    actions: strata.view.act.Numbered,
+}
 
 /// The keys that began it, as the footer shows them: "g-".
 fn Chord.mark(c: Chord, k: strata.desktop.keys.Keys) -> str needs { strata.sys.Sys } {
@@ -44,7 +50,7 @@ priv fn add(mut out: Vec<Line>, k: strata.desktop.keys.Keys, all: [(str, str)]) 
         if !shown.is_empty() { out.push(Line { keys: shown, says: strata.words.t(says) }) }
     }
 }
-fn Chord.lines(c: Chord, k: strata.desktop.keys.Keys) -> Vec<Line> needs { strata.sys.Sys } {
+fn Chord.lines(c: Chord, k: strata.desktop.keys.Keys, actions: [str] = []) -> Vec<Line> needs { strata.sys.Sys } {
     let out: Vec<Line> = []
     match c {
         .Go => { add(mut out, k, [("go.first", "First item")]); add(mut out, k, GO) },
@@ -56,12 +62,11 @@ fn Chord.lines(c: Chord, k: strata.desktop.keys.Keys) -> Vec<Line> needs { strat
         },
         .Tabs => add(mut out, k, TABS),
         .BookmarkSet => add(mut out, k, [("=a–z", "Save bookmark")]),
-        .Action => {
-            // The user's own actions come first, when there are any.
-            add(mut out, k, [("=1–9 / 0", "No matching actions")])
-            add(mut out, k, ACTIONS)
+        .Action | .FolderAction => {
+            for i in 0..actions.len() { out.push(Line { keys: "${(i + 1) % 10}", says: actions[i].clone() }) }
+            if actions.is_empty() { add(mut out, k, [("=1–9 / 0", "No matching actions")]) }
+            if c == Chord.Action { add(mut out, k, ACTIONS) }
         },
-        .FolderAction => add(mut out, k, [("=1–9 / 0", "No matching actions")]),
         .Shelf | .BookmarkGo => {},
     }
     out
@@ -69,9 +74,10 @@ fn Chord.lines(c: Chord, k: strata.desktop.keys.Keys) -> Vec<Line> needs { strat
 
 /// Waits for the next key of a sequence.
 fn arm(mut app: strata.view.App, chord: Chord) needs { strata.sys.Sys } {
-    let lines = chord.lines(app.keys)
+    let actions = if chord == Chord.Action || chord == Chord.FolderAction { strata.view.act.numbered(app, chord == Chord.FolderAction) } else { strata.view.act.Numbered { background: false } }
+    let lines = chord.lines(app.keys, actions.names)
     if chord == Chord.BookmarkGo { for (letter, at) in app.win.find.letters.all { lines.push(Line { keys: letter.clone(), says: at.display() }) } }
-    app.win.find.armed = .Some(Armed { chord, mark: chord.mark(app.keys), lines })
+    app.win.find.armed = .Some(Armed { chord, mark: chord.mark(app.keys), lines, actions })
 }
 /// The shelf's lines depend on what is there.
 fn arm_shelf(ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
@@ -91,6 +97,7 @@ fn disarm(mut app: strata.view.App) -> bool {
 fn follow_up(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
     let .Some(a) = app.win.find.armed else { return false }
     let chord = a.chord
+    let actions = if std.mem.take(mut app.win.find.armed) is .Some(a) { a.actions } else { strata.view.act.Numbered { background: false } }
     let _ = disarm(mut app)
     ui.again()
     if app.keys.is(p, .Settings) { return false }
@@ -99,8 +106,8 @@ fn follow_up(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.k
         .Go | .PreviewTop => go(mut ui, mut app, p, chord),
         .Copy => copy_as(mut ui, mut app, p),
         .Sort => sort_by(mut app, p),
-        .Action => action(mut ui, mut app, p),
-        .FolderAction => p.digit_in(strata.desktop.keys.ACTIONS_FOLDER_NUMBERS) >= 0 && numbered(mut ui, mut app, p.digit_in(strata.desktop.keys.ACTIONS_FOLDER_NUMBERS)),
+        .Action => action(mut ui, mut app, p, move actions),
+        .FolderAction => own_action(mut app, p.digit_in(strata.desktop.keys.ACTIONS_FOLDER_NUMBERS), move actions),
         .Tabs => tab(mut ui, mut app, p),
         .Shelf => run_step(mut ui, mut app, p, .Shelf),
         .BookmarkSet => save_letter(mut app, p),
@@ -166,7 +173,7 @@ priv fn tab(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.ke
     true
 }
 
-priv fn action(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+priv fn action(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press, move actions: strata.view.act.Numbered) -> bool needs { strata.ui.Kit, std.sys.Threads } {
     if app.keys.step(p, .Actions) is .Some(c) {
         if c == strata.desktop.keys.Command.ActionsFolder { arm(mut app, .FolderAction); return true }
         if app.run(mut ui, c) { return true }
@@ -179,14 +186,12 @@ priv fn action(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop
         flash(mut app, strata.words.t(why))
         return true
     }
-    let digit = p.digit_in(strata.desktop.keys.ACTIONS_NUMBERS)
-    digit >= 0 && numbered(mut ui, mut app, digit)
+    own_action(mut app, p.digit_in(strata.desktop.keys.ACTIONS_NUMBERS), move actions)
 }
-/// One of the user's own actions, by its number.
-priv fn numbered(mut ui: strata.ui.Ui, mut app: strata.view.App, digit: i32) -> bool needs { strata.ui.Kit, std.sys.Threads } {
-    let slot = if digit == 0 { 10u32 } else { digit.to_u32() }
-    for s in strata.desktop.keys.COMMANDS { if s.command.action_slot() == slot { if app.run(mut ui, s.command) { return true } } }
-    flash(mut app, strata.words.t1("No action %{digit}", "digit", "$digit"))
+/// One of the user's own actions, by its digit; the tenth has the 0.
+priv fn own_action(mut app: strata.view.App, digit: i32, move actions: strata.view.act.Numbered) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if digit < 0 { return false }
+    flash(mut app, strata.view.act.run_numbered(mut app, actions, ((digit + 9) % 10).to_u64()))
     true
 }
 

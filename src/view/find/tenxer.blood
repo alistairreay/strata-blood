@@ -1,26 +1,283 @@
 /// The 10xer mode: single keys do everything while the files have the keyboard.
 namespace strata.view.find
 
-/// Reads a key before commands are looked up: letters that jump to a name, sequences of keys and the
-/// 10xer mode.
+/// Reads a key before commands are looked up: letters that jump to a name.
 pub fn key(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
-    if p.modifier || ui.is_typing() || ui.any_open() { return false }
-    if app.win.find.jumping { ui.again(); return disarm(mut app) }
+    if p.modifier || ui.is_typing() || ui.any_open() || app.keys.map == strata.desktop.keys.Map.Tenxer { return false }
+    if (p.modifiers() & ~(strata.desktop.keys.SHIFT | strata.desktop.keys.SUPER)) == 0 && p.key == strata.desktop.keys.BACKSPACE && strata.view.files.has_keys(ui, app) { climb(mut app); ui.again(); return true }
+    letter(mut ui, mut app, p)
+}
+
+/// The 10xer mode has each key first, before any part of the window is shown.
+pub fn early(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(k) = ui.stroke() else { return }
+    if app.keys.map != strata.desktop.keys.Map.Tenxer || ui.is_typing() || ui.any_open() || app.win.tabs.is_empty() { return }
+    let p = app.keys.read(strata.view.pressed(k), false)
+    if p.modifier || p.is_void() || !stage(mut ui, mut app, p) { return }
+    ui.take_key()
+    ui.again()
+}
+
+/// Where the keyboard is.
+@derive(Copy, Eq)
+priv enum Place { Files, Side, Preview, Bar }
+priv fn place_of(ui: strata.ui.Ui, app: strata.view.App) -> Place needs { strata.sys.Sys } {
+    if strata.view.files.has_keys(ui, app) { .Files } else if preview_has_keys(ui, app) { .Preview }
+    else if strata.view.shell.side_has_keys(ui, app) { .Side } else { .Bar }
+}
+
+priv const HARD: u32 = strata.desktop.keys.CTRL | strata.desktop.keys.ALT | strata.desktop.keys.SUPER
+/// The letters that stand for an arrow, and not the arrow.
+priv const BY_LETTER: strata.desktop.keys.Loose = strata.desktop.keys.Loose { others: .Only }
+priv const SHIFTED: strata.desktop.keys.Loose = strata.desktop.keys.Loose { with: strata.desktop.keys.SHIFT }
+priv const USUAL: strata.desktop.keys.Loose = strata.desktop.keys.Loose { map: .Some(.Default) }
+
+priv fn is_plain(p: strata.desktop.keys.Press, key: u32) -> bool { p.key == key && p.modifiers() == 0 }
+/// A letter or a sign, as opposed to a shortcut.
+priv fn is_text(p: strata.desktop.keys.Press) -> bool { p.text() > ' ' && p.modifiers() & HARD == 0 }
+
+/// True if nobody else gets the key.
+priv fn stage(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if app.win.find.jumping { return disarm(mut app) }
     if app.win.find.armed is .Some(_) { return follow_up(mut ui, mut app, p) }
-    if app.keys.map != strata.desktop.keys.Map.Tenxer { return letter(mut ui, mut app, p) }
-    if !strata.view.files.has_keys(ui, app) { return false }
-    begins(mut ui, mut app, p)
+    if app.keys.is(p, .CloseWindow) { return app.run(mut ui, .CloseWindow) }
+    let at = place_of(ui, app)
+    if at == .Side { if in_side(mut ui, mut app, p) is .Some(taken) { return taken } }
+    if at == .Bar { if in_bar(mut ui, mut app, p) is .Some(taken) { return taken } }
+    if app.keys.is(p, .Escape, SHIFTED) { step_back(mut ui, mut app); return true }
+    if at == .Preview { if in_preview(mut ui, mut app, p) is .Some(taken) { return taken } }
+    if at == .Side || at == .Bar {
+        if is_text(p) { strata.view.files.focus(mut ui, app); at = .Files }
+        else { for c in [strata.desktop.keys.Command.HiddenFiles, .HistoryBack, .HistoryForward] { if app.keys.is(p, c) { let _ = app.run(mut ui, c); return true } } }
+    }
+    if at == .Files { if in_listing(mut ui, mut app, p) { return true } }
+    if at != .Preview {
+        if app.keys.is(p, .FocusNext) { if at == .Files { ui.focus(strata.view.shell.toggle_id(), true) } else { strata.view.files.focus(mut ui, app) }; return true }
+        if app.keys.is(p, .FocusPrevious) { if at != .Files { strata.view.files.focus(mut ui, app) }; return true }
+    }
+    // What these keys do otherwise has other keys in this mode.
+    if app.keys.is(p, .TabNew) { return true }
+    for c in [strata.desktop.keys.Command.Duplicate, .Filter, .Sidebar, .Rename, .ArrowScope, .JumpToFolder] { if app.keys.is(p, c, USUAL) && !app.keys.is(p, c) { return true } }
+    false
+}
+
+// ---- beside the files
+
+/// Letters move in the sidebar as arrows do. Nothing if the key means there what it means elsewhere.
+priv fn in_side(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> Option<bool> needs { strata.ui.Kit } {
+    if app.keys.is(p, .ContextMenu) { return .Some(false) }
+    if app.keys.is(p, .SidebarFocus) || p.modifiers() & HARD != 0 { return .None }
+    if p.modifiers() & strata.desktop.keys.SHIFT != 0 && !app.keys.is(p, .FocusPrevious) { return .Some(true) }
+    if app.keys.is(p, .Left) || is_plain(p, strata.desktop.keys.BACKSPACE) { strata.view.files.focus(mut ui, app); return .Some(true) }
+    if app.keys.is(p, .Enter) || is_plain(p, strata.desktop.keys.SPACE) { return .Some(false) }
+    for (c, sym) in [(strata.desktop.keys.Command.Right, strata.ui.RETURN), (.Down, strata.ui.DOWN), (.Up, strata.ui.UP)] {
+        if app.keys.is(p, c, BY_LETTER) { ui.turn_key(sym); return .Some(false) }
+    }
+    if app.keys.is(p, .Down) || app.keys.is(p, .Up) { return .Some(false) }
+    if app.keys.is(p, .Right) || app.keys.is(p, .MoveToTrash, USUAL) { return .Some(true) }
+    .None
+}
+
+/// The same for the header, the tabs and whatever else has buttons.
+priv fn in_bar(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> Option<bool> needs { strata.ui.Kit } {
+    if p.modifiers() & HARD != 0 { return .None }
+    if p.modifiers() & strata.desktop.keys.SHIFT != 0 && !app.keys.is(p, .FocusPrevious) { return .Some(true) }
+    if app.keys.is(p, .Left, BY_LETTER) || app.keys.is(p, .Down, BY_LETTER) { strata.view.files.focus(mut ui, app); return .Some(true) }
+    if app.keys.is(p, .Enter) || is_plain(p, strata.desktop.keys.SPACE) { return .Some(false) }
+    if app.keys.is(p, .MoveToTrash, USUAL) { return .Some(true) }
+    .None
+}
+
+/// Commands that have nothing to do with where the keyboard is.
+priv const PASS: [strata.desktop.keys.Command; 20] = [
+    .Reference, .Refresh, .Search, .JumpToFolder, .ArrowScope, .Location, .Settings, .Sidebar, .ViewColumns, .ViewIcons, .ViewList, .TextLarger,
+    .TextSmaller, .TextReset, .SidebarFocus, .TenxerMode, .OpenShelf, .Undo, .Redo, .MediaPlayPause,
+]
+/// Commands for the files, which get the keyboard back with them.
+priv const RETURN: [strata.desktop.keys.Command; 37] = [
+    .Go, .JumpVisited, .Filter, .SearchSubfolders, .RepeatFind, .Find, .JumpRecent, .RepeatFindReversed, .FindBackward, .HistoryBack, .HistoryForward,
+    .ParentFolder, .Open, .Yank, .YankCut, .PasteKeepBoth, .MoveToTrash, .Create, .CopyAs, .Rename, .ContextMenu, .Unyank, .PasteReplace, .DeletePermanently,
+    .OpenWith, .MoveTo, .CopyTo, .Restore, .SortBy, .Actions, .HiddenFiles, .Properties, .Copy, .Cut, .Paste, .NewFolder, .Enter,
+]
+
+priv fn in_preview(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> Option<bool> needs { strata.ui.Kit, std.sys.Threads } {
+    for c in [strata.desktop.keys.Command.ScrollPreviewDown, .ScrollPreviewUp] { if app.keys.is(p, c) { let _ = app.run(mut ui, c); return .Some(true) } }
+    let text = preview_is_text(app)
+    if text && app.keys.is(p, .Go) { arm(mut app, .PreviewTop); return .Some(true) }
+    if app.keys.is(p, .Shelf) { arm(mut app, .Shelf); return .Some(true) }
+    if text && app.keys.is(p, .Left) { strata.view.files.focus(mut ui, app); return .Some(true) }
+    if text && roll_preview(mut ui, app, p) { return .Some(true) }
+    if app.keys.is(p, .HiddenFiles) && !is_text(p) { let _ = app.run(mut ui, .HiddenFiles); return .Some(true) }
+    for c in PASS { if app.keys.is(p, c) { return .Some(false) } }
+    if text && (app.keys.is(p, .Copy) || app.keys.is(p, .SelectAll) || app.keys.is(p, .FindInPreview)) { return .Some(false) }
+    let back = is_plain(p, strata.desktop.keys.BACKSPACE)
+    for c in RETURN { back = back || app.keys.is(p, c) }
+    if !back { return .None }
+    strata.view.files.focus(mut ui, app)
+    .Some(in_listing(mut ui, mut app, p))
+}
+
+// ---- Escape
+
+/// Takes back one thing at a time, what is most in the way first.
+priv fn step_back(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let n = app.win.at
+    if strata.view.peek.end_glance(mut app) || app.win.tabs[n].b.close_peek() { return }
+    if searches_here(app) {
+        let _ = end_ranges(mut app) || end_light(mut app) || close_preview(mut ui, mut app) || end_search(mut ui, mut app)
+        return
+    }
+    if filters_here(app) && (end_ranges(mut app) || end_filter(mut ui, mut app)) { return }
+    if end_light(mut app) || end_ranges(mut app) || close_preview(mut ui, mut app) { return }
+    let d = app.win.tabs[n].b.active
+    if d < app.win.tabs[n].b.columns.len() && app.win.tabs[n].b.columns[d].sel.count() > 0 { app.win.tabs[n].b.columns[d].sel.clear() }
+}
+priv fn end_light(mut app: strata.view.App) -> bool { std.mem.replace(mut app.win.find.lookup.lit, false) }
+
+// ---- in the files
+
+priv const PROMPTS: [(strata.desktop.keys.Command, Wants); 10] = [
+    (.Find, .Find), (.FindBackward, .FindBackward), (.JumpVisited, .Jump), (.JumpRecent, .Recent), (.Filter, .Filter), (.SearchSubfolders, .Search),
+    (.Rename, .Rename), (.Create, .Create), (.MoveTo, .Move), (.CopyTo, .Copy),
+]
+/// Commands of other parts, and what is said when they had nothing to do.
+priv const OTHERS: [(strata.desktop.keys.Command, str); 15] = [
+    (.HiddenFiles, ""), (.OpenWith, ""), (.MoveToTrash, "Nothing to delete"), (.DeletePermanently, "Nothing to delete"), (.Yank, "Nothing to yank"),
+    (.Unyank, ""), (.PasteKeepBoth, ""), (.PasteReplace, ""), (.HistoryBack, ""), (.HistoryForward, ""), (.ParentFolder, ""), (.ThumbnailsLarger, ""),
+    (.ThumbnailsSmaller, ""), (.ScrollPreviewDown, ""), (.ScrollPreviewUp, ""),
+]
+/// Going far or turning the selection around makes no sense among what is still being found.
+priv const NOT_IN_RESULTS: [strata.desktop.keys.Command; 6] = [.FirstItem, .PageUp, .PageDown, .HalfPageUp, .HalfPageDown, .InvertSelection]
+priv const KEYS_NOT_IN_RESULTS: [u32; 3] = [strata.desktop.keys.END, strata.desktop.keys.PAGE_UP, strata.desktop.keys.PAGE_DOWN]
+
+priv fn in_listing(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if app.keys.is(p, .Preview) { look(mut ui, mut app); return true }
+    for (c, w) in PROMPTS { if app.keys.is(p, c) { begin_prompt(mut ui, mut app, w); return true } }
+    if app.keys.is(p, .RepeatFind) { find_again(mut app, false); return true }
+    if app.keys.is(p, .RepeatFindReversed) { find_again(mut app, true); return true }
+    if app.keys.is(p, .YankCut) { cut(mut ui, mut app); return true }
+    if app.keys.is(p, .Restore) { put_back(mut ui, mut app); return true }
+    for (c, nothing) in OTHERS {
+        if !app.keys.is(p, c) { continue }
+        if !app.run(mut ui, c) && !nothing.is_empty() { flash(mut app, strata.words.t(nothing)) }
+        return true
+    }
+    let icons = app.win.tabs[app.win.at].mode == .Icons
+    if !icons && app.keys.is(p, .Left) { if !end_search(mut ui, mut app) { climb(mut app) }; return true }
+    if is_plain(p, strata.desktop.keys.BACKSPACE) { climb(mut app); return true }
+    if !icons && app.keys.is(p, .Right) { go_in(mut ui, mut app); return true }
+    if !icons && (app.keys.is(p, .Enter) || app.keys.is(p, .Open)) && go_into_open(mut app) { return true }
+    if begins(mut app, p) { return true }
+    if app.keys.is(p, .Open) { return strata.view.files.obey(mut ui, mut app, .Activate) }
+    if searches_here(app) {
+        for c in NOT_IN_RESULTS { if app.keys.is(p, c) { return true } }
+        for key in KEYS_NOT_IN_RESULTS { if is_plain(p, key) { return true } }
+    }
+    false
 }
 
 /// The first key of a sequence.
-priv fn begins(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+priv fn begins(mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.sys.Sys, std.sys.Threads } {
     let .Some(g) = app.keys.trigger(p) else { return false }
-    ui.again()
     match g {
         .Go => arm(mut app, .Go), .CopyAs => arm(mut app, .Copy), .Sort => arm(mut app, .Sort), .Actions => arm(mut app, .Action),
         .Shelf => arm_shelf(ui, mut app), .Tabs => arm(mut app, .Tabs), .BookmarkSet => arm(mut app, .BookmarkSet), .BookmarkGo => arm_letters(mut app),
     }
     true
+}
+
+/// Backspace and `h`: closes the column with the keyboard, or goes to the folder above.
+fn climb(mut app: strata.view.App) {
+    let n = app.win.at
+    let d = app.win.tabs[n].b.active
+    if app.win.tabs[n].mode != .Columns { app.win.tabs[n].b.go_up(); return }
+    if d > 0 { app.win.tabs[n].b.close_from(d); return }
+    let up: Option<strata.fs.Location> = if app.win.tabs[n].b.at(0) is .Some(at) { at.parent() } else { .None }
+    if up is .Some(at) { app.win.tabs[n].b.go_above(at) }
+}
+
+/// The entry with the cursor, in the folder that has the keyboard, and whether it is a folder.
+priv fn under_cursor(app: strata.view.App) -> Option<(u64, u32, bool)> {
+    let t: view strata.view.Tab = app.win.tabs[app.win.at]
+    if t.b.active >= t.b.columns.len() { return .None }
+    let id = t.b.columns[t.b.active].cursor() ?? return .None
+    .Some((t.b.active, id, t.b.columns[t.b.active].list.entries[id.to_u64()].is_folder()))
+}
+
+/// `l`: into the folder, or into the preview of the file.
+priv fn go_in(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let n = app.win.at
+    if under_cursor(app) is .Some((d, id, folder)) {
+        if folder {
+            let _ = end_ranges(mut app)
+            if app.win.tabs[n].mode == .Columns { app.win.tabs[n].b.activate(d, id, true) } else { app.win.tabs[n].b.activate_in_place(d, id, true) }
+            return
+        }
+        if has_preview(app, d, id) { open_preview(mut ui, mut app, true); return }
+    }
+    flash(mut app, strata.words.t("Nothing to preview"))
+}
+
+/// Return and `o` on a folder whose column is open: into that one.
+priv fn go_into_open(mut app: strata.view.App) -> bool {
+    let n = app.win.at
+    let .Some((d, id, folder)) = under_cursor(app) else { return false }
+    if !folder || app.win.tabs[n].mode != .Columns || app.win.tabs[n].b.finds(d) { return false }
+    let at = app.win.tabs[n].b.columns[d].list.location(id)
+    if !app.win.tabs[n].b.is_open_child(d, at) { return false }
+    let _ = end_ranges(mut app)
+    app.win.tabs[n].b.activate(d, id, true)
+    true
+}
+
+/// `i`: shows a folder beside the files or the preview of a file, and stays where it is.
+priv fn look(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let n = app.win.at
+    let .Some((d, id, folder)) = under_cursor(app) else { return }
+    if folder {
+        if app.win.tabs[n].mode == .Columns { let at = app.win.tabs[n].b.columns[d].list.location(id); app.win.tabs[n].b.show_child(d, at) } else { strata.view.peek.toggle_glance(mut ui, mut app) }
+        return
+    }
+    if close_preview(mut ui, mut app) { return }
+    if has_preview(app, d, id) { open_preview(mut ui, mut app, false) } else { flash(mut app, strata.words.t("Nothing to preview")) }
+}
+
+priv fn cut(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let items = targets_here(app)
+    if items.is_empty() { flash(mut app, strata.words.t("Nothing to cut")) }
+    else if !items.all(|i| strata.view.act.can_remove(i.at)) || !app.run(mut ui, .YankCut) { flash(mut app, strata.words.t("Can’t cut these items")) }
+}
+priv fn put_back(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let .Some(s) = strata.view.act.scene_here(app) else { return }
+    s.items = targets_here(app)
+    if s.items.is_empty() { flash(mut app, strata.words.t("Nothing to restore")); return }
+    if !strata.view.act.restore(mut app, s, ui.now) { flash(mut app, strata.words.t("Only items in Trash can be restored")) }
+}
+
+// ---- on and off
+
+/// Notices in each window that the mode was switched, here, in the settings or by another program.
+fn follow_mode(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let on = app.keys.map == strata.desktop.keys.Map.Tenxer
+    let was = std.mem.replace(mut app.win.find.tenxer, .Some(on))
+    if (was ?? on) == on { return false }
+    if !on { end_mode(mut ui, mut app) }
+    true
+}
+/// Nothing of the mode stays behind.
+priv fn end_mode(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    let _ = disarm(mut app)
+    let back = in_prompt(ui, app) || preview_has_keys(ui, app)
+    shut_prompt(mut app)
+    app.win.find.lookup = Lookup {}
+    app.win.find.saved = .None
+    let _ = strata.view.peek.end_glance(mut app)
+    for n in 0..app.win.tabs.len() {
+        let _ = app.win.tabs[n].b.close_peek()
+        for d in 0..app.win.tabs[n].b.columns.len() { app.win.tabs[n].b.columns[d].keys.range = .None }
+        if app.win.tabs[n].filter.quiet { let next = app.win.tabs[n].filter.end(mut app.win.tabs[n].b, app.files.types); drop_question(mut app, next.drop) }
+    }
+    if back { strata.view.files.focus(mut ui, app) }
 }
 
 /// `g` and Space: a prompt for a path.
