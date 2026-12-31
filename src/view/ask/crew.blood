@@ -1,0 +1,102 @@
+/// What dialogs have to ask the disks. Each question gets a thread of its own, so a disk that hangs
+/// holds up only its own dialog, which can be closed meanwhile.
+namespace strata.view.ask
+
+enum Job {
+    /// The folders with what was thrown away.
+    Trash,
+}
+enum Found {
+    Trash(Vec<Vec<u8>>),
+}
+
+priv struct Mail {
+    found: Vec<(u64, Found)> = [],
+    /// Threads that were still at it when the program ended.
+    left: Vec<std.sys.Thread<()>>,
+}
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, id: u64, job: Job }
+
+pub linear struct Crew {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when an answer is there.
+    ready: i32 = -1,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u64 = 0,
+}
+
+pub fn Crew.new() -> Crew { Crew { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), threads: Vec.new_linear() } }
+
+/// Answers a number that the answer comes with; 0 when no thread could be had.
+fn Crew.ask(mut c: Crew, move job: Job) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    if c.ready < 0 { c.ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+    c.last += 1
+    let h = Hand { mail: c.mail.share(), ready: c.ready, id: c.last, job }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("dialog"), stack_bytes: .Some(262144) }, { move h => work(move h) }) {
+        .Ok(t) => { c.threads.push_linear(move t); c.last },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+            0
+        },
+    }
+}
+
+fn Crew.take(mut c: Crew) -> Vec<(u64, Found)> needs { strata.sys.Sys } {
+    if c.threads.is_empty_linear() { return [] }
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(c.ready, mut b)
+    let out: Vec<(u64, Found)> = std.sync.Shared.with_mutex(c.mail, { mut m => std.mem.take(mut m.found) })
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !c.threads.is_empty_linear() {
+        let t = c.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut c.threads, move still)
+    old.drain_with({ move t => t.join() })
+    out
+}
+
+/// Doesn't wait for what is still going on.
+pub fn Crew.close(move c: Crew) needs { strata.sys.Sys } {
+    let Crew { mail, threads, .. } = move c
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+
+/// The last to go. When that is a thread that was left behind it can't wait for itself, so it sleeps
+/// until the program ends.
+priv fn close_mail(move m: Mail) needs { strata.sys.Sys } {
+    let Mail { left, .. } = move m
+    while !left.is_empty_linear() {
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+    }
+    left.drain_with({ move t => t.join() })
+}
+
+priv fn work(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, id, job } = move h
+    let found: Found = match move job {
+        .Trash => .Trash(trash_files()),
+    }
+    std.sync.Shared.with_mutex(mail, { mut m => m.found.push((id, found)) })
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(ready, one)
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+
+priv fn trash_files() -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    for d in strata.fs.trash_dirs(strata.fs.Mounts.read()) {
+        let p = strata.fs.join_path(d.path, "files")
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, p, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 { out.push(p) }
+    }
+    out
+}

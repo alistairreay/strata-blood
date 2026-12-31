@@ -4,23 +4,123 @@ namespace strata.view.ask
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
 pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
-    if app.ask.open.is_empty() { return }
+    if app.ask.open.is_empty() && app.ask.shut.is_empty() { return }
     app.ask.keep_tabs(tabs_of(app))
-    // Until its dialog is written, nothing happens that was asked about.
-    while app.ask.open.len() > 0 { let id = app.ask.open[0].id; app.ask.settle(id, app.ask.no(id)) }
+    // Those above are declared within those below, which so get no keys.
+    let sheets: Vec<Sheet> = []
+    let ids: Vec<strata.ui.Id> = []
+    for over in [false, true] {
+        let .Some(n) = app.ask.shown(over) else { continue }
+        let .Some(o) = app.ask.open.try_remove(n) else { continue }
+        if o.at.fresh { begin(mut app, mut o) }
+        let answer: Option<Answer> = .None
+        let id = strata.ui.id("ask").at(o.id)
+        if show_one(mut ui, mut app, id, mut o, mut answer) is .Some(s) { sheets.push(s) }
+        ids.push(id)
+        o.at.fresh = false
+        let number = o.id
+        app.ask.put(n, o)
+        if move answer is .Some(a) { app.ask.settle(number, a); ui.again() }
+    }
+    while sheets.try_pop() is .Some(s) { s.end(mut ui) }
+    // What isn't asked any more is closed, and what comes next is opened in the next pass.
+    for id in std.mem.take(mut app.ask.shut) { if !ids.contains(id) { ui.close(id); ui.again() } }
+    app.ask.shut = move ids
+    stop_sums(mut app)
+}
+
+/// Shows the dialog of a question. `answer` is what was chosen in it.
+priv fn show_one(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, mut o: Open, mut answer: Option<Answer>) -> Option<Sheet> needs { strata.ui.Kit, std.sys.Threads } {
+    let home = strata.fs.home()
+    let say = match o.q {
+        .Say(s) => return show_say(mut ui, id, s, mut o.at, mut answer),
+        .Trouble(t) => say_trouble(t),
+        .Taken(t) => say_taken(t, home, app.saved.now.dates(strata.sys.epoch())),
+        .Delete(d) => say_delete(d, o.at.total, o.at.measuring),
+        .Empty => say_empty(o.at.total),
+        .Restore(r) => say_restore(r),
+        _ => { answer = .Some(no(o.q)); return .None },
+    }
+    let out = show_say(mut ui, id, say, mut o.at, mut answer)
+    if answer is .Some(.Button(n, all)) {
+        answer = .Some(match o.q {
+            .Trouble(t) => trouble_answer(t, n),
+            .Taken(t) => taken_answer(t, n, all),
+            _ => if n + 1 == say.buttons.len() && !say.even { .Yes } else { .No },
+        })
+    }
+    out
+}
+
+/// A question is shown for the first time: what it wants to know is looked up.
+priv fn begin(mut app: strata.view.App, mut o: Open) needs { strata.sys.Sys, std.sys.Threads } {
+    match o.q {
+        .Delete(d) => if d.way != .Trash {
+            let paths: Vec<Vec<u8>> = []
+            for i in d.items { if i.at.path() is .Some(p) { paths.push(p.to_vec()) } else { o.at.partly = true } }
+            if paths.is_empty() { return }
+            o.at.measuring = true
+            o.at.sum = app.files.sum(paths)
+        },
+        .Empty => o.at.job = app.hands.ask(.Trash),
+        _ => (),
+    }
 }
 
 /// Does a command if it is one of this part's and can be done now.
 pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
 
 /// Takes what `strata.fs.Files` found out, if this part asked for it; else gives it back.
-pub fn hear(mut app: strata.view.App, move e: strata.fs.Event) -> Option<strata.fs.Event> { .Some(e) }
+pub fn hear(mut app: strata.view.App, move e: strata.fs.Event) -> Option<strata.fs.Event> needs { strata.sys.Sys } {
+    if e is .Summed { id, sum, done } {
+        for i in 0..app.ask.open.len() {
+            if app.ask.open[i].at.sum != id { continue }
+            if done { app.ask.summed(i, sum) }
+            return .None
+        }
+    }
+    .Some(e)
+}
+
+/// Everything was added up that question `i` is about.
+fn State.summed(mut s: State, i: u64, move sum: strata.fs.Summary) needs { strata.sys.Sys } {
+    let id = s.open[i].id
+    s.open[i].at.sum = 0
+    s.open[i].at.measuring = false
+    sum.unreadable = sum.unreadable || s.open[i].at.partly
+    if s.open[i].q is .Empty {
+        if sum.items == 0 {
+            if sum.unreadable { s.tell(s.open[i].tab, Trouble { title: strata.words.t("Unable to read Trash") }) }
+            s.settle(id, .No)
+            return
+        }
+    }
+    s.open[i].at.total = .Some(sum)
+}
 
 /// What its background work is waited for with, when it wants to be called at the latest, and that
 /// call: it answers whether anything shown has changed.
-pub fn fds(app: strata.view.App) -> Vec<i32> { [] }
+pub fn fds(app: strata.view.App) -> Vec<i32> { if app.hands.ready >= 0 { [app.hands.ready] } else { [] } }
 pub fn due(app: strata.view.App) -> i64 { std.i64.MAX }
-pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let changed = false
+    for (id, f) in move app.hands.take() {
+        changed = true
+        for i in 0..app.ask.open.len() {
+            if app.ask.open[i].at.job != id { continue }
+            app.ask.open[i].at.job = 0
+            match f {
+                .Trash(paths) => if paths.is_empty() { app.ask.settle(app.ask.open[i].id, .No) } else { app.ask.open[i].at.sum = app.files.sum(paths) },
+            }
+            break
+        }
+    }
+    stop_sums(mut app)
+    changed
+}
+
+/// Sums that nobody waits for any more.
+priv fn stop_sums(mut app: strata.view.App) { for id in std.mem.take(mut app.ask.stop) { app.files.cancel(id) } }
 
 priv fn tabs_of(app: strata.view.App) -> Vec<u64> {
     let out: Vec<u64> = []
