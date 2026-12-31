@@ -1,0 +1,239 @@
+/// Windows, and what the window manager and they tell each other.
+namespace strata.ui.x11
+
+/// Opens a window.
+pub fn Server.open(mut s: Server, with: strata.ui.wayland.Wanted) needs { strata.sys.Sys } {
+    let full = with.w == 0
+    let size = (s.pixels(if full { 1080 } else { with.w }), s.pixels(if full { 720 } else { with.h }))
+    size = (std.num.min(size.0, s.screen.w), std.num.min(size.1, s.screen.h))
+    let w = Win { number: with.number, id: s.new_id(), size, least: (with.least_w, with.least_h), deep: s.colormap != 0 }
+    // Without a border, and what is there stays in its corner when the size changes. The events are
+    // keys, buttons, the pointer, what needs drawing, being seen, the size, the focus and properties;
+    // the extension for input has its own for what it covers.
+    let events: u32 = if s.ext.input != 0 { 0x638033 } else { 0x63807f }
+    let (depth, visual) = if w.deep { (32u32, s.screen.clear) } else { (s.screen.depth, s.screen.visual) }
+    let map = s.colormap
+    if !w.deep { map = s.new_id(); let _ = s.call(78, 0, [map, s.screen.root, visual]) }
+    let _ = s.call(1, depth, [w.id, s.screen.root, 0, both(size.0, size.1), both(0, 1), visual, 0x2818, 0, 1, events, map])
+    if s.gcs.0 == 0 && !w.deep { s.gcs.0 = s.new_id(); let _ = s.call(55, 0, [s.gcs.0, w.id, 0]) }
+    if s.gcs.1 == 0 && w.deep { s.gcs.1 = s.new_id(); let _ = s.call(55, 0, [s.gcs.1, w.id, 0]) }
+
+    let a = s.atoms.clone()
+    let protocols: Vec<u32> = [a[DELETE], a[TAKE_FOCUS], a[PING]]
+    if s.ext.sync != 0 {
+        protocols.push(a[SYNC_REQUEST])
+        w.counter = s.new_id()
+        let _ = s.call(s.ext.sync, 2, [w.counter, 0, 0])
+        s.put(w.id, a[SYNC_COUNTER], CARDINAL, [w.counter])
+    }
+    s.put(w.id, a[PROTOCOLS], ATOM, protocols)
+    s.put_bytes(w.id, WM_CLASS, STRING, "${with.app_id}\0${with.app_id}\0")
+    s.put_bytes(w.id, a[DESKTOP_FILE], a[UTF8], with.app_id)
+    s.put(w.id, a[TYPE], ATOM, [a[TYPE_NORMAL]])
+    s.put(w.id, a[PID], CARDINAL, [strata.sys.Sys.getpid().to_u32()])
+    s.put_bytes(w.id, WM_CLIENT_MACHINE, STRING, machine())
+    // The program draws its own bar.
+    s.put(w.id, a[MOTIF], a[MOTIF], [2, 0, 0, 0, 0])
+    // It takes the focus when it is given it, and is a group of its own.
+    s.put(w.id, WM_HINTS, WM_HINTS, [0x41, 1, 0, 0, 0, 0, 0, 0, w.id])
+    s.put(w.id, a[LEADER], WINDOW, [w.id])
+    s.put(w.id, a[AWARE], ATOM, [5])
+    if full { s.put(w.id, a[STATE], ATOM, [a[MAX_VERT], a[MAX_HORZ]]) }
+    let id = w.id
+    s.wins.push(move w)
+    let i = s.wins.len() - 1
+    s.hints(i)
+    s.title(with.number, with.title)
+    if s.ext.input != 0 { let _ = s.call(s.ext.input, 46, [id, 1, both(1, 1), 0x1c0072]) }
+    if s.ext.present != 0 { let e = s.new_id(); let _ = s.call(s.ext.present, 3, [e, id, 2]) }
+    // The time at which the user asked for it, so that it comes to the front.
+    let time = time_in(with.token)
+    if time == 0 { time = s.time }
+    if time != 0 { s.put(id, a[USER_TIME], CARDINAL, [time]) }
+    let _ = s.call(8, 0, [id])
+    if !s.startup.is_empty() { s.started(); s.startup = "" }
+    s.news.push((with.number, .Scale { scale: s.scale }))
+    s.size_news(i)
+    s.flush()
+}
+
+fn Server.size_news(mut s: Server, i: u64) {
+    let (w, h) = s.wins[i].size
+    s.news.push((s.wins[i].number, .Configure { w: w.to_f64() / s.scale, h: h.to_f64() / s.scale }))
+}
+fn Server.pixels(s: Server, v: i32) -> i32 { (v.to_f64() * s.scale).round().to_i32() }
+
+/// Tells the desktop that the start it announced is over.
+priv fn Server.started(mut s: Server) {
+    let text = std.bytes.Bytes.new()
+    text.push_bytes("remove: ID=${s.startup}\0")
+    let at: u64 = 0
+    while at < text.len() {
+        let e = std.bytes.Bytes.new()
+        for v in [33u32 | 8 << 8, s.desk, s.atoms[if at == 0 { STARTUP_BEGIN } else { STARTUP }]] { e.push_u32_le(v) }
+        e.push_bytes(text.view_of()[at..std.num.min(at + 20, text.len())])
+        e.resize(32, 0)
+        s.send(s.screen.root, 0x400000, e.view_of())
+        at += 20
+    }
+}
+
+/// How small it may get; the window manager keeps to it.
+fn Server.hints(mut s: Server, i: u64) {
+    let (w, h) = (s.pixels(s.wins[i].least.0).to_u32(), s.pixels(s.wins[i].least.1).to_u32())
+    s.put(s.wins[i].id, WM_NORMAL_HINTS, WM_SIZE_HINTS, [0x210, 0, 0, 0, 0, w, h, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10])
+}
+
+fn Server.at(s: Server, number: u32) -> Option<u64> { for i in 0..s.wins.len() { if s.wins[i].number == number { return .Some(i) } }; .None }
+fn Server.of(s: Server, id: u32) -> Option<u64> { for i in 0..s.wins.len() { if s.wins[i].id == id { return .Some(i) } }; .None }
+/// Out of line, or each of its many uses would be large.
+@inline(never)
+fn Server.tell(mut s: Server, id: u32, move n: strata.ui.News) { if s.of(id) is .Some(i) { s.news.push((s.wins[i].number, move n)) } }
+
+pub fn Server.close(mut s: Server, number: u32) needs { strata.sys.Sys } {
+    let .Some(i) = s.at(number) else { return }
+    if s.dragging.window == number { s.dragged(.None) }
+    if s.over.window == number { s.over = Over {} }
+    let .Some(w) = s.wins.try_remove(i) else { return }
+    if w.buffer is .Some(b) { s.drop_buffer(b) }
+    if w.counter != 0 { let _ = s.call(s.ext.sync, 6, [w.counter]) }
+    let _ = s.call(4, 0, [w.id])
+    if s.active == number { s.active = 0 }
+    s.flush()
+}
+
+pub fn Server.state(s: Server, number: u32) -> strata.ui.Frame { match s.at(number) { .Some(i) => s.wins[i].state, .None => strata.ui.Frame {} } }
+
+/// KWin says so; others ignore what they are asked for.
+pub fn Server.can_blur(s: Server) -> bool { s.blurs && s.colormap != 0 }
+
+/// The user did something here, so that no other window comes in between.
+fn Server.used(mut s: Server, id: u32, time: u32) { s.time = time; s.put(id, s.atoms[USER_TIME], CARDINAL, [time]) }
+
+pub fn Server.title(mut s: Server, number: u32, text: str) {
+    let .Some(i) = s.at(number) else { return }
+    let id = s.wins[i].id
+    let plain = true
+    let d: [u8] = text
+    for c in d { if c >= 128 { plain = false } }
+    s.put_bytes(id, WM_NAME, if plain { STRING } else { s.atoms[UTF8] }, text)
+    s.put_bytes(id, s.atoms[NET_NAME], s.atoms[UTF8], text)
+    s.put_bytes(id, s.atoms[ICON_NAME], s.atoms[UTF8], text)
+}
+
+/// The window manager can only take the pointer once it is let go here.
+priv fn Server.let_go(mut s: Server) {
+    let _ = s.call(27, 0, [0])
+    if s.ext.input != 0 { let _ = s.call(s.ext.input, 52, [0, s.hand.device]) }
+}
+priv fn Server.move_resize(mut s: Server, number: u32, how: u32) {
+    let .Some(i) = s.at(number) else { return }
+    s.let_go()
+    s.message(s.screen.root, s.wins[i].id, MOVE_RESIZE, [word(s.hand.root.0), word(s.hand.root.1), how, 1, 1])
+}
+pub fn Server.move_window(mut s: Server, number: u32) { s.move_resize(number, 8) }
+pub fn Server.resize_window(mut s: Server, number: u32, edge: strata.ui.Cursor) {
+    let n: u32 = match edge { .TopLeft => 0, .Top => 1, .TopRight => 2, .Right => 3, .BottomRight => 4, .Bottom => 5, .BottomLeft => 6, .Left => 7, _ => 9 }
+    if n != 9 { s.move_resize(number, n) }
+}
+pub fn Server.minimize(mut s: Server, number: u32) { if s.at(number) is .Some(i) { s.message(s.screen.root, s.wins[i].id, CHANGE_STATE, [3, 0, 0, 0, 0]) } }
+pub fn Server.toggle_maximized(mut s: Server, number: u32) { if s.at(number) is .Some(i) { s.message(s.screen.root, s.wins[i].id, STATE, [2, s.atoms[MAX_VERT], s.atoms[MAX_HORZ], 1, 0]) } }
+pub fn Server.toggle_fullscreen(mut s: Server, number: u32) { if s.at(number) is .Some(i) { s.message(s.screen.root, s.wins[i].id, STATE, [2, s.atoms[FULLSCREEN], 0, 1, 0]) } }
+/// The window manager's menu for the window, where it has one.
+pub fn Server.window_menu(mut s: Server, number: u32, _x: f64, _y: f64) {
+    let .Some(i) = s.at(number) else { return }
+    s.let_go()
+    s.message(s.screen.root, s.wins[i].id, SHOW_MENU, [s.hand.device, word(s.hand.root.0), word(s.hand.root.1), 0, 0])
+}
+
+/// Has a window come to the front, with what another program was given for that.
+pub fn Server.activate(mut s: Server, number: u32, token: str) {
+    let .Some(i) = s.at(number) else { return }
+    let time = time_in(token)
+    let front = match s.at(s.active) { .Some(k) => s.wins[k].id, .None => 0 }
+    s.message(s.screen.root, s.wins[i].id, ACTIVE_WINDOW, [1, if time != 0 { time } else { s.time }, front, 0, 0])
+}
+/// What lets a program that is about to be started come to the front: a name with the time in it.
+pub fn Server.want_token(mut s: Server, number: u32, to: strata.ui.Id) needs { strata.sys.Sys } {
+    s.tokens += 1
+    s.news.push((number, .Token { to, text: "strata-${strata.sys.Sys.getpid()}-${s.tokens}_TIME${s.time}" }))
+}
+
+// ---- news
+
+fn Server.focused(mut s: Server, on: bool, d: [u8]) {
+    let id = get(d, 4)
+    let .Some(i) = s.of(id) else { return }
+    let n = s.wins[i].number
+    // While someone else has all keys for a moment, as when windows are switched, no key comes here.
+    if !on { s.down = []; s.news.push((n, .Quiet)) }
+    if byte(d, 8) == 1 || byte(d, 8) == 2 { return }
+    // One detail only says that the pointer is over the window.
+    if byte(d, 1) == 5 || (s.active == n) == on { return }
+    s.active = if on { n } else { 0 }
+    s.news.push((n, .In { input: .Active { on } }))
+}
+
+fn Server.seen(mut s: Server, id: u32, hidden: bool) {
+    let .Some(i) = s.of(id) else { return }
+    if s.wins[i].hidden == hidden { return }
+    s.wins[i].hidden = hidden
+    s.news.push((s.wins[i].number, .Hidden { on: hidden }))
+}
+
+/// ConfigureNotify.
+fn Server.placed(mut s: Server, d: [u8]) {
+    let id = get(d, 8)
+    let .Some(i) = s.of(id) else { return }
+    // The window manager says where on the screen that is; the server, where in its frame.
+    if d[0] & 0x80 != 0 { s.wins[i].corner = (signed_short(d, 16), signed_short(d, 18)) }
+    else { let seq = s.call(40, 0, [id, s.screen.root, 0]); s.wanted.push((seq, .Place(id))) }
+    let new = (short(d, 20).to_i32(), short(d, 22).to_i32())
+    let same = new == s.wins[i].size
+    s.wins[i].size = new
+    if !same { s.size_news(i) }
+    if s.wins[i].sync == .Asked {
+        s.wins[i].sync = .Sized
+        if same { s.synced(i) }
+    }
+}
+/// Tells the window manager that the size it gave is drawn.
+fn Server.synced(mut s: Server, i: u64) {
+    if s.wins[i].sync != .Sized { return }
+    let _ = s.call(s.ext.sync, 3, [s.wins[i].counter, s.wins[i].sync_to.1, s.wins[i].sync_to.0])
+    s.wins[i].sync = .None
+}
+
+/// PropertyNotify.
+fn Server.changed(mut s: Server, d: [u8]) {
+    let (id, name) = (get(d, 4), get(d, 8))
+    let gone = byte(d, 16) == 1
+    if id == s.settings && name == s.atoms[SETTINGS] && !gone { let seq = s.property(id, name, 65536); s.wanted.push((seq, .Settings)) }
+    else if id == s.desk { if name == s.atoms[PASTE] && !gone { s.part() } }
+    else if s.of(id).is_some() { if name == s.atoms[STATE] { let seq = s.property(id, name); s.wanted.push((seq, .State(id))) } }
+    else if gone { s.next_part(id, name) }
+}
+fn Server.stated(mut s: Server, id: u32, list: Vec<u32>) {
+    let .Some(i) = s.of(id) else { return }
+    let a: view Vec<u32> = s.atoms
+    let hidden = list.contains(a[HIDDEN])
+    let now = strata.ui.Frame { maximized: list.contains(a[MAX_VERT]) && list.contains(a[MAX_HORZ]), fullscreen: list.contains(a[FULLSCREEN]) }
+    if now != s.wins[i].state { s.wins[i].state = now; s.size_news(i) }
+    s.seen(id, hidden)
+}
+
+/// ClientMessage.
+fn Server.told(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let (id, kind, what) = (get(d, 4), get(d, 8), get(d, 12))
+    if kind != s.atoms[PROTOCOLS] { s.drag_told(id, kind, d); return }
+    if what == s.atoms[DELETE] { s.tell(id, .Close) }
+    if what == s.atoms[TAKE_FOCUS] { let _ = s.call(42, 1, [id, get(d, 16)]) }
+    if what == s.atoms[SYNC_REQUEST] && s.ext.sync != 0 { if s.of(id) is .Some(i) { s.wins[i].sync = .Asked; s.wins[i].sync_to = (get(d, 20), get(d, 24)) } }
+    if what == s.atoms[PING] {
+        // Still here.
+        let e = std.bytes.Bytes.new()
+        for v in [33u32 | 32 << 8, s.screen.root] { e.push_u32_le(v) }
+        e.push_bytes(d[8..32])
+        s.send(s.screen.root, 0x180000, e.view_of())
+    }
+}

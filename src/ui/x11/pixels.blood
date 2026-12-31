@@ -1,0 +1,189 @@
+/// Pictures of windows. Each window has one buffer with what it shows; the server copies what has
+/// changed out of it, by itself where it is on this machine, and over the wire where it is not.
+namespace strata.ui.x11
+
+struct Buffer {
+    addr: u64,
+    bytes: u64,
+    w: i32,
+    h: i32,
+    /// The server's number for the memory, if it has it too.
+    seg: u32 = 0,
+    seen: strata.ui.canvas.Seen = strata.ui.canvas.Seen {},
+}
+
+fn Server.new_buffer(mut s: Server, w: i32, h: i32) -> Option<Buffer> needs { strata.sys.Sys } {
+    if w <= 0 || h <= 0 { return .None }
+    let bytes = w.to_u64() * h.to_u64() * 4
+    if s.ext.shm != 0 {
+        let fd = strata.sys.Sys.memfd_create("strata\0", 1) catch { std.os.Errno { .. } => -1i32 }
+        if fd >= 0 {
+            let _ = strata.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => 0i32 }
+            let addr = strata.sys.Sys.mmap(0, bytes, 3, 1, fd, 0)
+            if addr != ~0u64 {
+                let seg = s.new_id()
+                let at = s.begin(s.ext.shm, 6)
+                s.out.push_u32_le(seg)
+                s.out.push_u32_le(1)
+                s.end(at)
+                s.wanted.push((s.seq, .Share))
+                s.send_with(at, fd)
+                let _ = strata.sys.Sys.close(fd)
+                return .Some(Buffer { addr, bytes, w, h, seg })
+            }
+            let _ = strata.sys.Sys.close(fd)
+        }
+    }
+    let addr = strata.sys.map_pages(bytes)
+    if addr == 0 { .None } else { .Some(Buffer { addr, bytes, w, h }) }
+}
+fn Server.drop_buffer(mut s: Server, b: Buffer) needs { strata.sys.Sys } {
+    if b.seg != 0 { let _ = s.call(s.ext.shm, 2, [b.seg]) }
+    let _ = strata.sys.Sys.munmap(b.addr, b.bytes)
+}
+
+/// The server could not take our memory.
+fn Server.unshare(mut s: Server) needs { strata.sys.Sys } {
+    if s.ext.shm == 0 { return }
+    s.ext.shm = 0
+    for i in 0..s.wins.len() {
+        if std.mem.replace(mut s.wins[i].buffer, .None) is .Some(b) { let _ = strata.sys.Sys.munmap(b.addr, b.bytes) }
+        s.wins[i].shown.clear()
+        s.size_news(i)
+    }
+}
+
+/// Has the server show a part of a buffer.
+fn Server.show_part(mut s: Server, b: Buffer, id: u32, gc: u32, depth: u32, pixels: Pixels, a: strata.ui.canvas.Area) needs { strata.sys.Sys } {
+    let (wide, high) = (a.x1 - a.x0, a.y1 - a.y0)
+    if b.seg != 0 && pixels.plain {
+        let _ = s.call(s.ext.shm, 3, [id, gc, both(b.w, b.h), both(a.x0, a.y0), both(wide, high), both(a.x0, a.y0), depth | 2 << 8, b.seg, 0])
+        return
+    }
+    let row = pad(wide.to_u64() * pixels.bytes.to_u64())
+    let rows = std.num.max((s.screen.limit - 24) / row, 1).to_i32()
+    let line = std.bytes.Bytes.new()
+    line.resize(wide.to_u64() * 4, 0)
+    let y = a.y0
+    while y < a.y1 && !s.broken {
+        let end = std.num.min(y + rows, a.y1)
+        let at = s.begin(72, 2)
+        for v in [id, gc, both(wide, end - y), both(a.x0, y), depth << 8] { s.out.push_u32_le(v) }
+        for n in y..end {
+            let from = b.addr + ((n * b.w + a.x0).to_u64()) * 4
+            let _ = strata.sys.Sys.copy_from(mut line.slice_mut(0, wide.to_u64() * 4), from, wide.to_u64() * 4)
+            if pixels.plain { s.out.push_bytes(line.view_of()); continue }
+            for x in 0..wide.to_u64() {
+                let v = pixels.of(get(line.view_of(), x * 4))
+                for k in 0..pixels.bytes { s.out.push_byte((v >> ((if pixels.high_first { pixels.bytes - 1 - k } else { k }) * 8) & 0xff).to_u8()) }
+            }
+            while s.out.len() % 4 != 0 { s.out.push_byte(0) }
+        }
+        s.end(at)
+        s.flush()
+        y = end
+    }
+}
+
+/// How a window has its pixels: what draws, how deep, and in which order.
+priv fn Server.way(s: Server, i: u64) -> (u32, u32, Pixels) { if s.wins[i].deep { (s.gcs.1, 32, plain_pixels()) } else { (s.gcs.0, s.screen.depth, s.screen.pixels) } }
+
+/// Shows what the canvas holds in a window, if it differs from what is shown there. Answers whether
+/// it did.
+pub fn Server.present(mut s: Server, number: u32, mut c: strata.ui.canvas.Canvas, how: strata.ui.wayland.Showing) -> bool needs { strata.sys.Sys } {
+    let .Some(i) = s.at(number) else { return false }
+    let id = s.wins[i].id
+    // What an old size left to draw is for nothing: the new one is on its way.
+    if (c.w, c.h) != s.wins[i].size { s.synced(i); return false }
+    let clear = how.clear && s.wins[i].deep
+    let all: Vec<u32> = [0, 0, c.w.to_u32(), c.h.to_u32()]
+    let grown = match s.wins[i].buffer { .Some(b) => b.w != c.w || b.h != c.h, .None => true }
+    if s.wins[i].deep && (s.wins[i].solid == clear || grown && !clear) {
+        s.wins[i].solid = !clear
+        if clear { let _ = s.call(19, 0, [id, s.atoms[OPAQUE]]) } else { s.put(id, s.atoms[OPAQUE], CARDINAL, all) }
+    }
+    let blur = clear && how.blur
+    if s.wins[i].blurred != blur || blur && grown {
+        s.wins[i].blurred = blur
+        if blur { s.put(id, s.atoms[BLUR], CARDINAL, all) } else { let _ = s.call(19, 0, [id, s.atoms[BLUR]]) }
+    }
+    if grown {
+        if std.mem.replace(mut s.wins[i].buffer, .None) is .Some(b) { s.drop_buffer(b) }
+        s.wins[i].buffer = s.new_buffer(c.w, c.h)
+        s.wins[i].shown.clear()
+    }
+    let .Some(b) = std.mem.replace(mut s.wins[i].buffer, .None) else { return false }
+    let buffer = b
+    // Even a window that hides all behind it says so with every pixel, where pixels can say it.
+    c.clear = clear
+    let had = std.mem.replace(mut c.shown, std.mem.replace(mut s.wins[i].shown, strata.ui.canvas.Seen {}))
+    let damage = c.render(mut buffer.seen, buffer.addr)
+    s.wins[i].shown = std.mem.replace(mut c.shown, move had)
+    let (gc, depth, pixels) = s.way(i)
+    // What the server fills new room with, until that is drawn.
+    let back: u32 = if clear || c.items.is_empty() { 0 } else { c.items[0].color | 0xff00_0000 }
+    if back != s.wins[i].back { s.wins[i].back = back; let _ = s.call(2, 0, [id, 2, pixels.of(back)]) }
+    for a in damage { s.show_part(buffer, id, gc, depth, pixels, a) }
+    s.wins[i].buffer = .Some(move buffer)
+    s.synced(i)
+    if damage.is_empty() { return false }
+    s.wins[i].sent = true
+    s.wins[i].since = how.now
+    if s.ext.present != 0 {
+        // Word when the screen begins its next picture.
+        let next = s.beat + 1
+        let _ = s.call(s.ext.present, 2, [id, number, 0, (next & 0xffff_ffff).to_u32(), (next >> 32).to_u32(), 0, 0, 0, 0])
+    } else {
+        // Any question will do: its answer says that the server has got this far.
+        let seq = s.call(43, 0, [])
+        s.paced = 0
+        s.wanted.push((seq, .Frame))
+    }
+    true
+}
+
+/// The Present extension: the screen begins a new picture.
+fn Server.beaten(mut s: Server, d: [u8]) {
+    if short(d, 8) != 1 || byte(d, 10) != 1 { return }
+    let ust = get(d, 24).to_u64() | get(d, 28).to_u64() << 32
+    s.beat = get(d, 32).to_u64() | get(d, 36).to_u64() << 32
+    if s.of(get(d, 16)) is .Some(i) { s.out_now(i, (ust / 1000 & 0xffff_ffff).to_u32()) }
+}
+priv fn Server.out_now(mut s: Server, i: u64, time: u32) {
+    if !s.wins[i].sent { return }
+    s.wins[i].sent = false
+    s.news.push((s.wins[i].number, .Shown { time }))
+}
+/// Without that extension: 60 pictures a second, once the server has got so far.
+fn Server.settled(mut s: Server) { s.paced = 1 }
+fn Server.pace(mut s: Server, now: i64) {
+    if s.ext.present != 0 { return }
+    for i in 0..s.wins.len() { if s.wins[i].sent && s.paced != 0 && now >= s.wins[i].since + 16 { s.out_now(i, (now & 0xffff_ffff).to_u32()) } }
+}
+fn Server.paces(s: Server) -> i64 {
+    let at = std.i64.MAX
+    if s.ext.present == 0 { for w in s.wins { if w.sent && s.paced != 0 { at = std.num.min(at, w.since + 16) } } }
+    at
+}
+
+/// The server has forgotten a part of a window.
+fn Server.exposed(mut s: Server, id: u32, x: i32, y: i32, w: i32, h: i32) needs { strata.sys.Sys } {
+    if s.dragging.icon != 0 && id == s.dragging.icon { s.show_icon(); return }
+    let .Some(i) = s.of(id) else { return }
+    let (gc, depth, pixels) = s.way(i)
+    if std.mem.replace(mut s.wins[i].buffer, .None) is .Some(b) {
+        let a = strata.ui.canvas.Area { x0: x, y0: y, x1: std.num.min(x + w, b.w), y1: std.num.min(y + h, b.h) }
+        if !a.empty() { s.show_part(b, id, gc, depth, pixels, a) }
+        s.wins[i].buffer = .Some(b)
+    }
+}
+
+/// Memory for the picture of something dragged.
+pub fn Server.picture(mut s: Server, w: i32, h: i32) -> strata.ui.wayland.Picture needs { strata.sys.Sys } {
+    // It has soft edges, or none.
+    if s.colormap == 0 || s.ext.shm == 0 || s.ext.shape == 0 { return strata.ui.wayland.Picture {} }
+    let .Some(b) = s.new_buffer(w, h) else { return strata.ui.wayland.Picture {} }
+    let out = strata.ui.wayland.Picture { id: b.seg, addr: b.addr, bytes: b.bytes }
+    s.picture = .Some(b)
+    out
+}

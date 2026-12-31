@@ -1,0 +1,590 @@
+/// The windows of the program on an X server, spoken to directly over its socket: no Xlib. Requests
+/// are collected, and go out with `flush`; what comes becomes `news`, as with `strata.ui.wayland`.
+/// Where an answer is waited for (keys, names of kinds, the place under something dragged) the server
+/// is on the same machine and answers at once.
+namespace strata.ui.x11
+
+/// What an answer is for that comes while other things go on.
+@derive(Copy, Eq)
+enum Want { Frame, Kinds, Paste, Part, Settings, State(u32), Place(u32), Share }
+
+/// Where a window is with a size the window manager wants to see drawn before it goes on.
+@derive(Copy, Eq)
+enum Sync { None, Asked, Sized }
+
+struct Win {
+    number: u32,
+    id: u32,
+    /// In the screen's pixels, as is its place.
+    size: (i32, i32),
+    corner: (i32, i32) = nowhere(),
+    least: (i32, i32),
+    state: strata.ui.Frame = strata.ui.Frame {},
+    hidden: bool = false,
+    counter: u32 = 0,
+    sync: Sync = .None,
+    sync_to: (u32, u32) = none(),
+    /// A picture was sent that is not on the screen yet, since when.
+    sent: bool = false,
+    since: i64 = 0,
+    /// Whether the server can show what lies behind it, and whether it is told that nothing does.
+    deep: bool = false,
+    solid: bool = false,
+    blurred: bool = false,
+    back: u32 = 0,
+    shown: strata.ui.canvas.Seen = strata.ui.canvas.Seen {},
+    buffer: Option<Buffer> = .None,
+    cursor: Option<strata.ui.Cursor> = .None,
+}
+priv fn nowhere() -> (i32, i32) { (0, 0) }
+priv fn none() -> (u32, u32) { (0, 0) }
+
+/// The extensions, by their number for requests, 0 for none, and the first event of some.
+struct Exts { xkb: u32 = 0, xkb_event: u32 = 0, sync: u32 = 0, input: u32 = 0, shape: u32 = 0, shm: u32 = 0, present: u32 = 0, render: u32 = 0, fixes: u32 = 0, fixes_event: u32 = 0 }
+
+pub struct Server {
+    pub fd: i32,
+    /// Memory at a known address, to send descriptors with; 0 for a server on another machine.
+    page: u64 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// What came, from `at` on still to be read.
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0,
+    /// The last 16 bits of the last request's number, and the answers awaited.
+    seq: u32 = 0,
+    wanted: Vec<(u32, Want)> = [],
+    priv last_id: u32 = 0,
+    screen: Screen,
+    ext: Exts = Exts {},
+    atoms: Vec<u32> = [],
+    /// Other names that were asked for.
+    names: Vec<(u32, str)> = [],
+    /// A window that is never shown and gets pastes, what draws, and the pixels of clear windows.
+    desk: u32 = 0,
+    colormap: u32 = 0,
+    gcs: (u32, u32) = none(),
+    /// The window that holds the desktop's settings, and their name.
+    settings: u32 = 0,
+    settings_atom: u32 = 0,
+    composited: bool = false,
+    /// The window manager blurs what lies behind a window that asks for it.
+    blurs: bool = false,
+    scale: f64 = 1.0,
+    wins: Vec<Win> = [],
+    active: u32 = 0,
+    /// The time of the last thing the user did, on the server's clock.
+    time: u32 = 0,
+    startup: str = "",
+    tokens: u32 = 0,
+    /// The number of the last picture of the screen that is known.
+    beat: u64 = 0,
+    paced: i64 = 0,
+    pub broken: bool = false,
+    pub error: str = "",
+    pub news: Vec<(u32, strata.ui.News)> = [],
+    // See input.blood.
+    pub names_of: strata.ui.Keyboard = strata.ui.Keyboard.new("C"),
+    pub cursor_theme: str = "default",
+    pub cursor_size: u32 = 24,
+    pub home: str = "/",
+    keys: Keys = Keys.new(),
+    down: Vec<u32> = [],
+    hand: Hand = Hand {},
+    // See boards.blood and drags.blood.
+    boards: Vec<Board> = [],
+    reads: Vec<Read> = [],
+    writes: Vec<Write> = [],
+    over: Over = Over {},
+    dragging: Dragged = Dragged {},
+    picture: Option<Buffer> = .None,
+}
+
+// Atoms every server has.
+const ATOM: u32 = 4
+const CARDINAL: u32 = 6
+const INTEGER: u32 = 19
+priv const RESOURCE_MANAGER: u32 = 23
+const STRING: u32 = 31
+const WINDOW: u32 = 33
+const WM_HINTS: u32 = 35
+const WM_CLIENT_MACHINE: u32 = 36
+const WM_NAME: u32 = 39
+const WM_NORMAL_HINTS: u32 = 40
+const WM_SIZE_HINTS: u32 = 41
+const WM_CLASS: u32 = 67
+// Those that have to be asked for: their places in `atoms`.
+priv const NAMES: [str; 62] = [
+    "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_TAKE_FOCUS", "_NET_WM_PING", "_NET_WM_SYNC_REQUEST", "_NET_WM_SYNC_REQUEST_COUNTER",
+    "_NET_WM_NAME", "_NET_WM_PID", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_NORMAL", "_NET_WM_WINDOW_TYPE_DND", "_NET_WM_USER_TIME",
+    "_NET_STARTUP_INFO_BEGIN", "_NET_STARTUP_INFO", "_KDE_NET_WM_DESKTOP_FILE", "WM_CLIENT_LEADER", "_MOTIF_WM_HINTS", "_NET_WM_MOVERESIZE",
+    "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT", "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_HIDDEN", "WM_CHANGE_STATE",
+    "_GTK_SHOW_WINDOW_MENU", "_NET_ACTIVE_WINDOW", "_NET_WM_OPAQUE_REGION", "_KDE_NET_WM_BLUR_BEHIND_REGION", "_XSETTINGS_SETTINGS",
+    "CLIPBOARD", "TARGETS", "TIMESTAMP", "MULTIPLE", "INCR", "UTF8_STRING", "STRATA_PASTE", "STRATA_KINDS",
+    "XdndAware", "XdndProxy", "XdndSelection", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndTypeList", "XdndActionList",
+    "XdndActionCopy", "XdndActionMove", "XdndActionLink", "XdndActionAsk", "XdndActionPrivate", "XdndActionDescription",
+    "TEXT", "text/plain", "text/plain;charset=utf-8", "text/uri-list", "x-special/gnome-copied-files", "application/x-kde-cutselection", "_NET_SUPPORTED", "_NET_WM_ICON_NAME",
+]
+const PROTOCOLS: u64 = 0
+const SUPPORTED: u64 = 60
+const DELETE: u64 = 1
+const TAKE_FOCUS: u64 = 2
+const PING: u64 = 3
+const SYNC_REQUEST: u64 = 4
+const SYNC_COUNTER: u64 = 5
+const NET_NAME: u64 = 6
+const PID: u64 = 7
+const TYPE: u64 = 8
+const TYPE_NORMAL: u64 = 9
+const TYPE_DRAG: u64 = 10
+const USER_TIME: u64 = 11
+const STARTUP_BEGIN: u64 = 12
+const STARTUP: u64 = 13
+const DESKTOP_FILE: u64 = 14
+const LEADER: u64 = 15
+const MOTIF: u64 = 16
+const MOVE_RESIZE: u64 = 17
+const STATE: u64 = 18
+const MAX_VERT: u64 = 19
+const MAX_HORZ: u64 = 20
+const FULLSCREEN: u64 = 21
+const HIDDEN: u64 = 22
+const CHANGE_STATE: u64 = 23
+const SHOW_MENU: u64 = 24
+const ACTIVE_WINDOW: u64 = 25
+const OPAQUE: u64 = 26
+const BLUR: u64 = 27
+const SETTINGS: u64 = 28
+const CLIPBOARD: u64 = 29
+const TARGETS: u64 = 30
+const TIMESTAMP: u64 = 31
+const MULTIPLE: u64 = 32
+const INCR: u64 = 33
+const UTF8: u64 = 34
+const PASTE: u64 = 35
+const KINDS: u64 = 36
+const AWARE: u64 = 37
+const PROXY: u64 = 38
+const DND: u64 = 39
+const ENTER: u64 = 40
+const POSITION: u64 = 41
+const STATUS: u64 = 42
+const LEAVE: u64 = 43
+const DROP: u64 = 44
+const FINISHED: u64 = 45
+const TYPE_LIST: u64 = 46
+const ACTION_LIST: u64 = 47
+const ACTION_COPY: u64 = 48
+const ACTION_DESCRIPTION: u64 = 53
+const ICON_NAME: u64 = 61
+
+// ---- the wire
+
+fn Server.new_id(mut s: Server) -> u32 {
+    s.last_id += 1
+    s.screen.base + s.last_id
+}
+fn Server.begin(mut s: Server, op: u32, detail: u32 = 0) -> u64 {
+    s.seq = (s.seq + 1) & 0xffff
+    let at = s.out.len()
+    s.out.push_u32_le(op | detail << 8)
+    at
+}
+/// Ends a request of which `more` bytes are still to come.
+fn Server.end(mut s: Server, at: u64, more: u64 = 0) {
+    while s.out.len() % 4 != 0 { s.out.push_byte(0) }
+    let words = ((s.out.len() - at + more) / 4).to_u32()
+    s.out.put_u32_le(at, s.out.byte(at).to_u32() | s.out.byte(at + 1).to_u32() << 8 | words << 16)
+}
+fn Server.call(mut s: Server, op: u32, detail: u32, args: [u32]) -> u32 {
+    let at = s.begin(op, detail)
+    for a in args { s.out.push_u32_le(a) }
+    s.end(at)
+    s.seq
+}
+/// ChangeProperty, with bytes or with words.
+fn Server.put_bytes(mut s: Server, id: u32, name: u32, kind: u32, text: [u8]) {
+    let at = s.begin(18)
+    for a in [id, name, kind, 8, text.len().to_u32()] { s.out.push_u32_le(a) }
+    s.out.push_bytes(text)
+    s.end(at)
+}
+fn Server.put(mut s: Server, id: u32, name: u32, kind: u32, words: [u32]) {
+    let at = s.begin(18)
+    for a in [id, name, kind, 32, words.len().to_u32()] { s.out.push_u32_le(a) }
+    for a in words { s.out.push_u32_le(a) }
+    s.end(at)
+}
+/// SendEvent.
+fn Server.send(mut s: Server, to: u32, mask: u32, event: [u8]) {
+    let at = s.begin(25)
+    s.out.push_u32_le(to)
+    s.out.push_u32_le(mask)
+    s.out.push_bytes(event)
+    s.end(at)
+}
+/// A message to a window, or about it to the window manager.
+fn Server.message(mut s: Server, to: u32, about: u32, kind: u64, words: [u32; 5]) {
+    let e = std.bytes.Bytes.new()
+    for v in [33u32 | 32 << 8, about, s.atoms[kind]] { e.push_u32_le(v) }
+    for v in words { e.push_u32_le(v) }
+    s.send(to, if to == s.screen.root { 0x180000 } else { 0 }, e.view_of())
+}
+
+pub fn Server.flush(mut s: Server) needs { strata.sys.Sys } {
+    if s.out.len() == 0 { return }
+    let out = std.mem.replace(mut s.out, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at < out.len() && !s.broken {
+        let n = strata.sys.post(s.fd, out.view_of()[at..out.len()])
+        if n > 0 { at += n.to_u64() }
+        else if n == 0 - strata.sys.EAGAIN.to_i64() {
+            // A server that waits for us to read does not read either.
+            if !strata.sys.wait(s.fd, 10000, strata.sys.POLLIN | strata.sys.POLLOUT) { s.broken = true }
+            s.fill()
+        } else if n != 0 - strata.sys.EINTR.to_i64() { s.broken = true }
+    }
+}
+
+/// Sends the request that starts at `at` along with a descriptor.
+fn Server.send_with(mut s: Server, at: u64, fd: i32) needs { strata.sys.Sys } {
+    let msg = s.out.view_of()[at..s.out.len()].to_vec()
+    s.out.truncate(at)
+    s.flush()
+    let word = strata.sys.WORD
+    let head = std.bytes.Bytes.new()
+    // A msghdr, its one stretch of bytes at 64, its control data at 128, and the bytes at 256.
+    for v in strata.sys.native([0, 0, s.page + 64, 1, s.page + 128, word * 2 + 8, 0, 0, s.page + 256, msg.len()]) { head.push_u64_le(v) }
+    let _ = strata.sys.Sys.copy_to(s.page, head.view_of(), word * 7)
+    let _ = strata.sys.Sys.copy_to(s.page + 64, head.view_of()[word * 8..word * 10], word * 2)
+    let control = std.bytes.Bytes.new()
+    control.push_u64_le(word + 12)
+    control.truncate(word)
+    for v in [1u32, 1, fd.to_u32(), 0] { control.push_u32_le(v) }
+    let _ = strata.sys.Sys.copy_to(s.page + 128, control.view_of(), control.len())
+    let _ = strata.sys.Sys.copy_to(s.page + 256, msg, msg.len())
+    let n = strata.sys.Sys.sendmsg(s.fd, s.page, 0x4000) catch { std.os.Errno { .. } => -1i64 }
+    if n != msg.len().to_i64() { s.broken = true }
+}
+
+/// Reads what is there.
+priv fn Server.fill(mut s: Server) needs { strata.sys.Sys } {
+    let from = s.inbox.len()
+    s.inbox.resize(from + 16384, 0)
+    let n = strata.sys.get(s.fd, mut s.inbox.slice_mut(from, from + 16384))
+    s.inbox.resize(from + std.num.max(n, 0).to_u64(), 0)
+    if n == 0 || n < 0 && n != 0 - strata.sys.EAGAIN.to_i64() && n != 0 - strata.sys.EINTR.to_i64() { s.broken = true }
+}
+
+/// The length of the message at `at`, or 0 if it is not all there.
+priv fn Server.whole(s: Server, at: u64) -> u64 {
+    let d = s.inbox.view_of()
+    if at + 32 > d.len() { return 0 }
+    let n = 32 + (if d[at] == 1 || d[at] & 0x7f == 35 { get(d, at + 4).to_u64() * 4 } else { 0 })
+    if at + n > d.len() { 0 } else { n }
+}
+
+/// Waits for the answer to a request; other messages stay where they are. Empty if there is none.
+fn Server.answer(mut s: Server, seq: u32) -> std.bytes.Bytes needs { strata.sys.Sys } {
+    s.flush()
+    let found = std.bytes.Bytes.new()
+    let at = s.at
+    while !s.broken {
+        let n = s.whole(at)
+        if n == 0 {
+            if !strata.sys.wait(s.fd, 10000, strata.sys.POLLIN) { s.broken = true }
+            s.fill()
+            continue
+        }
+        let d = s.inbox.view_of()
+        if d[at] <= 1 && short(d, at + 2) == seq {
+            if d[at] == 1 { found.push_bytes(d[at..at + n]) }
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(d[0..at])
+            rest.push_bytes(d[at + n..d.len()])
+            s.inbox = rest
+            break
+        }
+        at += n
+    }
+    found
+}
+
+/// Reads what has come and turns it into news.
+pub fn Server.receive(mut s: Server) needs { strata.sys.Sys } {
+    s.fill()
+    s.read()
+}
+priv fn Server.read(mut s: Server) needs { strata.sys.Sys } {
+    while true {
+        let n = s.whole(s.at)
+        if n == 0 { break }
+        let m = s.inbox.view_of()[s.at..s.at + n].to_vec()
+        s.at += n
+        s.handle(m)
+    }
+    if s.at > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(s.inbox.view_of()[s.at..s.inbox.len()])
+        s.inbox = rest
+        s.at = 0
+    }
+    s.moved()
+}
+
+// ---- the greeting
+
+/// Reads `n` bytes of the greeting.
+priv fn Server.need(mut s: Server, n: u64) needs { strata.sys.Sys } {
+    while s.inbox.len() < n && !s.broken {
+        if !strata.sys.wait(s.fd, 10000, strata.sys.POLLIN) { s.broken = true }
+        s.fill()
+    }
+}
+
+/// Connects to `display`, and learns what the server can do. `.None` without a server, or with one
+/// that refuses; `why` says so then. `authority` is the file with the keys to servers.
+pub fn Server.connect(display: str, authority: str, mut why: str) -> Option<Server> needs { strata.sys.Sys } {
+    why = "there is no X server at $display"
+    let .Some((host, number, screen)) = parse_display(display) else { return .None }
+    let family: u32 = LOCAL
+    let address: Vec<u8> = []
+    let near = host.is_empty() || host.starts_with("/")
+    let fd: i32 = -1
+    if near {
+        let path = if host.is_empty() { "/tmp/.X11-unix/X$number" } else { display.clone() }
+        fd = strata.sys.connect("\0$path")
+        if fd < 0 { fd = strata.sys.connect(path) }
+    } else { fd = dial(host, 6000 + number, mut family, mut address) }
+    if fd < 0 { return .None }
+    let s = Server { fd, screen: Screen {}, page: if near { strata.sys.map_pages(4096) } else { 0 } }
+    if family == LOCAL { address = machine() }
+    let keys = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path(authority, mut keys)
+    let key = key_for(keys.view_of(), family, address, "$number")
+    // The greeting: the order of bytes, the protocol's version, and the key.
+    s.out.push_u32_le('l' | 11 << 16)
+    s.out.push_u32_le(if key.is_empty() { 0 } else { COOKIE.len().to_u32() << 16 })
+    s.out.push_u32_le(key.len().to_u32())
+    if !key.is_empty() {
+        s.out.push_bytes(COOKIE)
+        while s.out.len() % 4 != 0 { s.out.push_byte(0) }
+        s.out.push_bytes(key)
+        while s.out.len() % 4 != 0 { s.out.push_byte(0) }
+    }
+    s.flush()
+    s.need(8)
+    if s.broken { return .None }
+    let n = 8 + short(s.inbox.view_of(), 6).to_u64() * 4
+    s.need(n)
+    if s.broken { return .None }
+    let d = s.inbox.view_of()[8..n].to_vec()
+    if s.inbox.byte(0) != 1 {
+        why = "the X server at $display refuses: ${std.text.from_utf8_lossy(d[0..std.num.min(s.inbox.byte(1).to_u64(), d.len())]).trim()}"
+        let _ = strata.sys.Sys.close(fd)
+        return .None
+    }
+    s.at = n
+    let .Some(found) = choose(d, screen) else { why = "the X server at $display has no screen with colours"; let _ = strata.sys.Sys.close(fd); return .None }
+    s.screen = found
+    s.meet(screen)
+    if s.broken { return .None }
+    .Some(move s)
+}
+
+/// This machine's name, as a server's key has it.
+fn machine() -> Vec<u8> needs { strata.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/proc/sys/kernel/hostname", mut b)
+    strata.sys.parse.trim(b.view_of()).to_vec()
+}
+
+priv fn Server.ask_name(mut s: Server, name: str) -> u32 {
+    let at = s.begin(16)
+    s.out.push_u32_le(name.len().to_u32())
+    s.out.push_bytes(name)
+    s.end(at)
+    s.seq
+}
+/// The number that the server has for a name.
+fn Server.atom(mut s: Server, name: str) -> u32 needs { strata.sys.Sys } {
+    if name == "STRING" { return STRING }
+    for i in 0..NAMES.len() { if NAMES[i] == name { return s.atoms[i] } }
+    for n in s.names { if n.1 == name { return n.0 } }
+    let seq = s.ask_name(name)
+    let a = get(s.answer(seq).view_of(), 8)
+    s.names.push((a, name.clone()))
+    a
+}
+/// The names of numbers, in the same order.
+fn Server.names(mut s: Server, list: Vec<u32>) -> Vec<str> needs { strata.sys.Sys } {
+    let asked: Vec<(u32, u32)> = []
+    for a in list { if s.name(a) is .None { if asked.len() < 200 { asked.push((a, s.call(17, 0, [a]))) } } }
+    for (a, seq) in asked {
+        let r = s.answer(seq)
+        let d = r.view_of()
+        let n = short(d, 8).to_u64()
+        s.names.push((a, if 32 + n <= d.len() { std.text.from_utf8_lossy(d[32..32 + n]) } else { "" }))
+    }
+    let out: Vec<str> = []
+    for a in list { out.push(s.name(a) ?? "") }
+    out
+}
+fn Server.name(s: Server, atom: u32) -> Option<str> {
+    if atom == STRING { return .Some("STRING") }
+    for i in 0..s.atoms.len() { if s.atoms[i] == atom { return .Some(NAMES[i].clone()) } }
+    for n in s.names { if n.0 == atom { return .Some(n.1.clone()) } }
+    .None
+}
+
+/// The value in an answer to GetProperty.
+fn value(r: [u8]) -> [u8] {
+    let n = get(r, 16).to_u64() * (byte(r, 1) / 8)
+    if r.len() < 32 || 32 + n > r.len() { r[0..0] } else { r[32..32 + n] }
+}
+/// The same as numbers.
+fn words_in(r: [u8]) -> Vec<u32> {
+    let v = value(r)
+    let out: Vec<u32> = []
+    for i in 0..v.len() / 4 { out.push(get(v, i * 4)) }
+    out
+}
+/// GetProperty.
+fn Server.property(mut s: Server, id: u32, name: u32, most: u32 = 1024) -> u32 { s.call(20, 0, [id, name, 0, 0, most]) }
+
+/// Asks for everything there is to know, all at once as far as that goes.
+priv fn Server.meet(mut s: Server, number: u32) needs { strata.sys.Sys } {
+    let names: Vec<u32> = []
+    for name in NAMES { names.push(s.ask_name(name)) }
+    let settings = s.ask_name("_XSETTINGS_S$number")
+    let manager = s.ask_name("_NET_WM_CM_S$number")
+    let extensions: Vec<u32> = []
+    for name in ["XKEYBOARD", "SYNC", "XInputExtension", "SHAPE", "MIT-SHM", "Present", "RENDER", "XFIXES"] {
+        let at = s.begin(98)
+        s.out.push_u32_le(name.len().to_u32())
+        s.out.push_bytes(name)
+        s.end(at)
+        extensions.push(s.seq)
+    }
+    let resources = s.property(s.screen.root, RESOURCE_MANAGER, 16384)
+    for seq in names { let r = s.answer(seq); s.atoms.push(get(r.view_of(), 8)) }
+    s.settings_atom = get(s.answer(settings).view_of(), 8)
+    let compositor = get(s.answer(manager).view_of(), 8)
+    let n: Vec<(u32, u32)> = []
+    for seq in extensions {
+        let r = s.answer(seq)
+        let d = r.view_of()
+        n.push(if byte(d, 8) == 1 { (byte(d, 9).to_u32(), byte(d, 10).to_u32()) } else { (0, 0) })
+    }
+    let texts = std.text.from_utf8_lossy(value(s.answer(resources).view_of()))
+    let dots = strata.sys.parse.to_f64(resource(texts, "Xft.dpi")).round().to_i32()
+    let theme = resource(texts, "Xcursor.theme")
+    if !theme.is_empty() { s.cursor_theme = theme }
+    let size = strata.sys.parse.to_u64(resource(texts, "Xcursor.size"))
+    if size >= 8 && size <= 512 { s.cursor_size = size.to_u32() }
+
+    s.ext = Exts { xkb: n[0].0, xkb_event: n[0].1, sync: n[1].0, shape: n[3].0, present: n[5].0, render: n[6].0, fixes: n[7].0, fixes_event: n[7].1 }
+    let input = n[2].0
+    let shm = if s.page != 0 { n[4].0 } else { 0 }
+    if s.ext.xkb != 0 {
+        let _ = s.call(s.ext.xkb, 0, [both(1, 0)])
+        // A key that is held comes again and again, without coming up in between.
+        let _ = s.call(s.ext.xkb, 21, [0x100, 1, 1, 0, 0, 0])
+        // News of another keyboard, of another layout, and of modifiers.
+        let _ = s.call(s.ext.xkb, 1, [both(0x100, 7), both(0, 7), both(2, 2)])
+    }
+    if s.ext.sync != 0 { let _ = s.call(s.ext.sync, 0, [both(0x103, 0)]) }
+    if s.ext.present != 0 { let _ = s.call(s.ext.present, 0, [1, 0]) }
+    if s.ext.render != 0 { let _ = s.call(s.ext.render, 0, [0, 11]) }
+    if s.ext.fixes != 0 { let _ = s.call(s.ext.fixes, 0, [4, 0]) }
+    let version = if input != 0 { s.call(input, 47, [both(2, 2)]) } else { 0 }
+    let shared = if shm != 0 { s.call(shm, 0, []) } else { 0 }
+    let owner = s.call(23, 0, [s.settings_atom])
+    let can = s.property(s.screen.root, s.atoms[SUPPORTED])
+    let shadows = s.call(23, 0, [compositor])
+    // Fingers are told apart from version 2.2 on.
+    if input != 0 {
+        let r = s.answer(version)
+        if short(r.view_of(), 8) == 2 && short(r.view_of(), 10) >= 2 { s.ext.input = input }
+    }
+    // Memory is given to the server as a descriptor, from version 1.2 on.
+    if shm != 0 {
+        let r = s.answer(shared)
+        if short(r.view_of(), 8) == 1 && short(r.view_of(), 10) >= 2 { s.ext.shm = shm }
+    }
+    s.settings = get(s.answer(owner).view_of(), 8)
+    s.composited = get(s.answer(shadows).view_of(), 8) != 0
+    s.blurs = words_in(s.answer(can).view_of()).contains(s.atoms[BLUR])
+    if s.settings != 0 {
+        // News about them, or their end.
+        let _ = s.call(2, 0, [s.settings, 0x800, 0x420000])
+        let seq = s.property(s.settings, s.atoms[SETTINGS], 65536)
+        if dots_set(value(s.answer(seq).view_of())) is .Some(v) { dots = v }
+    }
+    s.scale = scale_for(dots)
+    s.desk = s.new_id()
+    let _ = s.call(1, 0, [s.desk, s.screen.root, 0, both(1, 1), both(0, 2), 0, 0x800, 0x400000])
+    if s.composited && s.screen.clear != 0 {
+        s.colormap = s.new_id()
+        let _ = s.call(78, 0, [s.colormap, s.screen.root, s.screen.clear])
+    }
+    s.meet_boards()
+    s.devices()
+}
+
+// ---- what comes
+
+priv fn Server.handle(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let kind = d[0] & 0x7f
+    match kind {
+        0 | 1 => s.answered(d),
+        2 | 3 => s.key(kind == 2, d),
+        4 | 5 => s.button(kind == 4, byte(d, 1).to_u32(), get(d, 12), (signed_short(d, 24).to_f64(), signed_short(d, 26).to_f64()), (signed_short(d, 20), signed_short(d, 22)), get(d, 4)),
+        6 => s.motion(get(d, 12), (signed_short(d, 24).to_f64(), signed_short(d, 26).to_f64()), (signed_short(d, 20), signed_short(d, 22)), get(d, 4)),
+        7 => { s.unroll(); if byte(d, 30) != 1 { s.motion(get(d, 12), (signed_short(d, 24).to_f64(), signed_short(d, 26).to_f64()), (signed_short(d, 20), signed_short(d, 22)), get(d, 4)) } },
+        8 => if byte(d, 30) != 1 { s.tell(get(d, 12), .In { input: .Leave }) },
+        9 | 10 => s.focused(kind == 9, d),
+        12 => s.exposed(get(d, 4), short(d, 8).to_i32(), short(d, 10).to_i32(), short(d, 12).to_i32(), short(d, 14).to_i32()),
+        15 => s.seen(get(d, 4), byte(d, 8) == 2),
+        18 => s.seen(get(d, 8), true),
+        19 => s.seen(get(d, 8), false),
+        22 => s.placed(d),
+        28 => s.changed(d),
+        29 => s.lost(get(d, 12)),
+        30 => s.give(d),
+        31 => s.converted(d),
+        33 => s.told(d),
+        35 => if s.ext.input != 0 && d[1].to_u32() == s.ext.input { s.device(d) } else if s.ext.present != 0 && d[1].to_u32() == s.ext.present { s.beaten(d) },
+        _ => {
+            if s.ext.xkb != 0 && kind.to_u32() == s.ext.xkb_event { s.keys_changed(d) }
+            if s.ext.fixes != 0 && kind.to_u32() == s.ext.fixes_event { s.taken(d) }
+        },
+    }
+}
+
+/// The answer to something that was not waited for, or an error in its place.
+priv fn Server.answered(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let want: Option<Want> = .None
+    for i in 0..s.wanted.len() {
+        if s.wanted[i].0 != short(d, 2) { continue }
+        want = .Some(s.wanted[i].1)
+        let _ = s.wanted.try_remove(i)
+        break
+    }
+    let .Some(what) = want else { return }
+    let fine = d[0] == 1
+    match what {
+        .Frame => s.settled(),
+        // The server can't use our memory: then pictures go over the wire.
+        .Share => if !fine { s.unshare() },
+        .Settings => {
+            let .Some(dots) = dots_set(value(d)) else { return }
+            if !fine || scale_for(dots) == s.scale { return }
+            s.scale = scale_for(dots)
+            for i in 0..s.wins.len() { s.hints(i); s.news.push((s.wins[i].number, .Scale { scale: s.scale })); s.size_news(i) }
+        },
+        .State(id) => if fine { s.stated(id, words_in(d)) },
+        .Place(id) => if fine { if s.of(id) is .Some(i) { s.wins[i].corner = (signed_short(d, 12), signed_short(d, 14)) } },
+        .Kinds => s.board_kinds(if fine { words_in(d) } else { [] }),
+        .Paste | .Part => s.fetched(what == .Part, d),
+    }
+}

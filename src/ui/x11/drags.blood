@@ -1,0 +1,299 @@
+/// Things dragged over windows and out of them: the XDND protocol, version 5.
+namespace strata.ui.x11
+
+/// What another program drags over one of the windows.
+struct Over {
+    window: u32 = 0,
+    source: u32 = 0,
+    kinds: Vec<str> = [],
+    /// Where the window is on the screen.
+    corner: (i32, i32) = zero(),
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    action: strata.ui.Action = .None,
+    /// It waits to hear what would become of it here, and what that is.
+    asks: bool = false,
+    told: str = "",
+    wish: strata.ui.Action = .None,
+}
+priv fn zero() -> (i32, i32) { (0, 0) }
+
+/// What is dragged out of one of the windows.
+struct Dragged {
+    window: u32 = 0,
+    clips: Vec<strata.ui.Clip> = [],
+    actions: Vec<strata.ui.Action> = [],
+    mods: u32 = 0,
+    /// The pointer or a modifier has moved since the program under it was told.
+    turned: bool = false,
+    /// The window under the pointer and the one that speaks for it, 0 for none that takes things; or
+    /// one of this program, by its number.
+    target: u32 = 0,
+    speaks: u32 = 0,
+    version: u32 = 0,
+    home: u32 = 0,
+    /// As what that would take it.
+    told: str = "",
+    corner: (i32, i32) = zero(),
+    /// It was told something and has not answered; what it said last.
+    waits: bool = false,
+    takes: bool = false,
+    action: strata.ui.Action = .None,
+    /// It was let go; and since when the other program has it.
+    over: bool = false,
+    fell: i64 = 0,
+    icon: u32 = 0,
+    mid: (i32, i32) = zero(),
+    /// Windows that were looked at: whether they take things, and who speaks for them.
+    looked: Vec<(u32, u32, u32)> = [],
+}
+
+priv fn Server.action(s: Server, atom: u32) -> strata.ui.Action {
+    if atom == 0 { return .None }
+    let a: view Vec<u32> = s.atoms
+    if atom == a[ACTION_COPY + 1] { .Move } else if atom == a[ACTION_COPY + 2] { .Link } else if atom == a[ACTION_COPY + 3] { .Ask } else { .Copy }
+}
+priv fn Server.action_atom(s: Server, a: strata.ui.Action) -> u32 { match a { .None => 0, .Copy => s.atoms[ACTION_COPY], .Move => s.atoms[ACTION_COPY + 1], .Link => s.atoms[ACTION_COPY + 2], .Ask => s.atoms[ACTION_COPY + 3] } }
+
+/// Messages of the protocol, for a window of this program or the one that drags.
+fn Server.drag_told(mut s: Server, id: u32, kind: u32, d: [u8]) needs { strata.sys.Sys } {
+    let from = get(d, 12)
+    let a = s.atoms.clone()
+    if kind == a[STATUS] {
+        if s.dragging.window == 0 || from != s.dragging.target { return }
+        s.dragging.waits = false
+        s.dragging.takes = get(d, 16) & 1 != 0
+        s.dragging.action = if s.dragging.takes { s.action(get(d, 28)) } else { .None }
+        s.look_of_drag()
+        if s.dragging.over { s.fall() } else if s.dragging.turned { s.moved() }
+        return
+    }
+    if kind == a[FINISHED] {
+        if s.dragging.window == 0 || from != s.dragging.target || s.dragging.fell == 0 { return }
+        let done: strata.ui.Action = if s.dragging.version >= 5 { if get(d, 16) & 1 != 0 { s.action(get(d, 20)) } else { strata.ui.Action.None } } else { s.dragging.action }
+        s.dragged(done)
+        return
+    }
+    let .Some(i) = s.of(id) else { return }
+    let n = s.wins[i].number
+    if kind == a[ENTER] {
+        let kinds: Vec<u32> = []
+        if get(d, 16) & 1 != 0 { let seq = s.property(from, a[TYPE_LIST]); let r = s.answer(seq); kinds = words_in(r.view_of()) }
+        else { for k in 0u64..3 { let v = get(d, 20 + k * 4); if v != 0 { kinds.push(v) } } }
+        let names = s.names(kinds)
+        s.over = Over { window: n, source: from, kinds: names.clone(), corner: s.corner_of(id) }
+        s.news.push((n, .In { input: .DragEnter { kinds: move names, own: false } }))
+        return
+    }
+    if s.over.window != n || s.over.source != from { return }
+    if kind == a[POSITION] {
+        let at = get(d, 20)
+        let (x, y) = s.placed_at(((at >> 16).to_i32() - s.over.corner.0).to_f64(), ((at & 0xffff).to_i32() - s.over.corner.1).to_f64())
+        s.over.x = x
+        s.over.y = y
+        s.over.asks = true
+        s.over.action = s.action(get(d, 28))
+        if get(d, 24) != 0 { s.time = get(d, 24) }
+        // Someone who can't see the window can't drop on it; else the next pass answers.
+        s.news.push((n, .In { input: .DragMove { x, y, action: s.over.action } }))
+    } else if kind == a[LEAVE] {
+        s.over = Over {}
+        s.news.push((n, .In { input: .DragLeave }))
+    } else if kind == a[DROP] {
+        let o = std.mem.replace(mut s.over, Over {})
+        s.news.push((n, .In { input: .DragLeave }))
+        if get(d, 20) != 0 { s.time = get(d, 20) }
+        if o.told.is_empty() || o.wish == .None { s.finish(from, id, false, .None); return }
+        let marks = o.told == strata.ui.URI_LIST && o.kinds.contains(strata.ui.KDE_CUT)
+        s.reads.push(Read { board: 2, window: n, to: strata.ui.NOBODY, kinds: [], kind: o.told.clone(), step: if marks { .Marker } else { .Data }, since: strata.sys.now_ms(), drop: .Some(o.wish), source: from, onto: id, x: o.x, y: o.y })
+        s.ask_next(strata.sys.now_ms())
+    }
+}
+/// Where a window is on the screen.
+priv fn Server.corner_of(mut s: Server, id: u32) -> (i32, i32) needs { strata.sys.Sys } {
+    let seq = s.call(40, 0, [id, s.screen.root, 0])
+    let r = s.answer(seq)
+    (signed_short(r.view_of(), 12), signed_short(r.view_of(), 14))
+}
+/// Tells the program that dropped something that all is done.
+fn Server.finish(mut s: Server, to: u32, from: u32, took: bool, action: strata.ui.Action) { s.message(to, to, FINISHED, [from, if took { 1 } else { 0 }, if took { s.action_atom(action) } else { 0 }, 0, 0]) }
+
+/// What the part under the pointer would take it as, and do with it. No kinds: nothing.
+pub fn Server.accept(mut s: Server, window: u32, kinds: Vec<str>, action: strata.ui.Action) needs { strata.sys.Sys } {
+    if s.dragging.home == window && s.dragging.window != 0 {
+        let had = s.dragging.action
+        s.dragging.told = if action == .None { "" } else { strata.ui.best_kind(kinds, strata.ui.kinds_of(s.dragging.clips)) }
+        s.dragging.action = if s.dragging.told.is_empty() { .None } else { action }
+        s.dragging.takes = s.dragging.action != .None
+        if had != s.dragging.action { s.look_of_drag() }
+        return
+    }
+    if s.over.window != window || s.over.source == 0 { return }
+    s.over.told = if kinds.is_empty() || action == .None { "" } else { strata.ui.best_kind(kinds, s.over.kinds) }
+    s.over.wish = if s.over.told.is_empty() { .None } else { action }
+    if !s.over.asks { return }
+    s.over.asks = false
+    let .Some(i) = s.at(window) else { return }
+    // It wants to hear of every move.
+    s.message(s.over.source, s.over.source, STATUS, [s.wins[i].id, if s.over.wish == .None { 2 } else { 3 }, 0, 0, s.action_atom(s.over.wish)])
+}
+
+// ---- things dragged out of a window
+
+/// Starts to drag. The pointer is this program's until the button is let go.
+pub fn Server.drag(mut s: Server, window: u32, move clips: Vec<strata.ui.Clip>, actions: Vec<strata.ui.Action>, picture: strata.ui.wayland.Picture) needs { strata.sys.Sys } {
+    let .Some(i) = s.at(window) else { return }
+    if s.dragging.window != 0 { return }
+    let kinds: Vec<u32> = []
+    for c in clips { kinds.push(s.atom(c.kind)) }
+    let ways: Vec<u32> = []
+    for a in actions { ways.push(s.action_atom(a)) }
+    let id = s.wins[i].id
+    s.put(id, s.atoms[TYPE_LIST], ATOM, kinds)
+    s.put(id, s.atoms[ACTION_LIST], ATOM, ways)
+    s.own(2, clips.clone())
+    s.dragging = Dragged { window, clips: move clips, actions: actions.clone(), turned: true }
+    if s.picture is .Some(b) {
+        let icon = s.new_id()
+        s.dragging.icon = icon
+        s.dragging.mid = (picture.x * picture.scale, picture.y * picture.scale)
+        let (x, y) = (s.hand.root.0 - s.dragging.mid.0, s.hand.root.1 - s.dragging.mid.1)
+        // No window manager has a say in it, and the pointer goes through it.
+        let _ = s.call(1, 32, [icon, s.screen.root, both(x, y), both(b.w, b.h), both(0, 1), s.screen.clear, 0xa208 | 2, 0, 0, 1, 0x8000, s.colormap])
+        s.put(icon, s.atoms[TYPE], ATOM, [s.atoms[TYPE_DRAG]])
+        let _ = s.call(s.ext.shape, 1, [2 << 8, icon, 0])
+        if s.gcs.1 == 0 { s.gcs.1 = s.new_id(); let _ = s.call(55, 0, [s.gcs.1, icon, 0]) }
+        let _ = s.call(8, 0, [icon])
+        s.show_icon()
+    }
+    s.look_of_drag()
+    s.moved()
+}
+fn Server.show_icon(mut s: Server) needs { strata.sys.Sys } {
+    if std.mem.replace(mut s.picture, .None) is .Some(b) {
+        // Its memory is mapped here no more, but the server still has it.
+        let _ = s.call(s.ext.shm, 3, [s.dragging.icon, s.gcs.1, both(b.w, b.h), 0, both(b.w, b.h), 0, 32 | 2 << 8, b.seg, 0])
+        s.picture = .Some(b)
+    }
+}
+
+/// Copy, move or link by the keys that are held, or the first that is possible.
+priv fn Dragged.proposes(g: Dragged) -> strata.ui.Action {
+    let ask: strata.ui.Action = match g.mods & (strata.ui.CTRL | strata.ui.SHIFT) { 3 => .Link, strata.ui.CTRL => .Copy, strata.ui.SHIFT => .Move, _ => .None }
+    if ask != .None && g.actions.contains(ask) { return ask }
+    for a in g.actions { if a != .Ask { return a } }
+    .None
+}
+
+/// The window under the pointer that takes things, and the one that speaks for it.
+priv fn Server.under(mut s: Server) -> (u32, u32, u32, (i32, i32)) needs { strata.sys.Sys } {
+    let at = both(s.hand.root.0, s.hand.root.1)
+    let w = s.screen.root
+    for _ in 0..12 {
+        let seq = s.call(40, 0, [s.screen.root, w, at])
+        let r = s.answer(seq)
+        let next = get(r.view_of(), 8)
+        if next == 0 || r.len() == 0 { break }
+        w = next
+        let known = false
+        for l in s.dragging.looked {
+            if l.0 != w { continue }
+            known = true
+            if l.1 != 0 { return (w, l.2, l.1, s.corner_of(w)) }
+        }
+        if known { continue }
+        let proxy = s.property(w, s.atoms[PROXY], 1)
+        let aware = s.property(w, s.atoms[AWARE], 1)
+        let through = get(value(s.answer(proxy).view_of()), 0)
+        if through != 0 { let _ = s.answer(aware); aware = s.property(through, s.atoms[AWARE], 1) } else { through = w }
+        let version = std.num.min(get(value(s.answer(aware).view_of()), 0), 5)
+        // Versions before 3 had other ways.
+        if version < 3 { version = 0 }
+        s.dragging.looked.push((w, version, through))
+        if version != 0 { return (w, through, version, s.corner_of(w)) }
+    }
+    (0, 0, 0, (0, 0))
+}
+
+/// The pointer has moved while something is dragged: that is told once, however often it moved.
+fn Server.moved(mut s: Server) needs { strata.sys.Sys } {
+    if s.dragging.window == 0 || !s.dragging.turned || s.dragging.over { return }
+    if s.dragging.icon != 0 { let _ = s.call(12, 0, [s.dragging.icon, 0x43, word(s.hand.root.0 - s.dragging.mid.0), word(s.hand.root.1 - s.dragging.mid.1), 0]) }
+    // One that has not answered yet is told when it has.
+    if s.dragging.waits { return }
+    s.dragging.turned = false
+    let (target, speaks, version, corner) = s.under()
+    let .Some(me) = s.at(s.dragging.window) else { return }
+    let from = s.wins[me].id
+    if target != s.dragging.target {
+        s.leave_target()
+        s.dragging.target = target
+        s.dragging.speaks = speaks
+        s.dragging.version = version
+        s.dragging.takes = false
+        s.dragging.action = .None
+        if s.of(target) is .Some(k) {
+            s.dragging.home = s.wins[k].number
+            s.news.push((s.dragging.home, .In { input: .DragEnter { kinds: strata.ui.kinds_of(s.dragging.clips), own: true } }))
+        } else if target != 0 {
+            let kinds: Vec<u32> = []
+            for c in s.dragging.clips.clone() { kinds.push(s.atom(c.kind)) }
+            let more: u32 = if kinds.len() > 3 { 1 } else { 0 }
+            while kinds.len() < 3 { kinds.push(0) }
+            s.message(speaks, target, ENTER, [from, version << 24 | more, kinds[0], kinds[1], kinds[2]])
+        }
+        s.look_of_drag()
+    }
+    s.dragging.corner = corner
+    let action = s.dragging.proposes()
+    if s.dragging.home != 0 {
+        let (x, y) = s.placed_at((s.hand.root.0 - corner.0).to_f64(), (s.hand.root.1 - corner.1).to_f64())
+        s.news.push((s.dragging.home, .In { input: .DragMove { x, y, action } }))
+    } else if target != 0 {
+        s.dragging.waits = true
+        s.message(speaks, target, POSITION, [from, 0, both(s.hand.root.1, s.hand.root.0), s.time, s.action_atom(action)])
+    }
+}
+priv fn Server.leave_target(mut s: Server) {
+    if s.dragging.home != 0 { s.news.push((s.dragging.home, .In { input: .DragLeave })) }
+    else if s.dragging.target != 0 && s.dragging.fell == 0 { if s.at(s.dragging.window) is .Some(i) { s.message(s.dragging.speaks, s.dragging.target, LEAVE, [s.wins[i].id, 0, 0, 0, 0]) } }
+    s.dragging.home = 0
+    s.dragging.target = 0
+    s.dragging.waits = false
+}
+
+priv fn Server.look_of_drag(mut s: Server) needs { strata.sys.Sys } {
+    if s.at(s.dragging.window) is .Some(i) { s.point(i, match s.dragging.action { .None => .Forbidden, .Copy | .Ask => .Copy, .Move => .Move, .Link => .Link }) }
+}
+
+/// The button was let go.
+fn Server.let_fall(mut s: Server) needs { strata.sys.Sys } {
+    if s.dragging.over { return }
+    s.moved()
+    s.dragging.over = true
+    if !s.dragging.waits { s.fall() }
+}
+priv fn Server.fall(mut s: Server) needs { strata.sys.Sys } {
+    if !s.dragging.takes { s.dragged(.None); return }
+    if s.dragging.home != 0 {
+        let (to, action) = (s.dragging.home, s.dragging.action)
+        let (x, y) = s.placed_at((s.hand.root.0 - s.dragging.corner.0).to_f64(), (s.hand.root.1 - s.dragging.corner.1).to_f64())
+        let c = strata.ui.pick(s.dragging.clips, s.dragging.told)
+        s.dragged(action)
+        if c is .Some(one) { s.news.push((to, .In { input: .Drop { clip: move one, action, x, y } })) }
+        return
+    }
+    s.dragging.fell = strata.sys.now_ms()
+    if s.at(s.dragging.window) is .Some(i) { s.message(s.dragging.speaks, s.dragging.target, DROP, [s.wins[i].id, 0, s.time, 0, 0]) }
+}
+
+/// The drag is over.
+fn Server.dragged(mut s: Server, action: strata.ui.Action) needs { strata.sys.Sys } {
+    if s.dragging.window == 0 { return }
+    s.leave_target()
+    let g = std.mem.replace(mut s.dragging, Dragged {})
+    if g.icon != 0 { let _ = s.call(4, 0, [g.icon]) }
+    if std.mem.replace(mut s.picture, .None) is .Some(b) { let _ = s.call(s.ext.shm, 2, [b.seg]) }
+    if s.at(g.window) is .Some(i) { s.point(i, .Arrow) }
+    s.news.push((g.window, .In { input: .Dragged { action } }))
+}

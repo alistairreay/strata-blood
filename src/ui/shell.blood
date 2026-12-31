@@ -47,8 +47,7 @@ pub enum Painter { Auto, Software, Graphics }
 pub struct Shell {
     pub ui: Ui,
     panes: Vec<Pane> = [],
-    /// The connection: one, or none.
-    wl: Vec<strata.ui.wayland.Display> = [],
+    on: Way = Way {},
     last: u32 = 0,
     /// The pane between `begin` and `end`, by its place.
     now: u64 = 0,
@@ -89,11 +88,10 @@ pub fn Shell.new(move look: Look) -> Shell { Shell { ui: Ui.new(move look), read
 /// Opens a window and answers its number, or 0 when that can't be; `error` says why.
 pub fn Shell.window(mut s: Shell, spec: Spec) -> u32 needs { Kit } {
     let token = spec.token.clone()
-    if s.wl.is_empty() {
-        let opened = strata.ui.wayland.Display.connect(strata.sys.env("WAYLAND_DISPLAY"), strata.sys.env("XDG_RUNTIME_DIR"), strata.sys.env("WAYLAND_SOCKET"))
-        if token.is_empty() { token = strata.sys.env("XDG_ACTIVATION_TOKEN") }
-        let .Some(one) = opened else { s.error = "there is no display"; return 0 }
-        let d = one
+    if s.on.none() {
+        s.error = s.on.connect()
+        if s.on.none() { return 0 }
+        if token.is_empty() { token = s.on.token() }
         let wish = strata.sys.env("STRATA_RENDERER")
         if wish == "gpu" { s.painter = .Graphics } else if wish == "software" { s.painter = .Software }
         if s.notes.is_empty() {
@@ -101,24 +99,12 @@ pub fn Shell.window(mut s: Shell, spec: Spec) -> u32 needs { Kit } {
             if state.is_empty() && !strata.sys.env("HOME").is_empty() { state = "${strata.sys.env("HOME")}/.local/state" }
             if !state.is_empty() { s.notes = "$state/strata/renderer" }
         }
-        d.keys = Keyboard.new(locale())
-        d.home = strata.sys.env("HOME")
-        let theme = strata.sys.env("XCURSOR_THEME")
-        if !theme.is_empty() { d.cursor_theme = theme }
-        let size = strata.sys.parse.to_u64(strata.sys.env("XCURSOR_SIZE"))
-        if size >= 8 && size <= 512 { d.cursor_size = size.to_u32() }
-        s.wl.push(move d)
     }
     s.last += 1
     let (w, h): (f64, f64) = (if spec.w > 0.0 { spec.w } else { 1080.0 }, if spec.h > 0.0 { spec.h } else { 720.0 })
     s.panes.push(Pane { number: s.last, title: spec.title.clone(), w, h })
-    s.wl[0].open(strata.ui.wayland.Wanted { number: s.last, title: spec.title.clone(), app_id: spec.app_id.clone(), token, w: spec.w.to_i32(), h: spec.h.to_i32(), least_w: spec.least_w.to_i32(), least_h: spec.least_h.to_i32() })
+    s.on.open(strata.ui.wayland.Wanted { number: s.last, title: spec.title.clone(), app_id: spec.app_id.clone(), token, w: spec.w.to_i32(), h: spec.h.to_i32(), least_w: spec.least_w.to_i32(), least_h: spec.least_h.to_i32() })
     s.last
-}
-
-priv fn locale() -> str needs { Kit } {
-    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { let v = strata.sys.env(name); if !v.is_empty() { return v } }
-    "C"
 }
 
 priv fn Shell.pane(s: Shell, window: u32) -> Option<u64> { for i in 0..s.panes.len() { if s.panes[i].number == window { return .Some(i) } }; .None }
@@ -131,14 +117,14 @@ pub fn Shell.close(mut s: Shell, window: u32) needs { Kit, strata.ui.gpu.Gl } {
     s.ui.leave(window)
     if s.held_in == window { s.held = .None }
     s.readers.closed(window)
-    if s.pane(window) is .Some(i) { let _ = s.panes.try_remove(i); s.wl[0].close(window) }
+    if s.pane(window) is .Some(i) { let _ = s.panes.try_remove(i); s.on.close(window) }
 }
 /// Whether the display went away: nothing can be shown any more.
-pub fn Shell.lost(s: Shell) -> bool { !s.wl.is_empty() && s.wl[0].broken }
+pub fn Shell.lost(s: Shell) -> bool { s.on.broken() }
 /// What went wrong, for the log.
-pub fn Shell.trouble(s: Shell) -> str { if s.wl.is_empty() || s.wl[0].error.is_empty() { s.error.clone() } else { s.wl[0].error.clone() } }
+pub fn Shell.trouble(s: Shell) -> str { let own = s.on.error(); if own.is_empty() { s.error.clone() } else { own } }
 /// Brings a window to the front, with the token of the program that wants that.
-pub fn Shell.present(mut s: Shell, window: u32, token: str) needs { Kit } { if !s.wl.is_empty() { s.wl[0].activate(window, token); s.wl[0].flush() } }
+pub fn Shell.present(mut s: Shell, window: u32, token: str) needs { Kit } { if !s.on.none() { s.on.activate(window, token); s.on.flush() } }
 
 /// Something that a window shows has changed by itself.
 pub fn Shell.wake(mut s: Shell, window: u32) { if s.pane(window) is .Some(i) { s.panes[i].woken = true } }
@@ -146,8 +132,8 @@ pub fn Shell.wake_all(mut s: Shell) { for i in 0..s.panes.len() { s.panes[i].wok
 
 /// What to wait for.
 pub fn Shell.fds(s: Shell) -> Vec<i32> {
-    if s.wl.is_empty() { return [] }
-    let out = s.wl[0].fds()
+    if s.on.none() { return [] }
+    let out = s.on.fds()
     for fd in s.readers.fds() { out.push(fd) }
     out
 }
@@ -156,7 +142,7 @@ pub fn Shell.fds(s: Shell) -> Vec<i32> {
 /// for never.
 pub fn Shell.due(mut s: Shell, now: i64) -> i64 {
     let out = if s.held.is_some() { s.next } else { NEVER }
-    if !s.wl.is_empty() { out = std.num.min(out, s.wl[0].due()) }
+    out = std.num.min(out, s.on.due())
     for i in 0..s.panes.len() {
         if !s.panes[i].ready || s.panes[i].hidden { continue }
         let at = if s.panes[i].woken { 0 } else { s.ui.due(s.panes[i].number) }
@@ -169,15 +155,15 @@ pub fn Shell.due(mut s: Shell, now: i64) -> i64 {
 
 /// Takes what came from the display. `ready` are the descriptors of `fds()` that are readable.
 pub fn Shell.take(mut s: Shell, ready: Vec<i32>, now: i64) needs { Kit, strata.ui.gpu.Gl } {
-    if s.wl.is_empty() { return }
-    if ready.contains(s.wl[0].fd) { s.wl[0].receive() }
-    s.wl[0].work(ready, now)
+    if s.on.none() { return }
+    if ready.contains(s.on.fd()) { s.on.receive() }
+    s.on.work(ready, now)
     s.hear(now)
-    s.wl[0].flush()
+    s.on.flush()
     s.read(ready)
     if s.held is .Some(k) { if now >= s.next {
         // A program that was busy does not catch up.
-        let rate = s.wl[0].keys.rate.to_i64()
+        let rate = s.on.repeats().0
         s.next = std.num.max(s.next, now - 100) + (if rate > 0 { std.num.max(1000 / rate, 5) } else { 40 })
         s.ui.push(s.held_in, .Key { stroke: Stroke { repeat: true, ..k } })
     } }
@@ -190,7 +176,7 @@ priv fn Shell.read(mut s: Shell, ready: Vec<i32>) needs { Kit } {
     if s.readers.listens() != s.ui.listened { s.ui.listened = !s.ui.listened; s.wake_all() }
 }
 
-priv fn Shell.hear(mut s: Shell, now: i64) { for (window, e) in move std.mem.take(mut s.wl[0].news) { if s.pane(window) is .Some(i) { s.event(i, move e, now) } } }
+priv fn Shell.hear(mut s: Shell, now: i64) { for (window, e) in move s.on.news() { if s.pane(window) is .Some(i) { s.event(i, move e, now) } } }
 
 priv fn Shell.event(mut s: Shell, i: u64, move e: News, now: i64) {
     let n = s.panes[i].number
@@ -209,9 +195,9 @@ priv fn Shell.event(mut s: Shell, i: u64, move e: News, now: i64) {
         .Touch { id, x, y, phase, time } => s.touch(i, id, x, y, phase, time),
         .Key { stroke } => {
             if stroke.down {
-                s.held = if stroke.repeats && s.wl[0].keys.rate > 0 { .Some(stroke) } else { .None }
+                s.held = if stroke.repeats && s.on.repeats().0 > 0 { .Some(stroke) } else { .None }
                 s.held_in = n
-                s.next = now + s.wl[0].keys.delay.to_i64()
+                s.next = now + s.on.repeats().1
                 s.ui.push(n, .Key { stroke })
             } else if s.held is .Some(k) { if k.code == stroke.code { s.held = .None } }
         },
@@ -279,11 +265,11 @@ pub fn Shell.begin(mut s: Shell, window: u32, now: i64) -> bool {
     s.now = i
     s.panes[i].woken = false
     s.passes += 1
-    s.ui.window = s.wl[0].state(window)
-    s.ui.effects = s.painter != .Software && (!s.tried || !s.wl[0].renderer().is_empty())
+    s.ui.window = s.on.state(window)
+    s.ui.effects = s.painter != .Software && !s.on.wl.is_empty() && (!s.tried || !s.on.renderer().is_empty())
     let p: view Pane = s.panes[i]
     s.ui.nudge = if now - p.heard < 12 { p.beat - now.to_f64() } else { 0.0 }
-    s.ui.can_blur = s.wl[0].can_blur
+    s.ui.can_blur = s.on.can_blur()
     s.ui.begin(window, s.panes[i].w, s.panes[i].h, s.panes[i].scale, now)
     true
 }
@@ -301,13 +287,13 @@ pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
     s.passes = 0
     if again { s.panes[i].woken = true }
     if s.ui.listened { s.readers.see(n, s.panes[i].title, std.mem.take(mut s.ui.nodes), s.ui.win.active, (s.panes[i].w, s.panes[i].h)) }
-    s.wl[0].cursor(n, s.ui.win.cursor)
-    s.wl[0].set_typing(n, std.mem.replace(mut s.ui.win.typing, .None))
+    s.on.cursor(n, s.ui.win.cursor)
+    s.on.set_typing(n, std.mem.replace(mut s.ui.win.typing, .None))
     let (kinds, action) = std.mem.replace(mut s.ui.win.takes, .None) ?? ([], .None)
-    s.wl[0].accept(n, kinds, action)
+    s.on.accept(n, kinds, action)
     s.choose_painter(now, false)
     let from = (std.perf.now_ns() / 1000).to_i64()
-    let shown = s.wl[0].present(n, mut s.ui.c, strata.ui.wayland.Showing { w: s.panes[i].w, h: s.panes[i].h, clear: s.ui.look.clear, blur: s.ui.look.frosted, now })
+    let shown = s.on.present(n, mut s.ui.c, strata.ui.wayland.Showing { w: s.panes[i].w, h: s.panes[i].h, clear: s.ui.look.clear, blur: s.ui.look.frosted, now })
     s.cost = (std.perf.now_ns() / 1000).to_i64() - from
     if shown {
         s.panes[i].waits = true
@@ -316,9 +302,9 @@ pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
         s.slow = if s.cost > 9000 { s.slow + 1 } else if s.slow > 0 && s.cost < 4000 { s.slow - 1 } else { s.slow }
     }
     s.panes[i].since = now
-    if s.wl[0].failed { s.wl[0].failed = false; s.error = s.wl[0].error.clone(); s.note("bad") } else { s.choose_painter(now, true) }
+    if s.on.gpu_failed() { s.error = s.on.error(); s.note("bad") } else { s.choose_painter(now, true) }
     if std.mem.replace(mut s.drag, .None) is .Some((window, g)) { s.start_drag(window, move g) }
-    s.wl[0].flush()
+    s.on.flush()
 }
 
 /// The driver of a graphics processor takes more memory than all of this program, so the software
@@ -330,7 +316,7 @@ priv fn Shell.choose_painter(mut s: Shell, now: i64, shown: bool) needs { Kit, s
         // The effect is over, and the software fast enough for the rest.
         s.lent = false
         s.tried = false
-        s.wl[0].leave_gpu()
+        s.on.leave_gpu()
         s.wake_all()
     }
     if s.tried || s.painter == .Software { return }
@@ -338,14 +324,14 @@ priv fn Shell.choose_painter(mut s: Shell, now: i64, shown: bool) needs { Kit, s
     let effect = !s.ui.c.effects.is_empty()
     if !forced && !effect && (!shown || !s.too_slow()) { return }
     s.tried = true
-    let device = s.wl[0].gpu_device()
+    let device = s.on.gpu_device()
     let (known, state) = s.noted()
-    if device.is_empty() { s.error = s.wl[0].error.clone(); return }
+    if device.is_empty() { s.error = s.on.error(); return }
     // It failed, or took the program down with it.
     if !forced && known == device && (state == "bad" || state == "trying") { s.error = "the graphics processor failed the last time"; return }
     s.note("trying")
     let (w, h) = (s.ui.c.w, s.ui.c.h)
-    let why = s.wl[0].use_gpu(w, h)
+    let why = s.on.use_gpu(w, h)
     s.note(if why.is_empty() { "good" } else { "bad" })
     s.error = why
     if s.error.is_empty() { s.lent = effect && !forced && !s.too_slow(); if shown { s.wake_all() } }
@@ -392,7 +378,7 @@ priv fn Shell.noted(s: Shell) -> (str, str) needs { Kit } {
     (words[0].clone(), words[1].clone())
 }
 priv fn Shell.note(mut s: Shell, how: str) needs { Kit } {
-    let device = s.wl[0].gpu_device()
+    let device = s.on.gpu_device()
     if s.notes.is_empty() || device.is_empty() { return }
     let end = s.notes.rfind("/") ?? 0
     let _ = strata.sys.Sys.mkdirat(strata.sys.AT_FDCWD, "${s.notes[0..end]}\0", 0o700) catch { std.os.Errno { .. } => 0i32 }
@@ -403,26 +389,27 @@ priv fn Shell.note(mut s: Shell, how: str) needs { Kit } {
     let _ = strata.sys.Sys.close(fd)
 }
 /// How long the screen shows each picture, in microseconds; 0 if it does not say.
-pub fn Shell.period(s: Shell) -> i64 { if s.wl.is_empty() || s.wl[0].refresh <= 0 { 0 } else { 1_000_000_000 / s.wl[0].refresh.to_i64() } }
+pub fn Shell.period(s: Shell) -> i64 { if s.on.none() || s.on.refresh() <= 0 { 0 } else { 1_000_000_000 / s.on.refresh().to_i64() } }
 /// What draws the windows, if not the software.
-pub fn Shell.renderer(s: Shell) -> str { if s.wl.is_empty() { "" } else { s.wl[0].renderer() } }
+pub fn Shell.renderer(s: Shell) -> str { if s.on.none() { "" } else { s.on.renderer() } }
 
 priv fn Shell.ask(mut s: Shell, i: u64, move a: Ask, now: i64) needs { Kit } {
     let n = s.panes[i].number
     match move a {
-        .Copy { clips, marked } => s.wl[0].put_copy(move clips, marked),
-        .Uncopy => s.wl[0].uncopy(),
-        .Paste { to, kinds, marked } => s.wl[0].paste(n, to, kinds, marked, now),
+        .Copy { clips, marked } => s.on.put_copy(move clips, marked),
+        .Uncopy => s.on.uncopy(),
+        .Paste { to, kinds, marked } => s.on.paste(n, to, kinds, marked, now),
         .Drag { drag } => s.drag = .Some((n, move drag)),
-        .Move => s.wl[0].move_window(n),
-        .Resize { edge } => s.wl[0].resize_window(n, edge),
-        .Minimize => s.wl[0].minimize(n),
-        .Maximize => s.wl[0].toggle_maximized(n),
-        .Fullscreen => s.wl[0].toggle_fullscreen(n),
+        // The window system has the pointer from here on, and does not say when it is let go.
+        .Move => { s.on.move_window(n); s.ui.let_go() },
+        .Resize { edge } => { s.on.resize_window(n, edge); s.ui.let_go() },
+        .Minimize => s.on.minimize(n),
+        .Maximize => s.on.toggle_maximized(n),
+        .Fullscreen => s.on.toggle_fullscreen(n),
         .Close => s.panes[i].closing = true,
-        .WindowMenu { x, y } => s.wl[0].window_menu(n, x, y),
-        .Title { text } => { s.wl[0].title(n, text); s.panes[i].title = move text },
-        .Token { to } => s.wl[0].want_token(n, to),
+        .WindowMenu { x, y } => { s.on.window_menu(n, x, y); s.ui.let_go() },
+        .Title { text } => { s.on.title(n, text); s.panes[i].title = move text },
+        .Token { to } => s.on.want_token(n, to),
     }
 }
 
@@ -435,7 +422,7 @@ priv fn Shell.start_drag(mut s: Shell, window: u32, move g: Drag) needs { Kit } 
     let (w, h): (f64, f64) = if many { (40.0 + std.num.max(badge, 16.0).ceil(), 56.0) } else { (48.0, 48.0) }
     let front: f64 = if many { 6.0 } else { 8.0 }
     let (pw, ph) = ((w * scale).to_i32(), (h * scale).to_i32())
-    let p = s.wl[0].picture(pw, ph)
+    let p = s.on.picture(pw, ph)
     if p.id != 0 {
         s.ui.c.begin(pw, ph, scale)
         s.ui.c.clear = true
@@ -461,5 +448,5 @@ priv fn Shell.start_drag(mut s: Shell, window: u32, move g: Drag) needs { Kit } 
         let _ = strata.sys.Sys.munmap(p.addr, p.bytes)
     }
     let mid = ((front + 16.0)).to_i32()
-    s.wl[0].drag(window, move g.clips, g.actions, strata.ui.wayland.Picture { id: p.id, x: mid, y: mid, scale: scale.to_i32() })
+    s.on.drag(window, move g.clips, g.actions, strata.ui.wayland.Picture { id: p.id, x: mid, y: mid, scale: scale.to_i32() })
 }

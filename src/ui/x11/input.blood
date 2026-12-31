@@ -1,0 +1,212 @@
+/// Pointers, wheels, fingers and keys.
+namespace strata.ui.x11
+
+/// The pointer, and which device it was last.
+struct Hand {
+    device: u32 = 2,
+    /// Its place on the screen, in the screen's pixels.
+    root: (i32, i32) = origin(),
+    /// What scrolls in small steps, and how far it was the last time.
+    rolls: Vec<Roll> = [],
+    cursors: Vec<(strata.ui.Cursor, u32)> = [],
+    /// The server's number for pictures with four bytes a pixel, once it is known.
+    format: u32 = 0,
+    gc: u32 = 0,
+}
+priv fn origin() -> (i32, i32) { (0, 0) }
+
+/// An axis that scrolls: `step` of it is what one notch of a wheel is.
+@derive(Copy)
+struct Roll { device: u32, axis: u32, down: bool, step: f64, last: Option<f64> = .None }
+
+fn Server.placed_at(s: Server, x: f64, y: f64) -> (f64, f64) { (x / s.scale, y / s.scale) }
+
+fn Server.motion(mut s: Server, id: u32, at: (f64, f64), root: (i32, i32), time: u32) {
+    s.hand.root = root
+    s.time = time
+    if s.dragging.window != 0 { s.dragging.turned = true; return }
+    let (x, y) = s.placed_at(at.0, at.1)
+    s.tell(id, .In { input: .Motion { x, y, time } })
+}
+
+fn Server.button(mut s: Server, down: bool, n: u32, id: u32, at: (f64, f64), root: (i32, i32), time: u32) needs { strata.sys.Sys } {
+    s.hand.root = root
+    if s.dragging.window != 0 { s.time = time; if n == 1 && !down { s.let_fall() }; return }
+    let (x, y) = s.placed_at(at.0, at.1)
+    if n >= 4 && n <= 7 {
+        if down { s.tell(id, .In { input: .Wheel { dx: match n { 6 => -1.0, 7 => 1.0, _ => 0.0 }, dy: match n { 4 => -1.0, 5 => 1.0, _ => 0.0 }, turns: true, stop: false, time } }) }
+        return
+    }
+    let what: u32 = match n { 1 => 0, 2 => 2, 3 => 1, 8 => 3, 9 => 4, _ => 9 }
+    if what == 9 { return }
+    if down { s.used(id, time) }
+    s.tell(id, .In { input: .Motion { x, y, time } })
+    s.tell(id, .In { input: .Button { n: what, down } })
+}
+
+/// Learns which devices scroll.
+fn Server.devices(mut s: Server) needs { strata.sys.Sys } {
+    s.hand.rolls = []
+    if s.ext.input == 0 { return }
+    let seq = s.call(s.ext.input, 48, [0])
+    let r = s.answer(seq)
+    let d = r.view_of()
+    let at: u64 = 32
+    for _ in 0..short(d, 8) {
+        let device = short(d, at)
+        let classes = short(d, at + 6)
+        at += 12 + pad(short(d, at + 8).to_u64())
+        for _ in 0..classes {
+            let size = short(d, at + 2).to_u64() * 4
+            if size == 0 { return }
+            if short(d, at) == 3 && short(d, at + 4) == device {
+                let step = fixed64(d, at + 16)
+                if step != 0.0 { s.hand.rolls.push(Roll { device, axis: short(d, at + 6), down: short(d, at + 8) == 1, step }) }
+            }
+            at += size
+        }
+    }
+}
+/// Another window may have been scrolled meanwhile: where the axes stand is not known any more.
+fn Server.unroll(mut s: Server) { for i in 0..s.hand.rolls.len() { s.hand.rolls[i].last = .None } }
+
+/// An event of the extension for input, version 2.
+fn Server.device(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let kind = short(d, 8)
+    if kind == 1 { s.devices(); return }
+    if kind < 4 || kind > 20 { return }
+    let id = get(d, 24)
+    let time = get(d, 12)
+    let at = (fixed(d, 40), fixed(d, 44))
+    let root = (fixed(d, 32).to_i32(), fixed(d, 36).to_i32())
+    // What the server makes of fingers and wheels for old programs.
+    let made = get(d, 56) & 0x10000 != 0
+    match kind {
+        4 | 5 => { s.hand.device = short(d, 10); if !made { s.button(kind == 4, get(d, 16), id, at, root, time) } },
+        6 => { s.hand.device = short(d, 10); if !made { if !s.roll(d, id, time) { s.motion(id, at, root, time) } } },
+        18 | 19 | 20 => {
+            let (x, y) = s.placed_at(at.0, at.1)
+            if kind == 18 { s.used(id, time) }
+            s.tell(id, .Touch { id: (get(d, 16) & 0x7fff_ffff).to_i32(), x, y, phase: match kind { 18 => .Down, 19 => .Move, _ => .Up }, time })
+        },
+        _ => {},
+    }
+}
+
+/// Whether a motion was one of an axis that scrolls.
+priv fn Server.roll(mut s: Server, d: [u8], id: u32, time: u32) -> bool {
+    if s.hand.rolls.is_empty() { return false }
+    let source = short(d, 52)
+    let mask = 80 + short(d, 48).to_u64() * 4
+    let value = mask + short(d, 50).to_u64() * 4
+    let (dx, dy): (f64, f64) = (0.0, 0.0)
+    let (found, wheel) = (false, false)
+    for axis in 0u32..short(d, 50) * 32 {
+        if byte(d, mask + (axis / 8).to_u64()) >> (axis % 8).to_u64() & 1 == 0 { continue }
+        let v = fixed64(d, value)
+        value += 8
+        for i in 0..s.hand.rolls.len() {
+            let r = s.hand.rolls[i]
+            if r.device != source || r.axis != axis { continue }
+            found = true
+            if r.step.abs() >= 100.0 || r.step.abs() < 5.0 { wheel = true }
+            // A touchpad counts in pixels, fifteen or so for a notch; a wheel only in notches.
+            let by = (v - (r.last ?? v)) / (if wheel { r.step } else { r.step.signum() })
+            s.hand.rolls[i].last = .Some(v)
+            if r.down { dy += by } else { dx += by }
+        }
+    }
+    if !found { return false }
+    // Fingers that leave the touchpad send one that goes nowhere.
+    let stop = dx == 0.0 && dy == 0.0
+    if !stop || !wheel { s.tell(id, .In { input: .Wheel { dx, dy, turns: wheel, stop: stop && !wheel, time } }) }
+    true
+}
+
+// ---- keys
+
+fn Server.key(mut s: Server, down: bool, d: [u8]) needs { strata.sys.Sys } {
+    let id = get(d, 12)
+    let .Some(i) = s.of(id) else { return }
+    let n = s.wins[i].number
+    // One from another program, not from the keyboard, counts only for the window in front.
+    if d[0] & 0x80 != 0 && s.active != n { return }
+    let time = get(d, 4)
+    let code = byte(d, 1).to_u32()
+    let again = down && s.down.contains(code)
+    s.down.retain { k => k != code }
+    if down { s.down.push(code); s.used(id, time) }
+    if !s.keys.known() && s.ext.xkb != 0 {
+        // All types of keys and all symbols.
+        let seq = s.call(s.ext.xkb, 8, [both(0x100, 3), 0, 0, 0, 0, 0])
+        s.keys = Keys.read(s.answer(seq).view_of())
+    }
+    let stroke = s.keys.press(code, short(d, 28), mut s.names_of)
+    stroke.down = down
+    stroke.repeat = again
+    // Something is being dragged: Escape ends that, and no other key means anything.
+    if s.dragging.window != 0 { if down && stroke.sym == strata.ui.ESCAPE { s.dragged(.None) }; return }
+    if down { if s.names_of.composes(stroke.raw) is .Some(text) { if !text.is_empty() { s.news.push((n, .In { input: .Text { text, before: 0, after: 0 } })) }; return } }
+    s.news.push((n, .Key { stroke }))
+}
+
+/// News of the keyboard: another layout, or modifiers.
+fn Server.keys_changed(mut s: Server, d: [u8]) {
+    let kind = byte(d, 1)
+    if kind < 2 { s.keys = Keys.new() }
+    if kind != 2 { return }
+    let mods = strata.ui.mods_of((byte(d, 10) | byte(d, 11)).to_u32())
+    if s.dragging.window != 0 && s.dragging.mods != mods { s.dragging.mods = mods; s.dragging.turned = true }
+    let to = if s.over.window != 0 { s.over.window } else { s.active }
+    if to != 0 { s.news.push((to, .In { input: .Mods { mods } })) }
+}
+
+// ---- what the pointer looks like
+
+/// Sets what the pointer looks like while it is over that window.
+pub fn Server.cursor(mut s: Server, number: u32, c: strata.ui.Cursor) needs { strata.sys.Sys } {
+    if s.dragging.window == number { return }
+    if s.at(number) is .Some(i) { s.point(i, c) }
+}
+fn Server.point(mut s: Server, i: u64, c: strata.ui.Cursor) needs { strata.sys.Sys } {
+    if s.wins[i].cursor == .Some(c) { return }
+    s.wins[i].cursor = .Some(c)
+    let id = s.shape(c)
+    if id != 0 { let _ = s.call(2, 0, [s.wins[i].id, 0x4000, id]) }
+}
+
+/// The server's number for a pointer, made of the theme's picture for the first time.
+priv fn Server.shape(mut s: Server, c: strata.ui.Cursor) -> u32 needs { strata.sys.Sys } {
+    for one in s.hand.cursors { if one.0 == c { return one.1 } }
+    if s.ext.render == 0 { return 0 }
+    if s.hand.format == 0 {
+        let seq = s.call(s.ext.render, 1, [])
+        let r = s.answer(seq)
+        let d = r.view_of()
+        for n in 0..get(d, 8).to_u64() {
+            let at = 32 + n * 28
+            if byte(d, at + 4) == 1 && byte(d, at + 5) == 32 && short(d, at + 8) == 16 && short(d, at + 20) == 24 && short(d, at + 22) == 0xff { s.hand.format = get(d, at); break }
+        }
+        if s.hand.format == 0 { s.ext.render = 0; return 0 }
+    }
+    let size = (s.cursor_size.to_f64() * s.scale).round().to_u32()
+    let p = strata.ui.cursors.find(s.cursor_theme, s.home, strata.ui.wayland.names(c), size) ?? strata.ui.cursors.arrow()
+    let map = s.new_id()
+    let _ = s.call(53, 32, [map, s.screen.root, both(p.w, p.h)])
+    if s.hand.gc == 0 { s.hand.gc = s.new_id(); let _ = s.call(55, 0, [s.hand.gc, map, 0]) }
+    let at = s.begin(72, 2)
+    for v in [map, s.hand.gc, both(p.w, p.h), 0, 32 << 8] { s.out.push_u32_le(v) }
+    for v in p.pixels { s.out.push_u32_le(v) }
+    s.end(at)
+    let picture = s.new_id()
+    let _ = s.call(s.ext.render, 4, [picture, map, s.hand.format, 0])
+    let id = s.new_id()
+    let _ = s.call(s.ext.render, 27, [id, picture, both(p.x, p.y)])
+    let _ = s.call(s.ext.render, 7, [picture])
+    let _ = s.call(54, 0, [map])
+    s.hand.cursors.push((c, id))
+    id
+}
+
+/// Input methods of X servers are not spoken to.
+pub fn Server.set_typing(mut s: Server, number: u32, what: Option<strata.ui.Typing>) {}

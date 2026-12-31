@@ -100,7 +100,8 @@ those with other modifiers are not. While a dialog or menu is open only it gets 
 cut with "…"), `paragraph(b, s, st, max: 3, align: .Center, anywhere: true)`, `paragraph_height(w, s, st, ..)`, `text_width(s, st)`,
 `icon(b, "folder", color, size)`, `color_icon(..)` (in the icon's own colours, for the `ctp-` ones), `picture(b, id, radius)`. Names of icons are those in
 `data/interface-icons` without `strata-`. Pictures: `ui.c.pictures.add(w, h, pixels)` answers the id, `drop(id)` frees it; `strata.ui.fit(b, w, h)` is the box
-that keeps the sides.
+that keeps the sides. For the frames of an animation `replace(id, w, h, pixels)` keeps the id. A picture is scaled when it is painted, whole: of one that is
+enlarged beyond the window, cut out what is visible.
 
 `effect(b, shader, data)` draws a box with a fragment shader of OpenGL ES 2, for decoration that may be missing: `ui.effects` says whether it can be shown.
 `Canvas.effect` in `src/ui/pictures.blood` says what the shader finds; pass the time in `data`, and `ui.again_in(8.0)` keeps it moving.
@@ -223,7 +224,7 @@ that floats are dragged without your doing.
 
 `Shell.window(spec)` opens as many windows as you like; each is declared by its own `begin(number, now)`..`end(now)`, and `ui` keeps their states
 apart. `close(number)`, `closing(number)`, `present(number, token)` (to the front). Before you start another program: `ui.ask_token(id)`, then
-`ui.token(id) -> Option<str>` in a later pass is its XDG_ACTIVATION_TOKEN ("" if there is none).
+`ui.token(id) -> Option<str>` in a later pass is its XDG_ACTIVATION_TOKEN, and its DESKTOP_STARTUP_ID ("" if there is none).
 
 ## Accessibility
 
@@ -234,6 +235,7 @@ first (`.List`, `.Dialog`, `.Tabs`, `.Table`, `.Group`) holds what is said after
 `.Row` of a list counts as the one with the keyboard while no control has it. What one can't see on a row (its size, that it is a link)
 belongs in `value`. The connection is there only while the session says that a screen reader is on (`org.a11y.Status`).
 
-## Coming
+## X11
 
-X11.
+Where there is no Wayland the kit speaks to the X server itself; `DISPLAY` with an `ssh -X` works, more slowly. Nothing changes for views. What
+X11 lacks: the graphics processor (so `ui.effects` is false), and input methods (dead keys and Compose work).

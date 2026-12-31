@@ -1,0 +1,296 @@
+/// The clipboard, the last selection, and what is dragged, all of which an X server calls selections.
+/// Board 0 is the clipboard, 1 the last selection, which the middle button pastes, and 2 what is
+/// dragged.
+namespace strata.ui.x11
+
+struct Board {
+    /// The server's number for it.
+    atom: u32,
+    /// What this program has put there, if that is what there is, and since when.
+    clips: Vec<strata.ui.Clip> = [],
+    own: bool = false,
+    since: u32 = 0,
+    /// As what another program has it, as far as that is known.
+    kinds: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+enum Step { Kinds, Marker, Data }
+
+/// Contents that were asked for; one after the other.
+struct Read {
+    board: u64,
+    window: u32,
+    to: strata.ui.Id,
+    kinds: Vec<str>,
+    kind: str = "",
+    step: Step = .Kinds,
+    asked: bool = false,
+    cut: bool = false,
+    marks: bool = false,
+    /// Too large for one piece.
+    parts: bool = false,
+    old: bool = false,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    since: i64 = 0,
+    /// It was dropped, to be done this with, and where.
+    drop: Option<strata.ui.Action> = .None,
+    /// The window it came from, and the one it fell on.
+    source: u32 = 0,
+    onto: u32 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+/// Contents that another program takes in parts.
+struct Write { who: u32, property: u32, kind: u32, bytes: std.bytes.Bytes, at: u64 = 0, since: i64 }
+
+/// The most that is taken from another program.
+priv const MOST: u64 = 268435456
+const PATIENCE: i64 = 10000
+
+fn Server.meet_boards(mut s: Server) {
+    s.boards = [Board { atom: s.atoms[CLIPBOARD] }, Board { atom: 1 }, Board { atom: s.atoms[DND] }]
+    if s.ext.fixes != 0 {
+        // News when someone else copies something.
+        let _ = s.call(s.ext.fixes, 2, [s.desk, s.atoms[CLIPBOARD], 1])
+        s.ask_kinds()
+    }
+}
+priv fn Server.board(s: Server, atom: u32) -> Option<u64> { for i in 0..s.boards.len() { if s.boards[i].atom == atom { return .Some(i) } }; .None }
+priv fn Server.ask_kinds(mut s: Server) { let _ = s.call(24, 0, [s.desk, s.atoms[CLIPBOARD], s.atoms[TARGETS], s.atoms[KINDS], s.time]) }
+
+/// The clipboard has something else now.
+fn Server.taken(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    if get(d, 12) != s.atoms[CLIPBOARD] || get(d, 8) == s.desk { return }
+    s.boards[0].own = false
+    s.boards[0].clips = []
+    if get(d, 8) == 0 { s.board_kinds([]) } else { s.ask_kinds() }
+}
+fn Server.board_kinds(mut s: Server, list: Vec<u32>) needs { strata.sys.Sys } {
+    if s.boards[0].own { return }
+    s.boards[0].kinds = s.names(list)
+    s.board_said()
+}
+priv fn Server.board_said(mut s: Server) {
+    let kinds = if s.boards[0].own { strata.ui.kinds_of(s.boards[0].clips) } else { s.boards[0].kinds.clone() }
+    if s.wins.len() > 0 { s.news.push((s.wins[0].number, .Selection { kinds, own: s.boards[0].own })) }
+}
+
+/// Copies to the clipboard, or marks as the last selection.
+pub fn Server.put_copy(mut s: Server, move clips: Vec<strata.ui.Clip>, marked: bool) { s.own(if marked { 1 } else { 0 }, move clips); if !marked { s.board_said() } }
+fn Server.own(mut s: Server, n: u64, move clips: Vec<strata.ui.Clip>) {
+    s.boards[n].clips = move clips
+    s.boards[n].own = true
+    s.boards[n].since = s.time
+    let _ = s.call(22, 0, [s.desk, s.boards[n].atom, s.time])
+}
+/// Empties the clipboard, if what is in it is from here.
+pub fn Server.uncopy(mut s: Server) {
+    if !s.boards[0].own { return }
+    s.boards[0].own = false
+    s.boards[0].clips = []
+    s.boards[0].kinds = []
+    let _ = s.call(22, 0, [0, s.boards[0].atom, s.time])
+    s.board_said()
+}
+/// SelectionClear.
+fn Server.lost(mut s: Server, atom: u32) {
+    let .Some(n) = s.board(atom) else { return }
+    s.boards[n].own = false
+    s.boards[n].clips = []
+}
+
+// ---- giving
+
+/// Another program asks for what was copied, or dragged, here.
+fn Server.give(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let (time, who, target) = (get(d, 4), get(d, 12), get(d, 20))
+    let property = if get(d, 24) == 0 { target } else { get(d, 24) }
+    let place = property
+    match s.board(get(d, 16)) {
+        .None => place = 0,
+        .Some(n) => {
+            if !s.boards[n].own { place = 0 }
+            else if target == s.atoms[MULTIPLE] {
+                // Several at once: pairs of a kind and where to put it, 0 for what there is not.
+                let seq = s.property(who, property, 256)
+                let r = s.answer(seq)
+                let pairs = words_in(r.view_of())
+                for i in 0..pairs.len() / 2 { if !s.convert(n, who, pairs[i * 2], pairs[i * 2 + 1]) { pairs[i * 2 + 1] = 0 } }
+                s.put(who, property, get(r.view_of(), 8), pairs)
+            } else if !s.convert(n, who, target, property) { place = 0 }
+        },
+    }
+    let e = std.bytes.Bytes.new()
+    for v in [31u32, time, who, get(d, 16), target, place, 0, 0] { e.push_u32_le(v) }
+    s.send(who, 0, e.view_of())
+}
+
+/// Puts what was copied into a window's property, as `target` wants it. False if it can't.
+priv fn Server.convert(mut s: Server, n: u64, who: u32, target: u32, property: u32) -> bool needs { strata.sys.Sys } {
+    if target == s.atoms[TARGETS] {
+        let list: Vec<u32> = [s.atoms[TARGETS], s.atoms[MULTIPLE], s.atoms[TIMESTAMP]]
+        for k in strata.ui.kinds_of(s.boards[n].clips) { list.push(s.atom(k)) }
+        s.put(who, property, ATOM, list)
+        return true
+    }
+    if target == s.atoms[TIMESTAMP] { s.put(who, property, INTEGER, [s.boards[n].since]); return true }
+    let kind = s.names([target])[0].clone()
+    let .Some(c) = strata.ui.pick(s.boards[n].clips, kind) else { return false }
+    let bytes = c.bytes
+    if target == STRING {
+        // An old way of having text, with 256 characters.
+        let old = std.bytes.Bytes.new()
+        for ch in std.text.from_utf8_lossy(bytes.view_of()).chars() { old.push_byte(if ch < 256 { (ch + 0).to_u8() } else { '?' }) }
+        bytes = move old
+    }
+    let kind_of = if kind == "TEXT" { s.atoms[UTF8] } else { target }
+    if bytes.len() + 64 <= s.screen.limit { s.put_bytes(who, property, kind_of, bytes.view_of()); return true }
+    // In parts, each when the one before was taken.
+    let _ = s.call(2, 0, [who, 0x800, 0x400000])
+    s.put(who, property, s.atoms[INCR], [std.num.min(bytes.len(), 0x7fff_ffff).to_u32()])
+    s.writes.push(Write { who, property, kind: kind_of, bytes: move bytes, since: strata.sys.now_ms() })
+    true
+}
+/// The last part was taken.
+fn Server.next_part(mut s: Server, who: u32, property: u32) {
+    for i in 0..s.writes.len() {
+        if s.writes[i].who != who || s.writes[i].property != property { continue }
+        let from = s.writes[i].at
+        let end = std.num.min(from + s.screen.limit - 64, s.writes[i].bytes.len())
+        let part = s.writes[i].bytes.view_of()[from..end].to_vec()
+        s.put_bytes(who, property, s.writes[i].kind, part)
+        s.writes[i].at = end
+        // An empty one says that that was all.
+        if part.is_empty() { let _ = s.writes.try_remove(i) }
+        return
+    }
+}
+
+// ---- taking
+
+/// Asks for the clipboard, or the last selection, as the first of `kinds` that it has. It comes as
+/// news; an empty one of no kind when there is nothing.
+pub fn Server.paste(mut s: Server, window: u32, to: strata.ui.Id, kinds: Vec<str>, marked: bool, now: i64) {
+    let n: u64 = if marked { 1 } else { 0 }
+    if s.boards[n].own {
+        let kind = strata.ui.best_kind(kinds, strata.ui.kinds_of(s.boards[n].clips))
+        let c = strata.ui.pick(s.boards[n].clips, kind) ?? strata.ui.Clip { to, kind: "", bytes: std.bytes.Bytes.new() }
+        c.to = to
+        c.marked = marked
+        s.news.push((window, .In { input: .Paste { clip: move c } }))
+        return
+    }
+    s.reads.push(Read { board: n, window, to, kinds: kinds.clone(), since: now })
+    s.ask_next(now)
+}
+
+/// Asks for what the first in the row needs.
+fn Server.ask_next(mut s: Server, now: i64) {
+    if s.reads.is_empty() || s.reads[0].asked { return }
+    s.reads[0].asked = true
+    s.reads[0].since = now
+    let what = match s.reads[0].step { .Kinds => s.atoms[TARGETS], .Marker => s.known(strata.ui.KDE_CUT), .Data => s.known(s.reads[0].kind) }
+    let _ = s.call(24, 0, [s.desk, s.boards[s.reads[0].board].atom, what, s.atoms[PASTE], s.time])
+}
+/// The number of a kind that the server has named itself.
+priv fn Server.known(s: Server, name: str) -> u32 {
+    if name == "STRING" { return STRING }
+    for i in 0..s.atoms.len() { if NAMES[i] == name { return s.atoms[i] } }
+    for n in s.names { if n.1 == name { return n.0 } }
+    0
+}
+
+/// SelectionNotify: it is there now, or not to be had.
+fn Server.converted(mut s: Server, d: [u8]) needs { strata.sys.Sys } {
+    let (target, property) = (get(d, 16), get(d, 20))
+    if get(d, 8) != s.desk { return }
+    if target == s.atoms[TARGETS] && (property == s.atoms[KINDS] || property == 0 && (s.reads.is_empty() || s.reads[0].step != .Kinds)) {
+        if property == 0 { s.board_kinds([]); return }
+        let seq = s.call(20, 1, [s.desk, property, 0, 0, 4096])
+        s.wanted.push((seq, .Kinds))
+        return
+    }
+    if s.reads.is_empty() { return }
+    if property == 0 { s.have([], 0) } else { s.fetch(.Paste) }
+}
+/// GetProperty with all there is, and it is gone. A part that is left would never be followed by the
+/// next.
+priv fn Server.fetch(mut s: Server, want: Want) {
+    let seq = s.call(20, 1, [s.desk, s.atoms[PASTE], 0, 0, 0x1fff_ffff])
+    s.wanted.push((seq, want))
+}
+/// The next part of something large.
+fn Server.part(mut s: Server) { if s.reads.len() > 0 && s.reads[0].parts { s.fetch(.Part) } }
+
+fn Server.fetched(mut s: Server, part: bool, d: [u8]) needs { strata.sys.Sys } {
+    if s.reads.is_empty() { return }
+    let now = strata.sys.now_ms()
+    let v = if d[0] == 1 { value(d) } else { d[0..0] }
+    if !part {
+        // Too large for one piece: the owner sends the next when this one was taken.
+        if get(d, 8) == s.atoms[INCR] { s.reads[0].parts = true; s.reads[0].since = now; return }
+        s.have(v, get(d, 8))
+        return
+    }
+    if v.len() > 0 {
+        s.reads[0].since = now
+        s.reads[0].old = get(d, 8) == STRING
+        if s.reads[0].bytes.len() + v.len() <= MOST { s.reads[0].bytes.push_bytes(v) }
+        return
+    }
+    let all = std.mem.replace(mut s.reads[0].bytes, std.bytes.Bytes.new())
+    s.have(all.view_of(), if s.reads[0].old { STRING } else { 0 })
+}
+
+/// All of what was asked for last has come: `d`, of that type.
+fn Server.have(mut s: Server, d: [u8], kind: u32) needs { strata.sys.Sys } {
+    let now = strata.sys.now_ms()
+    s.reads[0].parts = false
+    s.reads[0].asked = false
+    match s.reads[0].step {
+        .Kinds => {
+            let list: Vec<u32> = []
+            for i in 0..d.len() / 4 { list.push(get(d, i * 4)) }
+            // One that only has text may not say so.
+            let names = if list.is_empty() { [] } else { s.names(list) }
+            s.reads[0].kind = strata.ui.best_kind(s.reads[0].kinds, names)
+            let marks = s.reads[0].kind == strata.ui.URI_LIST && names.contains(strata.ui.KDE_CUT)
+            if !s.reads[0].kind.is_empty() { s.reads[0].step = if marks { .Marker } else { .Data }; s.ask_next(now); return }
+        },
+        .Marker => { s.reads[0].cut = d.len() > 0 && d[0] == '1'; s.reads[0].step = .Data; s.ask_next(now); return },
+        .Data => {},
+    }
+    let .Some(r) = s.reads.try_remove(0) else { return }
+    let bytes = std.bytes.Bytes.new()
+    if r.step == .Data { if kind == STRING { bytes.push_bytes(wide(d)) } else { bytes.push_bytes(d) } }
+    let c = strata.ui.Clip { to: r.to, kind: if r.step == .Data { r.kind.clone() } else { "" }, bytes: move bytes, marked: r.board == 1, cut: r.cut }
+    if r.drop is .Some(action) {
+        s.finish(r.source, r.onto, !c.kind.is_empty(), action)
+        s.news.push((r.window, .In { input: .Drop { clip: move c, action, x: r.x, y: r.y } }))
+    } else { s.news.push((r.window, .In { input: .Paste { clip: move c } })) }
+    s.ask_next(now)
+}
+/// Text of the old way.
+priv fn wide(d: [u8]) -> str {
+    let out = ""
+    for b in d { if std.text.Char.check(b.to_u32()) is .Some(c) { out.push_char(c) } }
+    out
+}
+
+pub fn Server.fds(s: Server) -> Vec<i32> { [s.fd] }
+/// When `work` has something to do though nothing comes.
+pub fn Server.due(s: Server) -> i64 {
+    let at = s.paces()
+    if s.reads.len() > 0 { at = std.num.min(at, s.reads[0].since + PATIENCE) }
+    for w in s.writes { at = std.num.min(at, w.since + 6 * PATIENCE) }
+    if s.dragging.fell != 0 { at = std.num.min(at, s.dragging.fell + PATIENCE) }
+    at
+}
+/// Gives up on what does not come.
+pub fn Server.work(mut s: Server, _ready: Vec<i32>, now: i64) needs { strata.sys.Sys } {
+    if s.reads.len() > 0 && now >= s.reads[0].since + PATIENCE { s.have([], 0) }
+    if s.writes.len() > 0 { s.writes.retain { w => now < w.since + 6 * PATIENCE } }
+    if s.dragging.fell != 0 && now >= s.dragging.fell + PATIENCE { s.dragged(.None) }
+    s.pace(now)
+}

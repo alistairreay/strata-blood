@@ -1,0 +1,118 @@
+namespace strata.ui.x11
+
+test "a display's name is taken apart" {
+    assert parse_display(":0") == .Some(("", 0, 0))
+    assert parse_display(":12.1") == .Some(("", 12, 1))
+    assert parse_display("unix:3") == .Some(("", 3, 0))
+    assert parse_display("localhost:10.0") == .Some(("localhost", 10, 0))
+    assert parse_display("::1:2") == .Some(("::1", 2, 0))
+    assert parse_display("/tmp/launch/org.x:0") == .Some(("/tmp/launch/org.x", 0, 0))
+    assert parse_display("/tmp/.X11-unix/X4") == .Some(("/tmp/.X11-unix/X4", 0, 0))
+    for wrong in ["", ":", "abc", ":x", ":1.2.3", ":-1", ":99999999999999999999"] { assert parse_display(wrong) == .None }
+}
+
+/// An entry of an Xauthority file.
+priv fn entry(family: u8, address: str, display: str, name: str, key: str) -> Vec<u8> {
+    let out: Vec<u8> = [if family == 255 { 255 } else if family == 0 { 1 } else { 0 }, if family == 0 { 0 } else { family }]
+    for part in [address.clone(), display.clone(), name.clone(), key.clone()] {
+        out.push(0)
+        out.push(part.len().to_u8())
+        for i in 0..part.len() { out.push(part.byte(i)) }
+    }
+    out
+}
+
+test "the key to a server is the one for its machine and its number" {
+    let file: Vec<u8> = []
+    // Family 0 stands for 256 here: this machine.
+    for e in [entry(0, "other", "0", COOKIE, "one"), entry(0, "here", "1", COOKIE, "two"), entry(0, "here", "0", "XDM-AUTHORIZATION-1", "three"), entry(0, "here", "0", COOKIE, "four")] {
+        for b in e { file.push(b) }
+    }
+    let here: Vec<u8> = ['h', 'e', 'r', 'e']
+    assert std.text.from_utf8_lossy(key_for(file, LOCAL, here, "0")) == "four"
+    assert std.text.from_utf8_lossy(key_for(file, LOCAL, here, "1")) == "two"
+    assert key_for(file, LOCAL, here, "2").is_empty()
+    assert key_for(file, 0, here, "0").is_empty()
+    // One for any machine and any number, and a file that ends too early.
+    let any = entry(255, "", "", COOKIE, "five")
+    assert std.text.from_utf8_lossy(key_for(any, 0, [127, 0, 0, 1], "7")) == "five"
+    for n in 0..any.len() { assert key_for(any[0..n], LOCAL, here, "0").is_empty() }
+}
+
+test "the size of things comes from the X resources" {
+    assert resource("Xcursor.size:\t24\nXft.dpi:\t144\nXft.rgba:\tnone\n", "Xft.dpi") == "144"
+    assert resource("Xft.dpi: 110.5", "Xft.dpi") == "110.5"
+    assert resource("*Xft.dpi: 144\nXft.dpix: 3", "Xft.dpi") == ""
+    assert scale_for(0) == 1.0 && scale_for(144) == 1.5 && scale_for(-96) == 1.0
+}
+
+test "the time at which a program was started is in its token" {
+    assert time_in("strata-12-3_TIME123456") == 123456
+    assert time_in("a_TIME7_TIME8") == 8
+    assert time_in("0b7c-4d") == 0 && time_in("") == 0 && time_in("x_TIME12a") == 0
+}
+
+/// Settings in the XSETTINGS format: a text, a colour, then the dots.
+priv fn settings(big: bool) -> Vec<u8> {
+    let out: Vec<u8> = [if big { 1 } else { 0 }, 0, 0, 0, 0, 0, 0, 0]
+    number(mut out, 3, 4, big)
+    for (kind, name) in [(1u8, "Net/ThemeName"), (2u8, "Gtk/Shade"), (0u8, "Xft/DPI")] {
+        out.push(kind)
+        out.push(0)
+        number(mut out, name.len().to_u32(), 2, big)
+        for i in 0..name.len() { out.push(name.byte(i)) }
+        while out.len() % 4 != 0 { out.push(0) }
+        number(mut out, 9, 4, big)
+        match kind {
+            1 => { number(mut out, 5, 4, big); for b in [100u8, 97, 114, 107, 120, 0, 0, 0] { out.push(b) } },
+            2 => { number(mut out, 1, 4, big); number(mut out, 2, 4, big) },
+            _ => number(mut out, 120 * 1024, 4, big),
+        }
+    }
+    out
+}
+priv fn number(mut out: Vec<u8>, v: u32, bytes: u32, big: bool) {
+    for i in 0..bytes { out.push((v >> ((if big { bytes - 1 - i } else { i }) * 8) & 0xff).to_u8()) }
+}
+
+test "the desktop's settings are read in both orders of bytes" {
+    for big in [false, true] {
+        let d = settings(big)
+        assert dots_set(d) == .Some(120)
+        for n in 0..d.len() { assert dots_set(d[0..n]) == .None }
+    }
+    assert dots_set([0xff; 64]) == .None
+}
+
+test "colours are packed as the server has them" {
+    let full = Pixels { red: (16, 8), green: (8, 8), blue: (0, 8), bytes: 4, high_first: false, plain: true }
+    assert full.of(0xff123456) == 0xff123456
+    let deep = Pixels { red: run(0x3ff00000), green: run(0xffc00), blue: run(0x3ff), bytes: 4, high_first: false, plain: false }
+    assert deep.of(0xffffffff) == 0xffffffff
+    assert deep.of(0xff000000) == 0xc0000000
+    let few = Pixels { red: run(0xf800), green: run(0x7e0), blue: run(0x1f), bytes: 2, high_first: false, plain: false }
+    assert few.of(0xffffffff) == 0xffff
+    assert few.of(0xffff0000) == 0xf800
+    assert few.of(0xff000000) == 0
+}
+
+
+/// The server's answer to the greeting: one screen, 24 and 32 bits deep, and what makes a pixel.
+priv fn greeting() -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled(32, 0)
+    d[0] = 1; d[6] = 0x40; d[18] = 0xff; d[19] = 0xff; d[20] = 1; d[21] = 2
+    for b in [24u8, 32, 32, 0, 0, 0, 0, 0, 32, 32, 32, 0, 0, 0, 0, 0] { d.push(b) }
+    let screen: Vec<u8> = Vec.filled(40, 0)
+    screen[0] = 7; screen[20] = 0x20; screen[21] = 3; screen[22] = 0x58; screen[23] = 2; screen[32] = 33; screen[38] = 24; screen[39] = 2
+    for b in screen { d.push(b) }
+    for (depth, id) in [(24u8, 33u8), (32u8, 90u8)] {
+        for b in [depth, 0, 1, 0, 0, 0, 0, 0, id, 0, 0, 0, 4, 8, 0, 1, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0xff, 0, 0, 0, 0, 0, 0, 0] { d.push(b) }
+    }
+    d
+}
+
+test "the way of having colours is the screen's own, and another that can be seen through" {
+    let .Some(s) = choose(greeting(), 0) else { assert false; return }
+    assert s.root == 7 && s.visual == 33 && s.depth == 24 && s.clear == 90
+    assert s.w == 800 && s.h == 600 && s.limit == 262140 && s.pixels.plain
+}

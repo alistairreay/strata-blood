@@ -1,0 +1,223 @@
+/// The way to an X server: names of displays, keys to them, and what a server says of itself.
+namespace strata.ui.x11
+
+/// How the server wants a pixel: where each colour starts and how many bits it has.
+@derive(Copy)
+struct Pixels { red: (u32, u32), green: (u32, u32), blue: (u32, u32), bytes: u32, high_first: bool, plain: bool }
+
+/// A screen, and the way of having colours that is used on it.
+@derive(Copy)
+struct Screen { base: u32 = 0, limit: u64 = 0, root: u32 = 0, visual: u32 = 0, depth: u32 = 0, w: i32 = 0, h: i32 = 0, clear: u32 = 0, pixels: Pixels = plain_pixels() }
+fn plain_pixels() -> Pixels { Pixels { red: (16, 8), green: (8, 8), blue: (0, 8), bytes: 4, high_first: false, plain: true } }
+
+fn get(d: [u8], at: u64) -> u32 { if at + 4 > d.len() { 0 } else { std.bytes.load_u32_le(d, at) } }
+fn short(d: [u8], at: u64) -> u32 { if at + 2 > d.len() { 0 } else { d[at].to_u32() | d[at + 1].to_u32() << 8 } }
+fn byte(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+fn signed_short(d: [u8], at: u64) -> i32 { let v = short(d, at).to_i32(); if v >= 0x8000 { v - 0x10000 } else { v } }
+priv fn signed(v: u32) -> i64 { let n = v.to_i64(); if n >= 0x8000_0000 { n - 0x1_0000_0000 } else { n } }
+/// 16 bits before the point and 16 behind.
+fn fixed(d: [u8], at: u64) -> f64 { signed(get(d, at)).to_f64() / 65536.0 }
+/// 32 and 32.
+fn fixed64(d: [u8], at: u64) -> f64 { signed(get(d, at)).to_f64() + get(d, at + 4).to_f64() / 4294967296.0 }
+/// Two 16-bit numbers in one word.
+fn both(a: i32, b: i32) -> u32 { (a.to_i64() & 0xffff | (b.to_i64() & 0xffff) << 16).to_u32() }
+fn word(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+fn pad(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+/// A display's name: the host, empty for this one, then the server's number and the screen's.
+fn parse_display(name: str) -> Option<(str, u32, u32)> {
+    let d: [u8] = name
+    let colon = d.len()
+    for i in 0..d.len() { if d[i] == ':' { colon = i } }
+    if colon == d.len() { return if name.starts_with("/") { .Some((name.clone(), 0, 0)) } else { .None } }
+    let host = name[0..colon].clone()
+    if host.contains("/") && !host.starts_with("/") { let last = ""; for part in host.split("/") { last = part.clone() }; host = last }
+    let n: [u32; 2] = [0, 0]
+    let i: u64 = 0
+    let digits: u64 = 0
+    for c in d[colon + 1..d.len()] {
+        if c == '.' && i == 0 { i = 1; continue }
+        if c < '0' || c > '9' || n[i] > 65535 { return .None }
+        n[i] = n[i] * 10 + (c - '0').to_u32()
+        if i == 0 { digits += 1 }
+    }
+    if digits == 0 { return .None }
+    .Some((if host == "unix" { "" } else { host }, n[0], n[1]))
+}
+
+const COOKIE: str = "MIT-MAGIC-COOKIE-1"
+/// The family of this very machine, by its name.
+const LOCAL: u32 = 256
+
+/// The key to a server from an Xauthority file, or nothing. The address is a host's name, or the
+/// bytes of its number.
+fn key_for(d: [u8], family: u32, address: [u8], display: str) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 2 <= d.len() {
+        let kind = two(d, at, true)
+        let here = kind == 0xffff || kind == family
+        at += 2
+        // The address, the display's number, the key's name and the key.
+        for n in 0u32..4u32 {
+            let from = at + 2
+            at = from + two(d, at, true).to_u64()
+            if from > d.len() || at > d.len() { return [] }
+            let part = d[from..at]
+            match n {
+                0 => if kind != 0xffff && !same(part, address) { here = false },
+                1 => if part.len() != 0 && !same(part, display) { here = false },
+                2 => if !same(part, COOKIE) { here = false },
+                _ => if here { return part.to_vec() },
+            }
+        }
+    }
+    []
+}
+priv fn same(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Equal }
+
+/// Connects to a server on another machine, or one that looks like it, as with ssh. Answers the
+/// address, too, as the Xauthority file has it.
+fn dial(host: str, port: u32, mut family: u32, mut address: Vec<u8>) -> i32 needs { strata.sys.Sys } {
+    let word = strata.sys.WORD
+    let page = strata.sys.map_pages(4096)
+    let look_up = strata.sys.function(0, "getaddrinfo")
+    let connect = strata.sys.function(0, "connect")
+    let socket = strata.sys.function(0, "socket")
+    let option = strata.sys.function(0, "setsockopt")
+    if page == 0 || look_up == 0 || connect == 0 || socket == 0 || option == 0 || host.len() > 1000 { return -1 }
+    let _ = strata.sys.Sys.copy_to(page + 1024, "$host\0", host.len() + 1)
+    let name = "$port\0"
+    let _ = strata.sys.Sys.copy_to(page + 2048, name, name.len())
+    // struct addrinfo, of which only the kind of socket is given: a stream.
+    let _ = strata.sys.Sys.copy_to(page + 8, [1u8], 1)
+    let fd: i32 = -1
+    if strata.sys.call(look_up, page + 1024, page + 2048, page, page + 512) & 0xffff_ffff == 0 {
+        let b: [u8; 64] = [0; 64]
+        let _ = strata.sys.Sys.copy_from(mut b, page + 512, 8)
+        let next = strata.sys.native_at(b, 0)
+        while next != 0 && fd < 0 {
+            let _ = strata.sys.Sys.copy_from(mut b, next, 48)
+            let kind = get(b, 4)
+            let bytes = get(b, 16)
+            let place = strata.sys.native_at(b, word * 2 + (if word == 8 { 8 } else { 12 }))
+            next = strata.sys.native_at(b, word * 4 + (if word == 8 { 8 } else { 12 }))
+            if bytes < 8 || bytes > 128 { continue }
+            let made = strata.sys.call(socket, kind.to_u64(), 1 | strata.sys.O_CLOEXEC.to_u64(), 0) & 0xffff_ffff
+            if made >= 0x8000_0000 { continue }
+            fd = made.to_i32()
+            if strata.sys.call(connect, fd.to_u64(), place, bytes.to_u64()) & 0xffff_ffff != 0 { let _ = strata.sys.Sys.close(fd); fd = -1; continue }
+            // Small requests go out at once.
+            let _ = strata.sys.Sys.copy_to(page + 3072, [1u8, 0, 0, 0], 4)
+            let _ = strata.sys.call(option, fd.to_u64(), 6, 1, page + 3072, 4)
+            let _ = strata.sys.Sys.fcntl(fd, 4, 2 | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+            let a: [u8; 32] = [0; 32]
+            let _ = strata.sys.Sys.copy_from(mut a, place, std.num.min(bytes, 32).to_u64())
+            family = if kind == 2 { 0 } else { 6 }
+            address = if kind == 2 { a[4..8].to_vec() } else { a[8..24].to_vec() }
+            // An address of this machine counts as its name.
+            if kind == 2 && a[4] == 127 || kind != 2 && a[23] == 1 && get(a, 8) == 0 && get(a, 12) == 0 { family = LOCAL }
+        }
+    }
+    let _ = strata.sys.Sys.munmap(page, 4096)
+    fd
+}
+
+/// Takes from the server's answer to the greeting which screen to use, and how it has its colours.
+/// `clear` is a way of having them that knows how opaque a pixel is, or 0.
+fn choose(d: [u8], number: u32) -> Option<Screen> {
+    let s = Screen { base: get(d, 4), limit: std.num.min(short(d, 18), 65535).to_u64() * 4 }
+    let formats = 32 + pad(short(d, 16).to_u64())
+    let at = formats + byte(d, 21) * 8
+    for n in 0u64..byte(d, 20) {
+        let root_visual = get(d, at + 32)
+        let mine = n == std.num.min(number.to_u64(), byte(d, 20) - 1)
+        if mine { s.root = get(d, at); s.w = short(d, at + 20).to_i32(); s.h = short(d, at + 22).to_i32() }
+        let depths = byte(d, at + 39)
+        at += 40
+        for _ in 0..depths {
+            let depth = byte(d, at).to_u32()
+            let visuals = short(d, at + 2).to_u64()
+            at += 8
+            for _ in 0..visuals {
+                // Colours that are what they say. The root's own way of having them is the best,
+                // unless it has fewer than there are and another has them all.
+                let kind = byte(d, at + 4)
+                let id = get(d, at)
+                let p = Pixels { red: run(get(d, at + 8)), green: run(get(d, at + 12)), blue: run(get(d, at + 16)), bytes: 0, high_first: byte(d, 22) == 1, plain: false }
+                for f in 0..byte(d, 21) { if byte(d, formats + f * 8) == depth.to_u64() { p.bytes = byte(d, formats + f * 8 + 1).to_u32() / 8 } }
+                p.plain = p.red == (16, 8) && p.green == (8, 8) && p.blue == (0, 8) && p.bytes == 4 && !p.high_first
+                let better = s.visual == 0 || id == root_visual && !s.pixels.plain || p.plain && !s.pixels.plain && depth == 24
+                if mine && kind == 4 && p.plain && depth == 32 && s.clear == 0 { s.clear = id }
+                if mine && kind == 4 && depth != 32 && (p.bytes == 2 || p.bytes == 4) && better {
+                    s.visual = id
+                    s.depth = depth
+                    s.pixels = p
+                }
+                at += 24
+            }
+        }
+    }
+    if s.visual != 0 { .Some(s) } else { .None }
+}
+/// Where a mask's bits start, and how many there are.
+priv fn run(mask: u32) -> (u32, u32) {
+    if mask == 0 { return (0, 0) }
+    let from: u32 = 0
+    while mask >> from & 1 == 0 { from += 1 }
+    let n: u32 = 0
+    while from + n < 32 && mask >> (from + n) & 1 == 1 { n += 1 }
+    (from, n)
+}
+
+/// A colour as the server has it.
+fn Pixels.of(p: Pixels, color: u32) -> u32 {
+    if p.plain { return color }
+    let v: u32 = 0
+    let used: u32 = 0
+    for (place, c) in [(p.red, color >> 16 & 0xff), (p.green, color >> 8 & 0xff), (p.blue, color & 0xff)] {
+        let (from, n) = place
+        if n == 0 { continue }
+        let full = ((1u64 << n) - 1).to_u32()
+        v |= ((c.to_u64() * full.to_u64() + 127) / 255).to_u32() << from
+        used |= full << from
+    }
+    // Whatever else there is, is how opaque it is.
+    if p.bytes == 4 { v | (used ^ 0xffff_ffff) } else { v }
+}
+
+/// What the X resources say, such as "Xft.dpi".
+fn resource(all: str, name: str) -> str {
+    for line in all.split("\n") { if line.starts_with(name) && line[name.len()..].starts_with(":") { return line[name.len() + 1..].trim().clone() } }
+    ""
+}
+
+/// Numbers in the order of bytes that a format says it has.
+priv fn two(d: [u8], at: u64, big: bool) -> u32 { if big { (byte(d, at) << 8 | byte(d, at + 1)).to_u32() } else { short(d, at) } }
+priv fn four(d: [u8], at: u64, big: bool) -> u32 { if big { two(d, at, big) << 16 | two(d, at + 2, big) } else { get(d, at) } }
+/// How many dots an inch has by the desktop's settings, in the format of the XSETTINGS specification.
+fn dots_set(d: [u8]) -> Option<i32> {
+    let big = byte(d, 0) == 1
+    let at: u64 = 12
+    for _ in 0..std.num.min(four(d, 8, big), 4096) {
+        let kind = byte(d, at)
+        let n = two(d, at + 2, big).to_u64()
+        let value = at + 4 + pad(n) + 4
+        if value + 4 > d.len() { return .None }
+        if kind == 0 && same(d[at + 4..at + 4 + n], "Xft/DPI") { return .Some((std.num.min(four(d, value, big), 0x7fff_ffff) / 1024).to_i32()) }
+        at = value + (match kind { 0 => 4, 1 => 4 + pad(four(d, value, big).to_u64()), _ => 8 })
+    }
+    .None
+}
+
+/// Device pixels per interface pixel. 96 dots an inch are the plain size.
+fn scale_for(dots: i32) -> f64 { if dots >= 48 && dots < 1000 { dots.to_f64() / 96.0 } else { 1.0 } }
+
+/// The time in the token that a program was started with, or 0.
+fn time_in(token: str) -> u32 {
+    let last = ""
+    for part in token.split("_TIME") { last = part.clone() }
+    let d: [u8] = last
+    let v: u64 = 0
+    for c in d { if c < '0' || c > '9' { return 0 }; v = (v * 10 + (c - '0').to_u64()) & 0xffff_ffff }
+    v.to_u32()
+}
