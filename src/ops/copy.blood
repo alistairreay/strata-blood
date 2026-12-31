@@ -123,6 +123,8 @@ pub struct Options {
     pub moving: bool = false,
     /// Whether a source or an original is deleted on the strength of the copy.
     pub durable: bool = false,
+    /// Whether every file and folder is flushed by itself.
+    pub alone: bool = false,
     pub counted: bool = true,
     pub workers: u64 = 1,
 }
@@ -501,7 +503,7 @@ priv fn Copying.folder(c: Copying, top: u32, item: u32, dir: i32, dir_mount: Mou
         let other = Option<Barrier>.None
         if merged && c.o.durable && mount.key != p.mount.key {
             let path = std.sync.Mutex.with(c.state, { mut st => st.record.to(item) })
-            match try Barrier.open(to, path) {
+            match try Barrier.open(to, path, !c.o.alone) {
                 .Ok(b) => other = .Some(b)
                 .Err(f) => { let_go(to); fail f }
             }
@@ -774,16 +776,18 @@ priv fn Copying.done(c: Copying, start: u32) needs { Files, Job } {
         i = d.spot.desk
     }
 }
+priv fn Copying.flushes(c: Copying, m: Mount) -> bool { c.o.durable && (c.o.alone || flushes_each(m, c.kernel)) }
 priv fn Copying.finish_folder(c: Copying, i: u32, d: Desk) needs { Files, Job } fails { Fault } {
     let top = d.top.to_u64()
     if d.merged {
+        if c.o.durable && c.o.alone { sync_folder(d.to)? }
         if d.spot.desk == NOTHING { c.top_done(d.top) }
         return
     }
     let (snapshot, stage) = std.sync.Mutex.with(c.state, { mut s => (s.open[i.to_u64()].snapshot.take(), s.open[i.to_u64()].stage.clone()) })
     let made = Stat { kind: .Folder, mode: d.mode, uid: d.uid, gid: d.gid }
     if snapshot is .Some(s) { if s.apply_folder(d.to, made, d.spot.mode, d.mount, c.refused)? is .Some(mode) { std.sync.Mutex.with(c.state, { mut st => st.tight.push((d.item, mode)) }) } }
-    if c.o.durable && flushes_each(d.mount, c.kernel) { must(Files.sync(d.to))? }
+    if c.flushes(d.mount) { must(Files.sync(d.to))? }
     let mark = Files.stat_fd(d.to)?.bare()
     std.sync.Mutex.with(c.state, { mut s => s.record.made(d.item, mark) })
     if !d.spot.live { return }
@@ -1145,7 +1149,7 @@ priv fn Copying.copy_out(c: Copying, a: At, m: Mark, p: Spot, mut t: Tries) need
     let r = try {
         let _ = copy_data(mut w, from, to, s.size, Route { }, p.mount, false, false)?
         snapshot.apply(to, made, p.mode, p.mount, c.refused)?
-        if c.o.durable && flushes_each(p.mount, c.kernel) { must(Files.sync(to))? }
+        if c.flushes(p.mount) { must(Files.sync(to))? }
     }
     let e = Files.close(to)
     let r = if r is .Ok(_) && e != 0 && e != INTR { Result<(), Fault>.Err(Fault.Io(e)) } else { r }
@@ -1193,7 +1197,7 @@ priv fn Copying.fill_file(c: Copying, mut w: Worker, from: i32, s: Stat, fm: Mou
         must(Files.set_size(to, 0))?
     }
     snapshot.apply(to, made, p.mode, mount, c.refused)?
-    if c.o.durable && flushes_each(mount, c.kernel) { must(Files.sync(to))? }
+    if c.flushes(mount) { must(Files.sync(to))? }
     let done = Files.stat_fd(to)?
     let end = pass.end ?? source.size
     if done.size != end && (pass.end is .Some(_) || c.o.moving) { fail Fault.Io(EIO) }

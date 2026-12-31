@@ -79,6 +79,9 @@ pub struct Pasting {
     pub workers: u64 = 1,
     pub barrier: Option<Barrier> = Option.None,
     pub nested: Vec<Barrier> = Vec.new(),
+    /// How many items were copied before the barrier, and whether some of them wait for all of the disk.
+    priv flushed: u64 = 0,
+    priv wide: bool = false,
     pub owed: Vec<Owing> = Vec.new(),
     pub owed_items: u64 = 0,
     pub owed_bytes: u64 = 0,
@@ -389,7 +392,27 @@ priv fn Pasting.renamed(mut x: Pasting, i: u64, taken: Taken) -> bool needs { Fi
 /// The barrier for what is written into this folder, opened before that.
 pub fn Pasting.bar(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fails { Halt } {
     if x.barrier is .Some(_) { return }
-    x.barrier = .Some(Barrier.open(x.to, x.p.to) catch { f => fail Halt.Text(flush_text(f)) })
+    x.barrier = .Some(Barrier.open(x.to, x.p.to, false) catch { f => fail Halt.Text(flush_text(f)) })
+}
+/// What was moved over an original may have been written a moment ago, and not be on the disk yet.
+pub fn Pasting.flush_moved(mut x: Pasting, i: u64, to: At) needs { Files } {
+    let kind = x.things[i].s.kind
+    if kind != .File && kind != .Folder { return }
+    x.flushed += 1
+    let ok = if kind == .File && x.flushed <= FEW { match x.barrier { .Some(b) => b.few_alone, .None => false } } else { false }
+    if ok {
+        let fd = Files.open(to.dir, to.name, RDONLY | nofollow() | NONBLOCK, 0, 0) catch { _ => -1 }
+        ok = fd >= 0 && Files.sync(fd) == 0
+        let_go(fd)
+    }
+    if !ok { x.wide = true }
+}
+/// Whether these items, which are about to be copied before a barrier, are flushed one by one.
+pub fn Pasting.alone(mut x: Pasting, list: [u64]) -> bool {
+    for i in list { x.flushed += if x.things[i].counted { x.things[i].size.items } else { FEW + 1 } }
+    let ok = match x.barrier { .Some(b) => b.few_alone && x.flushed <= FEW, .None => false }
+    if !ok { x.wide = true }
+    ok
 }
 /// Copies items, all at once. Those that are moved go where they were once it is safe.
 priv fn Pasting.carry(mut x: Pasting, list: [u64], taken: Taken) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
@@ -401,7 +424,7 @@ priv fn Pasting.carry_some(mut x: Pasting, list: [u64], taken: Taken) -> Vec<u64
     let moving = x.p.how == .Move
     for i in list { if x.things[i].broken is .Some(f) { x.things[i].fate = .Failed; fail copy_halt(Failure { fault: f, name: x.things[i].name.clone() }) } }
     if moving { x.bar()?; for i in list { x.measure(i, std.u64.MAX)? } }
-    let c = Copying.new(Options { moving, durable: moving, workers: x.workers_for(list) })
+    let c = Copying.new(Options { moving, durable: moving, alone: moving && x.alone(list), workers: x.workers_for(list) })
     let ends: Vec<u32> = []
     for _ in x.from { ends.push(NOTHING) }
     let bad = Option<Fault>.None
@@ -513,7 +536,7 @@ priv fn Pasting.settle_some(mut x: Pasting) needs { Files, Job, strata.sys.Sys }
     Job.steady(true)
     defer Job.steady(false)
     let bad = Option<Fault>.None
-    if x.barrier is .Some(b) { if (try b.reach()) is .Err(f) { bad = .Some(f) } }
+    if x.barrier is .Some(b) { if (try b.reach(x.wide)) is .Err(f) { bad = .Some(f) } }
     for b in x.nested { if (try b.reach()) is .Err(f) { if bad is .None { bad = .Some(f) } } }
     let all = std.mem.replace(mut x.owed, Vec.new())
     x.owed_items = 0

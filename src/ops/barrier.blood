@@ -17,30 +17,49 @@ pub fn Flush.of(m: Mount, kernel: u64) -> Flush {
     if kernel < 5_008_000 { f.each = true }
     f
 }
+/// Whether a few files can as well be flushed one by one, with their folders: flushing all waits for
+/// what others are writing too, which may be gigabytes. Before 5.19 btrfs could lose where a link leads.
+priv fn few_alone(m: Mount, kernel: u64) -> bool {
+    match m.family { .Ext | .Xfs | .F2fs | .Tmpfs => true, .Btrfs | .Overlay => kernel >= 5_019_000, _ => false }
+}
+/// How many items are few.
+pub const FEW: u64 = 8
+
 /// Whether every file has to be flushed by itself.
 pub fn flushes_each(m: Mount, kernel: u64) -> bool { Flush.of(m, kernel).each }
 
 /// A target that copies go to, opened before the first of them.
-pub struct Barrier { priv fd: i32, priv key: u64, priv how: Flush, priv removable: bool }
+pub struct Barrier {
+    priv fd: i32,
+    priv key: u64,
+    priv how: Flush,
+    priv removable: bool,
+    /// Whether copies that flush their files and folders themselves need only the folder here.
+    pub few_alone: bool,
+    /// Whether there are copies that don't.
+    priv wide: bool,
+}
 
 /// `path` is where `dir` is, for the case that it can't be read, and a folder above it can.
-pub fn Barrier.open(dir: i32, path: [u8]) -> Barrier needs { Files, Job } fails { Fault } {
+pub fn Barrier.open(dir: i32, path: [u8], wide: bool = true) -> Barrier needs { Files, Job } fails { Fault } {
     let m = mount_of(dir)
     let how = Flush.of(m, kernel())
     let removable = is_removable(dir)
+    let few = !removable && few_alone(m, kernel())
     let fd = -1
     if how.all || how.folder || removable {
         match try Files.open(dir, b".", RDONLY | folder_flag(), 0, 0) {
             .Ok(x) => fd = x
             .Err(Fault.Io(ACCES)) => {
                 if how.folder { fail Fault.Io(ACCES) }
+                few = false
                 fd = above(path, m.key)
                 if fd < 0 { fd = Files.open_unnamed(dir, 0o600)? }
             }
             .Err(f) => fail f
         }
     }
-    Barrier { fd, key: m.key, how, removable }
+    Barrier { fd, key: m.key, how, removable, few_alone: few, wide }
 }
 /// A folder above on the same mount that can be read.
 priv fn above(path: [u8], key: u64) -> i32 needs { Files } {
@@ -55,8 +74,9 @@ priv fn above(path: [u8], key: u64) -> i32 needs { Files } {
     -1
 }
 /// Waits until the device has what was written.
-pub fn Barrier.reach(b: Barrier) needs { Files } fails { Fault } {
+pub fn Barrier.reach(b: Barrier, wide: bool = false) needs { Files } fails { Fault } {
     if b.fd < 0 { return }
+    if b.how.all && b.few_alone && !b.wide && !wide { return sync_folder(b.fd)? }
     if b.how.folder && b.how.all { must(Files.sync(b.fd))? }
     if b.how.all { must(Files.sync_all(b.fd))? }
     if b.how.folder || b.removable { sync_folder(b.fd)? }
