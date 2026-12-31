@@ -1,0 +1,243 @@
+/// Strata as the file chooser that other programs get: two files that say how it is started, and a
+/// line in the user's portals.conf. What was there is noted, in the place and form of the original,
+/// so that each of the two programs can undo what the other did.
+namespace strata.desktop.portal.setup
+
+const PORTAL_FILE: str = "xdg-desktop-portal/portals/strata.portal"
+const SERVICE_FILE: str = "dbus-1/services/org.freedesktop.impl.portal.desktop.strata.service"
+const PORTAL_TEXT: str = "[portal]\nDBusName=${strata.desktop.portal.BACKEND}\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n"
+priv const USUAL: str = "portals.conf"
+/// What to tell the user when `change` answers true.
+pub const RESTART: str = "Could not reload every portal service. Ensure xdg-desktop-portal is installed, then log out and back in before testing."
+
+/// Where all of it is.
+struct Site {
+    dirs: strata.desktop.Dirs,
+    /// The program that shall answer.
+    program: Vec<u8>,
+    /// Folders with configurations of portals, and the names those have: the first that is there counts.
+    roots: Vec<Vec<u8>>,
+    names: Vec<str>,
+    /// What tells Hyprland to read its settings again; `.None` when it doesn't run.
+    hyprctl: Option<Vec<u8>> = .None,
+}
+fn Site.of(dirs: strata.desktop.Dirs, program: [u8], system: Vec<Vec<u8>>, desktops: str) -> Site {
+    let roots: Vec<Vec<u8>> = [dirs.config_home.clone()]
+    roots.append_cloned(dirs.config_dirs)
+    roots.append_cloned(system)
+    roots.push(dirs.data_home.clone())
+    roots.append_cloned(dirs.data_dirs)
+    let names: Vec<str> = []
+    for d in desktops.split(":") { if desktop_name(d) is .Some(n) { names.push("$n-$USUAL") } }
+    names.push(USUAL.clone())
+    Site { dirs: dirs.clone(), program: program.to_vec(), roots, names }
+}
+fn Site.here() -> Site needs { strata.sys.Sys } {
+    let s = Site.of(strata.desktop.Dirs.here(), strata.desktop.updates.own_program(), [b"/etc".to_vec()], strata.sys.env("XDG_CURRENT_DESKTOP"))
+    if !strata.sys.env_bytes("HYPRLAND_INSTANCE_SIGNATURE").is_empty() { s.hyprctl = .Some(strata.desktop.trusted("hyprctl") ?? b"hyprctl".to_vec()) }
+    s
+}
+priv fn desktop_name(d: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(d.trim())
+    let b: [u8] = name
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return .None } }
+    if name.is_empty() { .None } else { .Some(name) }
+}
+priv fn Site.config(s: Site, name: str) -> Vec<u8> { strata.desktop.join_str(s.dirs.config_home, "xdg-desktop-portal/$name") }
+priv fn Site.active(s: Site) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    for root in s.roots { for name in s.names {
+        let at = strata.desktop.join_str(root, "xdg-desktop-portal/$name")
+        if strata.desktop.is_file(at) { return .Some(at) }
+    } }
+    .None
+}
+/// Whether the system has a file of this name: from a package.
+priv fn Site.shelf(s: Site, name: str) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    for d in s.dirs.data_dirs { let at = strata.desktop.join_str(d, name); if strata.desktop.is_file(at) { return .Some(at) } }
+    .None
+}
+/// Whether a package has set it all up for this very program, so that nothing has to be copied.
+priv fn Site.is_packaged(s: Site, program: [u8]) -> bool needs { strata.sys.Sys } {
+    if s.shelf(PORTAL_FILE).is_none() { return false }
+    let at = s.shelf(SERVICE_FILE) ?? return false
+    let words = started_by(strata.desktop.read_text(at) catch { strata.desktop.Refused { .. } => return false } ?? "").split(" ")
+    words.len() == 2 && strata.desktop.real_path(std.bytes.of_str(words[0])) == strata.desktop.shown(program)
+}
+/// The command in a file for D-Bus.
+fn started_by(text: str) -> str { strata.desktop.apps.raw(strata.desktop.apps.read_lines(text) ?? return "", "D-BUS Service", "Exec") ?? "" }
+
+/// The text of a file, refusing what can't be read.
+priv fn text_at(path: [u8]) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    strata.desktop.read_text(path) catch { strata.desktop.Refused { why } => fail strata.desktop.udiskie.trouble("Could not read %{path}: %{error}", path, why) }
+}
+/// The configuration to change: a file of its own, or nothing. A link isn't followed: what it leads
+/// to may belong to something else.
+priv fn regular(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let kind = strata.desktop.kind_at(path)
+    if kind == strata.desktop.IS_FILE || kind == -strata.sys.ENOENT { return }
+    if kind < 0 { fail strata.desktop.udiskie.trouble("Could not inspect %{path}: %{error}", path, strata.words.error(-kind)) }
+    fail strata.desktop.Refused { why: strata.words.t1("Refusing to replace non-regular portal configuration %{path}", "path", strata.desktop.shown(path)) }
+}
+priv fn mode_of(path: [u8]) -> i64 needs { strata.sys.Sys } {
+    let s = strata.desktop.disk_state(path)
+    if s.error == 0 { (s.mode & 0o777).to_i64() } else { 0o600 }
+}
+
+// ---- the note of how it was
+
+struct Note { name: str, existed: bool, original: str, installed: str }
+priv fn Site.notes(s: Site) -> Vec<u8> { strata.desktop.join_str(s.dirs.data, "portal-install") }
+fn Note.text(n: Note) -> str {
+    let t = strata.desktop.toml.Table.new()
+    t.set_str("target_name", n.name)
+    t.set_bool("target_existed", n.existed)
+    t.set_str("original", n.original)
+    t.set_str("installed", n.installed)
+    t.write(false)
+}
+priv fn is_config_name(name: str) -> bool { !name.contains("/") && (name == USUAL || name.ends_with("-$USUAL")) }
+fn Note.of(text: str) -> Note needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let t = strata.desktop.toml.parse(text) catch { bad => fail strata.desktop.Refused { why: strata.words.t1("Could not read portal installation state: %{error}", "error", bad.text()) } }
+    let texts: Vec<str> = []
+    for key in ["target_name", "original", "installed"] {
+        texts.push(t.str_of(key) ?? fail strata.desktop.Refused { why: strata.words.t1("Could not read portal installation state: %{error}", "error", "missing field `$key`") })
+    }
+    if !is_config_name(texts[0]) { fail strata.desktop.udiskie.refused("The saved portal configuration filename is invalid") }
+    Note { name: texts[0].clone(), existed: t.bool_of("target_existed") ?? false, original: texts[1].clone(), installed: texts[2].clone() }
+}
+priv fn Site.note(s: Site) -> Option<Note> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let text = text_at(strata.desktop.join_str(s.notes(), "state.toml"))? ?? return .None
+    .Some(Note.of(text)?)
+}
+/// Takes a note away, and its folder when nothing else is in it.
+priv fn forget(folder: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    strata.desktop.udiskie.drop(strata.desktop.join_str(folder, "state.toml"))?
+    let error = strata.desktop.remove_folder(folder)
+    if error != 0 && error != strata.sys.ENOENT && error != 39 { fail strata.desktop.udiskie.trouble("Could not remove %{path}: %{error}", folder, strata.words.error(error)) } // ENOTEMPTY
+}
+
+// ---- in and out
+
+/// The path that a file for D-Bus can name: it has no quoting.
+priv fn startable(program: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let real = strata.desktop.udiskie.secure_program(program)?
+    for c in real { if c <= ' ' || c == 127 || c == '\\' || c == '\'' || c == '"' { fail strata.desktop.udiskie.refused("The Strata executable path contains characters unsupported by D-Bus activation") } }
+    real
+}
+/// Puts Strata first in the configuration that counts, or in a copy of it when that is the system's.
+/// Answers which file it is.
+fn Site.install(s: Site) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let program = startable(s.program)?
+    let was = s.note()?
+    let at: Vec<u8> = []
+    let text = ""
+    let note: Option<Note> = .None
+    if was is .Some(n) {
+        at = s.config(n.name)
+        regular(at)?
+        text = with_strata(text_at(at)? ?? n.installed.clone(), true)?
+    } else {
+        let source = s.active()
+        let name = USUAL
+        if source is .Some(p) { name = std.text.from_utf8_lossy(strata.fs.base_name(p)) }
+        at = s.config(name)
+        regular(at)?
+        let own = text_at(at)?
+        let base = own.clone() ?? ""
+        if own.is_none() { if source is .Some(p) { base = text_at(p)? ?? "" } }
+        text = with_strata(base, true)?
+        note = .Some(Note { name, existed: own.is_some(), original: with_strata(own ?? "", false)?, installed: text.clone() })
+    }
+    let portal = strata.desktop.join_str(s.dirs.data_home, PORTAL_FILE)
+    let service = strata.desktop.join_str(s.dirs.data_home, SERVICE_FILE)
+    strata.desktop.udiskie.make(strata.desktop.parent(at))?
+    if s.is_packaged(program) {
+        // Copies from before would be taken first.
+        strata.desktop.udiskie.drop(portal)?
+        strata.desktop.udiskie.drop(service)?
+    } else {
+        strata.desktop.udiskie.make(strata.desktop.parent(portal))?
+        strata.desktop.udiskie.make(strata.desktop.parent(service))?
+        strata.desktop.udiskie.put(portal, PORTAL_TEXT, 0o644)?
+        strata.desktop.udiskie.put(service, service_text(program), 0o644)?
+    }
+    if note is .Some(n) {
+        strata.desktop.udiskie.make(s.notes())?
+        strata.desktop.udiskie.put(strata.desktop.join_str(s.notes(), "state.toml"), n.text(), 0o600)?
+    }
+    strata.desktop.udiskie.put(at, text, mode_of(at))?
+    at
+}
+fn service_text(program: [u8]) -> str { "[D-BUS Service]\nName=${strata.desktop.portal.BACKEND}\nExec=${strata.desktop.shown(program)} --portal\n" }
+
+/// Puts back what was there. When the user has changed the file since, only Strata is taken out of
+/// it: then the answer is true.
+fn Site.uninstall(s: Site) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let has_edits = false
+    if s.note()? is .Some(n) {
+        let at = s.config(n.name)
+        if text_at(at)? is .Some(now) {
+            if now != n.installed { regular(at)?; strata.desktop.udiskie.put(at, with_strata(now, false)?, mode_of(at))?; has_edits = true }
+            else if n.existed { regular(at)?; strata.desktop.udiskie.put(at, n.original, mode_of(at))? }
+            else { strata.desktop.udiskie.drop(at)? }
+        }
+        forget(s.notes())?
+    } else {
+        let names: Vec<str> = []
+        let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, s.config(""), mut names)
+        for name in names {
+            let at = s.config(name)
+            if !is_config_name(name) || !strata.desktop.is_file(at) { continue }
+            let now = text_at(at)? ?? continue
+            let new = with_strata(now, false)?
+            if new == now { continue }
+            regular(at)?
+            strata.desktop.udiskie.put(at, new, mode_of(at))?
+            has_edits = true
+        }
+    }
+    strata.desktop.udiskie.drop(strata.desktop.join_str(s.dirs.data_home, PORTAL_FILE))?
+    strata.desktop.udiskie.drop(strata.desktop.join_str(s.dirs.data_home, SERVICE_FILE))?
+    has_edits
+}
+
+/// Whether Strata is asked for files, and whether there is something to undo.
+fn Site.chooser(s: Site) -> (bool, bool) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let own = [strata.desktop.is_file(strata.desktop.join_str(s.dirs.data_home, PORTAL_FILE)), strata.desktop.is_file(strata.desktop.join_str(s.dirs.data_home, SERVICE_FILE))]
+    let first = false
+    if s.active() is .Some(at) { first = names_strata(text_at(at)? ?? "")? }
+    let on = first && (own[0] || s.shelf(PORTAL_FILE).is_some()) && (own[1] || s.shelf(SERVICE_FILE).is_some())
+    (on, own[0] || own[1] || strata.desktop.is_file(strata.desktop.join_str(s.notes(), "state.toml")))
+}
+
+/// Notes that the user has decided about it: the original's installer asks no more then. Exactly one
+/// of several that do it at once gets true.
+fn dismiss(dirs: strata.desktop.Dirs) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let at = strata.desktop.join_str(dirs.config, "portal-opt-in-v1")
+    strata.desktop.udiskie.make(dirs.config)?
+    let fd = strata.desktop.new_file(at)
+    if fd == -17 { return false } // EEXIST
+    if fd < 0 { fail strata.desktop.udiskie.trouble("Could not create %{path}: %{error}", at, strata.words.error(-fd)) }
+    let error = strata.desktop.put_all(fd, "1\n")
+    let _ = strata.sys.Sys.close(fd)
+    if error != 0 { fail strata.desktop.udiskie.trouble("Could not write %{path}: %{error}", at, strata.words.error(error)) }
+    true
+}
+
+/// Has the session take notice: the old chooser ends, and what stands between programs and choosers
+/// starts again. True when all of that worked. Takes up to some seconds.
+fn reload() -> bool needs { strata.sys.Sys } {
+    let systemctl = strata.desktop.trusted("systemctl")
+    let done = true
+    if systemctl is .Some(p) { done = strata.desktop.answer_of([p.clone(), b"--user".to_vec(), b"stop".to_vec(), b"dbus-:*-org.freedesktop.impl.portal.desktop.strata@*.service".to_vec()]).is_some() }
+    if !reload_bus() { done = false }
+    let p = systemctl ?? return false
+    strata.desktop.answer_of([p, b"--user".to_vec(), b"restart".to_vec(), b"xdg-desktop-portal.service".to_vec()]).is_some() && done
+}
+/// Has the session's bus read again how services are started.
+fn reload_bus() -> bool needs { strata.sys.Sys } {
+    let b = strata.bus.Bus.connect(strata.bus.session_address())
+    let is_done = b.ask("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig", "", strata.bus.Body.new(), 5000).is_some()
+    b.close()
+    is_done
+}

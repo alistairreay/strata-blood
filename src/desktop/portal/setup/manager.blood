@@ -1,0 +1,150 @@
+/// Strata as the program that opens folders, and that shows a file when another program asks for it.
+namespace strata.desktop.portal.setup
+
+const MANAGER_ID: str = "io.github.lgse.Strata.desktop"
+priv const FOLDER: str = "inode/directory"
+priv const REVEALER: str = "org.freedesktop.FileManager1"
+priv const REVEAL_FILE: str = "io.github.lgse.Strata.FileManager1.service"
+
+priv fn Site.services(s: Site) -> Vec<u8> { strata.desktop.join_str(s.dirs.data_home, "dbus-1/services") }
+priv fn Site.manager_notes(s: Site) -> Vec<u8> { strata.desktop.join_str(s.dirs.data, "file-manager-install") }
+priv fn Site.apps(s: Site) -> (strata.desktop.apps.Apps, strata.fs.Types) needs { strata.sys.Sys } {
+    let t = strata.fs.Types.read()
+    (strata.desktop.apps.Apps.open(s.dirs, t), t)
+}
+/// What opens folders now; empty when nothing does.
+fn Site.folder_program(s: Site) -> str needs { strata.sys.Sys } {
+    let (apps, types) = s.apps()
+    if apps.default_for(types, FOLDER) is .Some(a) { a.id.clone() } else { "" }
+}
+fn Site.nautilus(s: Site) -> str needs { strata.sys.Sys } {
+    let (apps, _) = s.apps()
+    for id in ["org.gnome.Nautilus.desktop", "nautilus.desktop"] {
+        if apps.find(id) is .Some(a) { if strata.sys.launch.find(strata.sys.env_bytes("PATH"), a.program()).is_some() { return id.clone() } }
+    }
+    ""
+}
+priv fn Site.set_folder_program(s: Site, id: str) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let (apps, _) = s.apps()
+    if apps.find(id).is_none() { return false }
+    strata.desktop.apps.set_default(s.dirs, id, [FOLDER])?
+    s.folder_program() == id
+}
+
+/// Another program's file in the user's own folder that says who shows files.
+priv fn Site.rival(s: Site) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, s.services(), mut names)
+    for name in names {
+        if name == REVEAL_FILE || !name.ends_with(".service") { continue }
+        let at = strata.desktop.join_str(s.services(), name)
+        let lines = strata.desktop.apps.read_lines(text_at(at)? ?? continue) ?? fail strata.desktop.udiskie.trouble("Could not parse %{path}: %{error}", at, "not a key file")
+        if (strata.desktop.apps.raw(lines, "D-BUS Service", "Name") ?? "") == REVEALER { return .Some(strata.desktop.shown(at)) }
+    }
+    .None
+}
+fn reveal_text(program: [u8]) -> str { "[D-BUS Service]\nName=$REVEALER\nExec=${strata.desktop.shown(program)} --gapplication-service\n" }
+
+priv fn Site.previous(s: Site) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let text = text_at(strata.desktop.join_str(s.manager_notes(), "state.toml"))? ?? return .None
+    let t = strata.desktop.toml.parse(text) catch { bad => fail strata.desktop.Refused { why: strata.words.t1("Could not read file manager state: %{error}", "error", bad.text()) } }
+    .Some(t.str_of("previous_default") ?? "")
+}
+
+/// `major` is the version of Omarchy, where there is one.
+fn Site.install_manager(s: Site, major: Option<u8>) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let program = startable(s.program)?
+    if s.rival()? is .Some(path) { fail strata.desktop.Refused { why: strata.words.t1("Another per-user FileManager1 provider is already installed: %{path}", "path", path) } }
+    if s.previous()?.is_none() {
+        let was = s.folder_program()
+        let t = strata.desktop.toml.Table.new()
+        if was != "" && was != MANAGER_ID { t.set_str("previous_default", was) }
+        strata.desktop.udiskie.make(s.manager_notes())?
+        strata.desktop.udiskie.put(strata.desktop.join_str(s.manager_notes(), "state.toml"), t.write(false), 0o600)?
+    }
+    strata.desktop.udiskie.make(s.services())?
+    strata.desktop.udiskie.put(strata.desktop.join_str(s.services(), REVEAL_FILE), reveal_text(program), 0o644)?
+    if !s.set_folder_program(MANAGER_ID)? { fail strata.desktop.udiskie.refused("The folder association did not change") }
+    if major is .Some(m) { s.set_keys(m, true)? }
+}
+/// Gives folders back to what opened them before, or to Nautilus.
+fn Site.uninstall_manager(s: Site, major: Option<u8>) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let was = s.previous()? ?? ""
+    let now = s.folder_program()
+    if now == "" || now == MANAGER_ID {
+        if was == "" { was = s.nautilus() }
+        if was == "" { fail strata.desktop.udiskie.refused("No previous folder handler was recorded and Nautilus was not detected. Choose another default file manager first, then retry Restore default.") }
+        if !s.set_folder_program(was)? { fail strata.desktop.udiskie.refused("Could not restore the previous file manager") }
+    }
+    if major is .Some(m) { s.set_keys(m, false)? }
+    strata.desktop.udiskie.drop(strata.desktop.join_str(s.services(), REVEAL_FILE))?
+    forget(s.manager_notes())?
+}
+
+/// What of it is set up.
+pub struct Status {
+    /// The dialogs of other programs, folders, and "show in the file manager" come to Strata.
+    pub chooser: bool,
+    pub folders: bool,
+    pub reveals: bool,
+    /// So do the keys, where Strata knows how to set them.
+    pub keys: Option<bool> = .None,
+    /// There is something to undo.
+    pub has_installation: bool,
+}
+pub fn Status.is_complete(s: Status) -> bool { s.chooser && s.folders && s.reveals && (s.keys ?? true) }
+
+fn Site.status(s: Site, major: Option<u8>) -> Status needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let (chooser, has_chooser) = s.chooser()?
+    let file = text_at(strata.desktop.join_str(s.services(), REVEAL_FILE))?
+    let reveals = (file.clone() ?? "") == reveal_text(std.bytes.of_str(strata.desktop.real_path(s.program))) && s.rival()?.is_none()
+    let folders = s.folder_program() == MANAGER_ID
+    let out = Status { chooser, folders, reveals, has_installation: chooser || has_chooser || folders || file.is_some() || strata.desktop.is_file(strata.desktop.join_str(s.manager_notes(), "state.toml")) }
+    if major is .Some(m) {
+        let (is_whole, has_any) = s.has_keys(m)?
+        out.keys = .Some(is_whole)
+        out.has_installation = out.has_installation || has_any
+    }
+    out
+}
+
+// ---- for the settings and the command line
+
+/// Asks the disk and maybe a program: off the main thread, like all of these.
+pub fn status() -> Status needs { strata.sys.Sys } fails { strata.desktop.Refused } { Site.here().status(strata.desktop.known_omarchy())? }
+/// All of it. True when the session has to be started again by the user for the dialogs
+/// (`strata.desktop.portal.setup.RESTART` says so).
+pub fn change(on: bool) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let s = Site.here()
+    let major = strata.desktop.known_omarchy()
+    let is_live = false
+    if on {
+        let _ = s.install()?
+        let _ = dismiss(s.dirs)?
+        is_live = reload()
+        s.install_manager(major)?
+        let _ = reload_bus()
+    } else {
+        s.uninstall_manager(major)?
+        let _ = reload_bus()
+        let _ = s.uninstall()?
+        let _ = dismiss(s.dirs)?
+        is_live = reload()
+    }
+    !is_live
+}
+/// `--install-portal` and `--uninstall-portal`, the dialogs alone: does it, and answers what to print.
+pub fn change_chooser(on: bool) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let s = Site.here()
+    let out = if on { strata.words.t1("Installed Strata as the per-user file chooser.\nConfiguration: %{path}", "path", strata.desktop.shown(s.install()?)) }
+        else if s.uninstall()? { "${strata.words.t("Removed the per-user Strata file chooser integration.")}\n${strata.words.t("Kept the remaining portal configuration and removed only Strata.")}" }
+        else { strata.words.t("Removed the per-user Strata file chooser integration.") }
+    let _ = dismiss(s.dirs)?
+    if !reload() { out.push("\n"); out.push(strata.words.t(RESTART)) }
+    out
+}
+/// `--dismiss-portal-prompt`.
+pub fn dismiss_offer() -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let _ = dismiss(strata.desktop.Dirs.here())?
+    strata.words.t("File chooser offer dismissed. You can enable it later in Settings → General → System file manager.")
+}

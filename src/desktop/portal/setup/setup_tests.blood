@@ -1,0 +1,287 @@
+namespace strata.desktop.portal.setup
+
+// A program that belongs to the system in every folder above it.
+priv const PROGRAM: str = "/bin/sh"
+priv const KEY: str = "org.freedesktop.impl.portal.FileChooser"
+
+priv fn site(name: str) -> (str, Site) needs { strata.sys.Sys } {
+    let at = strata.desktop.test_dir("setup-$name")
+    let d = strata.desktop.Dirs.under(std.bytes.of_str(at))
+    d.config_dirs = [std.bytes.of_str("$at/xdg")]
+    d.data_dirs = [std.bytes.of_str("$at/share")]
+    (at.clone(), Site.of(d, std.bytes.of_str(PROGRAM), [std.bytes.of_str("$at/etc")], "Hyprland:odd/name:"))
+}
+priv fn put_file(path: str, text: str) needs { strata.sys.Sys } {
+    strata.desktop.make_folders(strata.desktop.parent(std.bytes.of_str(path)))
+    strata.desktop.put_text(path, text)
+}
+priv fn text(path: str) -> str needs { strata.sys.Sys } { strata.desktop.text_at(path) }
+priv fn mode(path: str) -> u32 needs { strata.sys.Sys } { strata.desktop.disk_state(std.bytes.of_str(path)).mode & 0o777 }
+/// Which file it changed, or why it didn't.
+priv fn put_in(s: Site) -> str needs { strata.sys.Sys } { strata.desktop.shown(s.install() catch { strata.desktop.Refused { why } => return why }) }
+priv fn take_out(s: Site) -> str needs { strata.sys.Sys } { if (s.uninstall() catch { strata.desktop.Refused { why } => return why }) { "kept edits" } else { "" } }
+priv fn chooser(s: Site) -> (bool, bool) needs { strata.sys.Sys } { s.chooser() catch { strata.desktop.Refused { .. } => (false, false) } }
+priv fn told(s: str, on: bool) -> str needs { strata.sys.Sys } { with_strata(s, on) catch { strata.desktop.Refused { why } => why } }
+
+test "Strata goes before the others, and leaves the rest of the text alone" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let cases: Vec<(str, str)> = [
+            ("[preferred]\ndefault=hyprland;gtk;\norg.example.Other=gtk;\n", "[preferred]\ndefault=hyprland;gtk;\norg.example.Other=gtk;\n$KEY=strata;hyprland;gtk;\n"),
+            ("[preferred]\ndefault=gnome;gtk;\n$KEY=kde;gtk;\n", "[preferred]\ndefault=gnome;gtk;\n$KEY=strata;kde;gtk;\n"),
+            // Comments, empty lines, ends of lines, another group behind.
+            ("# mine\r\n\r\n[preferred]\r\n# all\r\ndefault = gtk\r\n\r\n[other]\r\na=b\r\n", "# mine\r\n\r\n[preferred]\r\n# all\r\ndefault = gtk\r\n$KEY=strata;gtk;\r\n\r\n[other]\r\na=b\r\n"),
+        ]
+        for (was, want) in cases {
+            assert told(was, true) == want
+            assert told(want, true) == want
+            assert told(want, false) == was
+            assert told(was, false) == was
+        }
+        assert told("", true) == "[preferred]\n$KEY=strata;*;\n"
+        assert told("[preferred]\ndefault=gtk", true) == "[preferred]\ndefault=gtk\n$KEY=strata;gtk;\n"
+        // A wish that says what the general one says is the user's, and stays.
+        assert told("[preferred]\ndefault=gtk;\n$KEY=gtk;\n", false) == "[preferred]\ndefault=gtk;\n$KEY=gtk;\n"
+        // The last of two counts.
+        assert told("[preferred]\n$KEY=kde;\n$KEY=gtk;\n", true) == "[preferred]\n$KEY=strata;gtk;\n"
+        assert told("no such file", true) == "Could not parse portal configuration: not a key file"
+        assert names_strata("[preferred]\ndefault=strata;gtk;\n") catch { _ => false }
+        assert !(names_strata("[preferred]\ndefault=strata;\n$KEY=gtk;strata;\n") catch { _ => true })
+    } }
+}
+
+test "a configuration of one's own comes back to the byte" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("own")
+        let file = "$at/.config/xdg-desktop-portal/portals.conf"
+        let was = "# my choice\n[preferred]\ndefault = hyprland;gtk\n\n\n"
+        put_file(file, was)
+        let _ = strata.sys.child.run(["chmod", "640", file.clone()])
+        assert chooser(s) == (false, false)
+        assert put_in(s) == file
+        assert text(file) == "# my choice\n[preferred]\ndefault = hyprland;gtk\n$KEY=strata;hyprland;gtk;\n\n\n"
+        assert mode(file) == 0o640
+        assert text("$at/.local/share/$PORTAL_FILE") == PORTAL_TEXT
+        assert text("$at/.local/share/$SERVICE_FILE") == "[D-BUS Service]\nName=org.freedesktop.impl.portal.desktop.strata\nExec=${strata.desktop.real_path(s.program)} --portal\n"
+        assert mode("$at/.local/share/$SERVICE_FILE") == 0o644
+        assert chooser(s) == (true, true)
+        // Once more changes nothing, not what is noted either.
+        assert put_in(s) == file
+        assert take_out(s) == ""
+        assert text(file) == was && mode(file) == 0o640
+        assert chooser(s) == (false, false)
+        assert strata.desktop.kind_at(std.bytes.of_str("$at/.local/share/strata/portal-install")) == -strata.sys.ENOENT
+        // What the user has changed since stays.
+        assert put_in(s) == file
+        put_file(file, "[preferred]\ndefault=gtk;\n$KEY=strata;gtk;\norg.example.Other=custom;\n")
+        assert take_out(s) == "kept edits"
+        assert text(file) == "[preferred]\ndefault=gtk;\norg.example.Other=custom;\n"
+        // The file that starts it is gone: not set up, but there is something to undo.
+        assert put_in(s) == file
+        let _ = strata.desktop.unlink(std.bytes.of_str("$at/.local/share/$SERVICE_FILE"))
+        assert chooser(s) == (false, true)
+        strata.desktop.clear(at)
+    } }
+}
+
+test "the desktop's own configuration is copied, and the copy goes again" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("copy")
+        put_file("$at/share/xdg-desktop-portal/portals.conf", "[preferred]\ndefault=gtk;\n")
+        put_file("$at/etc/xdg-desktop-portal/hyprland-portals.conf", "[preferred]\ndefault=hyprland;gtk;\n")
+        let own = "$at/.config/xdg-desktop-portal/hyprland-portals.conf"
+        assert put_in(s) == own
+        assert text(own) == "[preferred]\ndefault=hyprland;gtk;\n$KEY=strata;hyprland;gtk;\n"
+        assert mode(own) == 0o600
+        assert text("$at/etc/xdg-desktop-portal/hyprland-portals.conf") == "[preferred]\ndefault=hyprland;gtk;\n"
+        assert chooser(s) == (true, true)
+        // The user takes the copy away: it comes back as it was made.
+        let _ = strata.desktop.unlink(std.bytes.of_str(own))
+        assert put_in(s) == own && text(own).contains("strata;hyprland;gtk;")
+        assert take_out(s) == ""
+        assert text(own) == "missing"
+        // Without any configuration.
+        let (at2, s2) = site("none")
+        assert put_in(s2) == "$at2/.config/xdg-desktop-portal/portals.conf"
+        assert take_out(s2) == "" && text("$at2/.config/xdg-desktop-portal/portals.conf") == "missing"
+        // Set up by hand, without a note: Strata goes out of all of them.
+        put_file("$at2/.config/xdg-desktop-portal/kde-portals.conf", "[preferred]\ndefault=kde;\n$KEY=strata;kde;\n")
+        put_file("$at2/.config/xdg-desktop-portal/other.conf", "[preferred]\n$KEY=strata;\n")
+        assert take_out(s2) == "kept edits"
+        assert text("$at2/.config/xdg-desktop-portal/kde-portals.conf") == "[preferred]\ndefault=kde;\n"
+        assert text("$at2/.config/xdg-desktop-portal/other.conf") == "[preferred]\n$KEY=strata;\n"
+        strata.desktop.clear(at)
+        strata.desktop.clear(at2)
+    } }
+}
+
+test "what isn't touched" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("no")
+        let file = "$at/.config/xdg-desktop-portal/portals.conf"
+        put_file("$at/dotfiles/portals.conf", "[preferred]\ndefault=gtk;\n")
+        strata.desktop.make_folders(std.bytes.of_str("$at/.config/xdg-desktop-portal"))
+        strata.desktop.link("$at/dotfiles/portals.conf", file)
+        assert put_in(s) == "Refusing to replace non-regular portal configuration $file"
+        assert text("$at/dotfiles/portals.conf") == "[preferred]\ndefault=gtk;\n" && chooser(s) == (false, false)
+        let _ = strata.desktop.unlink(std.bytes.of_str(file))
+        put_file(file, "what is this\n")
+        assert put_in(s) == "Could not parse portal configuration: not a key file"
+        assert text(file) == "what is this\n" && text("$at/.local/share/$SERVICE_FILE") == "missing"
+        // A program that anybody could replace, or that no file for D-Bus can name.
+        strata.desktop.put_program("$at/strata", "#!/bin/sh\n")
+        let _ = strata.sys.child.run(["chmod", "777", "$at/strata"])
+        s.program = std.bytes.of_str("$at/strata")
+        assert !put_in(s).starts_with("/")
+        // A note that leads elsewhere.
+        put_file("$at/.local/share/strata/portal-install/state.toml", "target_name = \"../../.bashrc\"\ntarget_existed = false\noriginal = \"\"\ninstalled = \"\"\n")
+        assert take_out(s) == "The saved portal configuration filename is invalid"
+        strata.desktop.clear(at)
+    } }
+}
+
+test "a package that brings the files needs no copies of them" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        assert PORTAL_TEXT == text("data/portal/strata.portal")
+        assert service_text(std.bytes.of_str("/usr/bin/strata")) == text("data/portal/org.freedesktop.impl.portal.desktop.strata.service")
+        assert reveal_text(std.bytes.of_str("/usr/bin/strata")) == text("data/io.github.lgse.Strata.FileManager1.service")
+        let (at, s) = site("package")
+        put_file("$at/share/$PORTAL_FILE", PORTAL_TEXT)
+        put_file("$at/share/$SERVICE_FILE", service_text(std.bytes.of_str(PROGRAM)))
+        // Its files alone change nothing.
+        assert chooser(s) == (false, false)
+        put_file("$at/.local/share/$SERVICE_FILE", service_text(b"/elsewhere/strata"))
+        assert put_in(s) == "$at/.config/xdg-desktop-portal/portals.conf"
+        assert text("$at/.local/share/$SERVICE_FILE") == "missing" && text("$at/.local/share/$PORTAL_FILE") == "missing"
+        assert chooser(s) == (true, true)
+        assert take_out(s) == "" && chooser(s) == (false, false)
+        assert text("$at/share/$PORTAL_FILE") == PORTAL_TEXT
+        // Another program's than this one: then it needs its own.
+        put_file("$at/share/$SERVICE_FILE", service_text(b"/elsewhere/strata"))
+        assert put_in(s) == "$at/.config/xdg-desktop-portal/portals.conf"
+        assert text("$at/.local/share/$SERVICE_FILE").contains(strata.desktop.real_path(s.program))
+        strata.desktop.clear(at)
+    } }
+}
+
+test "the note is the original's, whatever is in it" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let n = Note { name: "sway-portals.conf", existed: true, original: "[preferred]\r\n# \"a\" 'b' \\ \t\n'''\"\"\"\n", installed: "" }
+        let back = Note.of(n.text()) catch { _ => Note { name: "", existed: false, original: "", installed: "" } }
+        assert back.name == n.name && back.existed && back.original == n.original && back.installed == ""
+        let theirs = Note.of("target_name = \"portals.conf\"\ntarget_existed = true\noriginal = \"\"\"\n[preferred]\ndefault=gtk;\n\"\"\"\ninstalled = '''\n[preferred]\nx=1\n'''\n") catch { _ => return assert false }
+        assert theirs.original == "[preferred]\ndefault=gtk;\n" && theirs.installed == "[preferred]\nx=1\n"
+    } }
+}
+
+test "one of many takes the offer" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("offer")
+        assert dismiss(s.dirs) catch { _ => false }
+        for _ in 0..3 { assert !(dismiss(s.dirs) catch { _ => true }) }
+        assert text("$at/.config/strata/portal-opt-in-v1") == "1\n" && mode("$at/.config/strata/portal-opt-in-v1") == 0o600
+        strata.desktop.clear(at)
+    } }
+}
+
+// ---- folders
+
+priv fn program_file(at: str, id: str) needs { strata.sys.Sys } { put_file("$at/share/applications/$id", "[Desktop Entry]\nType=Application\nName=$id\nExec=$PROGRAM %U\nMimeType=inode/directory;\n") }
+priv fn folders_in(s: Site, major: Option<u8>) -> str needs { strata.sys.Sys } { s.install_manager(major) catch { strata.desktop.Refused { why } => return why }; "" }
+priv fn folders_out(s: Site, major: Option<u8>) -> str needs { strata.sys.Sys } { s.uninstall_manager(major) catch { strata.desktop.Refused { why } => return why }; "" }
+priv fn state(s: Site, major: Option<u8>) -> str needs { strata.sys.Sys } {
+    let t = s.status(major) catch { strata.desktop.Refused { why } => return why }
+    "${if t.folders { "folders " } else { "" }}${if t.reveals { "reveals " } else { "" }}${if t.keys is .Some(k) { if k { "keys " } else { "no keys " } } else { "" }}${if t.has_installation { "undo" } else { "" }}"
+}
+
+test "folders come to Strata and go back to what opened them" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("folders")
+        let list = "$at/.config/mimeapps.list"
+        assert folders_in(s, .None) == "The folder association did not change"
+        assert folders_out(s, .None).starts_with("No previous folder handler was recorded")
+        for id in [MANAGER_ID, "thunar.desktop", "dolphin.desktop"] { program_file(at, id) }
+        let _ = strata.sys.child.run(["rm", "-r", "$at/.local/share/strata/file-manager-install"])
+        put_file(list, "[Default Applications]\ntext/plain=vim.desktop\ninode/directory=thunar.desktop\n")
+        assert folders_in(s, .None) == ""
+        assert state(s, .None) == "folders reveals undo"
+        assert text("$at/.local/share/strata/file-manager-install/state.toml") == "previous_default = \"thunar.desktop\"\n"
+        // A second time doesn't forget what was before.
+        assert folders_in(s, .None) == ""
+        assert folders_out(s, .None) == ""
+        assert s.folder_program() == "thunar.desktop" && state(s, .None) == ""
+        assert text(list).contains("text/plain=vim.desktop")
+        // The user has chosen something else since: that stays.
+        assert folders_in(s, .None) == ""
+        put_file(list, "[Default Applications]\ninode/directory=dolphin.desktop\n")
+        assert state(s, .None) == "reveals undo"
+        assert folders_out(s, .None) == "" && s.folder_program() == "dolphin.desktop"
+        // Nothing noted: Nautilus, when it is there.
+        put_file(list, "[Default Applications]\ninode/directory=$MANAGER_ID\n")
+        assert folders_in(s, .None) == ""
+        assert folders_out(s, .None).starts_with("No previous folder handler was recorded")
+        assert state(s, .None) == "folders reveals undo"
+        program_file(at, "org.gnome.Nautilus.desktop")
+        assert folders_out(s, .None) == "" && s.folder_program() == "org.gnome.Nautilus.desktop"
+        // Somebody else shows files.
+        put_file("$at/.local/share/dbus-1/services/org.other.FileManager1.service", "[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec=/usr/bin/other\n")
+        assert folders_in(s, .None) == "Another per-user FileManager1 provider is already installed: $at/.local/share/dbus-1/services/org.other.FileManager1.service"
+        strata.desktop.clear(at)
+    } }
+}
+
+// ---- keys
+
+priv const OLD_4: str = "before\n-- strata-installer: file-manager start\nhl.unbind(\"SUPER + SHIFT + F\")\nhl.unbind(\"SUPER + ALT + SHIFT + F\")\no.bind(\"SUPER + SHIFT + F\", \"File manager\", { launch = \"/home/test/.local/bin/strata\" })\no.bind(\"SUPER + ALT + SHIFT + F\", \"File manager (cwd)\",\n  \"uwsm-app -- /home/test/.local/bin/strata \\\"$$(omarchy-cmd-terminal-cwd)\\\"\")\n-- strata-installer: file-manager end\nafter\n"
+priv const OLD_3: str = "before\n# strata-installer: file-manager start\nunbind = SUPER SHIFT, F\nunbind = SUPER ALT SHIFT, F\nbindd = SUPER SHIFT, F, File manager, exec, uwsm-app -- /home/test/.local/bin/strata\nbindd = SUPER ALT SHIFT, F, File manager (cwd), exec, uwsm-app -- /home/test/.local/bin/strata \"$$(omarchy-cmd-terminal-cwd)\"\n# strata-installer: file-manager end\nafter\n"
+priv fn keyed(s: str, major: u8, program: str) -> str needs { strata.sys.Sys } { with_keys(s, major, program) catch { strata.desktop.Refused { why } => why } }
+priv fn unkeyed(s: str, major: u8) -> str needs { strata.sys.Sys } { (without_keys(s, major) catch { strata.desktop.Refused { why } => return why }) ?? "nothing" }
+
+test "the keys of Omarchy" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let cases: Vec<(u8, str)> = [(3, OLD_3), (4, OLD_4)]
+        for (major, theirs) in cases {
+            assert keyed(theirs, major, "/home/test/.local/bin/strata") == theirs
+            let back = unkeyed(theirs, major)
+            assert back.starts_with("before\n") && back.ends_with("\nafter\n") && count(back, "nautilus --new-window") == 2 && back.contains("$$(omarchy-cmd-terminal-cwd)") && !back.contains("strata")
+            assert unkeyed(back, major) == "nothing"
+            let custom = theirs.replace("File manager (cwd)", "Custom shortcut")
+            assert unkeyed(custom, major).contains("customized") && keyed(custom, major, "/usr/bin/strata").contains("customized")
+            assert unkeyed("$theirs$theirs", major).contains("ambiguous")
+            for was in ["", "unrelated\n", "unrelated", theirs.clone(), back] {
+                let new = keyed(was, major, "/opt/x/strata")
+                assert count(new, "/opt/x/strata") == 2 && keyed(new, major, "/opt/x/strata") == new
+                assert unkeyed(new, major) != "nothing"
+            }
+            for bad in ["/home/test/my strata", "/home/test/$$strata", "/home/test/strata;touch", "/home/test/strata\ncmd", "strata"] { assert keyed("", major, bad).contains("unsupported by keyboard shortcuts") }
+        }
+    } }
+}
+
+test "Hyprland's word counts: what it doesn't like is taken back" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let (at, s) = site("hyprland")
+        let folder = "$at/.config/hypr"
+        let file = "$folder/bindings.lua"
+        put_file("$at/dotfiles/bindings.lua", OLD_4)
+        strata.desktop.make_folders(std.bytes.of_str(folder))
+        strata.desktop.link("$at/dotfiles/bindings.lua", file)
+        strata.desktop.put_program("$at/hyprctl", "#!/bin/sh\necho \"$$1\" >> '$at/said'\n[ \"$$1\" = reload ] || cat '$at/errors' 2>/dev/null\nexit 0\n")
+        s.hyprctl = .Some(std.bytes.of_str("$at/hyprctl"))
+        assert (s.has_keys(4) catch { _ => (false, false) }) == (true, true)
+        put_file("$at/errors", "line 3: no such thing\n")
+        let new = unkeyed(OLD_4, 4)
+        let why = try s.replace_keys(std.bytes.of_str(file), OLD_4, new)
+        assert (if why is .Err(e) { e.why.starts_with("Hyprland configerrors failed: line 3: no such thing") && e.why.contains("strata-keybind-backup-") } else { false })
+        assert text(file) == OLD_4 && text("$at/said") == "reload\nconfigerrors\nreload\nconfigerrors\n"
+        let _ = strata.desktop.unlink(std.bytes.of_str("$at/errors"))
+        assert (try s.replace_keys(std.bytes.of_str(file), OLD_4, new)) is .Ok(_)
+        // The link is still one, and what was before is kept next to it.
+        assert text("$at/dotfiles/bindings.lua") == new && strata.desktop.kind_at(std.bytes.of_str(file)) != strata.desktop.IS_FILE
+        let names: Vec<str> = []
+        let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, std.bytes.of_str(folder), mut names)
+        names.retain { n => n.starts_with("strata-keybind-backup-") }
+        assert names.len() == 2 && text("$folder/${names[0]}") == OLD_4 && mode("$folder/${names[0]}") == 0o600
+        assert (s.has_keys(4) catch { _ => (true, true) }) == (false, false)
+        strata.desktop.clear(at)
+    } }
+}
