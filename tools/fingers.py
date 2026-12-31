@@ -330,7 +330,9 @@ class Server:
         name, *a = shlex.split(line)
         n = a if name in ('txt', 'key', 'shot', 'size') else [float(v) for v in a]
         def or_else(i, v): return n[i] if len(n) > i else v
-        if name == 'tap': self.put(0, *n[:2]); self.pump(0.07); self.lift(0); self.pump(0.12)
+        if name == 'tap':
+            for _ in range(int(or_else(2, 1))): self.put(0, *n[:2]); self.pump(0.07); self.lift(0); self.pump(0.08)
+            self.pump(0.04)
         elif name == 'hold': self.put(0, *n[:2]); self.pump(or_else(2, 700) / 1000); self.lift(0); self.pump(0.12)
         elif name == 'press': self.put(0, *n[:2]); self.pump(0.05)
         elif name == 'go': self.glide(*self.down[0], n[0], n[1], or_else(2, 250))
