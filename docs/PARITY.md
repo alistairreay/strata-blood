@@ -214,7 +214,7 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 ## Packages
 
 - [x] Arch Linux: x86-64 and aarch64, each built and tested on a machine of its kind; ARMv7 with NEON, built on x86-64 with the ARMv7 port of Blood. The original has none for ARMv7
-- [~] The program on ARMv7: the parts are tested under qemu, without a window. Nobody has started it on a device
+- [~] The program on ARMv7: all tests pass under qemu but those that qemu can't run, and the whole program was used in a window there: columns, icons, copying, renaming, the trash and undo, search, settings. Previews need a sandbox that qemu doesn't have; their tests passed with a real ARM kernel. Nobody has started it on a device
 - [x] The desktop entry, its icon and the notices. The D-Bus service for "show in folder" comes along turned off; the README says how to turn it on
 - [x] The program is one file with its fonts, icons, themes and languages, and links only glibc
 - [x] A checksum for each file of a release

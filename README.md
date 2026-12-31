@@ -93,8 +93,8 @@ The package for ARMv7 is built on an x86-64 machine, with the
 
 `pkgbuild/armv7` lists what that needs. It leaves
 `dist/strata-blood-armv7h.pkg.tar.zst`. The program is built for speed and for
-the Cortex-A9 with NEON. It is tested under emulation; nobody has run it on a
-device yet.
+the Cortex-A9 with NEON, which makes it about twice as large. It was tested and
+used under emulation; nobody has run it on a device yet.
 
 ## Drawing
 
