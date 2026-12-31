@@ -14,6 +14,25 @@ written of them is on the branch named:
 
 ## Files and folders (src/fs)
 
+- [x] Places as paths of bytes or URIs, also names that aren't UTF-8; `file://`, `~` and what other programs send; credentials never shown
+- [x] Folders read on threads, the first rows at once, with kinds, sizes, times and links; hidden files and `.hidden`; limits of entries and time; folders that don't answer are said to be slow and hold up nothing else
+- [x] Order by name (numbers by value, accents and capitals as the original), size, type, extension, times, dimensions, duration; folders first; the filter with several words, one wrong letter and `*`
+- [x] Changes of a folder as they happen (inotify): gathered, renames kept together, a storm of changes read anew, folders that are deleted, renamed or mounted over
+- [x] What a folder holds in all: size, files and folders, with limits of time and depth, without `/proc` and the like
+- [x] Types by name and content from shared-mime-info, with aliases, parents, icons and descriptions in the language
+- [x] The trash of all disks as one folder, with where items came from and when they were thrown away
+- [x] Recent files, and taking them out of the list
+- [~] Recent: files on servers (URIs other than `file://`) and private items of other programs aren't shown
+- [x] Pinned folders in the GTK bookmarks file: added, moved, removed, in sections; changed by others meanwhile; folders by letter
+- [x] Mounts, what is a share, a device or a system folder, and how much space is left
+- [x] Finding by name in many folders at once while they are still read: ranking, words in any order, typing errors, `*` and `?`, words in paths, `!`, `^`, `$` and `'`; ignore files; exclusions; limits of entries, time and depth, and what was left out
+- [x] The same on servers that have no place in the file system, through GVfs. Tested with GIO's `file://`, not with a real server
+- [x] Results follow what is created, deleted and renamed while the search is open
+- [x] Visited folders, by how often and how lately, in the original's file; those on an encrypted volume are kept on the volume
+- [x] Which volumes are encrypted apart from the home folder (LUKS below LVM and RAID, Btrfs, gocryptfs and others). Tested with made-up tables, not with a real encrypted disk
+- [~] Aliases that Finder made on a Mac: found and followed, but opening a file doesn't ask for it yet
+- [x] A file is saved whole or not at all, never over what someone else wrote meanwhile, never through a link
+
 What a tab knows and does, without drawing (`src/fs/browser`):
 
 - [x] The path of folders: opening beside, in place, above and as the first; typed places and files; showing files in their folder; back and forward with the cursor where it was; the limit to one folder
