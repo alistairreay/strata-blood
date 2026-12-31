@@ -9,13 +9,18 @@ The original is in `/home/user/strata`. Its `docs/*.md` say what a feature does,
 `tests/qa` scenarios say what exactly. Port behaviour, not structure: 480,000 lines of Rust should become
 a fraction of that here.
 
-## Scope of the first build
+## Scope
 
-The whole file manager, with previews of images and text. Left for later: Luau plugins, previews of documents,
-PDF, audio and video, and the file chooser for other programs (see the top of `docs/PARITY.md`). Settings that
-belong to them are read and written back unchanged. The sandbox for previews stays: images from strangers
-are read in it. Two machines set the pace: a desktop with Hyprland, and an iPad 3 (ARMv7, Cortex-A9, 1 GB,
-GLES2, 2048x1536, touch), where 60 frames a second is the goal.
+The first build (1.5.1) is the whole file manager, with previews of images, text and archives. The second adds:
+
+- previews of Markdown and HTML as pages, of PDF, and of sound and video with a player
+- the file chooser for other programs (XDG portal), which also asks for folders within the program ("Move to…", "Browse")
+- a form of the interface for fingers: `docs/TOUCH.md`, which everything new follows from the start
+
+Left for later: Luau plugins, office documents, sheets, 3D models, routes, camera RAW (see the top of `docs/PARITY.md`). Settings that
+belong to them are read and written back unchanged. Whatever comes from a stranger's file is read in the sandbox. Two machines set
+the pace: a desktop with Hyprland, and an iPad 3 (ARMv7, Cortex-A9, 1 GB, GLES2, 2048x1536, touch), where 60 frames a second is
+the goal and has been reached.
 
 ## Rules
 
@@ -100,6 +105,12 @@ in someone's code that stops you may be fixed there, with a small commit of its 
 | `src/plugin` | Luau plugins: manifest, runtime, host functions, view tree | strata-luau, strata-plugin-ir, strata-app/plugins |
 | `src/ui` | window, input, drawing, text, animation, theme tokens, controls | strata-platform, strata-kit, strata-components |
 | `src/view` | the file manager's interface, one file or folder per part | strata-app |
+| `src/view/doc` | Markdown and HTML as a page | strata-components/document_view, strata-app/preview/document |
+| `src/view/pdf`, `src/preview/pdf*` | PDF | strata-components/pdf_view, strata-app/preview/pdf, strata-preview/sandbox_helper/pdf |
+| `src/preview/media` | reading, decoding and hearing sound and video | strata-preview/media, sandbox/media, sandbox_helper/media, strata-app/preview/media/{stream,peaks,storyboard,details} |
+| `src/view/play` | the player | strata-components/media_player, strata-app/preview/media |
+| `src/view/choose` | the file chooser's window | strata-app/chooser, host/chooser_window |
+| `src/desktop/portal` | the portal: requests of other programs, their windows, setting it up | strata-app/portal, host/portal, strata-desktop/portal_setup |
 | `src/main.blood`, `src/run.blood` | options and the main loop | src, strata-app/application |
 
 ## How parts talk
