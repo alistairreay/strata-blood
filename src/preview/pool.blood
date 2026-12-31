@@ -39,6 +39,8 @@ struct Desk {
     held: Vec<Vec<u8>> = [],
     private: Vec<Vec<u8>> = [],
     trouble: str = "",
+    /// Animations that someone has; the helper stays for them.
+    films: u32 = 0,
 }
 
 /// The helper, for whoever needs it. Only threads lock this: starting one takes milliseconds.
@@ -50,6 +52,8 @@ struct Place {
     failed: Option<Reason> = .None,
     failed_at: i64 = 0,
 }
+
+priv fn Place.end(mut p: Place) needs { strata.sys.Sys } { if p.helper is .Some(h) { h.stop(); p.helper = .None } }
 
 struct Worker {
     desk: std.sync.Shared<std.sync.Mutex<Desk>>,
@@ -142,10 +146,10 @@ pub fn Previews.rank(p: Previews, id: u64, rank: u8) {
 }
 
 /// Doesn't want it any more. No answer will come.
-pub fn Previews.cancel(p: Previews, id: u64) needs { Kernel } {
+pub fn Previews.cancel(p: Previews, id: u64) needs { strata.sys.Sys, Kernel } {
     std.sync.Shared.with_mutex(p.desk, { mut d =>
         d.waiting.retain { t => t.id != id }
-        d.done.retain { e => e.id != id }
+        d.forget(id)
         for i in 0..d.busy.len() {
             if d.busy[i].id != id { continue }
             d.busy[i].gone = true
@@ -179,6 +183,14 @@ pub fn Previews.take(mut p: Previews, now: i64) -> Vec<Event> needs { strata.sys
     std.sync.Shared.with_mutex(p.desk, { mut d => std.mem.replace(mut d.done, []) })
 }
 
+/// Ends an animation that `take` gave.
+pub fn Previews.close(p: Previews, mut f: Film) needs { strata.sys.Sys } {
+    if f.line < 0 { return }
+    f.drop_it()
+    let last = std.sync.Shared.with_mutex(p.desk, { mut d => d.films -= 1; d.films == 0 && d.threads == 0 })
+    if last { std.sync.Shared.with_mutex(p.place, { mut p => p.end() }) }
+}
+
 /// Threads that have ended.
 priv fn Previews.reap(mut p: Previews) {
     let i: u64 = 0
@@ -199,6 +211,9 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
     for _ in 0..p.threads.len() { ring(p.bell) }
     let Previews { desk, place, threads, bell, fd, .. } = move p
     threads.drain_with { move t => t.join() }
+    std.sync.Shared.with_mutex(desk, { mut d => d.forget(0) })
+    // With animations still open, the last thread left it running.
+    std.sync.Shared.with_mutex(place, { mut p => p.end() })
     std.sync.Shared.release_mutex(move desk)
     std.sync.Shared.release_mutex(move place)
     shut(bell)
@@ -208,9 +223,18 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
 // ---- the threads
 
 /// Those that take much memory or CPU: one processor stays free for the others.
-priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .AppImage | .Camera | .Tags | .Measure => false, _ => true } }
+priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot => false, .Show | .Film => true } }
 
 enum Step { Do(Task), Wait, Leave }
+
+/// Drops an answer that nobody has taken yet; 0 for all.
+priv fn Desk.forget(mut d: Desk, id: u64) needs { strata.sys.Sys } {
+    for i in 0..d.done.len() {
+        if id != 0 && d.done[i].id != id { continue }
+        if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); d.films -= 1 }
+    }
+    d.done.retain { e => id != 0 && e.id != id }
+}
 
 priv fn Desk.step(mut d: Desk) -> Step {
     if d.stop { return .Leave }
@@ -263,7 +287,7 @@ priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
     })
     let Worker { desk, place, .. } = move w
     if last {
-        std.sync.Shared.with_mutex(place, { mut p => if p.helper is .Some(h) { h.stop(); p.helper = .None } })
+        if std.sync.Shared.with_mutex(desk, { mut d => d.films == 0 }) { std.sync.Shared.with_mutex(place, { mut p => p.end() }) }
         let _ = strata.sys.Sys.malloc_trim(0)
     }
     std.sync.Shared.release_mutex(move desk)
@@ -278,7 +302,9 @@ priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } 
     let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
         let gone = d.busy.any { b => b.id == t.id && b.gone }
         if keep is .None || gone { d.busy.retain { b => b.id != t.id } }
-        if !gone { d.done.push(Event { id: t.id, answer: move answer }) }
+        if answer is .Film(_) { d.films += 1 }
+        d.done.push(Event { id: t.id, answer: move answer })
+        if gone { d.forget(t.id) }
         !gone
     })
     if tell { ring(w.ready) }
@@ -290,16 +316,7 @@ priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } 
 
 /// How much of a file the original reads at most.
 priv fn Kind.input_most(k: Kind) -> u64 {
-    match k {
-        .Image | .Raw | .Convert => PICTURE_FILE_MOST,
-        .Model | .Cover => 134_217_728,
-        _ => std.i64.MAX.to_u64(),
-    }
-}
-
-/// Whether Blood code reads the format by itself, or some of it: then the narrower cage is tried first.
-priv fn Kind.own(k: Kind) -> bool {
-    match k { .Image | .Raw | .Camera | .Cover | .Tags | .Art | .Archive | .Measure => true, _ => false }
+    match k { .Image | .Film => PICTURE_FILE_MOST, .Show | .Shot => std.i64.MAX.to_u64() }
 }
 
 priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer needs { strata.sys.Sys, Kernel } {
@@ -314,7 +331,7 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     if s.size > t.q.kind.input_most() { shut(at); return .Failed(.TooLarge) }
     if t.shared {
         if w.shelf(t.path, at, s.dev, false) is .Some(place) {
-            let found = find_thumbnail(place, s.mtime, t.q.kind == .Raw, t.q.width)
+            let found = find_thumbnail(place, s.mtime, t.q.width)
             shut(place.volume)
             if found is .Some(p) { shut(at); return .Picture(p) }
         }
@@ -340,7 +357,7 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     }
     if !(answer is .Picture(_)) { return answer }
     let .Picture(p) = move answer else { return .Failed(.Crashed) }
-    if !w.o.cache.is_empty() { keep = .Some(Keep { picture: p.clone(), mtime: s.mtime, raw: t.q.kind == .Raw }) }
+    if !w.o.cache.is_empty() { keep = .Some(Keep { picture: p.clone(), mtime: s.mtime }) }
     if edge >= THUMB_EDGE { .Picture(p) } else { .Picture(p.reduced(edge)) }
 }
 
@@ -364,7 +381,7 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
     let until = strata.sys.now_ms() + PATIENCE
     let first: Answer = .Failed(.Unsupported)
     for inner in [true, false] {
-        if inner && !q.kind.own() { continue }
+        if !inner && q.kind == .Film { break }
         let again = true
         while true {
             let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
@@ -448,7 +465,9 @@ pub fn below(path: [u8], folder: [u8]) -> bool {
 /// The original's: 64 answers, 16 MiB, half a minute.
 struct Known { path: Vec<u8>, stat: Stat, q: Request, answer: Answer, at: i64 }
 
-priv fn Answer.size(a: Answer) -> u64 { match a { .Picture(p) => p.pixels.len(), .Data(d) => d.len(), .Failed(_) => 0 } }
+priv fn Answer.size(a: Answer) -> u64 {
+    match a { .Picture(p) => p.pixels.len(), .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Film(_) | .Failed(_) => 0 }
+}
 
 priv fn Desk.recall(mut d: Desk, like: Known) -> Option<Answer> {
     d.kept.retain { k => like.at - k.at < 30000 }

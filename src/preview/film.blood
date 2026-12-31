@@ -1,0 +1,225 @@
+/// Animations. The job decodes a frame ahead of time or two into memory that both sides have, and
+/// waits; each frame that is shown makes room for the next. So a paused or hidden animation costs nothing,
+/// and a long one no more memory than a short one.
+namespace strata.preview
+
+/// Frames that wait to be shown.
+priv const SLOTS: u64 = 3
+/// Faster than this nobody sees: frames that stay for less are drawn over.
+priv const SHORTEST: u32 = 33
+/// A frame that stays longer than an hour is a mistake.
+priv const STAY_MOST: u32 = 3_600_000
+/// What browsers do with animations that name no time.
+priv const UNSAID: u32 = 100
+/// The original's limit for a frame before it is reduced.
+priv const FRAME_MOST: u64 = 50_000_000
+
+// ---- the program's side
+
+/// An animation that plays: a background part. It starts paused at its first frame.
+pub struct Film {
+    pub w: u32,
+    pub h: u32,
+    priv line: i32,
+    priv memory: i32,
+    priv ready: Vec<(u32, u32)> = [],
+    /// When the frame that is shown has had its time.
+    priv next: i64 = 0,
+    priv paused: bool = true,
+    /// The job is gone: it can't be decoded any further.
+    pub over: bool = false,
+}
+
+/// Readable when a frame is there. -1 when there is nothing to wait for.
+pub fn Film.fd(f: Film) -> i32 { if f.over { -1 } else { f.line } }
+
+pub fn Film.due(f: Film) -> i64 { if f.paused || f.ready.is_empty() { std.i64.MAX } else { f.next } }
+
+pub fn Film.play(mut f: Film, now: i64) { if f.paused { f.paused = false; f.next = now } }
+pub fn Film.pause(mut f: Film) { f.paused = true }
+pub fn Film.playing(f: Film) -> bool { !f.paused }
+
+/// The frame to show from now on, when it is time for another.
+pub fn Film.take(mut f: Film, now: i64) -> Option<Picture> needs { strata.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    while !f.over && strata.sys.wait(f.line, 0, strata.sys.POLLIN) {
+        // One byte is the helper's: the job has ended.
+        if strata.sys.get(f.line, mut b) != 8 { f.over = true; break }
+        let slot = std.bytes.load_u32_le(b, 0)
+        if slot.to_u64() >= SLOTS || f.ready.len() >= SLOTS { f.over = true; break }
+        f.ready.push((slot, std.num.clamp(std.bytes.load_u32_le(b, 4), SHORTEST, STAY_MOST)))
+    }
+    if f.paused || f.ready.is_empty() || now < f.next { return .None }
+    let (slot, stay) = f.ready[0]
+    let _ = f.ready.try_remove(0)
+    // Late frames don't make the next ones hurry.
+    f.next = std.num.max(f.next + stay.to_i64(), now + SHORTEST.to_i64())
+    let bytes = f.w.to_u64() * f.h.to_u64() * 4
+    let pixels = read_from(f.memory, ANSWER_HEAD + slot.to_u64() * bytes, bytes)
+    let _ = strata.sys.post(f.line, [1u8])
+    if pixels is .Some(p) { .Some(Picture { w: f.w, h: f.h, pixels: p }) } else { .None }
+}
+
+/// Ends it, and the job with it. For the program, `Previews.close` does it.
+pub fn Film.drop_it(mut f: Film) needs { strata.sys.Sys } {
+    shut(f.line)
+    shut(f.memory)
+    f.line = -1
+    f.memory = -1
+    f.over = true
+}
+
+// ---- in the job
+
+/// Whether there is a second frame.
+pub fn moves(d: [u8]) -> bool {
+    if name_at(d, 0, "RIFF") { return name_at(d, 12, "VP8X") && d.len() > 30 && d[20] & 2 != 0 }
+    if !name_at(d, 0, "GIF8") || d.len() < 13 { return false }
+    let at = 13 + gif_table(d[10])
+    let frames: u32 = 0
+    while at + 10 < d.len() {
+        let kind = d[at]
+        if kind == ',' {
+            frames += 1
+            if frames == 2 { return true }
+            at += 11 + gif_table(d[at + 9])
+        } else if kind == '!' { at += 2 } else { return false }
+        // The blocks of data, each with its length, up to an empty one.
+        while at < d.len() && d[at] != 0 { at += 1 + d[at].to_u64() }
+        at += 1
+    }
+    false
+}
+
+/// The bytes of the colour table that these flags announce.
+priv fn gif_table(flags: u8) -> u64 { if flags & 0x80 == 0 { 0 } else { 3u64 << ((flags & 7) + 1).to_u64() } }
+
+/// Decodes frames for as long as someone takes them, from the beginning again after the last.
+priv fn film(j: Job) -> Answer needs { strata.sys.Sys, Kernel } {
+    let .Some(d) = j.bytes(PICTURE_FILE_MOST) else { return .Failed(.NoFile) }
+    if !moves(d) { return .Failed(.Nothing) }
+    let p = Projector { q: j.request.clone(), turn: if name_at(d, 0, "RIFF") { webp_turn(d) } else { 1 } }
+    let going = true
+    while going {
+        let before = p.shown
+        let r: Result<bool, image.Error> = if name_at(d, 0, "RIFF") { try webp_frames(d, mut p) } else { try gif_frames(d, mut p) }
+        going = match r { .Ok(more) => more, .Err(e) => if p.shown == 0 { return .Failed(why(e)) } else { true } }
+        // A file that is damaged from the start on.
+        if p.shown == before { return .Failed(.Damaged) }
+    }
+    .Failed(.Cancelled)
+}
+
+/// Puts frames where the program finds them.
+struct Projector { q: Request, turn: u16, shown: u64 = 0, room: u64 = SLOTS, skipped: u32 = 0 }
+
+/// `canvas` holds colours that are already multiplied by alpha. False when nobody watches any more.
+priv fn Projector.show(mut p: Projector, canvas: image.Image, stay: u32) -> bool needs { strata.sys.Sys, Kernel } {
+    let stay = (if stay < 20 { UNSAID } else { stay }) + p.skipped
+    if stay < SHORTEST { p.skipped = stay; return true }
+    p.skipped = 0
+    let (most_w, most_h) = if sideways(p.turn) { (p.q.height, p.q.width) } else { (p.q.width, p.q.height) }
+    let (w, h) = fit(canvas.w, canvas.h, most_w, most_h)
+    let out = if w == canvas.w && h == canvas.h { swapped(canvas, p.turn) } else {
+        let small = image.resample(canvas, w, h, .Bilinear) catch { _ => return false }
+        swapped(small, p.turn)
+    }
+    if p.shown == 0 {
+        let head = std.bytes.Bytes.new()
+        put_head(mut head, FORM_FILM, out.w, out.h, out.w.to_u64() * out.h.to_u64() * 4 * SLOTS)
+        let _ = write_at(ANSWER, head.view_of(), 0)
+    }
+    let b: [u8; 8] = [0; 8]
+    while p.room == 0 {
+        let n = strata.sys.get(LINE, mut b)
+        if n <= 0 { return false }
+        p.room += 1
+    }
+    let slot = p.shown % SLOTS
+    if !write_at(ANSWER, out.pixels, ANSWER_HEAD + slot * out.pixels.len()) { return false }
+    p.shown += 1
+    p.room -= 1
+    std.bytes.store_u32_le_slice(mut b, 0, slot.to_u32())
+    std.bytes.store_u32_le_slice(mut b, 4, stay)
+    strata.sys.put(LINE, b) == 8
+}
+
+priv fn gif_frames(d: [u8], mut p: Projector) -> bool needs { strata.sys.Sys, Kernel } fails { image.Error } {
+    let r = image.gif_open(d, image.Caps { max_pixels: FRAME_MOST, max_chunks: 1_000_000 })?
+    while image.gif_next(d, mut r)? is .Some(f) {
+        // Every pixel is there or not, so there is nothing to multiply.
+        if !p.show(r.frame(), f.delay_ms) { return false }
+    }
+    true
+}
+
+priv fn webp_frames(d: [u8], mut p: Projector) -> bool needs { strata.sys.Sys, Kernel } fails { image.Error } {
+    let w = l24(d, 24) + 1
+    let h = l24(d, 27) + 1
+    if w.to_u64() * h.to_u64() > FRAME_MOST { fail image.Error.PixelLimit { w, h } }
+    let canvas = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0) }
+    // What the last frame covered, if it is to be wiped before the next.
+    let wipe = (0u64, 0u64, 0u64, 0u64)
+    let watched = true
+    let wrong: Option<image.Error> = .None
+    riff(d, 12, d.len()) { at, end =>
+        if !name_at(d, at, "ANMF") || end - at < 24 { return true }
+        let x = l24(d, at + 8).to_u64() * 2
+        let y = l24(d, at + 11).to_u64() * 2
+        let fw = l24(d, at + 14).to_u64() + 1
+        let fh = l24(d, at + 17).to_u64() + 1
+        let stay = l24(d, at + 20)
+        let flags = d[at + 23]
+        if x + fw > w.to_u64() || y + fh > h.to_u64() { wrong = .Some(.Malformed); return false }
+        for row in wipe.1..wipe.3 { for i in (row * w.to_u64() + wipe.0) * 4..(row * w.to_u64() + wipe.2) * 4 { canvas.pixels[i] = 0 } }
+        match try still(d[at + 24..end], fw.to_u32(), fh.to_u32()) {
+            .Ok(f) => lay(mut canvas, f, x, y, flags & 2 == 0),
+            .Err(e) => { wrong = .Some(e); return false },
+        }
+        wipe = if flags & 1 == 1 { (x, y, x + fw, y + fh) } else { (0, 0, 0, 0) }
+        watched = p.show(canvas, stay)
+        watched
+    }
+    if wrong is .Some(e) { fail e }
+    watched
+}
+
+/// One frame of an animated WebP, put into a file of its own for the decoder.
+priv fn still(chunks: [u8], w: u32, h: u32) -> image.Image fails { image.Error } {
+    let own = std.bytes.Bytes.with_capacity(chunks.len() + 64)
+    own.push_bytes("RIFF\0\0\0\0WEBP")
+    if name_at(chunks, 0, "ALPH") {
+        own.push_bytes("VP8X")
+        put32(mut own, 10)
+        put32(mut own, 0x10)
+        for v in [w - 1, h - 1] { for k in 0..3u32 { own.push_byte(((v >> (k * 8)) & 255).to_u8()) } }
+    }
+    riff(chunks, 0, chunks.len()) { at, end =>
+        if name_at(chunks, at, "ALPH") || name_at(chunks, at, "VP8 ") || name_at(chunks, at, "VP8L") {
+            own.push_bytes(chunks[at..end])
+            if (end - at) % 2 == 1 { own.push_byte(0) }
+        }
+        true
+    }
+    let n = (own.len() - 8).to_u32()
+    for k in 0..4u32 { own.set(4 + k.to_u64(), ((n >> (k * 8)) & 255).to_u8()) }
+    let i = image.decode(own.view_of(), image.Caps { max_pixels: FRAME_MOST, max_chunks: 64 })?
+    if i.w != w || i.h != h { fail image.Error.Malformed }
+    i
+}
+
+/// Lays a frame with plain colours onto the canvas, over what is there or in its place.
+priv fn lay(mut canvas: image.Image, f: image.Image, x: u64, y: u64, over: bool) {
+    let wide = canvas.w.to_u64()
+    for row in 0..f.h.to_u64() {
+        for col in 0..f.w.to_u64() {
+            let s = (row * f.w.to_u64() + col) * 4
+            let t = ((y + row) * wide + x + col) * 4
+            let a = f.pixels[s + 3].to_u32()
+            if a == 0 && over { continue }
+            let rest = if over { 255 - a } else { 0 }
+            for k in 0..3u64 { canvas.pixels[t + k] = ((f.pixels[s + k].to_u32() * a + canvas.pixels[t + k].to_u32() * rest + 127) / 255).to_u8() }
+            canvas.pixels[t + 3] = std.num.min(a + (canvas.pixels[t + 3].to_u32() * rest + 127) / 255, 255).to_u8()
+        }
+    }
+}

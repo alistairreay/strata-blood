@@ -1,8 +1,8 @@
 /// What runs in a job's own process: from here on the file's bytes are looked at.
 namespace strata.preview
 
-/// The asker watches the time itself, and it may take minutes of CPU.
-pub fn Kind.long(k: Kind) -> bool { k == .Play || k == .Peaks || k == .Storyboard }
+/// It goes on for as long as someone watches, and may take any amount of CPU.
+pub fn Kind.long(k: Kind) -> bool { k == .Film }
 
 /// One file and what is wanted of it. The file is descriptor `FILE`; programs find it under `Job.path`.
 pub struct Job { pub request: Request }
@@ -11,28 +11,37 @@ pub fn Job.path(j: Job) -> str { "/proc/self/fd/0" }
 
 pub fn Job.size(j: Job) -> u64 needs { Kernel } { if stat_of(FILE) is .Some(s) { s.size } else { 0 } }
 
+/// Fills `out` from `at` on. How much there was.
+pub fn Job.read(j: Job, at: u64, mut out: [u8]) -> u64 needs { strata.sys.Sys, Kernel } {
+    // Only the lower half of the place on 32-bit machines: previews of texts end at 2 GiB there.
+    if sys(.Lseek, FILE.to_u64(), at, 0) != at.to_i64() { return 0 }
+    let done: u64 = 0
+    let most = out.len()
+    while done < most {
+        let got = strata.sys.get(FILE, mut out[done..most])
+        if got == -(strata.sys.EINTR.to_i64()) { continue }
+        if got <= 0 { break }
+        done += got.to_u64()
+    }
+    done
+}
+
 /// The whole file, or `.None` when it is larger than `most` or can't be read.
 pub fn Job.bytes(j: Job, most: u64) -> Option<Vec<u8>> needs { strata.sys.Sys, Kernel } {
     let n = j.size()
     if n == 0 || n > most { return .None }
     let out: Vec<u8> = Vec.filled(n, 0)
-    let _ = sys(.Lseek, FILE.to_u64(), 0, 0)
-    let at: u64 = 0
-    while at < n {
-        let got = strata.sys.get(FILE, mut out.slice_mut(at, n))
-        if got == -(strata.sys.EINTR.to_i64()) { continue }
-        if got <= 0 { return .None }
-        at += got.to_u64()
-    }
-    .Some(out)
+    if j.read(0, mut out.view_of_mut()) == n { .Some(out) } else { .None }
 }
 
 /// Turns the file into what was asked for. Whoever adds a kind adds its line here. `inner` says in which of
 /// the cages of sandbox.blood this is: in the inner one no program, library or file can be opened.
 priv fn work(j: Job, inner: bool) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
     match j.request.kind {
+        .Show => if inner { show(j) } else { system_picture(j) },
         .Image => if inner { picture(j) } else { system_picture(j) },
-        _ => .Failed(.Unsupported),
+        .Shot => if inner { shot(j) } else { system_shot(j) },
+        .Film => film(j),
     }
 }
 
@@ -40,39 +49,47 @@ priv fn work(j: Job, inner: bool) -> Answer needs { strata.sys.Sys, Kernel, std.
 
 pub const ANSWER_HEAD: u64 = 64
 priv const MAGIC: u32 = 0x5054_5253
+priv const FORM_PICTURE: u16 = 1
+priv const FORM_FAILED: u16 = 2
+priv const FORM_TEXT: u16 = 3
+priv const FORM_SHOT: u16 = 4
+priv const FORM_FILM: u16 = 5
+
+/// `a` and `b` are the size of what is there, or whatever the form takes them for.
+priv fn put_head(mut head: std.bytes.Bytes, form: u16, a: u32, b: u32, bytes: u64, more: u16 = 0, full_w: u32 = 0, full_h: u32 = 0) {
+    put32(mut head, MAGIC)
+    put16(mut head, form)
+    put16(mut head, more)
+    for v in [a, b, full_w, full_h] { put32(mut head, v) }
+    put64(mut head, bytes)
+    head.resize(ANSWER_HEAD, 0)
+}
 
 priv fn finish(a: Answer) needs { strata.sys.Sys, Kernel } {
     let room = (if stat_of(ANSWER) is .Some(s) { s.size } else { 0 }) - ANSWER_HEAD
     let head = std.bytes.Bytes.new()
-    put32(mut head, MAGIC)
     let ok = match a {
         .Picture(p) => {
-            put16(mut head, 1)
-            put16(mut head, 0)
-            for v in [p.w, p.h, p.full_w, p.full_h] { put32(mut head, v) }
-            put64(mut head, p.pixels.len())
+            put_head(mut head, FORM_PICTURE, p.w, p.h, p.pixels.len(), if p.moves { 1 } else { 0 }, p.full_w, p.full_h)
             p.pixels.len() <= room && write_at(ANSWER, p.pixels, ANSWER_HEAD)
         },
-        .Data(d) => {
-            put16(mut head, 2)
-            put16(mut head, 0)
-            for _ in 0..4 { put32(mut head, 0) }
-            put64(mut head, d.len())
+        .Text(t) => {
+            let d = t.to_bytes()
+            put_head(mut head, FORM_TEXT, 0, 0, d.len())
+            d.len() <= room && write_at(ANSWER, d, ANSWER_HEAD)
+        },
+        .Shot(s) => {
+            let d = s.pack()
+            put_head(mut head, FORM_SHOT, 0, 0, d.len())
             d.len() <= room && write_at(ANSWER, d.view_of(), ANSWER_HEAD)
         },
-        .Failed(r) => {
-            put16(mut head, 3)
-            put16(mut head, r.number())
-            true
-        },
+        .Failed(r) => { put_head(mut head, FORM_FAILED, 0, 0, 0, r.number()); true },
+        .Film(_) => return,
     }
     if !ok {
         head.clear()
-        put32(mut head, MAGIC)
-        put16(mut head, 3)
-        put16(mut head, Reason.TooLarge.number())
+        put_head(mut head, FORM_FAILED, 0, 0, 0, Reason.TooLarge.number())
     }
-    head.resize(ANSWER_HEAD, 0)
     let _ = write_at(ANSWER, head.view_of(), 0)
 }
 
@@ -82,21 +99,23 @@ pub fn read_answer(memory: i32, room: u64, q: Request) -> Answer needs { strata.
     let .Some(d) = read_from(memory, 0, ANSWER_HEAD) else { return .Failed(.Crashed) }
     let r = Reader {}
     if r.u32(d) != MAGIC { return .Failed(.Crashed) }
-    let what = r.u16(d)
-    let reason = r.u16(d)
+    let form = r.u16(d)
+    let more = r.u16(d)
     let w = r.u32(d)
     let h = r.u32(d)
     let full_w = r.u32(d)
     let full_h = r.u32(d)
     let n = r.u64(d)
-    if what == 3 { return .Failed(reason_of(reason)) }
+    if form == FORM_FAILED { return .Failed(reason_of(more)) }
     if n > room - ANSWER_HEAD { return .Failed(.Crashed) }
-    if what == 1 {
-        if w == 0 || h == 0 || w > q.width || h > q.height || n != w.to_u64() * h.to_u64() * 4 { return .Failed(.Crashed) }
-        let .Some(pixels) = read_from(memory, ANSWER_HEAD, n) else { return .Failed(.Crashed) }
-        return .Picture(Picture { w, h, pixels, full_w, full_h })
+    let small = w > 0 && h > 0 && w <= q.width && h <= q.height
+    if form == FORM_FILM && q.kind == .Film {
+        return if small && n == w.to_u64() * h.to_u64() * 4 * SLOTS { .Film(Film { w, h, line: -1, memory: -1 }) } else { .Failed(.Crashed) }
     }
-    if what != 2 { return .Failed(.Crashed) }
+    if form == FORM_PICTURE && !(small && n == w.to_u64() * h.to_u64() * 4) { return .Failed(.Crashed) }
     let .Some(body) = read_from(memory, ANSWER_HEAD, n) else { return .Failed(.Crashed) }
-    .Data(std.bytes.Bytes.from_vec(move body))
+    if form == FORM_PICTURE { return .Picture(Picture { w, h, pixels: body, full_w, full_h, moves: more == 1 }) }
+    if form == FORM_TEXT { return match try strata.preview.doc.from_bytes(body) { .Ok(t) => .Text(t), .Err(_) => .Failed(.Crashed) } }
+    if form == FORM_SHOT { if unpack_shot(body) is .Some(s) { return .Shot(s) } }
+    .Failed(.Crashed)
 }

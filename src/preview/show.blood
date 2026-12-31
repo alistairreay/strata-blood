@@ -1,0 +1,87 @@
+/// Which files are pictures, which are texts, and which have no preview.
+namespace strata.preview
+
+/// Names of pictures. What Blood code doesn't read, the system's libraries and ImageMagick may.
+priv const PICTURES: [str; 38] = ["png", "jpg", "jpeg", "jpe", "jfif", "webp", "gif", "bmp", "dib", "tif", "tiff", "svg", "svgz", "ico", "cur", "heic", "heif",
+    "avif", "jxl", "psd", "psb", "tga", "qoi", "ppm", "pgm", "pbm", "pnm", "pam", "xpm", "xbm", "pcx", "jp2", "j2k", "jpx", "exr", "hdr", "dds", "icns"]
+/// Those that get thumbnails; the others are too rare to open unasked.
+priv const THUMBED: [str; 17] = ["png", "jpg", "jpeg", "jfif", "webp", "gif", "bmp", "tif", "tiff", "svg", "svgz", "heic", "heif", "avif", "jxl", "psd", "psb"]
+/// Camera files are TIFFs too, but what lies in front in them is a tiny picture. They have their own kind of preview, later.
+priv const CAMERA: [str; 38] = ["3fr", "ari", "arq", "arw", "bay", "cr2", "cr3", "crw", "dc2", "dcr", "dng", "erf", "fff", "gpr", "iiq", "k25", "kc2", "kdc", "mdc",
+    "mef", "mos", "mrw", "nef", "nrw", "orf", "ori", "pef", "pxn", "qtk", "raf", "raw", "rdc", "rw2", "rwl", "rwz", "sr2", "srf", "x3f"]
+
+pub fn picture_name(name: [u8]) -> bool { let e = extension(name); PICTURES.any { p => p == e } }
+/// Whether to ask for a thumbnail of a file with this name.
+pub fn has_thumbnail(name: [u8]) -> bool { let e = extension(name); THUMBED.any { p => p == e } }
+
+/// Whether a file that starts like this is a picture, whatever its name says.
+pub fn picture_bytes(d: [u8]) -> bool {
+    is_jpeg(d) || name_at(d, 1, "PNG\r\n") || name_at(d, 0, "GIF8") || name_at(d, 0, "II*\0") || name_at(d, 0, "MM\0*") || name_at(d, 0, "qoif") || is_psd(d) || is_icon(d)
+        || (name_at(d, 0, "RIFF") && name_at(d, 8, "WEBP")) || (name_at(d, 0, "BM") && d.len() > 26 && b16(d, 6) == 0 && b16(d, 8) == 0)
+        || (name_at(d, 4, "ftyp") && ["avif", "avis", "heic", "heix", "heim", "heis", "mif1", "msf1"].any { b => name_at(d, 8, b) })
+        || name_at(d, 0, "\u{0}\u{0}\u{0}\u{c}JXL ")
+}
+
+/// `Kind.Show` in the inner cage.
+priv fn show(j: Job) -> Answer needs { strata.sys.Sys, Kernel } {
+    let head: Vec<u8> = Vec.filled(strata.preview.doc.HEAD, 0)
+    let n = j.read(0, mut head.view_of_mut())
+    head.truncate(n)
+    let ext = j.request.ext
+    if CAMERA.any({ c => c == ext }) { return .Failed(.Nothing) }
+    if picture_bytes(head) || is_drawing(head) || ((ext == "svg" || ext == "svgz") && gzip(head)) { return picture(j) }
+    let text = strata.preview.doc.looks_like_text(head)
+    // A picture by its name only: ImageMagick may know it, unless it is a text that was given a wrong one.
+    if PICTURES.any({ p => p == ext }) && (!text || ext == "xpm" || ext == "xbm" || name_at(head, 0, "P")) { return picture(j) }
+    // Pages, not text, though it looks like it.
+    if !text || name_at(head, 0, "%PDF-") { return .Failed(.Nothing) }
+    words(j, head)
+}
+
+/// A window of a text, with colours.
+priv fn words(j: Job, head: [u8]) -> Answer needs { strata.sys.Sys, Kernel } {
+    let size = j.size()
+    let from = if j.request.flags & FROM_END != 0 { size.saturating_sub(strata.preview.doc.TEXT_WINDOW) } else { std.num.max(j.request.at, 0).to_u64() }
+    let (at, len) = strata.preview.doc.window_of(from, size)
+    let part: Vec<u8> = Vec.filled(len, 0)
+    let n = j.read(at, mut part.view_of_mut())
+    part.truncate(n)
+    // A log may have grown since: the window ends where it was read to.
+    .Text(strata.preview.doc.text(part, at, std.num.max(size, at + n), j.request.extra.view_of(), head))
+}
+
+/// `Kind.Shot`: what the head of a picture says.
+priv fn shot(j: Job) -> Answer needs { strata.sys.Sys, Kernel } {
+    // EXIF is at the start in all but TIFF and WebP, where it may be anywhere.
+    let head: Vec<u8> = Vec.filled(std.num.min(j.size(), 262_144), 0)
+    let n = j.read(0, mut head.view_of_mut())
+    head.truncate(n)
+    if name_at(head, 0, "RIFF") || name_at(head, 0, "II*\0") || name_at(head, 0, "MM\0*") { if j.bytes(PICTURE_FILE_MOST) is .Some(all) { head = all } }
+    if is_drawing(head) || gzip(head) {
+        let (w, h) = drawing_size(unzipped(head))
+        return if w == 0 { .Failed(.Unsupported) } else { .Shot(Shot { width: w, height: h }) }
+    }
+    let x = Exif {}
+    if is_jpeg(head) { x = Exif.of_jpeg(head) }
+    else if name_at(head, 0, "RIFF") { let _ = webp_exif(head, mut x) }
+    else if name_at(head, 1, "PNG") { let _ = png_chunks(head) { kind, from, _ => if name_at(kind, 0, "eXIf") { x.read(head, from) } } }
+    else { x.read(head, 0) }
+    let (w, h) = measured(head)
+    if w == 0 { return .Failed(.Unsupported) }
+    x.shot.width = w
+    x.shot.height = h
+    .Shot(x.shot)
+}
+
+/// The same for what only ImageMagick knows.
+priv fn system_shot(j: Job) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
+    for name in ["magick", "convert"] {
+        let .Done(d) = run([name.clone(), "-ping", "/proc/self/fd/0[0]", "-format", "%w %h", "info:-"], 4096) else { continue }
+        let b = d.view_of()
+        let f = strata.sys.parse.Fields.of(b)
+        let w = strata.sys.parse.to_u64(f.next(b))
+        let h = strata.sys.parse.to_u64(f.next(b))
+        if w > 0 && h > 0 && w <= 1_000_000 && h <= 1_000_000 { return .Shot(Shot { width: w.to_u32(), height: h.to_u32() }) }
+    }
+    .Failed(.Unsupported)
+}

@@ -198,6 +198,7 @@ pub fn measured(d: [u8]) -> (u32, u32) {
     if is_icon(d) { let i = best_icon(d); return (i.2, i.3) }
     if name_at(d, 0, "qoif") { return (b32(d, 4), b32(d, 8)) }
     if name_at(d, 4, "ftyp") { return heif_size(d) }
+    if name_at(d, 0, "\u{0}\u{0}\u{0}\u{c}JXL ") || (d.len() > 12 && d[0] == 0xff && d[1] == 0x0a) { return jxl_size(d) }
     if name_at(d, 0, "II*\0") || name_at(d, 0, "MM\0*") {
         let x = Exif {}
         x.read(d, 0)
@@ -223,14 +224,13 @@ priv fn riff(d: [u8], from: u64, to: u64, visit: (u64, u64) -> bool) {
         at += 8 + n + n % 2
     }
 }
-pub fn webp_turn(d: [u8]) -> u16 {
-    let x = Exif {}
-    if d.len() < 30 || !name_at(d, 12, "VP8X") || d[20] & 8 == 0 { return 1 }
+pub fn webp_turn(d: [u8]) -> u16 { let x = Exif {}; webp_exif(d, mut x); x.turn }
+priv fn webp_exif(d: [u8], mut x: Exif) {
+    if d.len() < 30 || !name_at(d, 12, "VP8X") || d[20] & 8 == 0 { return }
     riff(d, 12, d.len()) { at, end =>
         if name_at(d, at, "EXIF") { x.read(d[0..end], if name_at(d, at + 8, "Exif") { at + 14 } else { at + 8 }); return false }
         true
     }
-    x.turn
 }
 
 /// HEIF and AVIF: the size that belongs to the main picture, turned.
@@ -288,4 +288,45 @@ pub fn boxes(d: [u8], from: u64, to: u64, visit: (u64, u64, u64) -> bool) {
         if !visit(at + 4, at + head, at + n) { return }
         at += n
     }
+}
+
+/// JPEG XL: the first bits of the picture's stream, which may lie in boxes.
+priv fn jxl_size(d: [u8]) -> (u32, u32) {
+    let at: u64 = 0
+    if d[0] == 0 {
+        boxes(d, 0, d.len()) { name, from, _ =>
+            if name_at(d, name, "jxlc") { at = from }
+            if name_at(d, name, "jxlp") { at = from + 4 }
+            at == 0
+        }
+        // A box that reaches beyond what was read.
+        if at == 0 { for i in 12..std.num.min(d.len(), 512) { if name_at(d, i, "jxlc") { at = i + 4; break } else if name_at(d, i, "jxlp") { at = i + 8; break } } }
+        if at == 0 || !(at + 1 < d.len() && d[at] == 0xff && d[at + 1] == 0x0a) { return (0, 0) }
+    }
+    let b = Bits { at: (at + 2) * 8 }
+    let small = b.take(d, 1) == 1
+    let side = if small { (b.take(d, 5) + 1) * 8 } else { b.size(d) }
+    let shape = b.take(d, 3)
+    let ratio: (u32, u32) = match shape { 1 => (1, 1), 2 => (12, 10), 3 => (4, 3), 4 => (3, 2), 5 => (16, 9), 6 => (5, 4), 7 => (2, 1), _ => (0, 1) }
+    let wide = if shape != 0 { (side.to_u64() * ratio.0.to_u64() / ratio.1.to_u64()).to_u32() } else if small { (b.take(d, 5) + 1) * 8 } else { b.size(d) }
+    if wide > 1 << 26 || side > 1 << 26 { return (0, 0) }
+    // Turned like a photograph: after the size come a flag for more, a flag for its extra fields, and the orientation.
+    let plain = b.take(d, 1) == 1
+    let turn: u32 = 1
+    if !plain { if b.take(d, 1) == 1 { turn = b.take(d, 3) + 1 } }
+    turned((wide, side), turn.to_u16())
+}
+priv struct Bits { at: u64 }
+priv fn Bits.take(mut b: Bits, d: [u8], n: u32) -> u32 {
+    let v: u32 = 0
+    for i in 0..n {
+        let byte = b.at / 8
+        if byte < d.len() { v |= ((d[byte].to_u32() >> (b.at % 8).to_u32()) & 1) << i }
+        b.at += 1
+    }
+    v
+}
+priv fn Bits.size(mut b: Bits, d: [u8]) -> u32 {
+    let n: u32 = match b.take(d, 2) { 0 => 9, 1 => 13, 2 => 18, _ => 30 }
+    b.take(d, n) + 1
 }
