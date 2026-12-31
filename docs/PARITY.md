@@ -64,7 +64,8 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
 - [>] Players start where the preview was
 - [-] Open With through the portal: only for Flatpak
-- [ ] Custom actions and document templates
+- [~] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs. Tested, but no menu or page uses them yet
+- [~] Document templates: listed, added and removed. Settings don't show them yet
 - [ ] udiskie setup, single instance, command line options
 - [ ] Updates
 - [ ] File providers and integrations
