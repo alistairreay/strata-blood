@@ -1,0 +1,403 @@
+/// The Miller columns: a folder in each, the one opened from it beside it, side by side in a strip
+/// that scrolls sideways.
+namespace strata.view.files
+
+/// The least width of a column, at the usual size of text.
+priv const LEAST: f64 = 300.0
+/// How far from the line between two columns the pointer still takes hold of it.
+priv const REACH: f64 = 6.0
+/// Two presses on that line within this time fit the column to its names.
+priv const FIT_WITHIN: i64 = 400
+priv const CAPTION_AFTER: i64 = 400
+/// Over the first row, and over and under each.
+priv const ROW_TOP: f64 = 4.0
+priv const ROW_GAP: f64 = 1.0
+/// How long the folder that a column was opened from lights up after a click beside its entries.
+priv const PULSE: i64 = 420
+
+/// What the strip knows from one pass to the next.
+struct Strip {
+    /// The column that was pressed or typed in last: its header has the buttons.
+    targeted: u64 = 0,
+    active: u64 = 0,
+    /// The column whose edge is held, and how wide it was then.
+    held: u64 = 0,
+    from: f64 = 0.0,
+    pressed: u64 = 0,
+    pressed_at: i64 = std.i64.MIN,
+    /// As wide as the strip has to stay so that a column that became narrower doesn't move it.
+    least: f64 = 0.0,
+    /// What was brought into sight last.
+    tab: u64 = 0,
+    shown: u64 = 0,
+    count: u64 = 0,
+    page: f64 = 0.0,
+    right: f64 = 0.0,
+    /// A press beside the entries of this column waits for the button to go up.
+    blank: u64 = 0,
+    blank_was_active: bool = false,
+    pulse: u64 = 0,
+    pulse_at: i64 = 0,
+}
+
+/// How wide a column is drawn: no wider than the view.
+fn drawn(base: f64, factor: f64, page: f64) -> f64 { std.num.min(std.num.max(base, LEAST) * factor, std.num.max(page, 80.0)).round() }
+/// How wide it gets when its edge is moved by so much, at the usual size of text.
+fn dragged(from: f64, by: f64, factor: f64, page: f64) -> f64 {
+    std.num.max(std.num.min(from + by / factor, std.num.max(page / factor, LEAST)), LEAST)
+}
+
+fn columns(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let at = app.win.at
+    let tab = app.win.tabs[at].number
+    let own = place(app).with("strip")
+    let k = ui.look.factor
+    let count = app.win.tabs[at].b.columns.len()
+    let active = app.win.tabs[at].b.active
+    app.win.tabs[at].b.columns[active].rest_on_first()
+    // Where each of them is.
+    let base = std.num.max((app.saved.now.browser_column_width ?? 300).to_f64(), LEAST)
+    let left: Vec<f64> = [0.0]
+    for d in 0..count {
+        let n = app.list.pane(app.win.tabs[at].b.columns[d].watch)
+        if app.list.panes[n].width == 0.0 { app.list.panes[n].width = base }
+        left.push(left[d] + drawn(app.list.panes[n].width, k, b.w))
+    }
+    let watch = app.win.tabs[at].b.columns[active].watch
+    if app.list.strip.active != watch { app.list.strip.active = watch; app.list.strip.targeted = watch }
+    // The one with the keyboard comes into sight when it is another, or when there is another beside it.
+    let s = app.list.strip
+    if s.tab != tab || s.shown != watch || s.count != count || s.page != b.w || s.held == 0 && s.right != left[count] {
+        app.list.strip.least = 0.0
+        let from = ui.scroll_offset(own).0
+        let to = strata.fs.browser.reveal_column(left[active], left[active + 1], left[count] - left[active + 1], from, b.w, 0.0, std.num.max(left[count] - b.w, 0.0))
+        if to != from || s.tab != tab { ui.scroll_to(own, to, 0.0, s.tab == tab) }
+        app.list.strip.tab = tab
+        app.list.strip.shown = watch
+        app.list.strip.count = count
+        app.list.strip.page = b.w
+        app.list.strip.right = left[count]
+    }
+    let over = left[count] > b.w + 0.5
+    let v = on_pixels(ui, ui.scroll(own, b, std.num.max(left[count], app.list.strip.least), b.h, .Strip))
+
+    // Beside the last column: nothing is selected any more.
+    let rest = ui.area(own.with("rest"), b)
+    if rest.pressed { focus(mut ui, app); for d in 0..count { app.win.tabs[at].b.columns[d].sel.clear() } }
+
+    let did: Vec<(u64, strata.fs.browser.PointerEffect)> = []
+    for d in 0..count {
+        let c = v.at(left[d], 0.0, left[d + 1] - left[d], b.h)
+        if c.right() < b.x || c.x > b.right() { continue }
+        for e in column(mut ui, mut app, d, c, if over { ui.look.scroll.bar_width + 2.0 * ui.look.scroll.strip_margin } else { 0.0 }) { did.push((d, e)) }
+        ui.c.fill(c.cut_right(ui.look.columns.edge_width), edge_ink(ui.look))
+    }
+    // Over the columns, as an edge reaches into the next one.
+    for d in 0..count { edge(mut ui, mut app, d, v, left) }
+    ui.scroll_end(v)
+    for (d, e) in did { if d < app.win.tabs[at].b.columns.len() { answer(mut ui, mut app, d, [e]) } }
+}
+
+priv fn edge_ink(l: strata.ui.Look) -> u32 { strata.ui.color.fade(l.std_border, l.columns.edge_opacity) }
+
+/// The line at the right of a column, which can be moved.
+priv fn edge(mut ui: strata.ui.Ui, mut app: strata.view.App, d: u64, v: strata.ui.View, left: Vec<f64>) needs { strata.ui.Kit, std.sys.Threads } {
+    let at = app.win.at
+    let watch = app.win.tabs[at].b.columns[d].watch
+    let k = ui.look.factor
+    let page = v.box.w
+    let line = v.at(left[d + 1] - ui.look.columns.edge_width, 0.0, ui.look.columns.edge_width, v.box.h)
+    let id = place(app).with("edge").at(watch)
+    let grip = strata.ui.box(line.right() - REACH, line.y, 2.0 * REACH, line.h)
+    if !ui.sees(grip) && app.list.strip.held != watch { return }
+    let t = ui.area(id, grip, strata.ui.DRAGS)
+    if t.hovered || t.down { ui.cursor(.Columns); ui.c.fill(line, ui.look.bg_accent) }
+    ui.tip(id, strata.ui.box(line.x, line.y + ui.look.columns.header_height / 2.0, 1.0, 1.0), strata.words.t("Column width"), CAPTION_AFTER)
+    if t.pressed {
+        app.list.strip.targeted = watch
+        let again = app.list.strip.pressed == watch && ui.now - app.list.strip.pressed_at <= FIT_WITHIN
+        app.list.strip.pressed = watch
+        app.list.strip.pressed_at = ui.now
+        if again {
+            let n = app.list.pane(watch)
+            let w = dragged(0.0, needed(mut ui, app.list.panes[n], app, d).ceil(), k, page)
+            app.list.panes[n].width = w
+            keep_width(mut ui, mut app, w)
+            return
+        }
+        app.list.strip.held = watch
+        app.list.strip.from = (left[d + 1] - left[d]) / k
+    }
+    if app.list.strip.held != watch { return }
+    app.list.strip.least = v.x + page
+    let n = app.list.pane(watch)
+    let w = dragged(app.list.strip.from, t.x - t.from_x, k, page)
+    if t.dragging && app.list.panes[n].width != w { app.list.panes[n].width = w; ui.again() }
+    if t.down { return }
+    app.list.strip.held = 0
+    if t.released {
+        // All of them get that width.
+        if !t.dragging { w = dragged(app.list.strip.from, 0.0, k, page) }
+        for i in 0..app.list.panes.len() { app.list.panes[i].width = w }
+        app.list.strip.right = 0.0
+        for _ in app.win.tabs[at].b.columns { app.list.strip.right += drawn(w, k, page) }
+        keep_width(mut ui, mut app, w)
+    } else { app.list.panes[n].width = app.list.strip.from }
+    ui.again()
+}
+
+priv fn keep_width(mut ui: strata.ui.Ui, mut app: strata.view.App, w: f64) needs { strata.ui.Kit, std.sys.Threads } {
+    let to: Option<u32> = .Some(std.num.max(w.round(), LEAST).to_u32())
+    if app.saved.now.browser_column_width != to { app.saved.now.browser_column_width = to; app.save(mut ui) }
+    ui.again()
+}
+
+/// As wide as the title and the names in sight are.
+priv fn needed(mut ui: strata.ui.Ui, p: Pane, app: strata.view.App, d: u64) -> f64 needs { strata.ui.Kit } {
+    let most = ui.look.columns.header_inset + ui.c.width(p.title.text, title_style(ui.look)) + ui.look.xs
+    let size = app.saved.now.columns_thumbnail_size
+    let beside = ui.look.collection.row_inset + trailing(ui.look, p.bar) + 2.0 * ui.look.xs + small_icon(ui.look, size) + ui.look.sm
+    for r in p.keep.rows { if r.id != strata.fs.browser.NONE && r.pass == p.keep.pass { most = std.num.max(most, beside + ui.c.width(r.name.text, ui.look.ui_compact)) } }
+    most
+}
+
+/// How large the icon of a row is, `size` being what was chosen.
+fn small_icon(l: strata.ui.Look, size: Option<u32>) -> f64 {
+    match size {
+        .Some(_) => icon_points(l, size, l.row_columns),
+        .None => std.num.min((l.ui.size * 17.0 / 13.0).round(), l.row_columns),
+    }
+}
+/// The room at the right of a row: more where the bar is.
+priv fn trailing(l: strata.ui.Look, bar: bool) -> f64 {
+    if bar { std.num.max(l.scroll.column_right_gap + l.scroll.listing_width + l.xs, l.collection.row_inset) } else { l.collection.row_inset }
+}
+priv fn title_style(l: strata.ui.Look) -> strata.ui.Style { l.ui_medium.in_font(if l.columns.header_title_weight >= 600.0 { strata.ui.UI_BOLD } else { l.ui_medium.font }) }
+
+/// The name of the folder over its column, and what can be done with it.
+priv fn head(mut ui: strata.ui.Ui, mut app: strata.view.App, d: u64, n: u64, whole: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let at = app.win.at
+    let l = ui.look.columns
+    let watch = app.win.tabs[at].b.columns[d].watch
+    let own = scroll_id(app.win.tabs[at].number, watch).with("head")
+    let active = app.win.tabs[at].b.active == d
+    let t = ui.area(own, whole)
+    if t.pressed || t.right { app.list.strip.targeted = watch; focus(mut ui, app) }
+    if t.clicked || t.right { let _ = app.win.tabs[at].b.focus(d); ui.again() }
+    if active {
+        ui.c.fill(whole, l.header_fill)
+        ui.c.fill(strata.ui.box(whole.x, whole.y, whole.w, l.header_indicator), ui.look.bg_accent)
+    }
+    let b = whole
+    ui.c.fill(b.cut_bottom(l.edge_width), edge_ink(ui.look))
+    b.cut_left(l.header_inset)
+    b.cut_right(ui.look.xs)
+    let c = ui.look.control
+    if app.list.strip.targeted == watch {
+        let ink = ui.look.icon_accent
+        if d > 0 && app.keys.map != strata.desktop.keys.Map.Tenxer {
+            if ui.icon_button(own.with("close"), b.cut_right(c, ui.look.inset).center(c, c), "x", strata.words.t("Close this pane"), color: ink) { app.win.tabs[at].b.close_from(d); ui.again(); return }
+        }
+        if app.keys.map != strata.desktop.keys.Map.Tenxer {
+            let on = strata.view.find.is_on(app, d)
+            if ui.icon_button(own.with("filter"), b.cut_right(c, ui.look.inset).center(c, c), "funnel", strata.view.shell.with_keys(app, "Filter this pane (%{keys})", "Filter this pane", .Filter), on: on, color: ink) { let _ = app.win.tabs[at].b.focus(d); strata.view.find.toggle(mut ui, mut app, d) }
+            sort_buttons(mut ui, mut app, d, own, mut b)
+            if ui.icon_button(own.with("refresh"), b.cut_right(c, ui.look.md).center(c, c), "refresh", strata.words.t("Refresh"), color: ink) { app.win.tabs[at].b.refresh(d); ui.again() }
+        }
+    }
+    if app.win.tabs[at].b.columns[d].state is .Loading && app.list.panes[n].loads != 0 && ui.now - app.list.panes[n].loads >= PATIENCE {
+        let side = ui.look.icon_md
+        ui.spinner(b.cut_right(side, ui.look.md).center(side, side), side)
+    }
+    if app.list.panes[n].titled != watch { app.list.panes[n].titled = watch; app.list.panes[n].title.say(app.win.tabs[at].b.columns[d].list.folder.display_name()) }
+    let ink = if active { ui.look.text_base } else { strata.ui.color.fade(ui.look.bg_accent, l.header_title_opacity) }
+    ui.c.show(b, mut app.list.panes[n].title, title_style(ui.look).in_color(ink), .Start, true)
+    if ui.listened { ui.say(own, .Heading, app.list.panes[n].title.text, whole, if active { strata.ui.SELECTED } else { 0 }) }
+}
+
+/// One column. Answers what the pointer did in it.
+priv fn column(mut ui: strata.ui.Ui, mut app: strata.view.App, d: u64, at: strata.ui.Box, under_bar: f64) -> Vec<strata.fs.browser.PointerEffect> needs { strata.ui.Kit, std.sys.Threads } {
+    let w = app.win.at
+    let watch = app.win.tabs[w].b.columns[d].watch
+    let n = app.list.pane(watch)
+    let b = at
+    let clip = ui.c.clip_to(at)
+    head(mut ui, mut app, d, n, b.cut_top(ui.look.columns.header_height))
+    if d >= app.win.tabs[w].b.columns.len() || app.win.tabs[w].b.columns[d].watch != watch { ui.c.clip = clip; return [] }
+    strata.view.find.band(mut ui, mut app, d, mut b)
+    let own = scroll_id(app.win.tabs[w].number, watch)
+    let count = app.win.tabs[w].b.columns.len()
+
+    let size = app.saved.now.columns_thumbnail_size
+    let points = small_icon(ui.look, size)
+    let high = row_high(ui.look, size, ui.look.row_columns)
+    let marks = strata.view.find.marks(app, d)
+    let detail = if marks.paths { 2.0 * ui.look.small.line + ui.look.xxs } else { 0.0 }
+    let grouped = app.win.tabs[w].b.columns[d].has_groups()
+    let l = strata.fs.browser.list_layout(app.win.tabs[w].b.columns[d].rows.len(), (high + detail).round() + 2.0 * ROW_GAP, b.w, std.num.max(b.h - under_bar, 0.0))
+    l.gap = ROW_GAP
+    l.top = if grouped { 0.0 } else { ROW_TOP }
+    if grouped { l.groups = app.win.tabs[w].b.columns[d].starts() }
+    l.cell = b.w
+    let empty = covers(app.win.tabs[w].b.columns[d])
+
+    app.list.panes[n].agree(mut ui, mut app.win.tabs[w].b.columns[d], own, l, IN_COLUMNS)
+    let shown = strata.ui.box(b.x, b.y, b.w, std.num.max(b.h - under_bar, 0.0))
+    let v = on_pixels(ui, ui.scroll(own, shown, b.w, if empty { shown.h } else { std.num.max(l.height(), 1.0) }, .Column))
+    app.list.panes[n].layout = l.clone()
+    app.list.panes[n].follow(ui, mut app.win.tabs[w].b.columns[d], own, l, IN_COLUMNS)
+    app.list.panes[n].bar = !empty && l.height() > shown.h + 0.5
+
+    // The pointer first, so that this pass shows what it did.
+    let area = own.with("rows")
+    let t = ui.area(area, v.box, strata.ui.TRACKS)
+    let (px, py) = v.of(t.x, t.y)
+    let pressed = t.pressed || t.right || t.middle
+    let under = Under {}
+    under.row = if (t.hovered || pressed) && !empty { l.row_at(px, py) } else { .None }
+    let inset = ui.look.collection.row_inset
+    if pressed {
+        if under.row is .Some(row) {
+            let i = app.list.panes[n].keep.at(app.win.tabs[w].b.columns[d].list, row, app.win.tabs[w].b.columns[d].rows[row])
+            under.spot = spot_in_column(px - inset - ui.look.xs - 1.0, py - l.line_top(l.line_of(row)), high + 2.0 * ROW_GAP, points, ui.look.md, app.list.panes[n].keep.rows[i].name.wide, ui.look.ui_compact.line)
+        }
+        focus(mut ui, app)
+        pressed_in(mut ui, mut app, d, t, under)
+    }
+    let modes = strata.fs.browser.PointerRules { one_click_files: app.saved.now.columns_file_clicks == 1, one_click_folders: app.saved.now.columns_folder_clicks == 1, already_open: app.win.tabs[w].b.open_child(d) }
+    let did = app.list.hands.feel(mut ui, mut app.win.tabs[w].b.columns[d], area, v, l, t, under, modes)
+    if app.list.strip.blank == watch && !t.down {
+        app.list.strip.blank = 0
+        if t.released && !t.dragging { beside(mut ui, mut app, d, l.seen(v.y).0, l) } else { let _ = app.win.tabs[w].b.focus(d) }
+        ui.again()
+    }
+
+    if empty { blank(mut ui, mut app, d, shown, true) } else {
+        let (from, to) = l.seen(v.y)
+        app.list.panes[n].keep.begin(app.win.tabs[w].b.columns[d], to - from + 2, app.list.turn * 4096 + 4095)
+        let r = Lines {
+            points, high, inset, trailing: trailing(ui.look, app.list.panes[n].bar), brand: app.saved.now.file_icon_colors == strata.desktop.IconColors.Brand,
+            sizes: app.saved.now.columns_show_sizes, focused: has_keys(ui, app) && ui.active(), cursor: app.list.by_keys && app.win.tabs[w].b.active == d,
+            hover: if app.list.by_keys { .None } else { under.row }, enter: marks.enter,
+            open: if d + 1 < count { app.win.tabs[w].b.open_child(d) } else { strata.fs.browser.NONE }, parent: app.win.tabs[w].b.active == d + 1,
+            pulse: app.list.strip.pulse == watch && ui.now - app.list.strip.pulse_at < PULSE,
+        }
+        if r.pulse { ui.again_in((app.list.strip.pulse_at + PULSE - ui.now).to_f64()) }
+        let (waits, long) = app.list.panes[n].waits(mut ui, app.win.tabs[w].b.columns[d])
+        if long { column_bars(mut ui, shown, points, l.line, r.sizes) }
+        if !waits { lines(mut ui, mut app.list.panes[n].keep, app.win.tabs[w].b.columns[d], app.files.types, v, l, r) }
+        app.list.hands.show_band(mut ui, watch, v)
+        if to > from {
+            let (first, last) = entries(l, from, to)
+            look_closer(mut ui, mut app.list.panes[n], mut app.win.tabs[w].b, d, own, first, last, r.sizes, false)
+        }
+    }
+    ui.scroll_end(v)
+    ui.c.clip = clip
+    did
+}
+
+/// What is under a pointer in a row of a column, `x` from the left of its icon.
+fn spot_in_column(x: f64, y: f64, line: f64, points: f64, gap: f64, wide: f64, high: f64) -> strata.fs.browser.Spot {
+    let off = (y - line / 2.0).abs()
+    if x >= 0.0 && x < points && off <= points / 2.0 { return .Content }
+    if x >= points + gap && x < points + gap + wide && off <= high / 2.0 { return .Name }
+    .Gutter
+}
+
+/// A press in a column gives it the keyboard, but not yet where the button going up does more: a
+/// folder that one click opens, and space beside the entries. The strip would move under the hand.
+priv fn pressed_in(mut ui: strata.ui.Ui, mut app: strata.view.App, d: u64, t: strata.ui.Touch, under: Under) {
+    let w = app.win.at
+    let watch = app.win.tabs[w].b.columns[d].watch
+    app.list.strip.blank = 0
+    if t.middle { return }
+    let was = app.win.tabs[w].b.active == d
+    if t.pressed && under.row.is_none() {
+        app.list.strip.blank = watch
+        app.list.strip.blank_was_active = was
+        return
+    }
+    if under.row is .Some(row) {
+        let e = app.win.tabs[w].b.columns[d].rows[row]
+        let folder = app.win.tabs[w].b.columns[d].list.entries[e.to_u64()].is_folder()
+        if t.pressed && folder && t.count <= 1 && t.mods == 0 && app.saved.now.columns_folder_clicks == 1 { return }
+        // The second click on a folder that the first one opened leaves the keyboard there.
+        if t.pressed && t.count > 1 && app.win.tabs[w].b.active == d + 1 && app.win.tabs[w].b.open_child(d) == e { return }
+    }
+    app.list.strip.targeted = watch
+    if app.win.tabs[w].b.focus(d) && !was { ui.again() }
+}
+
+/// A click beside the entries of a column: nothing is selected, and what is open after it closes.
+priv fn beside(mut ui: strata.ui.Ui, mut app: strata.view.App, d: u64, line: u64, l: strata.fs.browser.Layout) {
+    let w = app.win.at
+    for i in 0..app.win.tabs[w].b.columns.len() { app.win.tabs[w].b.columns[i].sel.clear() }
+    if !app.list.strip.blank_was_active {
+        for i in line..line + 2 {
+            if i < l.lines() { if l.line_at(i) is .Entries(row, _) { let e = app.win.tabs[w].b.columns[d].rows[row]; app.win.tabs[w].b.columns[d].sel.only(e); break } }
+        }
+        let _ = app.win.tabs[w].b.focus(d)
+    }
+    app.list.strip.targeted = app.win.tabs[w].b.columns[d].watch
+    if d > 0 { app.list.strip.pulse = app.win.tabs[w].b.columns[d - 1].watch; app.list.strip.pulse_at = ui.now }
+    app.win.tabs[w].b.close_from(d + 1)
+}
+
+@derive(Copy)
+priv struct Lines {
+    points: f64, high: f64, inset: f64, trailing: f64, brand: bool, sizes: bool, focused: bool, cursor: bool, hover: Option<u64>, enter: u32,
+    /// The folder that is open in the next column, and whether that one has the keyboard.
+    open: u32, parent: bool, pulse: bool,
+}
+
+/// Draws the lines in sight.
+priv fn lines(mut ui: strata.ui.Ui, mut k: Keep, c: strata.fs.browser.Column, types: strata.fs.Types, v: strata.ui.View, l: strata.fs.browser.Layout, r: Lines) needs { strata.ui.Kit } {
+    let st = ui.look.ui_compact
+    let small = ui.look.small.in_color(ui.look.text_muted)
+    let look = ui.look.columns
+    let (from, to) = l.seen(v.y)
+    for line in from..to {
+        let .Entries(row, _) = l.line_at(line) else { continue }
+        let id = c.rows[row]
+        let n = k.at(c.list, row, id)
+        k.rows[n].pass = k.pass
+        let slot = v.at(r.inset, l.line_top(line) + ROW_GAP, l.cell - r.inset - r.trailing, l.line - 2.0 * ROW_GAP)
+        let m = Marks {
+            selected: c.sel.has(id), focused: r.focused, cursor: r.cursor && r.focused && c.sel.cursor == id, hovered: r.hover == .Some(row),
+            open: r.open == id, parent: r.parent && r.open == id, enter: r.enter == id,
+        }
+        ground(mut ui, slot, m)
+        if r.pulse && m.open { ui.c.fill(slot, ui.look.collection.active_path_pulse_fill, std.num.min(ui.look.collection.row_radius, slot.h / 2.0)) }
+        let folder = k.rows[n].f.e.is_folder()
+        let had = ui.fade(m.alpha(ui.look) * (if k.rows[n].f.e.hidden() { ui.look.collection.hidden_opacity } else { 1.0 }))
+        let inner = slot.trim(left: ui.look.xs + 1.0, right: ui.look.xs)
+        inner.h = r.high
+        let icon = inner.cut_left(r.points, ui.look.md).center(r.points, r.points)
+        entry_icon(mut ui, icon, r.points, k.rows[n].icon, r.brand)
+        if k.rows[n].f.e.kind.is_link() { link_mark(mut ui, icon) }
+        if folder {
+            let side = ui.look.icon_sm
+            let was = ui.fade(if m.selected || m.open { 1.0 } else { 0.55 })
+            ui.c.icon_in(inner.cut_right(side, ui.look.md).center(side, side), side, "chevron-right", ui.look.icon_accent)
+            ui.unfade(was)
+        }
+        ui.c.show(inner, mut k.rows[n].name, st, .Start, true)
+        ui.unfade(had)
+        if r.sizes && (m.selected || m.open || m.hovered) {
+            if k.rows[n].made == 0 {
+                if k.rows[n].more.is_empty() { k.rows[n].more.push(strata.ui.canvas.line("")) }
+                k.rows[n].more[0].say(k.rows[n].f.size())
+                k.rows[n].made = 1
+            }
+            if !k.rows[n].more[0].text.is_empty() {
+                let wide = ui.c.width(k.rows[n].more[0].text, small) + 2.0 * look.badge_pad
+                let chip = strata.ui.box(inner.right() - wide, inner.y, wide, inner.h).center(wide, std.num.max(ui.look.row_columns - 2.0 * look.badge_inset, 1.0))
+                ui.c.fill(chip, if m.open { ui.look.fill_highlight } else { ui.look.surface_raised }, look.badge_radius)
+                ui.c.show(chip.trim(left: look.badge_pad), mut k.rows[n].more[0], small)
+            }
+        }
+        if ui.listened { ui.say(v.id.at(id.to_u64()), .Row, k.rows[n].name.text, slot, if m.selected { strata.ui.SELECTED } else { 0 }) }
+    }
+    group_heads(mut ui, c, types, v, l, from, to)
+}
