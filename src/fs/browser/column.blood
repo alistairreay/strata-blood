@@ -111,8 +111,10 @@ pub struct Column {
     priv next: Option<strata.fs.Listing> = .None,
     /// Changes that came while the folder was read.
     priv late: Vec<Change> = [],
-    /// The keys of entries whose removal takes the cursor away with it.
+    /// The keys of entries in whose place nothing gets selected when they are gone.
     priv leaving: Vec<Vec<u8>> = [],
+    /// `sel.revision` when the cursor took the place of one of them.
+    priv kept: u64 = std.u64.MAX,
     priv anchor: Anchor = Anchor {},
     /// Goes up when the entries get other numbers.
     pub edition: u64 = 0,
@@ -457,6 +459,8 @@ priv fn Column.swap(mut c: Column, move list: strata.fs.Listing, child: Option<V
         for i in 0..last.len() { if e.gone.has(i.to_u32()) { last.remove(i.to_u32()) } }
     }
     let was = std.mem.replace(mut c.list, last)
+    let kept = c.holds_place()
+    if row.is_some() && !kept { kept = has_key(c.leaving, key_of(was, c.sel.cursor)) }
     let moved: Vec<u32> = [c.sel.cursor, c.sel.anchor, c.anchor.id, c.look]
     let picked = c.sel.count()
     for i in 0..was.len() { if picked > 0 && c.sel.has(i.to_u32()) { moved.push(i.to_u32()) } }
@@ -487,16 +491,20 @@ priv fn Column.swap(mut c: Column, move list: strata.fs.Listing, child: Option<V
         for id in ids { some.put(id, true) }
         for id in c.rows { if some.has(id) { cursor = id; break } }
     }
-    if cursor == NONE {
+    if cursor == NONE || kept {
         if child is .Some(key) {
-            // The cursor goes with the folder that is open.
-            cursor = find_key(c.list, key) ?? NONE
-            if c.shows(cursor) { ids = [cursor] } else { cursor = NONE }
-        } else if row is .Some(r) {
-            if !c.rows.is_empty() { cursor = c.rows[std.num.min(r, c.rows.len() - 1)] }
+            // The cursor goes with the folder that is open, and nothing else is chosen while that is away.
+            let open = find_key(c.list, key) ?? NONE
+            kept = !c.shows(open)
+            if !kept { cursor = open; ids = [open] }
         }
+        if cursor == NONE { if row is .Some(r) {
+            if !c.rows.is_empty() { cursor = c.rows[std.num.min(r, c.rows.len() - 1)] }
+        } }
     }
     c.sel.set(ids, cursor, if moved[1] == NONE { cursor } else { moved[1] }, automatic)
+    c.kept = if kept && ids.is_empty() { c.sel.revision } else { std.u64.MAX }
+    if !c.leaving.is_empty() { let left = find_keys(c.list, c.leaving); let i: u64 = 0; c.leaving.retain { _ => i += 1; left[i - 1] != NONE } }
     c.anchor.id = moved[2]
     c.look = moved[3]
     if !touched { c.untouched = c.sel.revision }
@@ -761,9 +769,12 @@ priv fn forget_details(mut l: strata.fs.Listing, id: u32) {
     l.extras[n - 1].children = std.u64.MAX
 }
 
-/// The cursor goes away with this entry instead of moving to the next: a file that an operation
-/// takes somewhere else, where it gets selected.
+/// Nothing is selected in the place of this entry when it goes: an operation takes it somewhere
+/// else, where it gets selected. The cursor moves on, but only `holds_place` there.
 pub fn Column.expect_gone(mut c: Column, move key: Vec<u8>) { c.leaving.push(key) }
+/// Whether the cursor is only where an entry was that an operation took away. Keys go on from
+/// there, but nobody chose what is there now: it isn't previewed.
+pub fn Column.holds_place(c: Column) -> bool { c.sel.cursor != NONE && c.kept == c.sel.revision }
 
 /// Applies what happened in the folder. While it is being read for the first time this waits.
 /// `quiet` moves the cursor of a removed entry without selecting the next. True when something
@@ -794,12 +805,13 @@ pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.
     let away = had && (e.gone.has(cursor) || !c.visible(cursor))
     let next = if away { c.neighbour(cursor) { id => !e.gone.has(id) && c.visible(id) } } else { cursor }
     if c.anchor.id != NONE { c.anchor.id = c.neighbour(c.anchor.id) { id => !e.gone.has(id) && c.visible(id) } }
+    let taken = false
     if e.gone.len() > 0 && !c.leaving.is_empty() {
         let left = std.mem.take(mut c.leaving)
         for key in move left {
             let id = find_key(c.list, key) ?? NONE
             if !e.gone.has(id) { c.leaving.push(key); continue }
-            if away && id == cursor { next = NONE }
+            if away && id == cursor { taken = true }
         }
     }
     let all = c.everything()
@@ -817,7 +829,10 @@ pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.
     let _ = strata.fs.merge(c.list, c.order, types, mut all, fresh)
     c.lay_out(move all, types)
     if !c.show_hidden && !e.renamed.is_empty() { c.sel.prune_hidden(c.list) }
-    if away { c.replace_cursor(next, !quiet) }
+    if away {
+        c.replace_cursor(next, !quiet && !taken)
+        if taken { c.kept = c.sel.revision }
+    }
     if wished { c.untouched = c.sel.revision }
     if c.patient { c.pursue(false) }
     true
