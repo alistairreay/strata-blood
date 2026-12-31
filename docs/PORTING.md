@@ -67,6 +67,7 @@ nothing from `omacam-blood`: it is GPL, this program is MIT.
     tools/test-as-user src/fs         # the same as uid 1001: GitHub and users are not root
     tools/test-armv7 src/fs           # the same on 32-bit ARM under qemu: once for all that calls C
     tools/pair my.sh                  # does the same in the port and the original: pictures side by side
+    tools/fingers my.sh               # uses it with fingers, on a made-up tablet of 1024x768 at scale 2: pictures (the commands are in it)
     tools/monkey out/strata 7 120     # random keys and clicks for 120 s, in a cage: does it end by itself?
     OPT=0 tools/build                 # to try things: a quarter of the time, names where it ends
     tests/real-servers                # connecting and copying with a real SSH and Samba server, as root
