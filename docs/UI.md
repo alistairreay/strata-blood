@@ -102,7 +102,16 @@ cut with "…"), `paragraph(b, s, st, max: 3, align: .Center, anywhere: true)`, 
 `data/interface-icons` without `strata-`. Pictures: `ui.c.pictures.add(w, h, pixels)` answers the id, `drop(id)` frees it; `strata.ui.fit(b, w, h)` is the box
 that keeps the sides.
 
-Drawing records; what is painted are the tiles whose contents changed.
+`effect(b, shader, data)` draws a box with a fragment shader of OpenGL ES 2, for decoration that may be missing: `ui.effects` says whether it can be shown.
+`Canvas.effect` in `src/ui/pictures.blood` says what the shader finds; pass the time in `data`, and `ui.again_in(8.0)` keeps it moving.
+
+Drawing records; what is painted are the tiles whose contents changed. What scrolls is moved within the buffer, and only what comes into
+sight is painted, as long as one plain colour lies under it (fill the ground before `scroll`, not in it) and nothing covers it whole.
+
+The software draws, because the driver of a graphics processor takes more memory than the whole program. With the first picture the kit
+measures how long a scrolled one will take (`Shell.too_slow`), and has OpenGL ES 2 draw if that is too long, or when an effect is shown.
+`STRATA_RENDERER=gpu` or `software` decides it, or `shell.painter`. If the driver fails, also later, the software goes on with the same picture,
+and `~/.local/state/strata/renderer` keeps that driver from being tried again; delete that file to try it.
 
 ## Motion
 
@@ -152,7 +161,11 @@ What is open is known by its id: `ui.open(id, at)`, `close(id)`, `toggle_open`, 
     ui.list_end(rows)
 
 `rows.row_at(y)`; `reveal_row(id, row, high, pad, smooth)`, `reveal(id, box, margin, smooth)`, `scroll_to(id, x, y, smooth)`, `scroll_offset(id)`,
-`is_scrolling(id)`, `scroll_keys(id)`. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it.
+`is_scrolling(id)`, `scroll_keys(id)`. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it,
+as fast as the times say at which the window system saw them. What you move yourself goes by `ui.tick`, which is as even as the screen's pictures.
+
+`tools/ui-demo && out/ui-demo --bench [SECONDS] [software|gpu] [paint [whole]]` rolls through 100,000 rows and says how many pictures were
+missed and what they cost: in a window as large as the screen, or with `paint` 2048 by 1536 pixels in memory.
 
 A table has headings over its rows. The columns are your list of `Column { id, title, width, least, most, align, sorts, fills, set }`
 in the order shown; the kit changes `width` and `set` while the user drags an edge, everything else you do yourself:
@@ -206,4 +219,4 @@ costs nothing while no one listens.
 
 ## Coming
 
-In this order: scrolling at 60 pictures a second on slow machines; `code`, `editor`; effects on the graphics processor; AT-SPI; X11.
+In this order: `code`, `editor`; AT-SPI; X11.
