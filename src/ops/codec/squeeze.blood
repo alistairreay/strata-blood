@@ -13,9 +13,9 @@ priv const PLACES: u64 = 3
 priv const SETTINGS: u8 = 93
 priv const LONGEST: u64 = 273
 /// A match as long as this is taken without looking for a better one.
-priv const NICE: u64 = 128
+priv const NICE: u64 = 64
 /// How many earlier places are tried.
-priv const DEPTH: u32 = 32
+priv const DEPTH: u32 = 24
 priv const CHUNK: u64 = 65536
 /// What one symbol can add at most, with what the range coder holds back.
 priv const SPILL: u64 = 64
@@ -37,7 +37,7 @@ priv fn shift_low(mut c: Ranger, mut out: [u8]) {
     c.held += 1
     c.low = (c.low & 0x00ff_ffff) << 8
 }
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn put(mut c: Ranger, mut out: [u8], mut p: [u16], i: u64, b: u64) {
     let v = p[i].to_u32()
@@ -107,23 +107,31 @@ priv struct Hits { count: u64 = 0, length: [u32; 64] = [0; 64], back: [u32; 64] 
 
 pub struct Squeezer {
     probs: Vec<u16>,
-    /// The last place, plus one, by a digest of its first two, three and four bytes, and for each
-    /// place the one before it.
+    /// The last place, plus one, by a digest of its first two, three and four bytes, and for each place the
+    /// roots of what is smaller and larger, see `search`.
     two: Vec<u32>,
     three: Vec<u32>,
     four: Vec<u32>,
-    chain: Vec<u32>,
+    tree: Vec<u32>,
     chunk: Vec<u8>,
     bits: u32 = 22,
     at: u64 = 0,
     z: Past = Past { },
-    /// What was found at the next place already, if `looked`.
     hits: Hits = Hits { },
-    looked: bool = false,
+    /// What things cost, see `count_costs`, and one bit of each probability.
+    bit: Vec<u32>,
+    costs: Vec<u32>,
+    /// The cheapest way that is known to each place ahead: what it costs, the step that ends there, and what
+    /// is remembered then.
+    best: Vec<u32>,
+    step: Vec<Step>,
+    kept: Vec<Past>,
+    /// What comes next, the last one first.
+    steps: Vec<Step>,
     /// What the decoder has to forget: 3 everything, 2 the settings, 1 the probabilities.
     anew: u8 = 3,
 }
-pub fn Squeezer.new() -> Squeezer { Squeezer { probs: Vec.new(), two: Vec.new(), three: Vec.new(), four: Vec.new(), chain: Vec.new(), chunk: Vec.new() } }
+pub fn Squeezer.new() -> Squeezer { Squeezer { probs: Vec.new(), two: Vec.new(), three: Vec.new(), four: Vec.new(), tree: Vec.new(), chunk: Vec.new(), bit: Vec.new(), costs: Vec.new(), best: Vec.new(), step: Vec.new(), kept: Vec.new(), steps: Vec.new() } }
 
 priv fn cleared(mut v: Vec<u32>, n: u64) {
     if v.len() < n { v = Vec.filled<u32>(n, 0u32); return }
@@ -131,7 +139,7 @@ priv fn cleared(mut v: Vec<u32>, n: u64) {
     for i in 0..n { d[i] = 0 }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 priv fn same_from(d: [u8], a: u64, b: u64, start: u64, most: u64) -> u64 {
     let n = start
@@ -145,215 +153,427 @@ priv fn same_from(d: [u8], a: u64, b: u64, start: u64, most: u64) -> u64 {
 }
 
 
-/// Notes the place `at`, and answers where the chain of those with the same four bytes begins.
+/// Finds what is like the bytes at `at`, longer ones farther away, and notes the place: all places with the
+/// same first four bytes are a tree, sorted by what comes after, with the last one at its root.
 @inline
 @overflow(wrap)
-priv fn enter(d: [u8], at: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut chain: [u32]) -> (u64, u64, u64) {
-    let v = std.bytes.load_u32_le(d, at)
-    let a = (((v & 0xffff) * 0x9e37_79b1) >> 22).to_u64()
-    let b = (((v << 8) * 0x9e37_79b1) >> 17).to_u64()
-    let c = ((v * 0x9e37_79b1) >> bits).to_u64()
-    let was = (two[a].to_u64(), three[b].to_u64(), four[c].to_u64())
-    let now = (at + 1).to_u32()
-    two[a] = now
-    three[b] = now
-    four[c] = now
-    chain[at] = was.2.to_u32()
-    was
-}
-@inline(never)
-@overflow(wrap)
-priv fn skip_over(d: [u8], from: u64, n: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut chain: [u32]) {
-    let end = std.num.min(from + n, if d.len() >= 4 { d.len() - 3 } else { 0 })
-    let at = from
-    while at < end { let _ = enter(d, at, bits, mut two, mut three, mut four, mut chain); at += 1 }
-}
-@inline(never)
-@overflow(wrap)
-priv fn look(d: [u8], at: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut chain: [u32], mut h: Hits) {
+priv fn search(d: [u8], at: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut tree: [u32], mut h: Hits, wanted: bool) {
     h.count = 0
-    let most = std.num.min(d.len() - at, LONGEST)
-    if most < 4 { return }
-    let (a, b, c) = enter(d, at, bits, mut two, mut three, mut four, mut chain)
+    let all = std.num.min(d.len() - at, LONGEST)
+    if all < 4 { return }
+    let most = std.num.min(all, NICE)
+    let v = std.bytes.load_u32_le(d, at)
+    let x = (((v & 0xffff) * 0x9e37_79b1) >> 22).to_u64()
+    let y = (((v << 8) * 0x9e37_79b1) >> 17).to_u64()
+    let w = ((v * 0x9e37_79b1) >> bits).to_u64()
+    let now = (at + 1).to_u32()
+    let next = four[w].to_u64()
+    four[w] = now
     let best: u64 = 1
-    if a > 0 && d[a - 1] == d[at] && d[a] == d[at + 1] {
-        best = same_from(d, a - 1, at, 2, most)
-        h.length[0] = best.to_u32()
-        h.back[0] = (at - a).to_u32()
-        h.count = 1
-    }
-    if b > 0 && b != a && best < most {
-        let n = same_from(d, b - 1, at, 0, most)
-        if n > best && n >= 3 {
-            best = n
-            h.length[h.count] = n.to_u32()
-            h.back[h.count] = (at - b).to_u32()
-            h.count += 1
+    if wanted {
+        let (a, b) = (two[x].to_u64(), three[y].to_u64())
+        if a > 0 && std.bytes.load_u16_le(d, a - 1) == std.bytes.load_u16_le(d, at) {
+            best = same_from(d, a - 1, at, 2, most)
+            h.length[0] = best.to_u32()
+            h.back[0] = (at - a).to_u32()
+            h.count = 1
         }
-    }
-    let next = c
-    let left = DEPTH
-    let first = std.bytes.load_u32_le(d, at)
-    while next > 0 && left > 0 && best < NICE && best < most && h.count < 64 {
-        let p = next - 1
-        if d[p + best] == d[at + best] && std.bytes.load_u32_le(d, p) == first {
-            let n = same_from(d, p, at, 4, most)
-            if n > best {
+        if b > 0 && b != a && best < most {
+            let n = same_from(d, b - 1, at, 0, most)
+            if n > best && n >= 3 {
                 best = n
                 h.length[h.count] = n.to_u32()
-                h.back[h.count] = (at - next).to_u32()
+                h.back[h.count] = (at - b).to_u32()
                 h.count += 1
             }
         }
-        next = chain[p].to_u64()
+    }
+    two[x] = now
+    three[y] = now
+    // Where the next smaller and the next larger one go, and how much those of either side have in common.
+    let (small, large) = (2 * at, 2 * at + 1)
+    let (as_small, as_large) = (0u64, 0u64)
+    let left = DEPTH
+    loop {
+        if next == 0 || left == 0 {
+            tree[small] = 0
+            tree[large] = 0
+            break
+        }
         left -= 1
+        let p = next - 1
+        let n = std.num.min(as_small, as_large)
+        if d[p + n] == d[at + n] {
+            n = same_from(d, p, at, n + 1, most)
+            if n > best {
+                best = n
+                if wanted && h.count < 64 {
+                    h.length[h.count] = n.to_u32()
+                    h.back[h.count] = (at - next).to_u32()
+                    h.count += 1
+                }
+            }
+            if n >= most {
+                tree[small] = tree[2 * p]
+                tree[large] = tree[2 * p + 1]
+                break
+            }
+        }
+        if d[p + n] < d[at + n] {
+            tree[small] = next.to_u32()
+            small = 2 * p + 1
+            next = tree[small].to_u64()
+            as_small = n
+        } else {
+            tree[large] = next.to_u32()
+            large = 2 * p
+            next = tree[large].to_u64()
+            as_large = n
+        }
+    }
+    if h.count > 0 && best == most && most < all {
+        let k = h.count - 1
+        h.length[k] = same_from(d, at - h.back[k].to_u64() - 1, at, most, all).to_u32()
     }
 }
-
-/// Whether the nearer of two matches is worth one byte less.
-@inline
-priv fn much_nearer(near: u64, far: u64) -> bool { near < far >> 7 }
+@inline(never)
+priv fn skip_over(d: [u8], from: u64, n: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut tree: [u32], mut h: Hits) {
+    for at in from..from + n { search(d, at, bits, mut two, mut three, mut four, mut tree, mut h, false) }
+}
+@inline(never)
+priv fn look(d: [u8], at: u64, bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut tree: [u32], mut h: Hits) {
+    search(d, at, bits, mut two, mut three, mut four, mut tree, mut h, true)
+}
 
 /// What the encoder remembers, as the decoder does.
 @derive(Copy)
 priv struct Past { state: u64 = 0, r0: u64 = 0, r1: u64 = 0, r2: u64 = 0, r3: u64 = 0 }
 
-/// Encodes from `at` until the chunk is full, and answers where it stopped. `h` holds what was found
-/// at that place already, if `looked`.
+/// What a step is: `ONE_BYTE`, one of the last four distances from 0 on, or a distance, plus 4.
+priv const ONE_BYTE: u64 = 0xffff_ffff
+
+/// Past.after without the state for a step's own symbol.
+@inline
+@overflow(wrap)
+priv fn Past.took(mut z: Past, length: u64, code: u64) {
+    let low = z.state < 7
+    if code == ONE_BYTE { z.state = if z.state < 4 { 0 } else if z.state < 10 { z.state - 3 } else { z.state - 6 }; return }
+    if code >= 4 {
+        z.r3 = z.r2
+        z.r2 = z.r1
+        z.r1 = z.r0
+        z.r0 = code - 4
+        z.state = if low { 7 } else { 10 }
+        return
+    }
+    if length == 1 { z.state = if low { 9 } else { 11 }; return }
+    z.state = if low { 8 } else { 11 }
+    if code == 0 { return }
+    let r = if code == 1 { z.r1 } else if code == 2 { z.r2 } else { z.r3 }
+    if code == 3 { z.r3 = z.r2 }
+    if code >= 2 { z.r2 = z.r1 }
+    z.r1 = z.r0
+    z.r0 = r
+}
+
+// What things cost, in sixteenths of a bit, going by the probabilities as they are.
+
+/// Where the tables lie: lengths (new distances, then old ones) for each place, near distances and slots for
+/// each of four lengths, the last four bits of far ones.
+priv const OLD: u64 = 1088
+priv const NEAR: u64 = 2176
+priv const SLOT_COSTS: u64 = 2688
+priv const LAST_BITS: u64 = 2944
+priv const COSTS: u64 = 2960
+
+@inline(always)
+@overflow(wrap)
+priv fn cost(bit: [u32], p: [u16], i: u64, b: u64) -> u32 { bit[((p[i].to_u64() ^ ((0u64 - b) & 2047)) >> 4) & 127] }
+@inline(always)
+@overflow(wrap)
+priv fn tree_cost(bit: [u32], p: [u16], base: u64, bits: u64, v: u64) -> u32 {
+    let m: u64 = 1
+    let sum: u32 = 0
+    let i = bits
+    while i > 0 {
+        i -= 1
+        let b = (v >> i) & 1
+        sum += cost(bit, p, base + m, b)
+        m = (m << 1) | b
+    }
+    sum
+}
+@overflow(wrap)
+priv fn bit_costs() -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(128, 0u32)
+    for k in 0..128u64 {
+        let w = k * 16 + 8
+        let bits: u64 = 0
+        for _ in 0..4 {
+            w = w * w
+            bits <<= 1
+            while w >= 65536 { w >>= 1; bits += 1 }
+        }
+        out[k] = (161 - bits).to_u32()
+    }
+    out
+}
 @inline(never)
 @overflow(wrap)
-priv fn encode(d: [u8], from: u64, mut z: Past, mut c: Ranger, mut out: [u8], mut p: [u16], bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut chain: [u32], mut h: Hits, mut looked: bool) -> u64 {
+priv fn count_costs(bit: [u32], p: [u16], mut t: [u32]) {
+    for old in 0..2u64 {
+        let base = if old == 1 { REP_LENGTH } else { LENGTH }
+        let (short, other) = (cost(bit, p, base, 0), cost(bit, p, base, 1))
+        let (mid, long) = (other + cost(bit, p, base + 1, 0), other + cost(bit, p, base + 1, 1))
+        for place in 0..4u64 {
+            let to = old * OLD + place * 272
+            for n in 0..8u64 {
+                t[to + n] = short + tree_cost(bit, p, base + 2 + (place << 3), 3, n)
+                t[to + 8 + n] = mid + tree_cost(bit, p, base + 130 + (place << 3), 3, n)
+            }
+        }
+        for n in 0..256u64 {
+            let c = long + tree_cost(bit, p, base + 258, 8, n)
+            for place in 0..4u64 { t[old * OLD + place * 272 + 16 + n] = c }
+        }
+    }
+    for k in 0..4u64 {
+        let base = SLOT + (k << 6)
+        for slot in 0..64u64 {
+            let c = tree_cost(bit, p, base, 6, slot)
+            t[SLOT_COSTS + (k << 6) + slot] = if slot >= 14 { c + (((slot >> 1) - 5) << 4).to_u32() } else { c }
+        }
+        for far in 0..4u64 { t[NEAR + (k << 7) + far] = t[SLOT_COSTS + (k << 6) + far] }
+    }
+    for far in 4..128u64 {
+        let top = 63 - far.leading_zeros()
+        let slot = 2 * top + ((far >> (top - 1)) & 1)
+        let bits = top - 1
+        let start = (2 | (slot & 1)) << bits
+        let m: u64 = 1
+        let c: u32 = 0
+        for i in 0..bits { let b = ((far - start) >> i) & 1; c += cost(bit, p, SPECIAL + start - slot + m, b); m = (m << 1) | b }
+        for k in 0..4u64 { t[NEAR + (k << 7) + far] = c + t[SLOT_COSTS + (k << 6) + slot] }
+    }
+    for v in 0..16u64 {
+        let m: u64 = 1
+        let c: u32 = 0
+        for i in 0..4u64 { let b = (v >> i) & 1; c += cost(bit, p, ALIGN + m, b); m = (m << 1) | b }
+        t[LAST_BITS + v] = c
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn far_cost(t: [u32], k: u64, far: u64) -> u32 {
+    if far < 128 { return t[NEAR + (k << 7) + far] }
+    let top = 63 - far.leading_zeros()
+    t[SLOT_COSTS + (k << 6) + 2 * top + ((far >> (top - 1)) & 1)] + t[LAST_BITS + (far & 15)]
+}
+@inline
+@overflow(wrap)
+priv fn literal_cost(bit: [u32], p: [u16], d: [u8], at: u64, z: Past) -> u32 {
+    let before = if at == 0 { 0u64 } else { d[at - 1].to_u64() }
+    let base = CHARS + 768 * (before >> (8 - LC))
+    let b = d[at].to_u64()
+    if z.state < 7 { return tree_cost(bit, p, base, 8, b) }
+    let same = d[at - z.r0 - 1].to_u64() << 1
+    let off: u64 = 0x100
+    let m: u64 = 1
+    let sum: u32 = 0
+    let i: u64 = 8
+    while i > 0 {
+        i -= 1
+        let s = same & off
+        let v = (b >> i) & 1
+        sum += cost(bit, p, base + off + s + m, v)
+        m = (m << 1) | v
+        same <<= 1
+        off = if v == 1 { s } else { off & ~s }
+    }
+    sum
+}
+
+@derive(Copy)
+priv struct Step { length: u32 = 0, code: u32 = 0 }
+/// How far ahead the ways are weighed.
+priv const WINDOW: u64 = 2048
+
+/// Weighs steps of `from` to `to` bytes from place `i`: `t` has what each length costs from `at` on, `c` is
+/// the rest.
+@inline(never)
+@overflow(wrap)
+priv fn offer(mut best: [u32], mut step: [Step], i: u64, from: u64, to: u64, c: u32, t: [u32], at: u64, code: u32) {
+    if to < from || i + to >= best.len() || i + to >= step.len() || at + to - 2 >= t.len() { return }
+    for l in from..to + 1 {
+        let x = c + t[at + l - 2]
+        if x < best[i + l] { best[i + l] = x; step[i + l] = Step { length: l.to_u32(), code } }
+    }
+}
+
+/// Finds a cheap way on from `at`, and puts its steps into `steps`, the last one first.
+@inline(never)
+@overflow(wrap)
+priv fn plan(d: [u8], at: u64, z: Past, bit: [u32], p: [u16], t: [u32], bits: u32, mut two: [u32], mut three: [u32], mut four: [u32], mut tree: [u32], mut h: Hits, mut best: [u32], mut step: [Step], mut kept: [Past], mut steps: Vec<Step>) {
+    steps.clear()
+    if best.len() < MOST_WAYS || step.len() < MOST_WAYS || kept.len() < MOST_WAYS || at >= d.len() { return }
+    best[0] = 0
+    kept[0] = z
+    let last: u64 = 0
+    let i: u64 = 0
+    while i < WINDOW && at + i < d.len() {
+        let z = kept[i]
+        if i > 0 {
+            let x = step[i]
+            z = kept[i - x.length.to_u64()]
+            z.took(x.length.to_u64(), x.code.to_u64())
+            // Every way comes by here.
+            if i == last { break }
+            kept[i] = z
+        }
+        let here = at + i
+        let so_far = best[i]
+        look(d, here, bits, mut two, mut three, mut four, mut tree, mut h)
+        let most = std.num.min(d.len() - here, LONGEST)
+        let place = here & PLACES
+        let which = (z.state << 4) + place
+        let long = if h.count > 0 { h.length[h.count - 1].to_u64() } else { 0 }
+        let old = [z.r0, z.r1, z.r2, z.r3]
+        // One that is this long is taken at once.
+        if long >= NICE {
+            // Unless an old distance does as well.
+            let code = h.back[h.count - 1].to_u64() + 4
+            for r in 0..4u64 { if old[r] < here && same_from(d, here - old[r] - 1, here, 0, long) == long { code = r; break } }
+            steps.push(Step { length: long.to_u32(), code: code.to_u32() })
+            skip_over(d, here + 1, long - 1, bits, mut two, mut three, mut four, mut tree, mut h)
+            break
+        }
+        last = std.num.max(last, i + 1)
+        let c = so_far + cost(bit, p, IS_MATCH + which, 0) + literal_cost(bit, p, d, here, z)
+        if c < best[i + 1] { best[i + 1] = c; step[i + 1] = Step { length: 1, code: ONE_BYTE.to_u32() } }
+        let same = so_far + cost(bit, p, IS_MATCH + which, 1)
+        let again = same + cost(bit, p, IS_REP + z.state, 1)
+        let taken = false
+        for r in 0..4u64 {
+            let far = old[r]
+            if far >= here || d[here - far - 1] != d[here] { continue }
+            let c = again
+            if r == 0 {
+                c += cost(bit, p, IS_REP0 + z.state, 0)
+                let one = c + cost(bit, p, IS_REP0_LONG + which, 0)
+                if one < best[i + 1] { best[i + 1] = one; step[i + 1] = Step { length: 1, code: 0 } }
+                c += cost(bit, p, IS_REP0_LONG + which, 1)
+            } else {
+                c += cost(bit, p, IS_REP0 + z.state, 1)
+                if r == 1 { c += cost(bit, p, IS_REP1 + z.state, 0) } else { c += cost(bit, p, IS_REP1 + z.state, 1) + cost(bit, p, IS_REP2 + z.state, r - 2) }
+            }
+            let n = same_from(d, here - far - 1, here, 1, most)
+            if n >= NICE {
+                steps.push(Step { length: n.to_u32(), code: r.to_u32() })
+                skip_over(d, here + 1, n - 1, bits, mut two, mut three, mut four, mut tree, mut h)
+                taken = true
+                break
+            }
+            if n < 2 { continue }
+            last = std.num.max(last, i + n)
+            offer(mut best, mut step, i, 2, n, c, t, OLD + place * 272, r.to_u32())
+        }
+        if taken { break }
+        if h.count > 0 {
+            last = std.num.max(last, i + long)
+            let fresh = same + cost(bit, p, IS_REP + z.state, 0)
+            let l: u64 = 2
+            for k in 0..h.count {
+                let far = h.back[k].to_u64()
+                let end = h.length[k].to_u64()
+                while l <= end && l < 5 { offer(mut best, mut step, i, l, l, fresh + far_cost(t, l - 2, far), t, place * 272, (far + 4).to_u32()); l += 1 }
+                if l <= end { offer(mut best, mut step, i, l, end, fresh + far_cost(t, 3, far), t, place * 272, (far + 4).to_u32()); l = end + 1 }
+            }
+        }
+        i += 1
+    }
+    while i > 0 {
+        steps.push(step[i])
+        i -= step[i].length.to_u64()
+    }
+    for k in 0..last + 1 { best[k] = 0xffff_ffff }
+}
+priv const MOST_WAYS: u64 = 2322
+
+/// Writes one step, and answers with what is remembered then.
+@inline
+@overflow(wrap)
+priv fn put_step(mut w: Ranger, mut out: [u8], mut p: [u16], d: [u8], at: u64, mut z: Past, length: u64, code: u64) {
+    let place = at & PLACES
+    let state = z.state
+    let which = (state << 4) + place
+    if code == ONE_BYTE {
+        put(mut w, mut out, mut p, IS_MATCH + which, 0)
+        let before = if at == 0 { 0u64 } else { d[at - 1].to_u64() }
+        let b = d[at].to_u64()
+        let base = CHARS + 768 * (before >> (8 - LC))
+        if state < 7 { put_tree(mut w, mut out, mut p, base, 8, b) } else {
+            let same = d[at - z.r0 - 1].to_u64() << 1
+            let off: u64 = 0x100
+            let m: u64 = 1
+            let i: u64 = 8
+            while i > 0 {
+                i -= 1
+                let s = same & off
+                let v = (b >> i) & 1
+                put(mut w, mut out, mut p, base + off + s + m, v)
+                m = (m << 1) | v
+                same <<= 1
+                off = if v == 1 { s } else { off & ~s }
+            }
+        }
+    } else {
+        put(mut w, mut out, mut p, IS_MATCH + which, 1)
+        if code >= 4 {
+            put(mut w, mut out, mut p, IS_REP + state, 0)
+            put_length(mut w, mut out, mut p, LENGTH, place, length)
+            put_distance(mut w, mut out, mut p, length, code - 4)
+        } else {
+            put(mut w, mut out, mut p, IS_REP + state, 1)
+            if code == 0 {
+                put(mut w, mut out, mut p, IS_REP0 + state, 0)
+                put(mut w, mut out, mut p, IS_REP0_LONG + which, if length == 1 { 0 } else { 1 })
+            } else {
+                put(mut w, mut out, mut p, IS_REP0 + state, 1)
+                put(mut w, mut out, mut p, IS_REP1 + state, if code == 1 { 0 } else { 1 })
+                if code > 1 { put(mut w, mut out, mut p, IS_REP2 + state, code - 2) }
+            }
+            if length > 1 { put_length(mut w, mut out, mut p, REP_LENGTH, place, length) }
+        }
+    }
+    z.took(length, code)
+}
+
+/// Encodes from `at` until the chunk is full, and answers where it stopped.
+@inline(never)
+@overflow(wrap)
+priv fn encode(mut s: Squeezer, d: [u8], from: u64, mut c: Ranger) -> u64 {
     let at = from
     let limit = std.num.min(d.len(), from + (1 << 21) - LONGEST)
     let w = c
-    let (state, r0) = (z.state, z.r0)
-    if p.len() < CHARS + (768u64 << LC) || out.len() < CHUNK { return from }
+    let z = s.z
+    let since = REFRESH
+    let bit = s.bit.view_of()
     while at < limit && w.at + w.held < CHUNK - SPILL {
-        if !looked { look(d, at, bits, mut two, mut three, mut four, mut chain, mut h) }
-        looked = false
-        let most = std.num.min(d.len() - at, LONGEST)
-        // The distances that were used last cost almost nothing.
-        let (rep, rep_length) = (0u64, 0u64)
-        if most >= 2 {
-            let i: u64 = 0
-            while i < 4 {
-                let r = if i == 0 { r0 } else if i == 1 { z.r1 } else if i == 2 { z.r2 } else { z.r3 }
-                if r < at && d[at - r - 1] == d[at] && d[at - r] == d[at + 1] {
-                    let n = same_from(d, at - r - 1, at, 2, most)
-                    if n > rep_length { rep = i; rep_length = n; if n >= NICE { break } }
-                }
-                i += 1
-            }
+        if s.steps.len() == 0 {
+            if since >= REFRESH { count_costs(bit, s.probs.view_of(), mut s.costs.view_of_mut()); since = 0 }
+            plan(d, at, z, bit, s.probs.view_of(), s.costs.view_of(), s.bits, mut s.two.view_of_mut(), mut s.three.view_of_mut(), mut s.four.view_of_mut(), mut s.tree.view_of_mut(), mut s.hits, mut s.best.view_of_mut(), mut s.step.view_of_mut(), mut s.kept.view_of_mut(), mut s.steps)
         }
-        let k = h.count
-        let length = if k > 0 { h.length[k - 1].to_u64() } else { 0 }
-        let back = if k > 0 { h.back[k - 1].to_u64() } else { 0 }
-        let place = at & PLACES
-        // What is done here: 0 a literal, 1 a match, 2 one of the last distances.
-        let what: u64 = 0
-        if rep_length >= NICE { what = 2 } else if length >= NICE { what = 1 } else {
-            while k > 1 && length == h.length[k - 2].to_u64() + 1 && much_nearer(h.back[k - 2].to_u64(), back) {
-                k -= 1
-                length = h.length[k - 1].to_u64()
-                back = h.back[k - 1].to_u64()
-            }
-            if length == 2 && back >= 0x80 { length = 1 }
-            if rep_length >= 2 && (rep_length + 1 >= length || (rep_length + 2 >= length && back > 512) || (rep_length + 3 >= length && back > 32768)) { what = 2 } else if length >= 2 && most > 2 {
-                // Perhaps a literal and what comes then are better.
-                look(d, at + 1, bits, mut two, mut three, mut four, mut chain, mut h)
-                looked = true
-                what = 1
-                if h.count > 0 {
-                    let n = h.length[h.count - 1].to_u64()
-                    let b = h.back[h.count - 1].to_u64()
-                    if (n >= length && b < back) || (n == length + 1 && !much_nearer(back, b)) || n > length + 1 || (n + 1 >= length && length >= 3 && much_nearer(b, back)) { what = 0 }
-                }
-                if what == 1 {
-                    let least = if length > 3 { length - 1 } else { 2 }
-                    let i: u64 = 0
-                    while i < 4 {
-                        let r = if i == 0 { r0 } else if i == 1 { z.r1 } else if i == 2 { z.r2 } else { z.r3 }
-                        if r < at + 1 && same_from(d, at - r, at + 1, 0, std.num.min(least, most - 1)) == least { what = 0; break }
-                        i += 1
-                    }
-                }
-            }
-        }
-        if what == 0 {
-            let before = if at == 0 { 0u64 } else { d[at - 1].to_u64() }
-            let b = d[at].to_u64()
-            // One byte from the last distance is shorter still.
-            if r0 < at && state >= 7 && d[at - r0 - 1] == d[at] {
-                put(mut w, mut out, mut p, IS_MATCH + (state << 4) + place, 1)
-                put(mut w, mut out, mut p, IS_REP + state, 1)
-                put(mut w, mut out, mut p, IS_REP0 + state, 0)
-                put(mut w, mut out, mut p, IS_REP0_LONG + (state << 4) + place, 0)
-                state = 11
-                at += 1
-                continue
-            }
-            put(mut w, mut out, mut p, IS_MATCH + (state << 4) + place, 0)
-            let base = CHARS + 768 * (before >> (8 - LC))
-            if state < 7 { put_tree(mut w, mut out, mut p, base, 8, b) } else {
-                let same = d[at - r0 - 1].to_u64() << 1
-                let off: u64 = 0x100
-                let m: u64 = 1
-                let i: u64 = 8
-                while i > 0 {
-                    i -= 1
-                    let s = same & off
-                    let v = (b >> i) & 1
-                    put(mut w, mut out, mut p, base + off + s + m, v)
-                    m = (m << 1) | v
-                    same <<= 1
-                    off = if v == 1 { s } else { off & ~s }
-                }
-            }
-            state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 }
-            at += 1
-            continue
-        }
-        put(mut w, mut out, mut p, IS_MATCH + (state << 4) + place, 1)
-        if what == 1 {
-            put(mut w, mut out, mut p, IS_REP + state, 0)
-            put_length(mut w, mut out, mut p, LENGTH, place, length)
-            put_distance(mut w, mut out, mut p, length, back)
-            z.r3 = z.r2
-            z.r2 = z.r1
-            z.r1 = r0
-            r0 = back
-            state = if state < 7 { 7 } else { 10 }
-        } else {
-            put(mut w, mut out, mut p, IS_REP + state, 1)
-            if rep == 0 {
-                put(mut w, mut out, mut p, IS_REP0 + state, 0)
-                put(mut w, mut out, mut p, IS_REP0_LONG + (state << 4) + place, 1)
-            } else {
-                put(mut w, mut out, mut p, IS_REP0 + state, 1)
-                let r = if rep == 1 { z.r1 } else if rep == 2 { z.r2 } else { z.r3 }
-                if rep == 1 { put(mut w, mut out, mut p, IS_REP1 + state, 0) } else {
-                    put(mut w, mut out, mut p, IS_REP1 + state, 1)
-                    put(mut w, mut out, mut p, IS_REP2 + state, rep - 2)
-                    if rep == 3 { z.r3 = z.r2 }
-                    z.r2 = z.r1
-                }
-                z.r1 = r0
-                r0 = r
-            }
-            put_length(mut w, mut out, mut p, REP_LENGTH, place, rep_length)
-            length = rep_length
-            state = if state < 7 { 8 } else { 11 }
-        }
-        let done = if looked { 2u64 } else { 1 }
-        looked = false
-        if length > done { skip_over(d, at + done, length - done, bits, mut two, mut three, mut four, mut chain) }
-        at += length
+        let x = s.steps.pop() catch { _ => break }
+        put_step(mut w, mut s.chunk.view_of_mut(), mut s.probs.view_of_mut(), d, at, mut z, x.length.to_u64(), x.code.to_u64())
+        at += x.length.to_u64()
+        since += 1
     }
     c = w
-    z.state = state
-    z.r0 = r0
+    s.z = z
     at
 }
+/// After how many steps the costs are counted anew.
+priv const REFRESH: u32 = 128
 
 /// Prepares for `n` bytes, `PIECE` at most. What is made of them can be decoded without what is before
 /// it. The whole stream ends with a zero byte, which is not added.
@@ -365,10 +585,17 @@ pub fn Squeezer.begin(mut s: Squeezer, n: u64) {
     cleared(mut s.two, 1024)
     cleared(mut s.three, 32768)
     cleared(mut s.four, 1u64 << (32 - s.bits))
-    if s.chain.len() < n { cleared(mut s.chain, n) }
+    if s.tree.len() < 2 * n { cleared(mut s.tree, 2 * n) }
     if s.chunk.len() < CHUNK + SPILL { s.chunk.resize_u8(CHUNK + SPILL, 0) }
+    if s.bit.len() == 0 {
+        s.bit = bit_costs()
+        s.costs = Vec.filled<u32>(COSTS, 0u32)
+        s.best = Vec.filled<u32>(MOST_WAYS, 0xffff_ffffu32)
+        s.step = Vec.filled<Step>(MOST_WAYS, Step { })
+        s.kept = Vec.filled<Past>(MOST_WAYS, Past { })
+    }
+    s.steps.clear()
     s.at = 0
-    s.looked = false
     s.anew = 3
 }
 /// Adds a part of what `d` becomes to `out`, some 64 KB. False when all of it is there.
@@ -380,7 +607,7 @@ pub fn Squeezer.more(mut s: Squeezer, d: [u8], mut out: Vec<u8>) -> bool {
         s.z = Past { }
     }
     let c = Ranger { }
-    let end = encode(d, s.at, mut s.z, mut c, mut s.chunk.view_of_mut(), mut s.probs.view_of_mut(), s.bits, mut s.two.view_of_mut(), mut s.three.view_of_mut(), mut s.four.view_of_mut(), mut s.chain.view_of_mut(), mut s.hits, mut s.looked)
+    let end = encode(mut s, d, s.at, mut c)
     for _ in 0..5 { shift_low(mut c, mut s.chunk.view_of_mut()) }
     let n = end - s.at
     if c.at < n && c.at <= CHUNK {
@@ -405,6 +632,11 @@ pub fn Squeezer.more(mut s: Squeezer, d: [u8], mut out: Vec<u8>) -> bool {
             from += m
         }
         if s.anew < 2 { s.anew = 1 }
+        // What was planned counts on what the decoder forgets here.
+        let rest: u64 = 0
+        for x in s.steps { rest += x.length.to_u64() }
+        s.steps.clear()
+        for _ in 0..rest { s.steps.push(Step { length: 1, code: ONE_BYTE.to_u32() }) }
     }
     s.at = end
     true

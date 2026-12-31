@@ -81,7 +81,7 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [~] Folders on servers through GVfs's folder: the rules for them are here and tested with made-up answers. The original's check for 60 seconds after a server refused something isn't here (see also src/remote)
 - [x] Extracting zip, 7z, tar (plain, gz, bz2, xz, zst) and single compressed files: all or some of it, with passwords, names in old encodings, limits against bombs, no way out of the folder through paths or links. Zip with deflate, deflate64, bzip2, LZMA, xz, zstd and PPMd; 7z with LZMA, LZMA2, PPMd, bzip2, deflate, the filters for programs, and AES
 - [~] Extracting RAR: with libunrar, or libarchive without encryption, if installed, in a sandbox (bubblewrap and Landlock). The original brings its own unrar. Not tested on ARM
-- [x] Packing zip, 7z, tar and tar.gz, with passwords for zip and 7z. Zip and tar.gz as small as those of zip and gzip in less than half the time; 7z archives of large files are larger than those of 7z
+- [x] Packing zip, 7z, tar and tar.gz, with passwords for zip and 7z. Zip and tar.gz as small as those of zip and gzip in less than half the time; 7z is made in pieces of 4 MB on all cores, which for one large file gave 2 % more than `xz -6`, the level that the original uses (the original itself wasn't measured)
 - [~] Archives for previews are listed (`list_archive`), but no preview asks for it yet
 - [~] Pictures, text and web addresses that are dropped or pasted become files (`save_fresh`), but the window doesn't call it yet. Pictures other than PNG keep their format, where the original makes PNG of them
 
