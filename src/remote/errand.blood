@@ -301,6 +301,7 @@ priv fn Carrier.fresh(mut c: Carrier, t: Thing, folder: u64, number: bool) -> Ve
             let at = c.g.child(folder, name)
             defer c.g.drop(at)
             if number && c.is_there(at)? { continue }
+            if c.g.tired(t.file, at) { break }
             c.g.set_cell(c.cell, c.bytes >> 10)
             match try c.g.transfer(t.file, at, true, flags, c.cell) {
                 .Ok(_) => { strata.ops.Job.finished(1); return name },
@@ -402,11 +403,29 @@ priv fn Carrier.refuse_beside(c: Carrier, file: u64, stage: u64) needs { strata.
     defer c.g.drop(to)
     if up != 0 && !c.g.same(up, to) { c.refuse_same(up, stage)? }
 }
+/// The same for a folder of this machine, where `room` was just made. Two folders to be merged may be one even where
+/// those that they are in are not.
+priv fn Carrier.refuse_shared(mut c: Carrier, t: Thing, room: u64) needs { strata.sys.Sys, strata.ops.Files, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    c.refuse_beside(t.file, room)?
+    if t.choice != .Merge { return }
+    let path = strata.ops.join_path(strata.ops.join_path(c.to.path() ?? [], t.saved), strata.ops.hidden(strata.ops.HIDDEN_PROBE))
+    let e = strata.ops.Files.mkdir(strata.ops.CWD, path, 0o700)
+    if e != 0 { fail own_words(strata.words.error(e)) }
+    let probe = c.g.file(strata.fs.Location.local(path))
+    defer c.g.drop(probe)
+    let r = try c.refuse_same(t.file, probe)
+    let stop = c.hold()
+    let gone = try c.g.delete(probe)
+    c.loosen(stop)
+    r?
+    gone?
+}
 /// Moves an item over another on its server. False where it has to be copied.
 priv fn Carrier.swapped(mut c: Carrier, t: Thing, to: u64) -> bool needs { strata.sys.Sys, strata.ops.Files, strata.remote.Glib, strata.ops.Job } fails { Failure } {
     let stage = c.beside(to, strata.ops.HIDDEN_RENAME)?
     defer c.g.drop(stage)
     c.go_on()?
+    if c.g.tired(t.file, stage) { return false }
     let stop = c.hold()
     let r = try c.rename(t.file, stage)
     c.loosen(stop)
@@ -415,7 +434,9 @@ priv fn Carrier.swapped(mut c: Carrier, t: Thing, to: u64) -> bool needs { strat
         let held = c.hold()
         let back = try c.rename(stage, t.file)
         c.loosen(held)
-        fail if back is .Ok(_) { f } else { c.kept_as(t.file, stage, f) }
+        if back is .Err(_) { fail c.kept_as(t.file, stage, f) }
+        // What was to be replaced went away together with the item: it is the item.
+        fail if f.is_code(NOT_FOUND) { own_words(say("Can’t move an item onto itself")) } else { f }
     } }
     true
 }
@@ -810,7 +831,9 @@ priv fn Carrier.over_here(mut c: Carrier, t: Thing) needs { strata.ops.Files, st
     if e != 0 { fail own_words(strata.words.error(e)) }
     let folder = c.g.file(strata.fs.Location.local(room))
     defer c.g.drop(folder)
-    let r = try c.through(t, room)
+    let r: Result<(), Failure> = .Ok(())
+    if c.moves && t.at.remote { r = try c.refuse_shared(t, folder) }
+    if r is .Ok(_) { r = try c.through(t, room) }
     if r is .Err(f) { fail if f.refuses_link() { let _ = c.discard(folder, f.clone()); f } else { c.discard(folder, f) } }
     let stop = c.hold()
     c.wipe(folder) catch { f => c.keep(folder, .Refused(f.errno())) }
