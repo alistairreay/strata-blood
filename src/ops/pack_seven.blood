@@ -1,0 +1,194 @@
+/// Writing 7z archives: what is told of the members at the end.
+namespace strata.ops
+
+/// How a block was made: compressed or not, and with a password where it starts from.
+pub struct Pack7 {
+    pub smaller: bool,
+    pub start: Option<Vec<u8>> = Option.None,
+    /// Its bytes in the archive, those that are encrypted, and what they become.
+    pub stored: u64 = 0,
+    pub packed: u64 = 0,
+    pub size: u64 = 0,
+    /// Of each file in it.
+    pub sizes: Vec<u64> = Vec.new(),
+    pub crcs: Vec<u32> = Vec.new(),
+}
+
+/// 2^19 digests make a key of a password, as in 7-Zip itself.
+pub const ROUNDS_7Z: u64 = 19
+
+/// A number as 7z writes it: the first byte tells how many follow.
+priv fn put7(mut out: Vec<u8>, n: u64) {
+    let more: u64 = 0
+    while more < 8 && n >= 1u64 << (7 * (more + 1)) { more += 1 }
+    if more == 8 { out.push(255); out.push_u64_le(n); return }
+    let head = (0xff00 >> more) & 0xff
+    out.push((head | (n >> (8 * more))).to_u8())
+    for i in 0..more { out.push(((n >> (8 * i)) & 255).to_u8()) }
+}
+/// Bits, the first of them the highest.
+priv fn put_bits7(mut out: Vec<u8>, bits: Vec<bool>) {
+    let i: u64 = 0
+    while i < bits.len() {
+        let b: u8 = 0
+        for k in 0..8u64 { b = (b << 1) | (if i + k < bits.len() && bits[i + k] { 1 } else { 0 }) }
+        out.push(b)
+        i += 8
+    }
+}
+/// The hundreds of nanoseconds since 1601, as Windows counts.
+priv fn windows_time(t: Time) -> u64 {
+    if t.sec < -11_644_473_600 || t.sec > 1_000_000_000_000 { return 0 }
+    (t.sec + 11_644_473_600).to_u64() * 10_000_000 + (t.nsec / 100).to_u64()
+}
+priv fn put_name7(mut out: Vec<u8>, name: [u8]) {
+    let i: u64 = 0
+    while i < name.len() {
+        let p = piece_at(name, i)
+        i += std.num.max(p.len, 1)
+        if p.c >= 0x1_0000 {
+            let c = p.c - 0x1_0000
+            out.push_u16_le((0xd800 + (c >> 10)).to_u16())
+            out.push_u16_le((0xdc00 + (c & 1023)).to_u16())
+        } else { out.push_u16_le(p.c.to_u16()) }
+    }
+    out.push_u16_le(0)
+}
+
+/// Where the blocks are, how to undo them, and what is in each.
+priv fn put_streams(mut out: Vec<u8>, blocks: Vec<Pack7>, from: u64, salt: [u8]) {
+    out.push(6)
+    put7(mut out, from)
+    put7(mut out, blocks.len())
+    out.push(9)
+    for b in blocks { put7(mut out, b.stored) }
+    out.push(0)
+    out.push(7)
+    out.push(0x0b)
+    put7(mut out, blocks.len())
+    out.push(0)
+    for b in blocks {
+        out.push(if b.start is .Some(_) { 2 } else { 1 })
+        if b.start is .Some(v) {
+            out.push_bytes([0x24u8, 6, 0xf1, 7, 1, 34, 0xc0 | ROUNDS_7Z.to_u8(), 0xff])
+            out.push_bytes(salt)
+            out.push_bytes(v)
+        }
+        if b.smaller { out.push_bytes([0x21u8, 0x21, 1, strata.ops.codec.PIECE_DICTIONARY]) } else { out.push_bytes([1u8, 0]) }
+        // The second takes what the first makes.
+        if b.start is .Some(_) { out.push_bytes([1u8, 0]) }
+    }
+    out.push(0x0c)
+    for b in blocks { if b.start is .Some(_) { put7(mut out, b.packed) }; put7(mut out, b.size) }
+}
+
+/// The members, in the order in which they are told of.
+pub struct Listing7 {
+    pub blocks: Vec<Pack7> = Vec.new(),
+    count: u64 = 0,
+    names: Vec<u8> = Vec.new(),
+    /// Those without contents, and which of them are files.
+    bare: Vec<bool> = Vec.new(),
+    empty: Vec<bool> = Vec.new(),
+    modes: Vec<u8> = Vec.new(),
+    mtimes: Vec<u8> = Vec.new(),
+    atimes: Vec<u8> = Vec.new(),
+    births: Vec<u8> = Vec.new(),
+}
+pub fn Listing7.add(mut l: Listing7, name: [u8], s: Stat, size: u64) {
+    l.count += 1
+    put_name7(mut l.names, name)
+    l.bare.push(size == 0)
+    if size == 0 { l.empty.push(s.kind != .Folder) }
+    // The upper half is for Unix, and a bit says so.
+    let kind: u32 = if s.folder() { 0o040000 } else { 0o100000 }
+    l.modes.push_u32_le(((kind | (s.mode & 0o7777)) << 16) | 0x8000 | (if s.folder() { 0x10 } else { 0x20 }))
+    l.mtimes.push_u64_le(windows_time(s.mtime))
+    l.atimes.push_u64_le(windows_time(s.atime))
+    l.births.push_u64_le(if s.born() { windows_time(s.birth) } else { 0 })
+}
+priv fn put_property(mut out: Vec<u8>, kind: u8, d: [u8]) { out.push(kind); put7(mut out, d.len()); out.push_bytes(d) }
+priv fn put_times(mut out: Vec<u8>, kind: u8, times: Vec<u8>) {
+    // Zero stands for none.
+    let some: Vec<bool> = []
+    let known: Vec<u8> = []
+    let all = true
+    for i in 0..times.len() / 8 {
+        let t = std.bytes.load_u64_le(times, i * 8)
+        some.push(t != 0)
+        if t != 0 { known.push_u64_le(t) } else { all = false }
+    }
+    if known.len() == 0 { return }
+    let d: Vec<u8> = []
+    if all { d.push(1) } else { d.push(0); put_bits7(mut d, some) }
+    d.push(0)
+    d.push_bytes(known)
+    put_property(mut out, kind, d)
+}
+/// The directory itself.
+pub fn Listing7.whole(l: Listing7, salt: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [1]
+    if l.blocks.len() > 0 {
+        out.push(4)
+        put_streams(mut out, l.blocks, 0, salt)
+        out.push(0)
+        out.push(8)
+        out.push(0x0d)
+        for b in l.blocks { put7(mut out, b.sizes.len()) }
+        out.push(9)
+        for b in l.blocks { for i in 1..b.sizes.len() { put7(mut out, b.sizes[i - 1]) } }
+        out.push(0x0a)
+        out.push(1)
+        for b in l.blocks { for c in b.crcs { out.push_u32_le(c) } }
+        out.push(0)
+        out.push(0)
+    }
+    out.push(5)
+    put7(mut out, l.count)
+    if l.empty.len() > 0 {
+        let d: Vec<u8> = []
+        put_bits7(mut d, l.bare)
+        put_property(mut out, 0x0e, d)
+        let files = false
+        for e in l.empty { files = files || e }
+        if files { d.clear(); put_bits7(mut d, l.empty); put_property(mut out, 0x0f, d) }
+    }
+    out.push(0x11)
+    put7(mut out, l.names.len() + 1)
+    out.push(0)
+    out.push_bytes(l.names)
+    put_times(mut out, 0x12, l.births)
+    put_times(mut out, 0x13, l.atimes)
+    put_times(mut out, 0x14, l.mtimes)
+    out.push(0x15)
+    put7(mut out, l.modes.len() + 2)
+    out.push(1)
+    out.push(0)
+    out.push_bytes(l.modes)
+    out.push(0)
+    out.push(0)
+    out
+}
+/// What tells of a directory that is itself a block, at `at` behind the start.
+pub fn directory_block(move b: Pack7, at: u64, salt: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0x17]
+    let crc = b.crcs[0]
+    put_streams(mut out, [move b], at, salt)
+    out.push(0x0a)
+    out.push(1)
+    out.push_u32_le(crc)
+    out.push(0)
+    out.push(0)
+    out
+}
+/// The first 32 bytes of the archive, which lead to its directory: `at` bytes behind them.
+pub fn start_of_7z(at: u64, last: [u8]) -> Vec<u8> {
+    let rest: Vec<u8> = []
+    rest.push_u64_le(at)
+    rest.push_u64_le(last.len())
+    rest.push_u32_le(std.hash.crc32(last))
+    let out: Vec<u8> = [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4]
+    out.push_u32_le(std.hash.crc32(rest))
+    out.push_bytes(rest)
+    out
+}

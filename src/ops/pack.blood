@@ -1,0 +1,213 @@
+/// Making an archive of items.
+namespace strata.ops
+
+/// How an archive gets its name at the end.
+priv enum Publishing { New, Numbered, Over(Stat, i32) }
+
+priv fn uncreated_archive(to: [u8], f: Fault) -> str needs { strata.sys.Sys } { strata.words.t2("Could not create the archive in %{folder}: %{error}", "folder", seen(to), "error", fault_detail(f)) }
+priv fn Format.style(f: Format) -> Option<Style> {
+    match f { .Zip => .Some(.Zip), .SevenZ => .Some(.Seven), .Tar(.Plain) => .Some(.Tar), .Tar(.Gzip) => .Some(.TarGz), _ => .None }
+}
+
+/// Makes an archive of `items` in the folder `to`. `name` is without the ending of its format, which
+/// is added; the report's `made` has the path. If the name is taken, `choice` tells what to do:
+/// `.KeepBoth` numbers the new one, `.Replace` replaces a file, and with all others it fails.
+pub fn pack(items: Vec<Vec<u8>>, to: [u8], name: [u8], format: Format, password: Option<Vec<u8>>, choice: Choice, bins: Bins) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    Job.phase(.Preparing)
+    let r = try packed_in(items, to, name, format, password, choice, bins)
+    match move r {
+        .Ok(r) => r
+        .Err(e) => {
+            let r = Report { left: items.clone() }
+            match move e { .Cancelled => r.cancelled = true, e => r.why = stop_text(e) }
+            r
+        }
+    }
+}
+priv fn packed_in(items: Vec<Vec<u8>>, to: [u8], name: [u8], format: Format, password: Option<Vec<u8>>, choice: Choice, bins: Bins) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Stop } {
+    if items.len() == 0 { fail Stop.Text(strata.words.t("Nothing to compress")) }
+    let why = name_problem(name)
+    if why != "" { fail Stop.Text(why) }
+    if format == .Rar { fail Stop.Text(strata.words.t("RAR compression is not supported")) }
+    let style = format.style() ?? { fail unfit() }
+    let password = if format.takes_password() { password.clone() } else { Option<Vec<u8>>.None }
+    if password is .Some(p) { if p.len() == 0 { password = .None } }
+    let whole = name.to_vec()
+    add(mut whole, format.ending())
+    let dir = open_folder(to) catch { f => fail Stop.Text(uncreated_archive(to, f)) }
+    defer let_go(dir)
+    why = typed_problem(dir, whole, false)
+    if why != "" { fail Stop.Text(why) }
+    let trash = Trash.new(bins.clone())
+    defer trash.close()
+    let trashes = trash.serves(dir, to)
+    let how = Publishing.New
+    let mode = 0o666 & ~umask_now()
+    if choice == .KeepBoth { how = .Numbered }
+    if choice == .Replace {
+        if there_is(dir, whole, to)? is .Some(s) {
+            if s.kind == .File { mode = s.mode & 0o7777 }
+            if !trashes { let _ = room_for(dir, whole, to)? }
+            how = .Over(s, pin(dir, whole, traits_of(dir), s) catch { f => fail Stop.Text(uncreated_archive(to, f)) })
+        }
+    } else if choice != .KeepBoth && !at(dir, whole).gone() { fail Stop.Text(uncreated_archive(to, .Exists)) }
+    defer match how { .Over(_, fd) => let_go(fd), _ => () }
+
+    let (stage, fd, mark) = open_stage(dir) catch { f => fail Stop.Text(uncreated_archive(to, f)) }
+    let r = try written(items, style, password, fd, mark, mode, how is .Over(_, _) && !trashes)
+    let closed = Files.close(fd)
+    if r is .Ok(_) && closed != 0 { r = .Err(.Text(uncreated_archive(to, .Io(closed)))) }
+    let out = Report { }
+    if r is .Ok(now) {
+        mark = now
+        match try published(mut out, mut trash, dir, to, whole, name, format, stage, mark, how, trashes) { .Ok(_) => (), .Err(e) => r = .Err(e) }
+    }
+    if r is .Err(_) { Job.steady(true); let _ = remove_if(at(dir, stage), mark, false); Job.steady(false) }
+    let _ = (move r)?
+    out.done = items.clone()
+    out
+}
+priv fn there_is(dir: i32, name: [u8], to: [u8]) -> Option<Stat> needs { Files, strata.sys.Sys } fails { Stop } {
+    let s = at(dir, name).stat() catch { Fault.Io(NOENT) => return .None, f => fail Stop.Text(uncreated_archive(to, f)) }
+    if s.folder() { fail Stop.Text(strata.words.t("An archive cannot replace a folder")) }
+    .Some(s)
+}
+/// How the file that is there can wait until its replacement is safe.
+priv fn room_for(dir: i32, name: [u8], to: [u8]) -> Displace needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let d = displacement(dir, false) catch { f => fail Stop.Text(uncreated_archive(to, f)) }
+    d ?? { fail stop_of(unsafe_here(name)) }
+}
+priv fn stop_of(move h: Halt) -> Stop { match move h { .Text(t) => .Text(t), _ => .Cancelled } }
+
+/// Writes the archive into its stage, and answers what it is then. With `durable` something will be
+/// deleted because it is there.
+priv fn written(items: Vec<Vec<u8>>, style: Style, password: Option<Vec<u8>>, fd: i32, own: Mark, mode: u32, durable: bool) -> Mark needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Stop } {
+    // All of them are looked at first, so that nothing is done if one of them can't be packed.
+    let (count, bytes) = (0u64, 0u64)
+    let g = Gather.new(items, own, true)
+    let r = try {
+        while g.take()? is .Some(s) {
+            holds(style, s)?
+            if !s.s.folder() { count += 1; bytes += s.s.size }
+        }
+    }
+    g.close()
+    r?
+    Job.expect(count, bytes)
+    Job.phase(.Working)
+    compress(items, style, password, fd, own, bytes, count)?
+    if Job.cancelled() { fail Stop.Cancelled }
+    let e = Files.chmod(fd, mode)
+    // Where permissions can't be kept, those of the mount are good enough.
+    if e != 0 && !unsupported(e) && e != PERM { fail Stop.Text(strata.words.error(e)) }
+    if durable {
+        Job.phase(.Flushing)
+        let e = Files.sync(fd)
+        if e != 0 { fail Stop.Text(strata.words.error(e)) }
+    }
+    let s = Files.stat_fd(fd) catch { f => fail Stop.Text(fault_text(f)) }
+    s.mark()
+}
+
+priv fn published(mut out: Report, mut trash: Trash, dir: i32, to: [u8], whole: [u8], name: [u8], format: Format, stage: [u8], mark: Mark, how: Publishing, trashes: bool) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let from = at(dir, stage)
+    let used = whole.to_vec()
+    match how {
+        .New => put_new(from, at(dir, whole), mark, to)?
+        .Numbered => {
+            let limit = mount_of(dir).names().limit
+            let n: u64 = 0
+            loop {
+                if Job.cancelled() { fail Stop.Cancelled }
+                match try place_staged(from, at(dir, used), mark) {
+                    .Ok(_) => break
+                    .Err(.Exists) => ()
+                    .Err(f) => fail Stop.Text(uncreated_archive(to, f))
+                }
+                n += 1
+                if n == 10_000 { fail Stop.Text(strata.words.t("No available archive filename")) }
+                used = fit(name, " ($n)", format.ending(), limit, false)
+            }
+        }
+        .Over(was, _) => {
+            let now = there_is(dir, whole, to)?
+            if now is .Some(now) {
+                if !was.mark().unchanged(traits_of(dir), now) { fail Stop.Text(strata.words.t("The target changed while the operation was in progress")) }
+                out.undo = replace_file(mut out, mut trash, dir, to, whole, from, mark, now, trashes)?
+                out.made.push(join_path(to, whole))
+                Job.tell(News.Made(join_path(to, whole)))
+                return
+            }
+            put_new(from, at(dir, whole), mark, to)?
+        }
+    }
+    let path = join_path(to, used)
+    out.made.push(path.clone())
+    let u = Undo { deed: .Copy, made: [path.clone()] }
+    let _ = u.prove(proof_of(dir, to, used))
+    out.undo = .Some(u)
+    Job.tell(News.Made(path))
+}
+priv fn put_new(from: At, target: At, mark: Mark, to: [u8]) needs { Files, Job, strata.sys.Sys } fails { Stop } { let _ = place_staged(from, target, mark) catch { f => fail Stop.Text(uncreated_archive(to, f)) } }
+/// What proves later that nobody changed the archive.
+priv fn proof_of(dir: i32, to: [u8], name: [u8]) -> Record needs { Files } {
+    let r = Record { }
+    let e = r.add_ends(Ends { from: to.to_vec(), to: to.to_vec() })
+    let i = r.add_top(e, name, name, .File, .None)
+    if (try at(dir, name).stat()) is .Ok(s) { r.made(i, s.mark()) }
+    r
+}
+
+/// Puts the archive in the place of a file. That goes to the trash, or where there is none it is
+/// deleted once the archive is on the disk.
+priv fn replace_file(mut out: Report, mut trash: Trash, dir: i32, to: [u8], name: [u8], from: At, mark: Mark, now: Stat, trashes: bool) -> Option<Undo> needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let target = at(dir, name)
+    let path = join_path(to, name)
+    match try trash.take(target, path, .Some(now.mark())) {
+        .Ok(t) => {
+            let _ = publish(from, target, mark) catch { f => fail Stop.Text(strata.words.t1("Could not publish the archive; the original is in Trash: %{error}", "error", fault_detail(f))) }
+            let u = Undo { deed: .Copy }
+            let n = u.prove(proof_of(dir, to, name))
+            u.covered.push(Covered { path, thrown: t.clone(), proof: n, item: 0 })
+            return .Some(u)
+        }
+        .Err(.Unsupported) => if trashes { fail stop_of(trash_refused(dir, name)) }
+        .Err(.Cancelled) => fail Stop.Cancelled
+        .Err(f) => fail Stop.Text(strata.words.t2("Could not move %{name} to Trash: %{error}", "name", seen(name), "error", fault_detail(f)))
+    }
+    let old = now.mark()
+    let how = room_for(dir, name, to)?
+    if how == .Exchange {
+        match exchange_through(from, target, mark) catch { f => fail Stop.Text(uncreated_archive(to, f)) } {
+            .Some(o) => { original_gone(mut out, dir, to, Displaced { place: move o, name: name.to_vec(), mark: old }); return .None }
+            .None => { let can = can_set_aside(dir, false) catch { f => fail Stop.Text(uncreated_archive(to, f)) }; if !can { fail stop_of(unsafe_here(name)) } }
+        }
+    }
+    let a = set_aside(target, old) catch { s => fail match s {
+        .Place(.Unsupported) => stop_of(unsafe_here(name))
+        .Place(f) => Stop.Text(uncreated_archive(to, f))
+        .Stranded(kept, f) => stop_of(kept_aside(name, kept, f))
+    } }
+    if (try publish(from, target, mark)) is .Err(f) {
+        let kept = a.kept()
+        if (try put_back(a, dir, name)) is .Err(_) { fail stop_of(kept_aside(name, kept, f)) }
+        fail Stop.Text(uncreated_archive(to, f))
+    }
+    let m = a.mark
+    original_gone(mut out, dir, to, Displaced { place: a.folder, name: a.name, mark: m })
+    .None
+}
+/// Deletes what was replaced, after the folder with the new name has reached the disk.
+priv fn original_gone(mut out: Report, dir: i32, to: [u8], move d: Displaced) needs { Files, Job, strata.sys.Sys } {
+    Job.steady(true)
+    defer Job.steady(false)
+    Job.phase(.Flushing)
+    let reached = try { let b = Barrier.open(dir, to)?; defer b.drop(); b.reach()? }
+    if reached is .Err(f) {
+        out.says(strata.words.t3("“%{name}” was replaced, but its original could not be removed from “%{kept}”: %{error}", "name", seen(d.name), "kept", seen(d.place.name), "error", flush_text(f)))
+        let_go(d.place.fd)
+        return
+    }
+    let path = join_path(join_path(to, d.place.name), d.name)
+    if d.discard(dir) is .Some(f) { out.kept.push(Kept { path, why: .OriginalStays(f.code()) }) }
+}

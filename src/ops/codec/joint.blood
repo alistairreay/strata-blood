@@ -1,0 +1,198 @@
+/// Streams of deflate that were compressed apart, put together into one.
+namespace strata.ops.codec
+
+/// How many bits a symbol takes with its extra ones, and what it is.
+priv const LETTER: u16 = 0
+priv const MATCH: u16 = 0x100
+priv const LAST: u16 = 0x200
+/// Its code is too long for the table.
+priv const DEEP: u16 = 0x300
+priv const REACH: u64 = 11
+
+priv struct Alphabet { table: [u16; 2048], counts: [u16; 16], sorted: [u16; 288] }
+
+/// `distances` tells which alphabet it is.
+@overflow(wrap)
+priv fn Alphabet.of(lengths: [u8], distances: bool) -> Alphabet {
+    let c = Alphabet { table: [DEEP; 2048], counts: [0; 16], sorted: [0; 288] }
+    for l in lengths { c.counts[l.to_u64()] += 1 }
+    c.counts[0] = 0
+    let first: [u16; 17] = [0; 17]
+    let next: [u32; 17] = [0; 17]
+    for i in 1..16 { first[i + 1] = first[i] + c.counts[i]; next[i + 1] = (next[i] + c.counts[i].to_u32()) << 1 }
+    for s in 0..lengths.len() {
+        let l = lengths[s].to_u64()
+        if l == 0 { continue }
+        c.sorted[first[l].to_u64()] = s.to_u16()
+        first[l] += 1
+        let code = next[l]
+        next[l] += 1
+        if l > REACH { continue }
+        let entry = l.to_u16() + meaning(s, distances)
+        let i = std.compress.deflate.reverse_bits(code, l).to_u64()
+        while i < 2048 { c.table[i] = entry; i += 1u64 << l }
+    }
+    c
+}
+@inline
+priv fn meaning(symbol: u64, distances: bool) -> u16 {
+    if distances { return if symbol < 30 { std.compress.deflate.DIST_EXTRA[symbol].to_u16() } else { 0 } }
+    if symbol < 256 { return LETTER }
+    if symbol == 256 { return LAST }
+    MATCH + (if symbol < 286 { std.compress.deflate.LENGTH_EXTRA[symbol - 257].to_u16() } else { 0 })
+}
+/// The same as the table for a symbol whose code is long.
+@inline(never)
+@overflow(wrap)
+priv fn Alphabet.deep(c: Alphabet, bits: u64, distances: bool) -> u16 {
+    let (code, first, at) = (0u32, 0u32, 0u32)
+    for l in 1..16u64 {
+        code = (code << 1) | ((bits >> (l - 1)) & 1).to_u32()
+        let n = c.counts[l].to_u32()
+        first <<= 1
+        if code - first < n { return l.to_u16() + meaning(c.sorted[(at + code - first).to_u64()].to_u64(), distances) }
+        at += n
+        first += n
+    }
+    LAST
+}
+
+@inline
+priv fn ahead(d: [u8], at: u64) -> u64 { std.bytes.load_u64_le(d, at >> 3) >> (at & 7) }
+
+/// Turns a complete stream, which is all of `d` behind `from`, into one that another can follow. False
+/// if it isn't what it should be.
+@overflow(wrap)
+pub fn go_on(mut d: Vec<u8>, from: u64) -> bool {
+    let size = d.len() * 8
+    d.push_u64_le(0)
+    let end = last_block(d, from * 8, size)
+    d.truncate(size >> 3)
+    let (head, stop) = end ?? { return false }
+    if (stop + 7) >> 3 != size >> 3 { return false }
+    d[head >> 3] = d[head >> 3] & ~(1u8 << (head & 7).to_u8())
+    // An empty piece that isn't compressed ends at a whole byte.
+    if stop & 7 == 0 || stop & 7 > 5 { d.push(0) }
+    d.push_bytes([0u8, 0, 0xff, 0xff])
+    true
+}
+/// Where the last block begins, and where it ends. There are eight bytes behind the stream.
+@inline(never)
+@overflow(wrap)
+priv fn last_block(d: [u8], begin: u64, size: u64) -> Option<(u64, u64)> {
+    let at = begin
+    while at < size {
+        let head = at
+        let bits = ahead(d, at)
+        let last = bits & 1 == 1
+        at += 3
+        match (bits >> 1) & 3 {
+            0 => {
+                at = (at + 7) & ~7
+                if at + 32 > size { return .None }
+                at += 32 + (ahead(d, at) & 0xffff) * 8
+            }
+            1 => {
+                let l = [8u8; 288]
+                for i in 144..256 { l[i] = 9 }
+                for i in 256..280 { l[i] = 7 }
+                at = symbols_end(d, at, size, .of(l, false), .of([5u8; 30], true)) ?? { return .None }
+            }
+            2 => {
+                let letters = 257 + ((bits >> 3) & 31)
+                let distances = 1 + ((bits >> 8) & 31)
+                let n = 4 + ((bits >> 13) & 15)
+                at += 14
+                let small = [0u8; 19]
+                for i in 0..n { small[std.compress.deflate.CL_ORDER[i].to_u64()] = (ahead(d, at) & 7).to_u8(); at += 3 }
+                let c = Alphabet.of(small, false)
+                let l = [0u8; 320]
+                let i: u64 = 0
+                while i < letters + distances {
+                    if at >= size { return .None }
+                    let b = ahead(d, at)
+                    let e = c.table[b & 2047]
+                    if e >= MATCH { return .None }
+                    at += e.to_u64()
+                    // The table has only lengths; which symbol it is needs the code.
+                    let s = c.symbol(b, e.to_u64())
+                    b >>= e.to_u64()
+                    if s < 16 { l[i] = s.to_u8(); i += 1; continue }
+                    let (value, times, more) = if s == 16 { (if i > 0 { l[i - 1] } else { 0 }, 3 + (b & 3), 2u64) } else if s == 17 { (0u8, 3 + (b & 7), 3u64) } else { (0u8, 11 + (b & 127), 7u64) }
+                    at += more
+                    if i + times > letters + distances { return .None }
+                    for _ in 0..times { l[i] = value; i += 1 }
+                }
+                at = symbols_end(d, at, size, .of(l[..letters], false), .of(l[letters..letters + distances], true)) ?? { return .None }
+            }
+            _ => return .None
+        }
+        if last { return if at <= size { .Some((head, at)) } else { .None } }
+    }
+    .None
+}
+@overflow(wrap)
+priv fn Alphabet.symbol(c: Alphabet, bits: u64, length: u64) -> u64 {
+    let (code, first, at) = (0u32, 0u32, 0u32)
+    for l in 1..length + 1 {
+        code = (code << 1) | ((bits >> (l - 1)) & 1).to_u32()
+        first <<= 1
+        if l == length { return c.sorted[(at + code - first).to_u64()].to_u64() }
+        at += c.counts[l].to_u32()
+        first += c.counts[l].to_u32()
+    }
+    0
+}
+@inline(never)
+@overflow(wrap)
+priv fn symbols_end(d: [u8], begin: u64, size: u64, letters: Alphabet, distances: Alphabet) -> Option<u64> {
+    let at = begin
+    while at < size {
+        let b = ahead(d, at)
+        let e = letters.table[b & 2047]
+        if e < MATCH {
+            // Often there are more of them.
+            let used = e.to_u64()
+            e = letters.table[(b >> used) & 2047]
+            if e < MATCH { at += used + e.to_u64(); continue }
+            at += used
+            b >>= used
+        }
+        if e >= DEEP { e = letters.deep(b, false); if e < MATCH { at += e.to_u64(); continue } }
+        let used = (e & 0xff).to_u64()
+        at += used
+        if e >= LAST { return .Some(at) }
+        // Both codes and both extras come to 48 bits at most, and up to 15 were taken before.
+        b = ahead(d, at)
+        let f = distances.table[b & 2047]
+        if f >= DEEP { f = distances.deep(b, true); if f >= LAST { return .None } }
+        at += (f & 0xff).to_u64()
+    }
+    .None
+}
+
+/// The checksum of two pieces of data after another, from those of each and the length of the second.
+@overflow(wrap)
+pub fn crc_of_both(a: u32, b: u32, second: u64) -> u32 {
+    // In the field of polynomials that the checksum is made with: `a` times x to the 8 * `second`.
+    let power = 0x4000_0000u32
+    for _ in 0..3 { power = product(power, power) }
+    let shift = 0x8000_0000u32
+    let n = second
+    while n > 0 {
+        if n & 1 == 1 { shift = product(power, shift) }
+        n >>= 1
+        power = product(power, power)
+    }
+    product(shift, a) ^ b
+}
+@overflow(wrap)
+priv fn product(a: u32, b: u32) -> u32 {
+    let out = 0u32
+    let v = b
+    for i in 0..32u32 {
+        if a & (0x8000_0000u32 >> i) != 0 { out ^= v }
+        v = if v & 1 == 1 { (v >> 1) ^ 0xedb8_8320 } else { v >> 1 }
+    }
+    out
+}

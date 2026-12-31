@@ -1,0 +1,656 @@
+/// Compressing on several threads: each takes some small files, or a piece of a large one, and what
+/// they make of them is written in the order of the files.
+namespace strata.ops
+
+@derive(Copy, Eq)
+pub enum Style { Zip, Seven, Tar, TarGz }
+/// How much one thread takes at a time.
+priv fn Style.piece(s: Style) -> u64 { if s == .Seven { strata.ops.codec.PIECE } else { 1 << 20 } }
+
+/// A piece of a file that is too large to be taken whole. All pieces have the same size but the last.
+@derive(Copy)
+priv struct Part { large: u64, fd: i32, at: u64, bytes: u64, size: u64, compact: bool }
+priv fn Part.first(p: Part) -> bool { p.at == 0 }
+priv fn Part.last(p: Part) -> bool { p.at + p.bytes == p.size }
+
+/// What a thread takes: files, folders and links, or one piece, with its file if it is the first.
+priv struct Load { number: u64, sources: Vec<Source> = Vec.new(), part: Option<Part> = Option.None }
+
+/// Where the threads get their loads from, one at a time.
+priv struct Intake {
+    from: Gather,
+    piece: u64,
+    /// It did not fit into the last load.
+    waits: Option<Source> = Option.None,
+    now: Option<Part> = Option.None,
+    /// Large files: open, and how many pieces of them are still to be read.
+    large: Vec<(i32, u64)> = Vec.new(),
+    number: u64 = 0,
+    over: bool = false,
+}
+priv fn Intake.take(mut i: Intake) -> Option<Load> needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if i.over { return .None }
+    let l = Load { number: i.number }
+    if i.now is .Some(p) {
+        let next = Part { at: p.at + p.bytes, bytes: std.num.min(i.piece, p.size - p.at - p.bytes), ..p }
+        i.now = if next.last() { Option<Part>.None } else { .Some(next) }
+        l.part = .Some(next)
+        i.number += 1
+        return .Some(l)
+    }
+    let (bytes, files) = (0u64, 0u64)
+    while bytes < i.piece && files < 32 && l.sources.len() < 512 {
+        let s = i.waits.take()
+        if s is .None { s = i.from.take()? }
+        let s = s ?? { i.over = true; break }
+        if s.fd >= 0 && s.s.size > i.piece {
+            if l.sources.len() > 0 { i.waits = .Some(s); break }
+            let p = Part { large: i.large.len(), fd: s.fd, at: 0, bytes: i.piece, size: s.s.size, compact: is_compact(s.path) }
+            i.large.push((s.fd, (s.s.size + i.piece - 1) / i.piece))
+            i.now = .Some(p)
+            l.part = .Some(p)
+            l.sources.push(s)
+            break
+        }
+        bytes += s.s.size
+        if s.fd >= 0 { files += 1 }
+        l.sources.push(s)
+    }
+    if l.sources.len() == 0 { return .None }
+    i.number += 1
+    .Some(l)
+}
+/// A piece of it was read.
+priv fn Intake.read(mut i: Intake, large: u64) needs { Files } {
+    i.large[large].1 -= 1
+    if i.large[large].1 == 0 { let_go(i.large[large].0) }
+}
+priv fn Intake.close(mut i: Intake) needs { Files } {
+    if i.waits.take() is .Some(s) { let_go(s.fd) }
+    for l in i.large { if l.1 > 0 { let_go(l.0) } }
+    i.from.close()
+}
+
+/// Files that can still be made smaller go first, so that they become one block.
+priv fn Load.sort(mut l: Load) {
+    let (first, last): (Vec<Source>, Vec<Source>) = (Vec.new(), Vec.new())
+    for s in l.sources { if is_compact(s.path) { last.push(s.clone()) } else { first.push(s.clone()) } }
+    for s in last { first.push(s.clone()) }
+    l.sources = first
+}
+
+/// What became of a load.
+pub struct Packed {
+    pub bytes: Vec<u8> = Vec.new(),
+    /// Of the bytes before they were compressed.
+    pub raw: u64 = 0,
+    pub crc: u32 = 0,
+    /// How much of them is of files, and how many files and links are finished with it.
+    pub moved: u64 = 0,
+    pub items: u64 = 0,
+    pub filed: Vec<Filed> = Vec.new(),
+    pub blocks: Vec<Pack7> = Vec.new(),
+    priv part: Option<Part> = Option.None,
+    pub seal: Option<Lock> = Option.None,
+}
+/// What the pieces of a large file are encrypted with, one after the other.
+pub enum Lock { Zip(strata.ops.codec.Sealed, Vec<u8>), Seven(strata.ops.codec.Chained) }
+
+/// What a thread keeps from one load to the next.
+priv struct Tools {
+    raw: Vec<u8> = Vec.new(),
+    /// Where the bytes of each source end in it.
+    ends: Vec<u64> = Vec.new(),
+    small: Vec<u8> = Vec.new(),
+    deflate: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new(),
+    squeeze: strata.ops.codec.Squeezer = strata.ops.codec.Squeezer.new(),
+}
+
+/// What waits to be written, and why it all stops.
+priv struct Queue { ready: Vec<Option<Packed>>, next: u64 = 0, busy: bool = false, stop: Option<Stop> = Option.None, stopped: u64 = std.u64.MAX, spare: Vec<Vec<u8>> = Vec.new() }
+
+pub struct Secret { pub password: Vec<u8>, pub key: [u8; 32] = [0; 32], pub salt: Vec<u8> = Vec.new() }
+
+pub linear struct Press {
+    style: Style,
+    secret: Option<Secret>,
+    /// The disk has a head: it is read by one at a time, in order.
+    turns: bool,
+    workers: u64,
+    intake: std.sync.Mutex<Intake>,
+    queue: std.sync.Mutex<Queue>,
+    outlet: std.sync.Mutex<Outlet>,
+    /// How many more loads may be taken before the first of them is written.
+    room: std.sync.Semaphore,
+}
+
+/// How many threads there is memory for.
+priv fn enough(style: Style, bytes: u64, items: u64) -> u64 needs { Files } {
+    if style == .Tar { return 1 }
+    let available: u64 = 0
+    let text = Files.text(b"/proc/meminfo")
+    let at = std.bytes.find(text, 0, text.len(), b"MemAvailable:")
+    if at < text.len() {
+        let i = at + 13
+        while i < text.len() && (text[i] == ' ' || (text[i] >= '0' && text[i] <= '9')) { if text[i] != ' ' { available = available * 10 + (text[i] - '0').to_u64() }; i += 1 }
+        available *= 1024
+    }
+    let modest: u64 = 128 << 20
+    let budget = if at == text.len() { modest } else { std.num.max(available / 4, std.num.min(modest, available / 2)) }
+    let (most, each): (u64, u64) = if style == .Seven { (1 << 30, 36 << 20) } else { (256 << 20, 6 << 20) }
+    let n = std.num.min(std.num.min(Files.cores(), 16), std.num.min(budget, most) / each)
+    std.num.max(std.num.min(n, bytes / style.piece() + items / 32 + 1), 1)
+}
+
+/// Writes an archive of `items` to `fd`, which is an empty file. `own` is this file's mark, and
+/// `bytes` and `count` are what there is to do, more or less.
+pub fn compress(items: Vec<Vec<u8>>, style: Style, password: Option<Vec<u8>>, fd: i32, own: Mark, bytes: u64, count: u64) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Stop } {
+    let secret = Option<Secret>.None
+    if password is .Some(p) {
+        let salt = std.Vec.zeroed_u8(16)
+        Files.random(mut salt.view_of_mut())
+        let s = Secret { password: p.clone(), salt }
+        if style == .Seven { s.key = strata.ops.codec.seven_key(p, s.salt, ROUNDS_7Z) catch { _ => fail unfit() } }
+        secret = .Some(s)
+    }
+    let turns = false
+    for i in items { let (up, _) = split_path(i); if (try open_folder(up)) is .Ok(dir) { turns = turns || is_rotational(dir); let_go(dir) } }
+    let workers = enough(style, bytes, count)
+    let ready: Vec<Option<Packed>> = []
+    for _ in 0..workers * 2 { ready.push(Option<Packed>.None) }
+    let outlet = Outlet.new(style, fd, if secret is .Some(s) { s.salt.clone() } else { Vec.new() })?
+    let p = Press {
+        style, turns, workers, secret,
+        intake: std.sync.Mutex.new(Intake { from: Gather.new(items, own, false), piece: style.piece() }),
+        queue: std.sync.Mutex.new(Queue { ready }),
+        outlet: std.sync.Mutex.new(outlet),
+        room: std.sync.Semaphore.new(workers * 2),
+    }
+    if workers > 1 { std.tasks.parallel_for(workers, { _ => p.work() }) } else { p.work() }
+    let r = try p.end()
+    p.drop()
+    r?
+}
+priv fn Press.end(p: Press) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    std.sync.Mutex.with(p.intake, { mut i => i.close() })
+    let stop = std.sync.Mutex.with(p.queue, { mut q => q.stop.take() })
+    if stop is .Some(s) { fail s }
+    if Job.cancelled() { fail Stop.Cancelled }
+    std.sync.Mutex.with(p.outlet, { mut o => try o.end(p.secret) })?
+}
+priv fn Press.drop(move p: Press) {
+    let Press { intake, queue, outlet, room, .. } = move p
+    let _ = std.sync.Mutex.into_inner(move intake)
+    let _ = std.sync.Mutex.into_inner(move queue)
+    let _ = std.sync.Mutex.into_inner(move outlet)
+    let _ = move room
+}
+
+priv fn Press.work(p: Press) needs { Files, Job, strata.sys.Sys } {
+    let t = Tools { }
+    loop {
+        p.room.acquire(1)
+        match p.step(mut t) {
+            .More => ()
+            .Over => { p.room.release(1); return }
+            .Stopped => { p.room.release(p.workers); return }
+        }
+    }
+}
+priv fn Press.taken(p: Press, mut i: Intake, mut t: Tools) -> Option<Load> needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let l = i.take()? ?? { return .None }
+    if p.style == .Seven { l.sort() }
+    if p.turns { fetch(p.style, mut t, l)? }
+    .Some(l)
+}
+@derive(Copy, Eq)
+priv enum Next { More, Over, Stopped }
+/// Does one load.
+priv fn Press.step(p: Press, mut t: Tools) -> Next needs { Files, Job, strata.sys.Sys } {
+    if std.sync.Mutex.with(p.queue, { mut q => q.stop is .Some(_) }) { return .Stopped }
+    if Job.cancelled() { p.stop(std.u64.MAX - 1, .Cancelled); return .Stopped }
+    let taken = std.sync.Mutex.with(p.intake, { mut i => try p.taken(mut i, mut t) })
+    let l = match move taken { .Ok(.Some(l)) => l, .Ok(.None) => return .Over, .Err(s) => { p.stop(std.u64.MAX - 1, s); return .Stopped } }
+    let spare = std.sync.Mutex.with(p.queue, { mut q => q.spare.try_pop() }) ?? Vec.new()
+    let number = l.number
+    let made = try {
+        if !p.turns { fetch(p.style, mut t, l)? }
+        p.pressed(mut t, l, move spare)?
+    }
+    // Also when it failed, or else the file stays open.
+    if l.part is .Some(x) { std.sync.Mutex.with(p.intake, { mut i => i.read(x.large) }) }
+    match move made {
+        .Ok(x) => if p.hand_in(number, move x) { .More } else { .Stopped }
+        .Err(s) => { p.stop(number, s); .Stopped }
+    }
+}
+/// Of several failures the first in the order of the files counts.
+priv fn Press.stop(p: Press, number: u64, move s: Stop) {
+    let why = Option<Stop>.Some(s)
+    std.sync.Mutex.with(p.queue, { mut q => if number < q.stopped { q.stopped = number; q.stop = why.take() } })
+}
+/// Writes it if it is its turn, and all that waited for it. False if that failed.
+priv fn Press.hand_in(p: Press, number: u64, move x: Packed) -> bool needs { Files, Job, strata.sys.Sys } {
+    let given = Option<Packed>.Some(x)
+    let mine = std.sync.Mutex.with(p.queue, { mut q =>
+        let slot = number % q.ready.len()
+        q.ready[slot] = given.take()
+        if q.busy { false } else { q.busy = true; true }
+    })
+    if !mine { return true }
+    loop {
+        let next = std.sync.Mutex.with(p.queue, { mut q =>
+            let slot = q.next % q.ready.len()
+            let x = if q.stop is .Some(_) { Option<Packed>.None } else { q.ready[slot].take() }
+            if x is .None { q.busy = false } else { q.next += 1 }
+            x
+        }) ?? { return true }
+        let (moved, items) = (next.moved, next.items)
+        let r = std.sync.Mutex.with(p.outlet, { mut o => try o.add(mut next) })
+        if r is .Err(s) { p.stop(number, s); std.sync.Mutex.with(p.queue, { mut q => q.busy = false }); return false }
+        Job.moved(moved)
+        Job.finished(items)
+        let used = Option<Vec<u8>>.Some(move next.bytes)
+        std.sync.Mutex.with(p.queue, { mut q => if used.take() is .Some(v) { v.clear(); q.spare.push(v) } })
+        p.room.release(1)
+    }
+}
+
+priv fn changed_meanwhile(path: [u8]) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t1("%{name} changed while it was being copied", "name", seen(path))) }
+/// Adds what is in a file from `at` on, `bytes` at most.
+priv fn read_in(fd: i32, mut out: Vec<u8>, at: u64, bytes: u64) -> u64 needs { Files } fails { Fault } {
+    let from = out.len()
+    out.resize_u8(from + bytes, 0)
+    let got: u64 = 0
+    while got < bytes {
+        let n = Files.read_at(fd, mut out[from + got..from + bytes], at + got) catch { Fault.Io(INTR) => continue, f => { out.truncate(from + got); fail f } }
+        if n == 0 { break }
+        got += n
+    }
+    out.truncate(from + got)
+    got
+}
+/// A file that grows while it is read is followed this far.
+priv const GROWTH: u64 = 16 << 20
+/// All of a file, which had `size` bytes when it was opened. Some that the kernel makes say 0.
+priv fn read_all_of(fd: i32, mut out: Vec<u8>, size: u64) needs { Files, Job } fails { Fault } {
+    let got = read_in(fd, mut out, 0, size + 1)?
+    if got <= size { return }
+    while got < size + GROWTH {
+        go_on()?
+        let n = read_in(fd, mut out, got, 65536)?
+        if n == 0 { return }
+        got += n
+    }
+}
+/// Reads what a load needs, and closes its files. Tar gets its headers right between them.
+priv fn fetch(style: Style, mut t: Tools, l: Load) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let tar = style == .Tar || style == .TarGz
+    t.raw.clear()
+    t.ends.clear()
+    if l.part is .Some(p) {
+        let path = if l.sources.len() > 0 { l.sources[0].path.clone() } else { Vec.new() }
+        if tar && p.first() {
+            t.raw.resize_u8(tar_header_size(path.len(), 0), 0)
+            tar_header(mut t.raw, 0, path, b"", l.sources[0].s, p.size)
+        }
+        let got = read_in(p.fd, mut t.raw, p.at, p.bytes) catch { f => fail not_packed(path, fault_text(f)) }
+        if tar {
+            // Its size is written already.
+            if got != p.bytes { fail Stop.Text(strata.words.t("The target changed while the operation was in progress")) }
+            t.raw.resize_u8(t.raw.len() + whole_blocks(got) - got, 0)
+        } else if p.last() && got == p.bytes { let _ = read_in(p.fd, mut t.raw, p.size, 1 << 20) catch { f => fail not_packed(path, fault_text(f)) } }
+        return
+    }
+    let failed = Option<Stop>.None
+    for s in l.sources {
+        if failed is .None { if (try fetch_one(tar, mut t.raw, s)) is .Err(f) { failed = .Some(if f == Fault.Cancelled { .Cancelled } else { not_packed(s.path, fault_text(f)) }) } }
+        let_go(s.fd)
+        t.ends.push(t.raw.len())
+    }
+    if failed is .Some(e) { fail e }
+}
+priv fn fetch_one(tar: bool, mut out: Vec<u8>, s: Source) needs { Files, Job } fails { Fault } {
+    if !tar { if s.fd >= 0 { read_all_of(s.fd, mut out, s.s.size)? }; return }
+    let from = out.len()
+    let path = s.path.clone()
+    if s.s.folder() { path.push('/') }
+    let head = tar_header_size(path.len(), s.target.len())
+    out.resize_u8(from + head, 0)
+    if s.fd >= 0 { read_all_of(s.fd, mut out, s.s.size)? }
+    let size = out.len() - from - head
+    tar_header(mut out, from, path, s.target, s.s, size)
+    out.resize_u8(from + head + whole_blocks(size), 0)
+}
+
+/// Deflate at the level that all programs use by default, as good as theirs.
+priv const LEVEL: u8 = 6
+/// Adds `d` as deflate that says it goes on, unless it is the `last` piece.
+priv fn deflate(d: [u8], last: bool, plain: bool, mut s: std.compress.deflate.CompressScratch, mut out: Vec<u8>) fails { Stop } {
+    let from = out.len()
+    if !plain {
+        let _ = std.compress.deflate.deflate_level_with_scratch_into(d, LEVEL, mut s, mut out)
+        if last || strata.ops.codec.go_on(mut out, from) { return }
+        out.truncate(from)
+    }
+    // As it is, with five bytes before each piece.
+    let i: u64 = 0
+    loop {
+        let n = std.num.min(d.len() - i, 65535)
+        out.push(if last && i + n == d.len() { 1 } else { 0 })
+        out.push_u16_le(n.to_u16())
+        out.push_u16_le(~(n.to_u16()))
+        out.push_bytes(d[i..i + n])
+        i += n
+        if i == d.len() { return }
+    }
+}
+
+/// Compresses what was fetched.
+priv fn Press.pressed(p: Press, mut t: Tools, l: Load, move out: Vec<u8>) -> Packed needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let x = Packed { bytes: out, part: l.part }
+    let plain = true
+    if l.part is .Some(part) {
+        x.moved = part.bytes
+        x.items = if part.last() { 1 } else { 0 }
+        plain = part.compact
+    } else {
+        for s in l.sources {
+            x.moved += s.s.size
+            if !s.s.folder() { x.items += 1 }
+            if s.fd >= 0 && s.s.size > 0 && !is_compact(s.path) { plain = false }
+        }
+        // Headers alone get smaller, too.
+        if x.moved < 65536 { plain = false }
+    }
+    match p.style {
+        .Tar => std.mem.swap(mut x.bytes, mut t.raw)
+        .TarGz => {
+            x.raw = t.raw.len()
+            x.crc = std.hash.crc32(t.raw)
+            deflate(t.raw, false, plain, mut t.deflate, mut x.bytes)?
+        }
+        .Zip => if l.part is .Some(part) { p.zip_part(mut x, mut t, l, part)? } else { p.zip_files(mut x, mut t, l)? }
+        .Seven => if l.part is .Some(part) { p.seven_part(mut x, mut t, l, part)? } else { p.seven_files(mut x, mut t, l)? }
+    }
+    x
+}
+
+/// A name for formats that hold only UTF-8.
+priv fn text_name(path: [u8], style: Style) needs { strata.sys.Sys } fails { Stop } {
+    if std.bytes.is_valid_utf8(path) { return }
+    fail Stop.Text(strata.words.t1(if style == .Zip { "ZIP cannot preserve the non-UTF-8 name of %{path}. Use TAR instead." } else { "7z cannot preserve the non-UTF-8 name of %{path}. Use TAR instead." }, "path", seen(path)))
+}
+/// Whether this format can hold an item at all.
+pub fn holds(style: Style, s: Source) needs { strata.sys.Sys } fails { Stop } {
+    if style == .Tar || style == .TarGz { return }
+    text_name(s.path, style)?
+    if s.s.kind != .Link { return }
+    if style == .Seven { fail Stop.Text(strata.words.t1("7z compression does not support symbolic links: %{path}. Use ZIP or TAR instead.", "path", seen(s.path))) }
+    if !std.bytes.is_valid_utf8(s.target) { fail Stop.Text(strata.words.t1("ZIP cannot preserve the non-UTF-8 link target of %{path}. Use TAR instead.", "path", seen(s.path))) }
+}
+
+/// Opens the lock of a member, whose first bytes `salt` and `check` go before it.
+priv fn zip_lock(k: Secret) -> (strata.ops.codec.Sealed, Vec<u8>) needs { Files } fails { Stop } {
+    let head = std.Vec.zeroed_u8(16)
+    Files.random(mut head.view_of_mut())
+    let s = strata.ops.codec.Sealed.new(k.password, head, 32) catch { _ => fail Stop.Foreign }
+    head.push_bytes(s.check)
+    (move s, head)
+}
+priv fn Press.zip_files(p: Press, mut x: Packed, mut t: Tools, l: Load) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let from: u64 = 0
+    for i in 0..l.sources.len() {
+        let s = l.sources[i].clone()
+        holds(.Zip, s)?
+        let folder = s.s.folder()
+        let f = Filed { name: s.path.clone(), s: s.s, at: x.bytes.len(), locked: !folder && !(p.secret is .None) }
+        if folder { f.name.push('/') }
+        if f.name.len() > 65535 { fail not_packed(s.path, strata.words.t("The name is too long")) }
+        let d = if s.s.kind == .Link { s.target.view_of() } else { t.raw.view_range(from, t.ends[i]) }
+        from = t.ends[i]
+        f.size = d.len()
+        f.crc = std.hash.crc32(d)
+        t.small.clear()
+        if s.fd >= 0 && d.len() > 0 && !is_compact(s.path) {
+            let _ = std.compress.deflate.deflate_level_with_scratch_into(d, LEVEL, mut t.deflate, mut t.small)
+            f.smaller = t.small.len() < d.len()
+        }
+        if !f.smaller { t.small.clear(); t.small.push_bytes(d) }
+        f.packed = t.small.len() + (if f.locked { 28 } else { 0 })
+        f.header(mut x.bytes, false)
+        if f.locked {
+            if p.secret is .Some(k) {
+                let (seal, head) = zip_lock(k)?
+                seal.lock(mut t.small.view_of_mut())
+                x.bytes.push_bytes(head)
+                x.bytes.push_bytes(t.small)
+                x.bytes.push_bytes(seal.seal())
+            }
+        } else { x.bytes.push_bytes(t.small) }
+        x.filed.push(f)
+        if i % 16 == 15 && Job.cancelled() { fail Stop.Cancelled }
+    }
+}
+priv fn Press.zip_part(p: Press, mut x: Packed, mut t: Tools, l: Load, part: Part) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if part.first() {
+        let s = l.sources[0].clone()
+        holds(.Zip, s)?
+        if s.path.len() > 65535 { fail not_packed(s.path, strata.words.t("The name is too long")) }
+        if p.secret is .Some(k) { let (seal, head) = zip_lock(k)?; x.seal = .Some(.Zip(move seal, head)) }
+        x.filed.push(Filed { name: s.path.clone(), s: s.s, smaller: !part.compact, locked: x.seal is .Some(_) })
+    }
+    x.raw = t.raw.len()
+    x.crc = std.hash.crc32(t.raw)
+    if part.compact { x.bytes.push_bytes(t.raw) } else { deflate(t.raw, part.last(), false, mut t.deflate, mut x.bytes)? }
+}
+
+/// Adds `d` as LZMA2, without its end.
+priv fn squeezed(mut s: strata.ops.codec.Squeezer, d: [u8], mut out: Vec<u8>) needs { Job } fails { Stop } {
+    let i: u64 = 0
+    while i < d.len() {
+        let n = std.num.min(d.len() - i, strata.ops.codec.PIECE)
+        s.begin(n)
+        while s.more(d[i..i + n], mut out) { if Job.cancelled() { fail Stop.Cancelled } }
+        i += n
+    }
+}
+priv fn seven_lock(k: Secret) -> (strata.ops.codec.Chained, Vec<u8>) needs { Files } {
+    let start = std.Vec.zeroed_u8(16)
+    Files.random(mut start.view_of_mut())
+    (strata.ops.codec.Chained.new(k.key, start, true), start)
+}
+/// Makes a block of `d` and adds it.
+priv fn seven_block(secret: Option<Secret>, mut s: strata.ops.codec.Squeezer, d: [u8], smaller: bool, mut out: Vec<u8>) -> Pack7 needs { Files, Job } fails { Stop } {
+    let b = Pack7 { smaller, size: d.len() }
+    let from = out.len()
+    if smaller { squeezed(mut s, d, mut out)?; out.push(0) } else { out.push_bytes(d) }
+    b.packed = out.len() - from
+    if secret is .Some(k) {
+        let (lock, start) = seven_lock(k)
+        out.resize_u8(from + (b.packed + 15) / 16 * 16, 0)
+        lock.lock(mut out[from..])
+        b.start = .Some(start)
+    }
+    b.stored = out.len() - from
+    b
+}
+priv fn Press.seven_files(p: Press, mut x: Packed, mut t: Tools, l: Load) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    // Those that were sorted first, and the others.
+    let middle: u64 = 0
+    let from: u64 = 0
+    let blocks: [(Vec<u64>, Vec<u32>); 2] = [(Vec.new(), Vec.new()), (Vec.new(), Vec.new())]
+    for i in 0..l.sources.len() {
+        let s = l.sources[i].clone()
+        holds(.Seven, s)?
+        let d = t.raw.view_range(from, t.ends[i])
+        let k: u64 = if is_compact(s.path) { 1 } else { 0 }
+        from = t.ends[i]
+        if k == 0 { middle = from }
+        x.filed.push(Filed { name: s.path.clone(), s: s.s, size: d.len() })
+        if d.len() > 0 { blocks[k].0.push(d.len()); blocks[k].1.push(std.hash.crc32(d)) }
+    }
+    for k in 0..2u64 {
+        if blocks[k].0.len() == 0 { continue }
+        let d = if k == 0 { t.raw.view_range(0, middle) } else { t.raw.view_range(middle, from) }
+        let b = seven_block(p.secret, mut t.squeeze, d, k == 0, mut x.bytes)?
+        b.sizes = blocks[k].0.clone()
+        b.crcs = blocks[k].1.clone()
+        x.blocks.push(b)
+    }
+}
+priv fn Press.seven_part(p: Press, mut x: Packed, mut t: Tools, l: Load, part: Part) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if part.first() {
+        let s = l.sources[0].clone()
+        holds(.Seven, s)?
+        x.filed.push(Filed { name: s.path.clone(), s: s.s })
+        let b = Pack7 { smaller: !part.compact }
+        if p.secret is .Some(k) { let (lock, start) = seven_lock(k); b.start = .Some(start); x.seal = .Some(.Seven(move lock)) }
+        x.blocks.push(b)
+    }
+    x.raw = t.raw.len()
+    x.crc = std.hash.crc32(t.raw)
+    if part.compact { x.bytes.push_bytes(t.raw) } else { squeezed(mut t.squeeze, t.raw, mut x.bytes)?; if part.last() { x.bytes.push(0) } }
+}
+
+/// A large file that is being written, piece by piece.
+priv struct Big {
+    f: Filed,
+    block: Option<Pack7>,
+    lock: Option<Lock>,
+    /// Where it begins in the archive, with its header, and its contents.
+    begin: u64,
+    body: u64 = 0,
+    /// Bytes that wait for more, as only whole blocks can be encrypted.
+    rest: Vec<u8> = Vec.new(),
+    /// A piece had less than it should have.
+    short: bool = false,
+}
+
+/// The archive as far as it is written.
+pub struct Outlet {
+    style: Style,
+    fd: i32,
+    at: u64 = 0,
+    salt: Vec<u8>,
+    directory: Directory = Directory { },
+    listing: Listing7 = Listing7 { },
+    raw: u64 = 0,
+    crc: u32 = 0,
+    big: Option<Big> = Option.None,
+}
+priv fn Outlet.new(style: Style, fd: i32, move salt: Vec<u8>) -> Outlet needs { Files, strata.sys.Sys } fails { Stop } {
+    let o = Outlet { style, fd, salt }
+    if style == .TarGz { o.write([0x1fu8, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3])? }
+    if style == .Seven { o.write([0u8; 32])? }
+    o
+}
+priv fn Outlet.write(mut o: Outlet, d: [u8]) needs { Files, strata.sys.Sys } fails { Stop } {
+    write_all(o.fd, d, o.at) catch { f => fail Stop.Text(fault_text(f)) }
+    o.at += d.len()
+}
+priv fn Outlet.add(mut o: Outlet, mut x: Packed) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if x.part is .Some(p) { if o.style == .Zip || o.style == .Seven { return o.add_part(mut x, p)? } }
+    let from = o.at
+    o.write(x.bytes)?
+    match o.style {
+        .Tar => ()
+        .TarGz => { o.crc = strata.ops.codec.crc_of_both(o.crc, x.crc, x.raw); o.raw += x.raw }
+        .Zip => for f in x.filed { o.directory.add(f, from + f.at) }
+        .Seven => {
+            for f in x.filed { o.listing.add(f.name, f.s, f.size) }
+            for b in x.blocks { o.listing.blocks.push(b.clone()) }
+        }
+    }
+}
+priv fn Outlet.add_part(mut o: Outlet, mut x: Packed, p: Part) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if p.first() {
+        let f = x.filed[0].clone()
+        let b = Big { f, begin: o.at, block: if x.blocks.len() > 0 { .Some(x.blocks[0].clone()) } else { .None }, lock: x.seal.take() }
+        if o.style == .Zip {
+            // Written again when all is known.
+            let head: Vec<u8> = []
+            b.f.header(mut head, is_wide(p.size))
+            o.write(head)?
+        }
+        b.body = o.at
+        if b.lock is .Some(.Zip(_, head)) { o.write(head)? }
+        o.big = .Some(b)
+    }
+    let b = o.big.take() ?? { fail damaged() }
+    if b.short && x.raw > 0 { fail changed_meanwhile(b.f.name) }
+    b.short = b.short || x.raw < p.bytes
+    b.f.crc = strata.ops.codec.crc_of_both(b.f.crc, x.crc, x.raw)
+    b.f.size += x.raw
+    let plain = x.bytes.len()
+    match b.lock.take() {
+        .Some(.Zip(k, h)) => {
+            let k = k
+            k.lock(mut x.bytes.view_of_mut())
+            o.write(x.bytes)?
+            if p.last() { o.write(k.seal())? } else { b.lock = .Some(.Zip(move k, h)) }
+        }
+        .Some(.Seven(k)) => {
+            let k = k
+            let whole = b.rest.clone()
+            whole.push_bytes(x.bytes)
+            if p.last() { whole.resize_u8((whole.len() + 15) / 16 * 16, 0) }
+            let n = whole.len() / 16 * 16
+            b.rest = whole[n..].to_vec()
+            whole.truncate(n)
+            k.lock(mut whole.view_of_mut())
+            o.write(whole)?
+            b.lock = .Some(.Seven(move k))
+        }
+        .None => o.write(x.bytes)?
+    }
+    if b.block is .Some(k) {
+        let k = k.clone()
+        k.packed += plain
+        k.stored = o.at - b.body
+        k.size = b.f.size
+        b.block = .Some(k)
+    }
+    if !p.last() { o.big = .Some(b); return }
+    if o.style == .Zip {
+        b.f.packed = o.at - b.body
+        let head: Vec<u8> = []
+        b.f.header(mut head, is_wide(p.size))
+        write_all(o.fd, head, b.begin) catch { f => fail Stop.Text(fault_text(f)) }
+        o.directory.add(b.f, b.begin)
+        return
+    }
+    o.listing.add(b.f.name, b.f.s, b.f.size)
+    // It was emptied before it could be read.
+    if b.f.size == 0 { o.at = b.begin; return }
+    if b.block is .Some(k) { let k = k.clone(); k.sizes = [b.f.size]; k.crcs = [b.f.crc]; o.listing.blocks.push(k) }
+}
+priv fn Outlet.end(mut o: Outlet, secret: Option<Secret>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    match o.style {
+        .Tar => o.write([0u8; 1024])?
+        .TarGz => {
+            let end = [0u8; 1024]
+            let out = std.compress.deflate.deflate_level(end, LEVEL)
+            out.push_u32_le(strata.ops.codec.crc_of_both(o.crc, std.hash.crc32(end), 1024))
+            out.push_u32_le(((o.raw + 1024) & 0xffff_ffff).to_u32())
+            o.write(out)?
+        }
+        .Zip => { let at = o.at; o.directory.end(at); let d = std.mem.replace(mut o.directory.bytes, Vec.new()); o.write(d)? }
+        .Seven => {
+            let d = o.listing.whole(o.salt)
+            let out: Vec<u8> = []
+            let s = strata.ops.codec.Squeezer.new()
+            let b = seven_block(secret, mut s, d, true, mut out)?
+            if !(secret is .None) || out.len() + 64 < d.len() {
+                b.sizes = [d.len()]
+                b.crcs = [std.hash.crc32(d)]
+                let at = o.at - 32
+                o.write(out)?
+                d = directory_block(move b, at, o.salt)
+            }
+            let at = o.at
+            o.write(d)?
+            write_all(o.fd, start_of_7z(at - 32, d), 0) catch { f => fail Stop.Text(fault_text(f)) }
+        }
+    }
+}

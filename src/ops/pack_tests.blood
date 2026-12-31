@@ -1,0 +1,269 @@
+namespace strata.ops
+
+priv fn plant_pack(b: Bench) needs { Files } {
+    b.folder("d")
+    b.write("d/a.txt", std.text.repeat("hello ", 200))
+    b.write("d/none", "")
+    b.write("d/noise.jpg", "as it is")
+    b.folder("d/sub")
+    b.folder("d/sub/empty")
+    b.write("d/sub/Größe ä€𝄞", "deep")
+    b.write("one", "1")
+}
+priv const WITHIN: str = "sub/(Größe ä€𝄞=deep empty/()))"
+priv fn packed_now(b: Bench, names: Vec<str>, name: str, f: Format, password: Option<str> = Option.None, choice: Choice = Choice.Ask, bins: Option<Bins> = Option.None) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let word = Option<Vec<u8>>.None
+    if password is .Some(p) { word = .Some(raw(p)) }
+    pack(some(b, names), b.at("to"), raw(name), f, word, choice, if bins is .Some(x) { x.clone() } else { bin_of(b) })
+}
+priv fn taken_out(b: Bench, name: str, to: str, password: Option<str> = Option.None) -> str needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let word = Option<Vec<u8>>.None
+    if password is .Some(p) { word = .Some(raw(p)) }
+    b.folder(to)
+    report_text(b, unpack(b.at("to/$name"), b.at(to), word, .None))
+}
+/// Every byte of a long file is told by where it is, so that no two pieces are the same.
+priv fn lengthy(n: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    let line: u64 = 0
+    while d.len() < n { d.push_bytes(raw("line $line of it, ${line * line % 1013}\n")); line += 1 }
+    d.truncate(n)
+    d
+}
+
+test "what is packed comes out as it was, in every format" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        plant_pack(b)
+        b.folder("home")
+        b.folder("to")
+        let fd = Files.open(b.fd, "d/a.txt", WRONLY, 0, 0)?
+        let _ = Files.chmod(fd, 0o751)
+        let _ = Files.set_times(fd, Time { sec: 1_500_000_001 }, Time { sec: 1_500_000_001 })
+        let_go(fd)
+        for (f, password) in [(Format.Zip, false), (.Zip, true), (.SevenZ, false), (.SevenZ, true), (.Tar(.Plain), false), (.Tar(.Gzip), false)] {
+            let links = !(f == Format.SevenZ)
+            if links { b.link("d/link", "sub") }
+            let name = "x$password${f.ending()}"
+            let word: Option<str> = .None
+            if password { word = .Some("päss") }
+            let r = packed_now(b, ["d", "one"], "x$password", f, word)
+            assert report_text(b, r) == "done2 failed0 left0" && r.made == [b.at("to/$name")]
+            assert Files.stat(b.fd, "to/$name", false)?.mode & 0o777 == 0o666 & ~umask_now()
+            let out = "out $name"
+            assert taken_out(b, name, out, word) == "done0 failed0 left0"
+            let link = if links { "link-> sub " } else { "" }
+            assert b.tree(out) == "x$password/(d/(a.txt=${std.text.repeat("hello ", 200)} ${link}noise.jpg=as it is none= $WITHIN one=1)"
+            let s = Files.stat(b.fd, "$out/x$password/d/a.txt", false)?
+            assert s.mode & 0o777 == 0o751 && s.mtime.sec == 1_500_000_001
+            if password {
+                assert taken_out(b, name, "no $name").contains("password") && taken_out(b, name, "wrong $name", .Some("pass")).contains("incorrect")
+                assert b.tree("no $name") == "" && b.tree("wrong $name") == ""
+            }
+            if links { let _ = Files.unlink(b.fd, "d/link") }
+        }
+        assert tidy(b)
+    } } }
+}
+
+test "large files are packed in pieces that fit together" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        b.folder("home")
+        b.folder("to")
+        b.folder("d")
+        for (f, sizes, password) in [(Format.Zip, [(1u64 << 20) + 1, 2_100_000], true), (.Zip, [2 << 20, 300], false), (.Tar(.Gzip), [(1 << 20) + 1, 2_100_000], false), (.Tar(.Plain), [2_100_000, 5], false), (.SevenZ, [(4 << 20) + 1, 70_000], true)] {
+            let word: Option<str> = .None
+            if password { word = .Some("pw") }
+            // One that is made smaller, and one that isn't.
+            b.put("d/1.txt", lengthy(sizes[0]))
+            b.put("d/2.png", lengthy(sizes[1]))
+            b.write("d/3", "end")
+            let name = "l${f.ending()}"
+            assert report_text(b, packed_now(b, ["d"], "l", f, word, .Replace, .Some(binless()))) == "done1 failed0 left0"
+            let out = "out$password$name"
+            assert taken_out(b, name, out, word) == "done0 failed0 left0"
+            assert b.bytes("$out/d/1.txt") == lengthy(sizes[0]) && b.bytes("$out/d/2.png") == lengthy(sizes[1]) && b.read("$out/d/3") == "end"
+            if f != Format.Tar(.Plain) { assert Files.stat(b.fd, "to/$name", false)?.size < sizes[0] / 2 + sizes[1] + 2000 }
+            wipe(b.fd, raw(out))
+        }
+        assert tidy(b)
+    } } }
+}
+
+test "an archive takes a name as it was told to" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        b.folder("home")
+        b.folder("to")
+        b.write("one", "1")
+        b.write("to/x.zip", "old")
+        let taken = "done0 failed0 left1 why: Could not create the archive in @/to: An item with that name already exists"
+        for c in [Choice.Ask, .Skip, .Merge] { assert report_text(b, packed_now(b, ["one"], "x", .Zip, .None, c)) == taken }
+        assert packed_now(b, ["one"], "x", .Zip, .None, .KeepBoth).made == [b.at("to/x (1).zip")]
+        assert packed_now(b, ["one"], "x", .Zip, .None, .KeepBoth).made == [b.at("to/x (2).zip")]
+        assert b.read("to/x.zip") == "old"
+        // Replaced, it is in the trash, and comes back.
+        let r = packed_now(b, ["one"], "x", .Zip, .None, .Replace)
+        assert report_text(b, r) == "done1 failed0 left0" && r.made == [b.at("to/x.zip")]
+        assert b.read("home/Trash/files/x.zip") == "old" && taken_out(b, "x.zip", "out") == "done0 failed0 left0" && b.read("out/one") == "1"
+        let u = r.undo ?? { assert false; Undo { deed: .Copy } }
+        assert report_text(b, revert(u.clone(), bin_of(b))).starts_with("done1 failed0")
+        assert b.read("to/x.zip") == "old"
+        // One that was only made goes to the trash, or where there is none it is deleted unless somebody changed it.
+        let u = packed_now(b, ["one"], "y", .Zip).undo ?? { assert false; Undo { deed: .Copy } }
+        assert report_text(b, revert(u.clone(), bin_of(b))).starts_with("done1 failed0") && b.read("to/y.zip") == "(none)"
+        for changed in [false, true] {
+            w.reset(binless_trouble())
+            let u = packed_now(b, ["one"], "z", .Zip, .None, .Ask, .Some(binless())).undo ?? { assert false; Undo { deed: .Copy } }
+            if changed { b.write("to/z.zip", "changed") }
+            let _ = revert(u.clone(), binless())
+            assert b.read("to/z.zip") == if changed { "changed" } else { "(none)" }
+        }
+        w.reset(Trouble { })
+        b.folder("to/f.zip")
+        assert report_text(b, packed_now(b, ["one"], "f", .Zip, .None, .Replace)) == "done0 failed0 left1 why: An archive cannot replace a folder"
+        // Without a trash, on a disk that can exchange names, on one that can't, and on one that can do little.
+        for t in [binless_trouble(), Trouble { exchange: INVAL, ..binless_trouble() }, Trouble { exchange: INVAL, no_replace: INVAL, links: PERM, ..binless_trouble() }] {
+            b.write("to/x.zip", "old")
+            w.reset(t.clone())
+            let r = packed_now(b, ["one"], "x", .Zip, .None, .Replace, .Some(binless()))
+            assert report_text(b, r) == "done1 failed0 left0" && r.undo is .None && b.read("to/x.zip") != "old"
+            assert tidy(b)
+        }
+    } } }
+}
+
+test "what can't be packed is refused before anything is written" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        plant_pack(b)
+        b.folder("home")
+        b.folder("to")
+        b.link("d/link", "a.txt")
+        let none = "done0 failed0 left1 why:"
+        assert report_text(b, packed_now(b, [], "x", .Zip)) == "done0 failed0 left0 why: Nothing to compress"
+        assert report_text(b, packed_now(b, ["one"], "x", .Rar)) == "$none RAR compression is not supported"
+        assert report_text(b, packed_now(b, ["d"], "x", .SevenZ)) == "$none 7z compression does not support symbolic links: d/link. Use ZIP or TAR instead."
+        for name in ["", "..", "a/b"] { assert packed_now(b, ["one"], name, .Zip).why != "" }
+        assert packed_now(b, ["gone"], "x", .Zip).why != ""
+        let _ = Files.unlink(b.fd, "d/link")
+        assert Files.make_node(b.fd, "d/pipe", .Pipe, 0o644) == 0
+        for f in [Format.Zip, .SevenZ, .Tar(.Plain)] { assert report_text(b, packed_now(b, ["one", "d"], "x", f)).ends_with("Compression supports only regular files, folders, and symbolic links") }
+        let _ = Files.unlink(b.fd, "d/pipe")
+        // Tar keeps a name that isn't text; the others would lose it.
+        let odd = join_path(b.at("d"), [0x66, 0xff])
+        let _ = Files.symlink(b"x", CWD, odd)
+        assert packed_now(b, ["d"], "x", .Zip).why.contains("Use TAR instead.")
+        assert report_text(b, packed_now(b, ["d"], "x", .Tar(.Gzip))) == "done1 failed0 left0"
+        assert taken_out(b, "x.tar.gz", "out") == "done0 failed0 left0"
+        assert Files.readlink(CWD, join_path(b.at("out/d"), [0x66, 0xff]))? == b"x"
+        let _ = Files.unlink(CWD, odd)
+        // Into the folder that is being packed: it isn't in itself.
+        let r = pack(some(b, ["d", "to"]), b.at("d"), b"in", .Tar(.Plain), .None, .Ask, bin_of(b))
+        assert report_text(b, r) == "done2 failed0 left0"
+        assert !shown(b.bytes("d/in.tar")).contains(".strata")
+        assert tidy(b)
+    } } }
+}
+
+priv fn plant_few(b: Bench) needs { Files } {
+    b.folder("home")
+    b.folder("to")
+    b.folder("d")
+    b.folder("d/e")
+    b.write("d/a", "one")
+    b.write("d/e/f", "two")
+    b.write("to/x.zip", "old")
+}
+priv const GOOD: str = "x/(a=one e/(f=two))"
+/// What is wrong after packing over `x.zip`, whatever happened: the old one or the new one is whole
+/// under the name, nothing hidden is left that isn't told, and what is said is true.
+priv fn pack_wrong(b: Bench, r: Report, bins: bool) -> str needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let now = b.read("to/x.zip")
+    let binned = b.tree("home").contains("x.zip=old")
+    let aside = b.tree("to").contains("x.zip=old")
+    let _ = bins
+    if !binned && !aside && !r.done.contains(b.at("d")) { return "the old one is lost" }
+    if r.done.len() == 1 && (now == "old" || now == "(none)") { return "it isn't there" }
+    if r.done.len() == 1 || (now != "old" && now != "(none)") {
+        b.folder("check")
+        let _ = unpack(b.at("to/x.zip"), b.at("check"), .None, .None)
+        if b.tree("check") != "d/(a=one e/(f=two))" { return "the new one is damaged" }
+    }
+    if !tidy(b) && !r.why.contains(".strata") && r.kept.len() == 0 { return "something is left" }
+    if !r.cancelled && r.why == "" && r.done.len() == 0 { return "nothing is said" }
+    ""
+}
+
+test "packing can be cancelled at any moment, and any step may fail" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        for bins in [true, false] {
+            let n: i64 = 1
+            loop {
+                let b = Bench.quick()
+                plant_few(b)
+                w.reset(if bins { Trouble { } } else { binless_trouble() })
+                std.sync.Shared.with_mutex(w.board, { mut board => board.stop_at = n })
+                let r = packed_now(b, ["d"], "x", .Zip, .None, .Replace, .Some(if bins { bin_of(b) } else { binless() }))
+                w.reset(Trouble { })
+                let wrong = pack_wrong(b, r, bins)
+                if wrong != "" { let _ = dbg("cancelled at $n, trash $bins: $wrong ${b.tree("")} ${report_text(b, r)}"); assert false }
+                b.drop()
+                if !r.cancelled { break }
+                n += 1
+            }
+            assert n > 6
+            for acted in [false, true] {
+                for op in ["create", "open", "stat", "stat_fd", "rename", "rename_noreplace", "link", "unlink", "rmdir", "mkdir", "list", "read", "write", "sync*", "chmod"] {
+                    for skip in 0..200u32 {
+                        let b = Bench.quick()
+                        plant_few(b)
+                        w.reset(Trouble { rules: [Rule { op: op.clone(), code: EIO, skip, acted }], ..if bins { Trouble { } } else { binless_trouble() } })
+                        let r = packed_now(b, ["d"], "x", .Zip, .None, .Replace, .Some(if bins { bin_of(b) } else { binless() }))
+                        let hit = std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > skip })
+                        w.reset(Trouble { })
+                        let wrong = pack_wrong(b, r, bins)
+                        // A folder that says it could not be made, but was, stays empty.
+                        if wrong != "" && !(acted && wrong == "something is left") { let _ = dbg("$op $skip acted $acted, trash $bins: $wrong ${b.tree("")} ${report_text(b, r)}"); assert false }
+                        b.drop()
+                        if !hit { break }
+                    }
+                }
+            }
+        }
+    } } }
+}
+
+test "a full disk leaves no half of an archive" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        for (f, size) in [(Format.Zip, 100u64), (.SevenZ, 100), (.Tar(.Plain), 100), (.Tar(.Gzip), 100), (.Zip, 1_300_000), (.Tar(.Gzip), 1_300_000)] {
+            for room in [0i64, 10, 60, 150] {
+                let b = Bench.quick()
+                plant_few(b)
+                b.put("d/a", lengthy(size))
+                w.reset(Trouble { room })
+                let r = packed_now(b, ["d"], "n", f)
+                w.reset(Trouble { })
+                if !(report_text(b, r).contains("left1 why: There is not enough space on the device") && b.tree("to") == "x.zip=old") { let _ = dbg("$room ${f.ending()}: ${b.tree("to")} ${report_text(b, r)}"); assert false }
+                b.drop()
+            }
+        }
+    } } }
+}

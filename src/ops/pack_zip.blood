@@ -1,0 +1,137 @@
+/// Writing zip archives: what goes before each member, and the directory at the end.
+namespace strata.ops
+
+/// A member as the directories of archives tell of it.
+pub struct Filed {
+    pub name: Vec<u8>,
+    pub s: Stat,
+    pub size: u64 = 0,
+    pub packed: u64 = 0,
+    pub crc: u32 = 0,
+    /// Compressed, not just stored.
+    pub smaller: bool = false,
+    pub locked: bool = false,
+    /// Where it begins, from the start of the bytes that it came with.
+    pub at: u64 = 0,
+}
+
+/// From this size on a file could need the wide fields before it ends.
+priv const WIDE: u64 = 0xf000_0000
+priv const FULL: u64 = 0xffff_ffff
+
+/// The date and time of DOS, in local time: the years 1980 to 2107, and even seconds.
+priv fn dos_time(t: Time) -> (u16, u16) needs { strata.sys.Sys } {
+    let l = strata.sys.local_time(t.sec)
+    if l.year < 1980 { return (0, 33) }
+    if l.year > 2107 { return (0xbf7d, 0xff9f) }
+    (((l.hour << 11) | (l.minute << 5) | (l.second / 2)).to_u16(), (((l.year - 1980) << 9) | ((l.month + 1) << 5) | l.day).to_u16())
+}
+
+/// What the headers at the member and in the directory have in common, from the flags to the length of
+/// the name.
+priv fn Filed.common(f: Filed, mut out: Vec<u8>, extra: u64, wide: bool) needs { strata.sys.Sys } {
+    let ascii = true
+    for c in f.name { if c >= 128 { ascii = false } }
+    let (time, date) = dos_time(f.s.mtime)
+    out.push_u16_le(if f.locked { 51 } else if wide { 45 } else { 20 })
+    out.push_u16_le((if f.locked { 1u16 } else { 0 }) | (if ascii { 0 } else { 0x800 }))
+    out.push_u16_le(if f.locked { 99 } else if f.smaller { 8 } else { 0 })
+    out.push_u16_le(time)
+    out.push_u16_le(date)
+    // The seal of what is locked says whether it is whole; a checksum would tell something about it.
+    out.push_u32_le(if f.locked { 0 } else { f.crc })
+    out.push_u32_le(if wide { 0xffff_ffff } else { f.packed.to_u32() })
+    out.push_u32_le(if wide { 0xffff_ffff } else { f.size.to_u32() })
+    out.push_u16_le(f.name.len().to_u16())
+    out.push_u16_le(extra.to_u16())
+}
+priv fn Filed.fits(f: Filed) -> bool { f.s.mtime.sec >= -0x8000_0000 && f.s.mtime.sec < 0x8000_0000 }
+priv fn Filed.extras(f: Filed, mut out: Vec<u8>) {
+    if f.fits() {
+        out.push_u16_le(0x5455)
+        out.push_u16_le(5)
+        out.push(1)
+        out.push_u32_le((f.s.mtime.sec & 0xffff_ffff).to_u32())
+    }
+    if f.locked {
+        out.push_u16_le(0x9901)
+        out.push_u16_le(7)
+        out.push_u16_le(2)
+        out.push_bytes(b"AE")
+        out.push(3)
+        out.push_u16_le(if f.smaller { 8 } else { 0 })
+    }
+}
+priv fn Filed.extra_size(f: Filed) -> u64 { (if f.fits() { 9u64 } else { 0 }) + (if f.locked { 11 } else { 0 }) }
+
+/// The header that goes before a member. With `wide` there is room for sizes of any length.
+pub fn Filed.header(f: Filed, mut out: Vec<u8>, wide: bool) needs { strata.sys.Sys } {
+    out.push_u32_le(0x0403_4b50)
+    f.common(mut out, f.extra_size() + (if wide { 20 } else { 0 }), wide)
+    out.push_bytes(f.name)
+    if wide {
+        out.push_u16_le(1)
+        out.push_u16_le(16)
+        out.push_u64_le(f.size)
+        out.push_u64_le(f.packed)
+    }
+    f.extras(mut out)
+}
+
+/// The directory, while it grows.
+pub struct Directory { pub bytes: Vec<u8> = Vec.new(), pub count: u64 = 0 }
+pub fn Directory.add(mut c: Directory, f: Filed, at: u64) needs { strata.sys.Sys } {
+    let far = at >= FULL
+    let wide = f.size >= FULL || f.packed >= FULL
+    let more: u64 = if wide || far { 4 + (if wide { 16 } else { 0 }) + (if far { 8 } else { 0 }) } else { 0 }
+    c.bytes.push_u32_le(0x0201_4b50)
+    // Made on Unix, so that the permissions count.
+    c.bytes.push_u16_le(0x033f)
+    f.common(mut c.bytes, f.extra_size() + more, wide)
+    c.bytes.push_u16_le(0)
+    c.bytes.push_u16_le(0)
+    c.bytes.push_u16_le(0)
+    let kind: u32 = if f.s.kind == .Folder { 0o040000 } else if f.s.kind == .Link { 0o120000 } else { 0o100000 }
+    let mode = if f.s.kind == .Link { 0o777 } else { f.s.mode & 0o7777 }
+    c.bytes.push_u32_le(((kind | mode) << 16) | (if f.s.kind == .Folder { 0x10 } else { 0 }))
+    c.bytes.push_u32_le(if far { 0xffff_ffff } else { at.to_u32() })
+    c.bytes.push_bytes(f.name)
+    if more > 0 {
+        c.bytes.push_u16_le(1)
+        c.bytes.push_u16_le((more - 4).to_u16())
+        if wide { c.bytes.push_u64_le(f.size); c.bytes.push_u64_le(f.packed) }
+        if far { c.bytes.push_u64_le(at) }
+    }
+    f.extras(mut c.bytes)
+    c.count += 1
+}
+/// What comes behind the last member, which ends at `at`.
+pub fn Directory.end(mut c: Directory, at: u64) {
+    let size = c.bytes.len()
+    if c.count >= 0xffff || size >= FULL || at >= FULL {
+        c.bytes.push_u32_le(0x0606_4b50)
+        c.bytes.push_u64_le(44)
+        c.bytes.push_u16_le(0x033f)
+        c.bytes.push_u16_le(45)
+        c.bytes.push_u32_le(0)
+        c.bytes.push_u32_le(0)
+        c.bytes.push_u64_le(c.count)
+        c.bytes.push_u64_le(c.count)
+        c.bytes.push_u64_le(size)
+        c.bytes.push_u64_le(at)
+        c.bytes.push_u32_le(0x0706_4b50)
+        c.bytes.push_u32_le(0)
+        c.bytes.push_u64_le(at + size)
+        c.bytes.push_u32_le(1)
+    }
+    c.bytes.push_u32_le(0x0605_4b50)
+    c.bytes.push_u32_le(0)
+    let few = std.num.min(c.count, 0xffff).to_u16()
+    c.bytes.push_u16_le(few)
+    c.bytes.push_u16_le(few)
+    c.bytes.push_u32_le(std.num.min(size, FULL).to_u32())
+    c.bytes.push_u32_le(std.num.min(at, FULL).to_u32())
+    c.bytes.push_u16_le(0)
+}
+/// Whether the header of a file of this size needs room for more.
+pub fn is_wide(size: u64) -> bool { size >= WIDE }

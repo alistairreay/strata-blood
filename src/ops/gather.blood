@@ -1,0 +1,113 @@
+/// The items that go into an archive, one after the other, with all that is below them.
+namespace strata.ops
+
+/// One of them. A file is open, unless they are only counted, and whoever takes it closes it.
+pub struct Source { pub path: Vec<u8>, pub s: Stat, pub fd: i32 = -1, pub target: Vec<u8> = Vec.new() }
+
+/// A folder that is gone through: its names in order, how many were taken, and where its path ends.
+priv struct Level { fd: i32, names: Names, order: Vec<u32>, next: u64 = 0, path: u64 }
+
+pub struct Gather {
+    items: Vec<Vec<u8>>,
+    next: u64 = 0,
+    path: Vec<u8> = Vec.new(),
+    levels: Vec<Level> = Vec.new(),
+    /// The unfinished archive itself, which may lie in one of the folders.
+    own: Mark,
+    counting: bool,
+    /// The names at the top: items from different folders may have the same.
+    tops: Set<Vec<u8>> = Set.new(),
+}
+pub fn Gather.new(items: Vec<Vec<u8>>, own: Mark, counting: bool) -> Gather { Gather { items: items.clone(), own, counting } }
+pub fn Gather.close(mut g: Gather) needs { Files } { while g.levels.try_pop() is .Some(l) { let_go(l.fd) } }
+
+/// Inside these limits a name leads nowhere else.
+priv const INSIDE: u64 = BENEATH | NO_SYMLINKS | NO_MAGICLINKS
+
+fn not_packed(path: [u8], why: str) -> Stop needs { strata.sys.Sys } { .Text(strata.words.t2("Could not compress “%{path}”: %{error}", "path", seen(path), "error", strata.words.detail(why))) }
+
+/// The next one, or nothing after the last.
+pub fn Gather.take(mut g: Gather) -> Option<Source> needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    loop {
+        if Job.cancelled() { fail Stop.Cancelled }
+        if g.levels.len() == 0 {
+            if g.next == g.items.len() { return .None }
+            let (up, name) = split_path(g.items[g.next])
+            g.next += 1
+            if name.len() == 0 { fail Stop.Text(strata.words.t("Cannot compress the filesystem root")) }
+            let dir = open_folder(up) catch { f => fail Stop.Text(fault_text(f)) }
+            defer let_go(dir)
+            let used = name.to_vec()
+            let more = numbered(name, false, Limit { bytes: 255 })
+            while g.tops.contains(used) { used = more.take() catch { f => fail Stop.Text(fault_text(f)) } }
+            let _ = g.tops.insert(used.clone())
+            g.path = used
+            let s = g.look(dir, name) catch { f => fail not_packed(g.path, not_taken(f)) }
+            if s is .Some(x) { return .Some(x) }
+            continue
+        }
+        let l = g.levels.len() - 1
+        if g.levels[l].next == g.levels[l].order.len() {
+            if g.levels.try_pop() is .Some(done) { let_go(done.fd) }
+            continue
+        }
+        let i = g.levels[l].order[g.levels[l].next].to_u64()
+        g.levels[l].next += 1
+        let end = g.levels[l].path
+        g.path.truncate(end)
+        g.path.push('/')
+        let name = g.levels[l].names.name(i).to_vec()
+        add(mut g.path, name)
+        let s = g.look(g.levels[l].fd, name) catch { f => fail not_packed(g.path, not_taken(f)) }
+        if s is .Some(x) { return .Some(x) }
+    }
+}
+priv fn not_taken(f: Fault) -> str needs { strata.sys.Sys } {
+    match f {
+        .NotCopyable => strata.words.t("Compression supports only regular files, folders, and symbolic links")
+        .Changed => strata.words.t("The file type changed during compression")
+        _ => fault_text(f)
+    }
+}
+/// Opens an item. Nothing if it is the archive.
+priv fn Gather.look(mut g: Gather, dir: i32, name: [u8]) -> Option<Source> needs { Files } fails { Fault } {
+    let s = at(dir, name).stat()?
+    let out = Source { path: g.path.clone(), s }
+    match s.kind {
+        .Folder => {
+            let fd = open_child(dir, name)?
+            let names = Files.list(fd) catch { f => { let_go(fd); fail f } }
+            let order: Vec<u32> = Vec.with_capacity(names.len())
+            for i in 0..names.len() { order.push(i.to_u32()) }
+            order.sort_by { a, b => names.name(a.to_u64()).cmp(names.name(b.to_u64())) }
+            g.levels.push(Level { fd, names, order, path: g.path.len() })
+        }
+        .Link => out.target = Files.readlink(dir, name)?
+        .File => {
+            if g.own.is(s) { return .None }
+            if g.counting { return .Some(out) }
+            let fd = Files.open(dir, name, RDONLY | NONBLOCK, 0, INSIDE)?
+            let now = Files.stat_fd(fd) catch { f => { let_go(fd); fail f } }
+            if now.kind != .File { let_go(fd); fail Fault.Changed }
+            out.s = now
+            out.fd = fd
+        }
+        _ => fail Fault.NotCopyable
+    }
+    .Some(out)
+}
+
+/// Endings of files that don't get any smaller.
+priv const COMPACT: [str; 51] = [
+    "zip", "7z", "gz", "tgz", "bz2", "tbz", "tbz2", "xz", "txz", "zst", "tzst", "rar", "lz", "lz4", "br", "mp4", "mkv", "mov", "webm", "flv", "wmv", "jpg", "jpeg", "png", "webp",
+    "gif", "heic", "avif", "mp3", "flac", "aac", "ogg", "opus", "wma", "m4a", "pdf", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp", "deb", "rpm", "apk", "jar", "war", "skill", "jxl", "crx",
+]
+pub fn is_compact(path: [u8]) -> bool {
+    let name = split_below(path).1
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    if dot == 0 || name.len() - dot > 6 { return false }
+    let ending: Vec<u8> = []
+    for c in name[dot + 1..] { ending.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    for e in COMPACT { if ending.view_of().eq(e) { return true } }
+    false
+}
