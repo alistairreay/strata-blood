@@ -1,0 +1,171 @@
+/// What servers and drives ask: names and passwords, whether to trust a host, and what to do about
+/// programs that keep a drive busy.
+namespace strata.view.ask
+
+fn show_remote(mut ui: strata.ui.Ui, id: strata.ui.Id, p: strata.remote.Prompt, mut at: At, mut out: Option<Answer>) -> Option<Sheet> needs { strata.ui.Kit } {
+    match p {
+        .SignIn(s) => sign_in(mut ui, id, s, mut at, mut out),
+        .Question { kind, message, choices } => question(mut ui, id, kind, message, choices, mut out),
+        .Processes { message, processes, choices } => busy_programs(mut ui, id, message, processes, choices, mut out),
+        .Forget { volume } => {
+            let say = say_forget(volume)
+            let d = show_say(mut ui, id, say, mut at, mut out)
+            if out is .Some(a) { out = .Some(.Reply(if a is .Button(1, _) { .Choice(0) } else { .Abort })) }
+            d
+        },
+    }
+}
+
+fn say_forget(volume: str) -> Say needs { strata.sys.Sys } {
+    Say {
+        title: strata.words.t("Forget saved password?"), summary: volume.clone(), icon: "key", danger: true, stays: true,
+        text: [strata.words.t("This volume’s password is saved. Locking will forget it, and you’ll need to enter it again to unlock.")],
+        buttons: [button(strata.words.t("Cancel")), button(strata.words.t("Forget and lock"))], focus: 1, enter: true,
+    }
+}
+
+// ---- signing in
+
+priv const USER: u64 = 0
+priv const DOMAIN: u64 = 1
+priv const SECRET: u64 = 2
+priv const SIGN_IN_WIDTH: f64 = 522.0
+
+priv fn sign_in(mut ui: strata.ui.Ui, id: strata.ui.Id, s: strata.remote.SignIn, mut at: At, mut out: Option<Answer>) -> Option<Sheet> needs { strata.ui.Kit } {
+    let first = at.text.is_empty()
+    if first { at.text = [s.user.clone(), s.domain.clone(), ""]; at.pick = [0, 0] }
+    let phrase = s.secret is .Passphrase
+    let .Some(d) = sheet(mut ui, id, strata.words.t(if phrase { "Passphrase required" } else { "Authentication required" }), strata.ui.DialogLook { subtitle: strata.words.t("Authenticate to access this volume or location"), icon: "key", width: SIGN_IN_WIDTH }) else { return .None }
+    // Asked again in the same dialog, it begins again too.
+    d.fresh = d.fresh || first
+    if !std.text.trim(s.message).is_empty() { d.say(mut ui, s.message) }
+    d.banner(mut ui, s.error)
+    if s.anonymous {
+        if d.choices(mut ui, "Connect as", [strata.words.t("Registered user"), strata.words.t("Anonymous")], at.pick[0], 7.0) is .Some(i) { at.pick[0] = i }
+    }
+    let on = !(s.anonymous && at.pick[0] == 1)
+    let on_user = s.needs_user && s.user.is_empty()
+    let gap = GAP
+    if s.needs_user { let _ = d.entry(mut ui, mut at, USER, strata.words.t("Username"), first: on_user, enabled: on, near: 5.0); gap = 10.0 }
+    if s.needs_domain { let _ = d.entry(mut ui, mut at, DOMAIN, strata.words.t("Domain"), enabled: on, gap: gap, near: 5.0); gap = 10.0 }
+    if s.needs_password { let _ = d.entry(mut ui, mut at, SECRET, strata.words.t(if phrase { "Passphrase" } else { "Password" }), first: !on_user, secret: true, phrase: phrase, enabled: on, gap: gap, near: 5.0) }
+    if s.saving {
+        if d.choices(mut ui, "Password storage", [strata.words.t("Don't remember"), strata.words.t("Until logout"), strata.words.t("Forever")], at.pick[1], 5.0, on) is .Some(i) { at.pick[1] = i }
+    }
+    let typed = !at.text[USER].is_empty() || !at.text[DOMAIN].is_empty() || !at.text[SECRET].is_empty()
+    let focus: Option<u64> = if on_user || s.needs_password { .None } else { .Some(1) }
+    match d.buttons(mut ui, [button(strata.words.t("Cancel")), button(strata.words.t("Connect"))], focus: focus, enter: true, stays: typed) {
+        .Nothing => (),
+        .Close | .One(0) => out = .Some(.Reply(.Abort)),
+        .One(_) => out = .Some(.Reply(credentials(s, at))),
+    }
+    .Some(d)
+}
+
+/// What is sent of the form: nothing that wasn't asked for.
+fn credentials(s: strata.remote.SignIn, at: At) -> strata.remote.Reply {
+    if s.anonymous && at.pick[0] == 1 { return .Anonymous }
+    let password: Vec<u8> = []
+    if s.needs_password { password.push_bytes(at.text[SECRET]) }
+    .SignIn {
+        user: if s.needs_user { at.text[USER].clone() } else { "" }, domain: if s.needs_domain { at.text[DOMAIN].clone() } else { "" }, password,
+        remember: if !s.saving { .Never } else { match at.pick[1] { 0 => .Never, 1 => .ForSession, _ => .Permanently } },
+    }
+}
+
+// ---- questions
+
+/// Where the choices are among the buttons: the first that agrees is the main one, the first that
+/// refuses is beside it, and the others come before them.
+fn button_order(choices: Vec<strata.remote.Choice>) -> (Vec<u64>, Option<u64>, Option<u64>) {
+    let yes: Option<u64> = .None
+    let no: Option<u64> = .None
+    for i in 0..choices.len() { if choices[i].rejects { if no is .None { no = .Some(i) } } else if yes is .None { yes = .Some(i) } }
+    let all: Vec<u64> = []
+    for rejects in [true, false] { for i in 0..choices.len() { if choices[i].rejects == rejects && no != .Some(i) && yes != .Some(i) { all.push(i) } } }
+    if no is .Some(i) { all.push(i) }
+    if yes is .Some(i) { all.push(i) }
+    (all, yes, no)
+}
+
+/// The first line is the title.
+fn split_message(message: str) -> (str, str) {
+    let m = std.text.trim(message)
+    let d: [u8] = m
+    let at = std.bytes.find_byte(d, 0, d.len(), '\n')
+    if at >= d.len() { return (m.clone(), "") }
+    (std.text.trim(m[0..at]).clone(), std.text.trim(m[at + 1..]).clone())
+}
+
+/// Buttons for the choices. The keyboard begins on the one that refuses, or on the one that agrees
+/// where people were warned already; if none refuses, on the one that closes.
+priv fn Sheet.choose(mut d: Sheet, mut ui: strata.ui.Ui, choices: Vec<strata.remote.Choice>, warned: bool, danger: bool, mut out: Option<Answer>) needs { strata.ui.Kit } {
+    let (order, yes, no) = button_order(choices)
+    let all: Vec<Button> = []
+    for i in order { all.push(button(choices[i].label)) }
+    let last = all.len()
+    let focus: Option<u64> = if no is .None { .None } else if yes is .None { .Some(last - 1) } else if warned { .Some(last - 1) } else { .Some(last - 2) }
+    if d.fresh && focus is .None { ui.focus(d.id().with("close"), ui.by_keys()) }
+    match d.buttons(mut ui, all, danger: danger, even: yes is .None, focus: focus, stays: true) {
+        .Nothing => (),
+        .Close => out = .Some(.Reply(.Abort)),
+        .One(i) => out = .Some(.Reply(.Choice(order[i].to_u32()))),
+    }
+}
+
+/// The title, what stands below it, a warning and the icon of a question that isn't plain.
+fn warning_of(kind: strata.remote.QuestionKind) -> Option<(str, str, str, str)> {
+    match kind {
+        .Plain => .None,
+        .HostKey => .Some(("Verify server identity", "Only continue after verifying the SSH host key through a trusted source.", "If the server did not provide a fingerprint, verify it outside Strata before continuing.", "triangle-alert")),
+        .Certificate => .Some(("Verify server certificate", "The server’s certificate couldn’t be verified. Someone may be impersonating it.", "Only continue if the server administrator confirmed this certificate. Strata never accepts it for you.", "triangle-alert")),
+        .Plaintext => .Some(("Connect without encryption?", "This connection sends your password and files unencrypted.", "Anyone on the network could read or change them. Use ftps:// or davs:// instead if the server supports it.", "lock-open")),
+    }
+}
+
+priv fn question(mut ui: strata.ui.Ui, id: strata.ui.Id, kind: strata.remote.QuestionKind, message: str, choices: Vec<strata.remote.Choice>, mut out: Option<Answer>) -> Option<Sheet> needs { strata.ui.Kit } {
+    if warning_of(kind) is .Some((title, below, warning, icon)) {
+        let .Some(d) = sheet(mut ui, id, strata.words.t(title), strata.ui.DialogLook { subtitle: strata.words.t(below), icon: icon.clone(), width: WIDE, danger: true }) else { return .None }
+        d.say(mut ui, message)
+        d.say(mut ui, strata.words.t(warning))
+        d.choose(mut ui, choices, true, false, mut out)
+        return .Some(d)
+    }
+    let (title, rest) = split_message(message)
+    let .Some(d) = sheet(mut ui, id, title, strata.ui.DialogLook { icon: "circle-question-mark", width: WIDE }) else { return .None }
+    if !rest.is_empty() { d.say(mut ui, rest) }
+    d.choose(mut ui, choices, false, false, mut out)
+    .Some(d)
+}
+
+priv fn busy_programs(mut ui: strata.ui.Ui, id: strata.ui.Id, message: str, programs: Vec<strata.remote.Process>, choices: Vec<strata.remote.Choice>, mut out: Option<Answer>) -> Option<Sheet> needs { strata.ui.Kit } {
+    let (title, rest) = split_message(message)
+    let .Some(d) = sheet(mut ui, id, title, strata.ui.DialogLook { icon: "triangle-alert", width: WIDE, danger: true }) else { return .None }
+    if !rest.is_empty() { d.say(mut ui, rest) }
+    let l = ui.look
+    let end = strata.words.t("End process")
+    let wide = ui.button_width(end, "")
+    for i in 0..programs.len() {
+        let p: view strata.remote.Process = programs[i]
+        let high = l.ui.line.ceil() + l.small.line.ceil() + 2.0 * l.sm
+        let b = d.cut(high, if i == 0 { GAP } else { l.xs })
+        ui.fill(b, l.layer_02, l.radius_md)
+        let detail = if p.command.is_empty() { "${strata.words.t("PID")} ${p.pid}" } else { "${strata.words.t("PID")} ${p.pid} · ${shown_name(p.command)}" }
+        let own = d.id().with("program").at(p.pid.to_u64())
+        ui.say(own, .Row, "${p.name}, $detail", b)
+        let inner = b.trim(left: l.md, right: l.md)
+        let stop = inner.cut_right(wide, l.md)
+        if ui.button(own.with("end"), stop.center(wide, l.control), end, kind: .Outline) { end_program(p.pid) }
+        inner.y += l.sm
+        let _ = ui.label(strata.ui.box(inner.x, inner.y, inner.w, l.ui.line.ceil()), shown_name(p.name), l.ui)
+        let _ = ui.label(strata.ui.box(inner.x, inner.y + l.ui.line.ceil(), inner.w, l.small.line.ceil()), detail, l.small.in_color(l.text_muted))
+    }
+    d.choose(mut ui, choices, false, true, mut out)
+    .Some(d)
+}
+
+/// Asks a program to end, which it can do in its own way.
+fn end_program(pid: i32) -> bool needs { strata.sys.Sys } {
+    if pid <= 1 || pid == strata.sys.Sys.getpid() { return false }
+    (strata.sys.Sys.kill(pid, 15) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
