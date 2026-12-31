@@ -1,0 +1,226 @@
+/// The icons of programs: where the user's icon theme has them, and their pictures, which the
+/// sandboxed helper of the previews makes. They are there only while a dialog shows programs.
+namespace strata.view.ask
+
+@derive(Copy, Eq)
+priv enum Stage { Looking, Known, Asked, There, Missing }
+priv struct AppIcon {
+    name: str,
+    file: Vec<u8> = [],
+    stage: Stage = .Looking,
+    /// Drawn since the last call of `fetch`.
+    wanted: bool = false,
+    job: u64 = 0,
+    id: u32 = 0,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+}
+struct AppIcons { all: Vec<AppIcon> = [], edge: u32 = 0 }
+
+/// Those that aren't known yet, for `Job.Icons`; `edge` is how many pixels wide they are drawn.
+fn AppIcons.new_ones(mut s: AppIcons, names: Vec<str>, edge: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    s.edge = edge
+    for n in names {
+        if n.is_empty() || s.all.any(|i| i.name == n) { continue }
+        s.all.push(AppIcon { name: n.clone() })
+        out.push(n.clone())
+    }
+    out
+}
+fn AppIcons.found(mut s: AppIcons, files: Vec<(str, Vec<u8>)>) {
+    for i in 0..s.all.len() {
+        for (name, file) in files {
+            if s.all[i].name != name || s.all[i].stage != .Looking { continue }
+            s.all[i].stage = if file.is_empty() { .Missing } else { .Known }
+            s.all[i].file = file.clone()
+        }
+    }
+}
+/// Draws one, and answers false when it has none. While that isn't known there is nothing.
+fn AppIcons.draw(mut s: AppIcons, mut ui: strata.ui.Ui, b: strata.ui.Box, name: str) -> bool {
+    for i in 0..s.all.len() {
+        if s.all[i].name != name { continue }
+        s.all[i].wanted = true
+        if s.all[i].stage == .There { ui.picture(strata.ui.fit(b, s.all[i].w, s.all[i].h), s.all[i].id) }
+        return s.all[i].stage != .Missing
+    }
+    false
+}
+/// Has the pictures made that were to be drawn in the last pass.
+fn AppIcons.fetch(mut s: AppIcons, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    for i in 0..s.all.len() {
+        if !std.mem.replace(mut s.all[i].wanted, false) || s.all[i].stage != .Known { continue }
+        s.all[i].job = helper.ask(s.all[i].file, strata.preview.Request { kind: .Image, ext: strata.preview.extension(s.all[i].file), width: s.edge, height: s.edge }, strata.preview.RANK_VISIBLE)
+        s.all[i].stage = .Asked
+    }
+}
+/// Takes a picture that was made for one of them; else gives it back.
+pub fn State.icon_landed(mut s: State, mut all: strata.ui.canvas.Pictures, move e: strata.preview.Event) -> Option<strata.preview.Event> {
+    let at: Option<u64> = .None
+    for i in 0..s.icons.all.len() { if s.icons.all[i].stage == .Asked && s.icons.all[i].job == e.id { at = .Some(i) } }
+    let .Some(i) = at else { return .Some(e) }
+    let strata.preview.Event { answer, .. } = move e
+    if move answer is .Picture(p) {
+        let strata.preview.Picture { w, h, words, .. } = move p
+        s.icons.all[i].id = all.add(w.to_i32(), h.to_i32(), move words)
+        s.icons.all[i].w = w.to_f64()
+        s.icons.all[i].h = h.to_f64()
+        s.icons.all[i].stage = .There
+    } else { s.icons.all[i].stage = .Missing }
+    .None
+}
+/// Nobody shows programs any more.
+fn AppIcons.forget(mut s: AppIcons, mut all: strata.ui.canvas.Pictures, helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel } {
+    for i in std.mem.take(mut s.all) {
+        if i.stage == .There { all.drop(i.id) }
+        if i.stage == .Asked { helper.cancel(i.job) }
+    }
+}
+
+// ---- where they are
+
+priv struct Shelf { path: str, size: i64 = 0, scale: i64 = 1, kind: str = "Threshold", least: i64 = 0, most: i64 = 0, slack: i64 = 2 }
+priv struct IconTheme { parents: Vec<str> = [], shelves: Vec<Shelf> = [], roots: Vec<Vec<u8>> = [] }
+
+/// The files of these icons, an empty path for one that isn't there; on a thread.
+fn icon_files(d: strata.desktop.Dirs, names: Vec<str>, size: i64, scale: i64) -> Vec<(str, Vec<u8>)> needs { strata.sys.Sys } {
+    let bases: Vec<Vec<u8>> = [d.data_home.clone()]
+    bases.append_cloned(d.data_dirs)
+    let roots: Vec<Vec<u8>> = [strata.desktop.join_str(d.home, ".icons")]
+    for b in bases { roots.push(strata.desktop.join_str(b, "icons")) }
+    let themes = themes_from(theme_name(d), roots)
+    let out: Vec<(str, Vec<u8>)> = []
+    for n in names { out.push((n.clone(), icon_file(themes, bases, n, size, scale))) }
+    out
+}
+priv fn icon_file(themes: Vec<IconTheme>, bases: Vec<Vec<u8>>, name: str, size: i64, scale: i64) -> Vec<u8> needs { strata.sys.Sys } {
+    if name.starts_with("/") { let p = std.bytes.of_str(name); return if is_file(p) { p } else { [] } }
+    if !is_plain(name) { return [] }
+    for t in themes { if t.look(name, size, scale) is .Some(p) { return p } }
+    for b in bases { for e in ["png", "svg"] { let p = strata.desktop.join_str(b, "pixmaps/$name.$e"); if is_file(p) { return p } } }
+    []
+}
+priv fn is_plain(name: str) -> bool { !name.is_empty() && !name.contains("/") && !name.contains("\\") && name != "." && name != ".." }
+priv fn is_file(path: [u8]) -> bool needs { strata.sys.Sys } { strata.desktop.disk_state(path).mode & 0o170000 == 0o100000 }
+
+/// The one of the desktop: KDE says it in a place of its own.
+fn theme_name(d: strata.desktop.Dirs) -> str needs { strata.sys.Sys } {
+    let kde = theme_in(strata.desktop.join_str(d.config_home, "kdeglobals"), "Icons", "Theme")
+    let is_kde = false
+    for s in strata.sys.env("XDG_CURRENT_DESKTOP").split(":") { if std.text.ascii_lower_str(s.trim()) == "kde" { is_kde = true } }
+    if is_kde && !kde.is_empty() { return kde }
+    for place in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+        let one = theme_in(strata.desktop.join_str(d.config_home, place), "Settings", "gtk-icon-theme-name")
+        if !one.is_empty() { return one }
+    }
+    let old = theme_in(strata.desktop.join_str(d.home, ".gtkrc-2.0"), "", "gtk-icon-theme-name")
+    if !old.is_empty() { return old }
+    if kde.is_empty() { "Adwaita" } else { kde }
+}
+priv fn theme_in(path: [u8], group: str, key: str) -> str needs { strata.sys.Sys } {
+    for (g, k, v) in pairs_of(path) {
+        if k != key || !group.is_empty() && g != group { continue }
+        let name = std.text.trim(std.text.replace(std.text.replace(v, "\"", ""), "'", ""))
+        if is_plain(name) { return name.clone() }
+    }
+    ""
+}
+/// What such files say: group, key, value. Lines that say nothing are left out.
+priv fn pairs_of(path: [u8]) -> Vec<(str, str, str)> needs { strata.sys.Sys } {
+    let out: Vec<(str, str, str)> = []
+    let data = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, path, mut data) != 0 { return out }
+    let group = ""
+    for line in std.text.lines(std.text.from_utf8_lossy(data.view_of())) {
+        let l = std.text.trim(line)
+        if l.is_empty() || l.starts_with("#") || l.starts_with(";") { continue }
+        if l.starts_with("[") && l.ends_with("]") { group = l[1..l.len() - 1].clone(); continue }
+        let eq = l.find("=") ?? continue
+        out.push((group.clone(), std.text.trim(l[0..eq]).clone(), std.text.trim(l[eq + 1..l.len()]).clone()))
+    }
+    out
+}
+
+/// A theme and those that it builds upon, the nearest first; "hicolor" is the last.
+priv fn themes_from(name: str, roots: Vec<Vec<u8>>) -> Vec<IconTheme> needs { strata.sys.Sys } {
+    let out: Vec<IconTheme> = []
+    let names: Vec<str> = [name.clone()]
+    let i: u64 = 0
+    while i < names.len() && i < 64 {
+        let t = read_theme(names[i], roots)
+        for p in t.parents { if p != "hicolor" && !names.contains(p) { names.push(p.clone()) } }
+        out.push(t)
+        i += 1
+    }
+    if name != "hicolor" { out.push(read_theme("hicolor", roots)) }
+    out
+}
+priv fn read_theme(name: str, roots: Vec<Vec<u8>>) -> IconTheme needs { strata.sys.Sys } {
+    let t = IconTheme {}
+    let index: Vec<u8> = []
+    for r in roots {
+        let folder = strata.desktop.join_str(r, name)
+        if strata.desktop.disk_state(folder).mode & 0o170000 != 0o040000 { continue }
+        if index.is_empty() { let p = strata.desktop.join_str(folder, "index.theme"); if is_file(p) { index = p } }
+        t.roots.push(folder)
+    }
+    if index.is_empty() { return t }
+    let known: std.Map<str, u64> = std.Map.new()
+    for (group, key, value) in pairs_of(index) {
+        if group == "Icon Theme" {
+            if key == "Inherits" { for p in value.split(",") { let one = std.text.trim(p); if is_plain(one) { t.parents.push(one.clone()) } } }
+            if key is "Directories" | "ScaledDirectories" {
+                for p in value.split(",") {
+                    let one = std.text.trim(p).clone()
+                    if one.ends_with("/") { one = one[0..one.len() - 1].clone() }
+                    if one.is_empty() || one.starts_with("/") || one.contains("..") || known.contains(one) { continue }
+                    known.insert(one.clone(), t.shelves.len())
+                    t.shelves.push(Shelf { path: one })
+                }
+            }
+            continue
+        }
+        let at = known.get(group) ?? continue
+        let n: i64 = std.num.parse_i64(value) catch { _ => 0i64 }
+        match key {
+            "Size" => t.shelves[at].size = n,
+            "Scale" => if n > 0 { t.shelves[at].scale = n },
+            "Type" => t.shelves[at].kind = value.clone(),
+            "MinSize" => t.shelves[at].least = n,
+            "MaxSize" => t.shelves[at].most = n,
+            "Threshold" => t.shelves[at].slack = n,
+            _ => {},
+        }
+    }
+    t.shelves.retain { s => s.size > 0 }
+    t
+}
+/// The sizes that it is good for.
+priv fn Shelf.range(s: Shelf) -> (i64, i64) {
+    match s.kind {
+        "Fixed" => (s.size, s.size),
+        "Scalable" => (if s.least > 0 { s.least } else { s.size }, if s.most > 0 { s.most } else { s.size }),
+        _ => (s.size - s.slack, s.size + s.slack),
+    }
+}
+/// The one that is made for this size, or the nearest: rather a larger one that has to be made
+/// smaller.
+priv fn IconTheme.look(t: IconTheme, name: str, size: i64, scale: i64) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    for s in t.shelves { let (least, most) = s.range(); if s.scale == scale && size >= least && size <= most { if t.on_shelf(s, name) is .Some(p) { return .Some(p) } } }
+    let want = size * scale
+    let order: Vec<(i64, u64)> = []
+    for i in 0..t.shelves.len() {
+        let s: view Shelf = t.shelves[i]
+        let (least, most) = s.range()
+        let off = std.num.max(std.num.max(least * s.scale - want, want - most * s.scale), 0)
+        order.push((off * 4 + (if most * s.scale >= want { 0 } else { 2 }) + (if s.scale == scale { 0 } else { 1 }), i))
+    }
+    order.sort_by(|a, b| a.0.cmp(b.0))
+    for (_, i) in order { if t.on_shelf(t.shelves[i], name) is .Some(p) { return .Some(p) } }
+    .None
+}
+priv fn IconTheme.on_shelf(t: IconTheme, s: Shelf, name: str) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    for r in t.roots { for e in ["png", "svg"] { let p = strata.desktop.join_str(r, "${s.path}/$name.$e"); if is_file(p) { return .Some(p) } } }
+    .None
+}
