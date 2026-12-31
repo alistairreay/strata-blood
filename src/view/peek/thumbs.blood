@@ -1,0 +1,270 @@
+/// The pictures of files in lists: which there are, which are being made, and when they go again.
+/// A view asks for the picture of every row it draws, in every pass; what it stops asking for is
+/// stopped, and what wasn't shown for the longest time is dropped when memory runs short.
+namespace strata.view.peek
+
+/// A file's picture, ready to be drawn.
+@derive(Copy)
+pub struct Thumb {
+    /// Its number for `ui.picture`.
+    pub id: u32,
+    /// Its size in pixels of the screen.
+    pub w: u32,
+    pub h: u32,
+}
+
+@derive(Copy, Eq)
+priv enum Phase {
+    /// Nothing is under way.
+    Rest
+    /// To be asked for after this pass.
+    Wanted
+    /// The helper has it.
+    Asked
+    /// There is none, at least until `again`.
+    Failed
+}
+
+priv struct Slot {
+    key: u64,
+    modified: i64,
+    size: u64,
+    phase: Phase = .Rest,
+    /// The longest side that is wanted, and of the picture there is.
+    edge: u32 = 0,
+    held: u32 = 0,
+    picture: Option<Thumb> = .None,
+    /// The number of the request, and the size and the haste that it was made with.
+    job: u64 = 0,
+    job_edge: u32 = 0,
+    job_near: bool = false,
+    again: i64 = std.i64.MAX,
+    /// The last pass that asked for it, and whether it was in sight then or only near.
+    seen: u32 = 0,
+    near: bool = false,
+    path: Vec<u8> = [],
+}
+
+pub struct Thumbs {
+    /// Off in the settings: every row has its icon.
+    pub on: bool = true,
+    /// The bytes that pictures may take.
+    pub budget: u64 = 0,
+    slots: Vec<Slot> = [],
+    index: std.Map<u64, u32>,
+    /// Those that are wanted or asked for.
+    open: Vec<u32> = [],
+    bytes: u64 = 0,
+    /// Counts passes.
+    turn: u32 = 1,
+    /// Something was asked for since the last `take`.
+    passed: bool = false,
+    /// Of this pass: how many rows were asked for, and how many of them for the first time.
+    rows: u32 = 0,
+    fresh: u32 = 0,
+    /// Rows fly past: nothing is asked for before this time.
+    calm: i64 = 0,
+    flew: i64 = 0,
+    seed: u64 = 0,
+}
+
+pub const NO_LIMIT: i64 = std.i64.MAX
+
+/// While a list is thrown, its rows are only asked for when they stay for this long.
+priv const SETTLE: i64 = 100
+/// The original's: a file whose picture failed is tried again after that, while it is in sight.
+priv const RETRY: i64 = 30_000
+/// An operation has the file, or it was written to just then.
+priv const RETRY_SOON: i64 = 700
+/// Files that are remembered without a picture.
+priv const REMEMBERED: u64 = 4096
+
+/// A 64th of the memory there is, between 12 and 64 MiB.
+pub fn Thumbs.new(memory: u64) -> Thumbs {
+    Thumbs { budget: std.num.clamp(memory / 64, 12_582_912, 67_108_864), index: std.Map.new(), seed: std.perf.now_ns() | 1 }
+}
+
+@overflow(wrap)
+priv fn mix(h: u64, d: [u8]) -> u64 {
+    let out = h
+    for b in d { out = (out ^ b.to_u64()) * 0x100000001b3 }
+    (out ^ (out >> 29) ^ d.len()) * 0x517cc1b727220a95
+}
+
+/// The picture of the entry `e` for a place `edge` pixels of the screen wide and high, or nothing
+/// while there is none: then the row shows its icon. To be called in each pass for each row that is
+/// drawn. `near` for rows that come into sight next.
+pub fn Thumbs.get(mut t: Thumbs, list: strata.fs.Listing, e: u32, edge: u32, near: bool = false) -> Option<Thumb> {
+    let it = list.entries[e.to_u64()]
+    if !t.on || !it.is_file() || !it.filled() { return .None }
+    let name = list.name_of(it)
+    if !strata.preview.has_thumbnail(name) { return .None }
+    let key = mix(mix(t.seed, list.folder.text), name)
+    // Recent files and search results have places of their own, and files in the trash.
+    if list.extra(e) is .Some(x) {
+        if x.place is .Some(p) { key = mix(t.seed, p.text) }
+        if !x.source.is_empty() { key = mix(t.seed, x.source) }
+    }
+    t.passed = true
+    let at: u64 = 0
+    if t.index.index_of_opt(key) is .Some(i) {
+        at = t.index.values_view()[i].to_u64()
+    } else {
+        at = t.slots.len()
+        t.slots.push(Slot { key, modified: it.modified, size: it.size })
+        let _ = t.index.put(key, at.to_u32())
+    }
+    if t.slots[at].modified != it.modified || t.slots[at].size != it.size {
+        // Its old picture stays until there is a new one.
+        t.slots[at].modified = it.modified
+        t.slots[at].size = it.size
+        t.slots[at].held = 0
+        if t.slots[at].phase == .Failed { t.slots[at].phase = .Rest }
+    }
+    t.rows += 1
+    if t.slots[at].seen + 1 < t.turn { t.fresh += 1 }
+    t.slots[at].seen = t.turn
+    t.slots[at].near = near
+    if t.slots[at].phase == .Failed && t.slots[at].again <= strata.sys.now_ms() { t.slots[at].phase = .Rest }
+    if t.slots[at].held != edge && t.slots[at].phase != .Failed {
+        if t.slots[at].phase == .Rest {
+            if t.slots[at].path.is_empty() { t.slots[at].path = list.path(e) ?? [] }
+            // On a server, without a place among the folders here.
+            if t.slots[at].path.is_empty() { t.slots[at].phase = .Failed; t.slots[at].again = NO_LIMIT; return .None }
+            t.open.push(at.to_u32())
+            t.slots[at].phase = .Wanted
+        }
+        t.slots[at].edge = edge
+    }
+    t.slots[at].picture
+}
+
+/// What is done between passes: stops what nobody wants any more, and asks for what is wanted.
+fn Thumbs.settle(mut t: Thumbs, now: i64, mut p: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if t.passed {
+        t.passed = false
+        // More than half are new, twice within a short time: someone looks for something further on.
+        let flies = t.fresh * 2 > t.rows
+        if flies && now - t.flew < SETTLE { t.calm = now + SETTLE }
+        if flies { t.flew = now }
+        t.rows = 0
+        t.fresh = 0
+        for i in t.open {
+            let s = i.to_u64()
+            if t.slots[s].seen == t.turn { continue }
+            if t.slots[s].phase == .Asked { p.cancel(t.slots[s].job) }
+            t.slots[s].phase = .Rest
+        }
+        t.close_done()
+        t.turn += 1
+        if t.slots.len() > REMEMBERED { t.tidy() }
+    }
+    if now < t.calm { return }
+    for i in t.open {
+        let s = i.to_u64()
+        let near = t.slots[s].near
+        let rank = if near { strata.preview.RANK_NEAR } else { strata.preview.RANK_VISIBLE }
+        if t.slots[s].phase == .Asked {
+            if t.slots[s].job_edge == t.slots[s].edge {
+                if t.slots[s].job_near != near { p.rank(t.slots[s].job, rank); t.slots[s].job_near = near }
+                continue
+            }
+            p.cancel(t.slots[s].job)
+        }
+        t.slots[s].job = p.thumb(t.slots[s].path, .Image, t.slots[s].edge, rank)
+        t.slots[s].job_edge = t.slots[s].edge
+        t.slots[s].job_near = near
+        t.slots[s].phase = .Asked
+    }
+}
+
+priv fn Thumbs.close_done(mut t: Thumbs) {
+    let n: u64 = 0
+    for i in 0..t.open.len() {
+        let o = t.open[i]
+        let phase = t.slots[o.to_u64()].phase
+        if phase == .Wanted || phase == .Asked { t.open[n] = o; n += 1 }
+    }
+    t.open.truncate(n)
+}
+
+/// When `settle` wants to be called without anything having happened.
+fn Thumbs.due(t: Thumbs) -> i64 {
+    let at = NO_LIMIT
+    for i in t.open {
+        if t.slots[i.to_u64()].phase == .Wanted { return t.calm }
+    }
+    at
+}
+
+/// An answer of the helper. `.Some` gives it back when it is for someone else.
+fn Thumbs.land(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, now: i64, move e: strata.preview.Event) -> Option<strata.preview.Event> needs { strata.sys.Sys } {
+    let at: Option<u64> = .None
+    for i in t.open { if t.slots[i.to_u64()].phase == .Asked && t.slots[i.to_u64()].job == e.id { at = .Some(i.to_u64()); break } }
+    let .Some(s) = at else { return .Some(e) }
+    let strata.preview.Event { answer, .. } = move e
+    match move answer {
+        .Picture(p) => {
+            let strata.preview.Picture { w, h, words, .. } = move p
+            if t.slots[s].picture is .Some(old) { t.bytes -= old.w.to_u64() * old.h.to_u64() * 4; all.drop(old.id) }
+            t.bytes += words.len() * 4
+            t.slots[s].picture = .Some(Thumb { id: all.add(w.to_i32(), h.to_i32(), move words), w, h })
+            t.slots[s].held = t.slots[s].job_edge
+            t.slots[s].phase = if t.slots[s].held == t.slots[s].edge { .Rest } else { .Wanted }
+        },
+        .Failed(r) => {
+            t.slots[s].phase = .Failed
+            t.slots[s].again = match r {
+                .Changing | .Changed => now + RETRY_SOON,
+                // Nothing will make these pictures.
+                .Unsupported | .Nothing | .TooLarge | .Damaged => NO_LIMIT,
+                _ => now + RETRY,
+            }
+        },
+        _ => { t.slots[s].phase = .Failed },
+    }
+    t.close_done()
+    if t.bytes > t.budget { t.shrink(mut all, t.budget - t.budget / 8) }
+    .None
+}
+
+/// Whether the last pass, or the one that goes on, had it.
+priv fn Thumbs.is_shown(t: Thumbs, s: Slot) -> bool { s.seen + 1 >= t.turn }
+
+/// Drops the pictures that were not shown for the longest time.
+priv fn Thumbs.shrink(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, to: u64) {
+    let old: Vec<(u32, u32)> = []
+    for i in 0..t.slots.len() { if t.slots[i].picture is .Some(_) && !t.is_shown(t.slots[i]) { old.push((t.slots[i].seen, i.to_u32())) } }
+    std.slice.sort_by(mut old.view_of_mut(), { a, b => a.0.cmp(b.0) })
+    for o in old {
+        if t.bytes <= to { break }
+        t.drop_picture(mut all, o.1.to_u64())
+    }
+}
+priv fn Thumbs.drop_picture(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, s: u64) {
+    if t.slots[s].picture is .Some(p) { t.bytes -= p.w.to_u64() * p.h.to_u64() * 4; all.drop(p.id) }
+    t.slots[s].picture = .None
+    t.slots[s].held = 0
+}
+
+/// Forgets files that weren't seen for long and have no picture.
+fn Thumbs.tidy(mut t: Thumbs) {
+    let had = std.mem.take(mut t.slots)
+    t.index = std.Map.new()
+    t.open.clear()
+    while had.try_pop() is .Some(s) {
+        if s.picture is .None && s.seen + 1 < t.turn { continue }
+        let at = t.slots.len().to_u32()
+        let _ = t.index.put(s.key, at)
+        if s.phase == .Wanted || s.phase == .Asked { t.open.push(at) }
+        t.slots.push(s)
+    }
+}
+
+/// Forgets all pictures of files in this folder; `/` for all. An encrypted volume was locked.
+pub fn Thumbs.forget(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, folder: [u8]) {
+    for i in 0..t.slots.len() {
+        if t.slots[i].path.is_empty() || !(folder.len() == 1 || strata.preview.below(t.slots[i].path, folder)) { continue }
+        t.drop_picture(mut all, i)
+    }
+}

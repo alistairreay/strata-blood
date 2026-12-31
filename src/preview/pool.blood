@@ -24,7 +24,7 @@ struct Task {
     shared: bool,
 }
 
-struct Busy { id: u64, rank: u8, heavy: bool, line: i32, gone: bool }
+struct Busy { id: u64, rank: u8, heavy: bool, line: i32, gone: bool, once: bool = false }
 
 /// What the main loop and the threads tell each other.
 struct Desk {
@@ -36,11 +36,12 @@ struct Desk {
     idle: u32 = 0,
     stop: bool = false,
     limit: u32 = 1,
-    held: Vec<Vec<u8>> = [],
     private: Vec<Vec<u8>> = [],
     trouble: str = "",
-    /// Animations that someone has; the helper stays for them.
-    films: u32 = 0,
+    /// Animations that someone has: their numbers, and those of their files in `activity`. The helper stays for them.
+    films: Vec<(u64, u64)> = [],
+    /// Threads that still waited for a disk when the program ended.
+    left: Vec<std.sys.Thread<()>>,
 }
 
 /// The helper, for whoever needs it. Only threads lock this: starting one takes milliseconds.
@@ -61,6 +62,9 @@ struct Worker {
     bell: i32,
     ready: i32,
     o: Options,
+    activity: strata.fs.Activity,
+    /// Where an operation asks this thread for its file.
+    ring: i32,
 }
 
 pub linear struct Previews {
@@ -73,6 +77,8 @@ pub linear struct Previews {
     pub fd: i32,
     priv next: u64,
     pub o: Options,
+    /// Operations that change files say so here, and wait until nobody has them open.
+    priv activity: strata.fs.Activity,
 }
 
 priv fn event_fd(flags: i32) -> i32 needs { strata.sys.Sys } {
@@ -84,16 +90,16 @@ priv fn hush(fd: i32) needs { strata.sys.Sys } { let b: [u8; 8] = [0; 8]; let _ 
 /// As many thumbnails at a time as the original: one for each processor, at most four.
 priv fn processors() -> u32 needs { strata.sys.Sys } { std.num.clamp(strata.sys.Sys.sysconf(84), 1, 4).to_u32() }
 
-pub fn Previews.new(move o: Options) -> Previews needs { strata.sys.Sys } {
+pub fn Previews.new(move o: Options, move activity: strata.fs.Activity) -> Previews needs { strata.sys.Sys } {
     let limit = if o.workers == 0 { processors() } else { std.num.min(o.workers, 16) }
     Previews {
-        desk: std.sync.Shared.new_mutex(Desk { limit }),
+        desk: std.sync.Shared.new_mutex(Desk { limit, left: Vec.new_linear() }),
         place: std.sync.Shared.new_mutex(Place {}),
         threads: [],
         bell: event_fd(1), // EFD_SEMAPHORE: one thread wakes for each ring
         fd: event_fd(0),
         next: 1,
-        o,
+        o, activity,
     }
 }
 
@@ -126,15 +132,17 @@ priv fn Previews.add(mut p: Previews, move t: Task) -> u64 needs { strata.sys.Sy
 }
 
 priv fn Previews.hire(mut p: Previews) needs { strata.sys.Sys, Kernel, std.sys.Threads } {
-    let w = Worker { desk: p.desk.share(), place: p.place.share(), bell: p.bell, ready: p.fd, o: p.o.clone() }
+    let w = Worker { desk: p.desk.share(), place: p.place.share(), bell: p.bell, ready: p.fd, o: p.o.clone(), activity: p.activity.share(), ring: event_fd(0) }
     let options = std.sys.Thread.Options { name: .Some("preview"), stack_bytes: .Some(524288) }
     match std.sys.Thread.spawn(move w, options, { move w => toil(move w) }) {
         .Ok(t) => p.threads.push(move t),
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
-            let Worker { desk, place, .. } = move arg
+            let Worker { desk, place, activity, ring, .. } = move arg
+            activity.release()
+            shut(ring)
             std.sync.Shared.with_mutex(desk, { mut d => d.threads -= 1 })
-            std.sync.Shared.release_mutex(move desk)
+            release(move desk)
             std.sync.Shared.release_mutex(move place)
         },
     }
@@ -153,17 +161,14 @@ pub fn Previews.cancel(p: Previews, id: u64) needs { strata.sys.Sys, Kernel } {
         for i in 0..d.busy.len() {
             if d.busy[i].id != id { continue }
             d.busy[i].gone = true
-            // Its thread wakes up, and the job in the helper ends. The line can't be another's yet: it is closed
-            // under this lock.
-            if d.busy[i].line >= 0 { let _ = sys(.Shutdown, d.busy[i].line.to_u64(), 2) }
+            d.busy[i].hang_up()
         }
     })
 }
 
-/// Files being changed by an operation, and what is in such folders: not to be opened.
-pub fn Previews.hold(p: Previews, paths: Vec<Vec<u8>>) {
-    std.sync.Shared.with_mutex(p.desk, { mut d => d.held = paths.clone() })
-}
+/// The job in the helper ends, and then its thread wakes up. The line can't be another's yet: it is closed under
+/// the same lock. Where there is no one to end the job, its thread does it.
+priv fn Busy.hang_up(b: Busy) needs { Kernel } { if b.line >= 0 { let _ = sys(.Shutdown, b.line.to_u64(), if b.once { 2 } else { 1 }) } }
 
 /// Where encrypted volumes that are not the home folder's are mounted: thumbnails of files there stay there.
 pub fn Previews.set_private(p: Previews, roots: Vec<Vec<u8>>) {
@@ -176,18 +181,23 @@ pub fn Previews.set_workers(p: Previews, n: u32) needs { strata.sys.Sys } {
     std.sync.Shared.with_mutex(p.desk, { mut d => d.limit = limit })
 }
 
-/// What is finished.
+/// What is finished. An animation that was given before is answered again, with `.Changing`, when an operation
+/// wants its file: close it then.
 pub fn Previews.take(mut p: Previews, now: i64) -> Vec<Event> needs { strata.sys.Sys } {
     hush(p.fd)
     p.reap()
-    std.sync.Shared.with_mutex(p.desk, { mut d => std.mem.replace(mut d.done, []) })
+    let films = std.sync.Shared.with_mutex(p.desk, { mut d => d.films.clone() })
+    let out = std.sync.Shared.with_mutex(p.desk, { mut d => std.mem.replace(mut d.done, []) })
+    for f in films { if p.activity.wanted(f.1) { out.push(Event { id: f.0, answer: .Failed(.Changing) }) } }
+    out
 }
 
 /// Ends an animation that `take` gave.
 pub fn Previews.close(p: Previews, mut f: Film) needs { strata.sys.Sys } {
     if f.line < 0 { return }
     f.drop_it()
-    let last = std.sync.Shared.with_mutex(p.desk, { mut d => d.films -= 1; d.films == 0 && d.threads == 0 })
+    p.activity.let_go(f.hold)
+    let last = std.sync.Shared.with_mutex(p.desk, { mut d => d.films.retain { x => x.1 != f.hold }; d.films.is_empty() && d.threads == 0 })
     if last { std.sync.Shared.with_mutex(p.place, { mut p => p.end() }) }
 }
 
@@ -206,18 +216,41 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
     std.sync.Shared.with_mutex(p.desk, { mut d =>
         d.stop = true
         d.waiting.clear()
-        for i in 0..d.busy.len() { d.busy[i].gone = true; if d.busy[i].line >= 0 { let _ = sys(.Shutdown, d.busy[i].line.to_u64(), 2) } }
+        for i in 0..d.busy.len() { d.busy[i].gone = true; d.busy[i].hang_up() }
     })
     for _ in 0..p.threads.len() { ring(p.bell) }
-    let Previews { desk, place, threads, bell, fd, .. } = move p
+    let Previews { desk, place, threads, bell, fd, activity, .. } = move p
+    activity.release()
+    // A thread that waits for a disk or a server that doesn't answer is left behind.
+    let end = strata.sys.now_ms() + 300
+    let all = true
+    while true {
+        let t = threads.pop_linear() catch { _ => break }
+        while !t.is_finished() && strata.sys.now_ms() < end { nap(3) }
+        if t.is_finished() { t.join() } else { all = false; std.sync.Shared.with_mutex(desk, { mut d => d.left.push_linear(move t) }) }
+    }
     threads.drain_with { move t => t.join() }
     std.sync.Shared.with_mutex(desk, { mut d => d.forget(0) })
     // With animations still open, the last thread left it running.
-    std.sync.Shared.with_mutex(place, { mut p => p.end() })
-    std.sync.Shared.release_mutex(move desk)
+    if all { std.sync.Shared.with_mutex(place, { mut p => p.end() }) }
+    release(move desk)
     std.sync.Shared.release_mutex(move place)
-    shut(bell)
-    shut(fd)
+    if all { shut(bell); shut(fd) }
+}
+
+priv fn nap(ms: i32) needs { strata.sys.Sys } {
+    let none: [strata.sys.PollFd; 0] = []
+    let _ = strata.sys.Sys.poll(mut none, ms) catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// The last one to go ends what is kept. A thread that was left behind can't wait for itself: it
+/// sleeps until the program ends.
+priv fn release(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move desk, { move d =>
+        let Desk { left, .. } = move d
+        while left.len_linear() > 0 { nap(-1) }
+        left.drain_with({ move t => t.join() })
+    })
 }
 
 // ---- the threads
@@ -225,19 +258,27 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
 /// Those that take much memory or CPU: one processor stays free for the others.
 priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .Shot => false, .Show | .Film => true } }
 
-enum Step { Do(Task), Wait, Leave }
+enum Step { Do(Task), Wait, Leave { last: bool } }
+
+/// A thread goes. The last one takes the helper with it.
+priv fn Desk.leave(mut d: Desk) -> Step {
+    d.threads -= 1
+    if d.threads == 0 { d.kept.clear() }
+    .Leave { last: d.threads == 0 }
+}
+
 
 /// Drops an answer that nobody has taken yet; 0 for all.
 priv fn Desk.forget(mut d: Desk, id: u64) needs { strata.sys.Sys } {
     for i in 0..d.done.len() {
         if id != 0 && d.done[i].id != id { continue }
-        if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); d.films -= 1 }
+        if d.done[i].answer is .Film(f) { let film = f.clone(); film.drop_it(); d.films.retain { x => x.1 != f.hold } }
     }
     d.done.retain { e => id != 0 && e.id != id }
 }
 
 priv fn Desk.step(mut d: Desk) -> Step {
-    if d.stop { return .Leave }
+    if d.stop { return d.leave() }
     let small: u32 = 0
     let heavy: u32 = 0
     let quick: u32 = 0
@@ -254,43 +295,41 @@ priv fn Desk.step(mut d: Desk) -> Step {
         if best is .Some(b) { if d.waiting[b].rank < t.rank || (d.waiting[b].rank == t.rank && d.waiting[b].id < t.id) { continue } }
         best = .Some(i)
     }
-    let .Some(i) = best else { return .Wait }
-    let .Some(t) = d.waiting.try_remove(i) else { return .Wait }
+    let .Some(i) = best else { d.idle += 1; return .Wait }
+    let .Some(t) = d.waiting.try_remove(i) else { d.idle += 1; return .Wait }
     d.busy.push(Busy { id: t.id, rank: t.rank, heavy: t.q.kind.heavy(), line: -1, gone: false })
     .Do(move t)
 }
 
 priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
-    let rested = false
+    let last = false
+    let next = std.sync.Shared.with_mutex(w.desk, { mut d => d.step() })
     while true {
-        match std.sync.Shared.with_mutex(w.desk, { mut d => if rested { d.idle -= 1 }; let s = d.step(); if s is .Wait { d.idle += 1 }; s }) {
-            .Leave => break,
+        match move next {
+            .Leave { last: l } => { last = l; break },
             .Do(t) => {
-                rested = false
                 w.attend(move t)
+                next = std.sync.Shared.with_mutex(w.desk, { mut d => d.step() })
             },
             .Wait => {
-                rested = true
-                if strata.sys.wait(w.bell, w.o.idle_ms.to_i32(), strata.sys.POLLIN) { hush(w.bell); continue }
-                // Nobody needed this thread for a while.
-                if std.sync.Shared.with_mutex(w.desk, { mut d => d.waiting.is_empty() && !d.stop }) {
-                    std.sync.Shared.with_mutex(w.desk, { mut d => d.idle -= 1 })
-                    break
-                }
+                let rung = strata.sys.wait(w.bell, w.o.idle_ms.to_i32(), strata.sys.POLLIN)
+                if rung { hush(w.bell) }
+                next = std.sync.Shared.with_mutex(w.desk, { mut d =>
+                    d.idle -= 1
+                    // Nobody needed this thread for a while.
+                    if !rung && d.waiting.is_empty() { d.leave() } else { d.step() }
+                })
             },
         }
     }
-    let last = std.sync.Shared.with_mutex(w.desk, { mut d =>
-        d.threads -= 1
-        if d.threads == 0 { d.kept.clear() }
-        d.threads == 0
-    })
-    let Worker { desk, place, .. } = move w
+    let Worker { desk, place, activity, ring, .. } = move w
+    activity.release()
+    shut(ring)
     if last {
-        if std.sync.Shared.with_mutex(desk, { mut d => d.films == 0 }) { std.sync.Shared.with_mutex(place, { mut p => p.end() }) }
+        if std.sync.Shared.with_mutex(desk, { mut d => d.films.is_empty() }) { std.sync.Shared.with_mutex(place, { mut p => p.end() }) }
         let _ = strata.sys.Sys.malloc_trim(0)
     }
-    std.sync.Shared.release_mutex(move desk)
+    release(move desk)
     std.sync.Shared.release_mutex(move place)
 }
 
@@ -298,11 +337,17 @@ priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
 /// is written after that.
 priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } {
     let keep: Option<Keep> = .None
-    let answer = w.answer(t, mut keep)
+    // An operation may want the file while an animation plays: then the main loop has to hear it.
+    let hold = w.activity.hold(t.path, if t.q.kind == .Film { w.ready } else { w.ring })
+    let answer: Answer = .Failed(.Changing)
+    if hold is .Some(h) {
+        answer = w.answer(t, mut keep)
+        if answer is .Film(f) { let film = f.clone(); film.hold = h; answer = .Film(film) } else { w.activity.let_go(h) }
+    }
     let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
         let gone = d.busy.any { b => b.id == t.id && b.gone }
         if keep is .None || gone { d.busy.retain { b => b.id != t.id } }
-        if answer is .Film(_) { d.films += 1 }
+        if answer is .Film(f) { d.films.push((t.id, f.hold)) }
         d.done.push(Event { id: t.id, answer: move answer })
         if gone { d.forget(t.id) }
         !gone
@@ -320,8 +365,6 @@ priv fn Kind.input_most(k: Kind) -> u64 {
 }
 
 priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer needs { strata.sys.Sys, Kernel } {
-    let held = std.sync.Shared.with_mutex(w.desk, { mut d => d.held.any { h => below(t.path, h) } })
-    if held { return .Failed(.Changing) }
     // Look before opening: opening a pipe or a device can do something, or wait forever.
     let at = strata.sys.open_read(strata.sys.AT_FDCWD, t.path, strata.sys.O_PATH)
     if at < 0 { return .Failed(.NoFile) }
@@ -359,7 +402,7 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     if !(answer is .Picture(_)) { return answer }
     let .Picture(p) = move answer else { return .Failed(.Crashed) }
     if !w.o.cache.is_empty() { keep = .Some(Keep { picture: p.clone(), mtime: s.mtime }) }
-    if edge >= THUMB_EDGE { .Picture(p) } else { .Picture(p.reduced(edge)) }
+    .Picture(p.reduced(edge))
 }
 
 priv fn Worker.shelf(w: Worker, path: [u8], open: i32, dev: u64, create: bool) -> Option<Shelf> needs { strata.sys.Sys, Kernel } {
@@ -388,7 +431,7 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
         while true {
             let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
             let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if own == .Unsupported { .Failed(r) } else { .Failed(own) } }
-            let answer = w.wait_for(h, id, q, file, inner, until)
+            let answer = w.wait_for(h, id, q, file, inner, once, until)
             if once { h.stop() }
             match answer {
                 .Some(.Failed(.Forbidden)) => {
@@ -416,17 +459,25 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
 }
 
 /// One request, to its end. `.None` when the helper died.
-priv fn Worker.wait_for(w: Worker, h: Helper, id: u64, q: Request, file: i32, inner: bool, until: i64) -> Option<Answer> needs { strata.sys.Sys, Kernel } {
+priv fn Worker.wait_for(w: Worker, h: Helper, id: u64, q: Request, file: i32, inner: bool, once: bool, until: i64) -> Option<Answer> needs { strata.sys.Sys, Kernel } {
     let .Some(a) = h.ask(q, file, inner, []) else { return .None }
     let gone = std.sync.Shared.with_mutex(w.desk, { mut d =>
         let gone = d.stop
-        for i in 0..d.busy.len() { if d.busy[i].id == id { d.busy[i].line = a.line; gone = gone || d.busy[i].gone } }
+        for i in 0..d.busy.len() { if d.busy[i].id == id { d.busy[i].line = a.line; d.busy[i].once = once; gone = gone || d.busy[i].gone } }
         gone
     })
     let out: Option<Answer> = .Some(.Failed(.Cancelled))
     if !gone {
+        let polls: [strata.sys.PollFd; 2] = [strata.sys.PollFd { fd: a.line, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: w.ring, events: strata.sys.POLLIN, revents: 0 }]
         let left = std.num.max(until - strata.sys.now_ms(), 0)
-        out = if strata.sys.wait(a.line, left.to_i32(), strata.sys.POLLIN) { a.answer(q) } else { .Some(.Failed(.TimedOut)) }
+        let n = strata.sys.Sys.poll(mut polls, left.to_i32()) catch { std.os.Errno { .. } => 0i32 }
+        out = if polls[1].revents != 0 {
+            // Not before the job has closed the file.
+            hush(w.ring)
+            let _ = sys(.Shutdown, a.line.to_u64(), if once { 2 } else { 1 })
+            let _ = strata.sys.wait(a.line, 1000, strata.sys.POLLIN)
+            .Some(.Failed(.Changing))
+        } else if n > 0 { a.answer(q) } else { .Some(.Failed(.TimedOut)) }
     }
     // Hung up under the lock: `cancel` must not find a number that has become someone else's.
     let cancelled = std.sync.Shared.with_mutex(w.desk, { mut d =>
@@ -470,7 +521,7 @@ pub fn below(path: [u8], folder: [u8]) -> bool {
 struct Known { path: Vec<u8>, stat: Stat, q: Request, answer: Answer, at: i64 }
 
 priv fn Answer.size(a: Answer) -> u64 {
-    match a { .Picture(p) => p.pixels.len(), .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Film(_) | .Failed(_) => 0 }
+    match a { .Picture(p) => p.words.len() * 4, .Text(t) => t.text.len() + t.runs.len() * 16 + t.lines.len() * 4, .Shot(_) => 512, .Film(_) | .Failed(_) => 0 }
 }
 
 priv fn Desk.recall(mut d: Desk, like: Known) -> Option<Answer> {

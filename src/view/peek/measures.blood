@@ -1,0 +1,90 @@
+/// How large the pictures of a column are: the browser asks for many files at once, the helper gets
+/// few at a time, after everything that someone looks at.
+namespace strata.view.peek
+
+priv struct Measuring {
+    tab: u64,
+    /// The browser's number.
+    id: u64,
+    watch: u64,
+    /// Entries that weren't asked for yet; the last ones come first.
+    left: Vec<u32>,
+    /// Those that were: the helper's numbers.
+    asked: Vec<(u64, u32)> = [],
+    found: Vec<strata.fs.browser.Measure> = [],
+}
+
+/// Files that are looked into at the same time. Each takes about a millisecond.
+priv const AT_ONCE: u64 = 8
+/// Answers wait for each other until there are so many: each batch may sort the column again.
+priv const BATCH: u64 = 64
+
+/// Answers a browser's `Ask.Measure`: how large the pictures among these entries are. The answers
+/// go to the browser of the tab with the number `tab`; `strata.view.act.look_up` calls this.
+pub fn measure(mut app: strata.view.App, tab: u64, id: u64, watch: u64, move ids: Vec<u32>) {
+    ids.reverse()
+    app.peek.measures.push(Measuring { tab, id, watch, left: ids })
+}
+/// Nobody wants to know any more.
+pub fn stop_measuring(mut app: strata.view.App, tab: u64, id: u64) {
+    for i in 0..app.peek.measures.len() { if app.peek.measures[i].tab == tab && app.peek.measures[i].id == id { app.peek.measures[i].tab = 0 } }
+}
+
+/// Where the tab with this number is: its window (0 for the one that is shown) and place in it.
+priv fn column_of(app: strata.view.App, m: Measuring) -> Option<(u64, u64)> {
+    for t in 0..app.win.tabs.len() {
+        if app.win.tabs[t].number != m.tab { continue }
+        for c in 0..app.win.tabs[t].b.columns.len() { if app.win.tabs[t].b.columns[c].watch == m.watch { return .Some((t, c)) } }
+    }
+    .None
+}
+
+fn advance(mut app: strata.view.App, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let n: u64 = 0
+    while n < app.peek.measures.len() {
+        let place = column_of(app, app.peek.measures[n])
+        let .Some((t, c)) = place else {
+            // The tab, or what it showed, is gone.
+            for a in app.peek.measures[n].asked { app.peek.helper.cancel(a.0) }
+            if app.peek.measures[n].tab != 0 { tell(mut app, n, now, .Some(false)) }
+            let _ = app.peek.measures.try_remove(n)
+            continue
+        }
+        while app.peek.measures[n].asked.len() < AT_ONCE {
+            let .Some(e) = app.peek.measures[n].left.try_pop() else { break }
+            let list = app.win.tabs[t].b.columns[c].list
+            if e.to_u64() >= list.len() || list.is_gone(e) || !strata.preview.picture_name(list.name(e)) { continue }
+            let .Some(path) = list.path(e) else { continue }
+            let q = strata.preview.Request { kind: .Shot, ext: strata.preview.extension(path) }
+            let id = app.peek.helper.ask(path, q, strata.preview.RANK_LATER)
+            app.peek.measures[n].asked.push((id, e))
+        }
+        if app.peek.measures[n].asked.is_empty() { tell(mut app, n, now, .Some(true)); let _ = app.peek.measures.try_remove(n) } else { n += 1 }
+    }
+}
+
+/// Gives the browser what was found, and with `end` says whether that was all.
+priv fn tell(mut app: strata.view.App, n: u64, now: i64, end: Option<bool>) {
+    let rows = std.mem.take(mut app.peek.measures[n].found)
+    let id = app.peek.measures[n].id
+    for t in 0..app.win.tabs.len() {
+        if app.win.tabs[t].number != app.peek.measures[n].tab { continue }
+        if !rows.is_empty() { app.win.tabs[t].b.answer(.Measured { id, rows: rows.clone() }, now, app.files.types) }
+        if end is .Some(complete) { app.win.tabs[t].b.answer(.FillDone { id, complete }, now, app.files.types) }
+    }
+}
+
+/// An answer of the helper, back when it isn't about a size.
+fn measured(mut app: strata.view.App, now: i64, move e: strata.preview.Event) -> Option<strata.preview.Event> {
+    for n in 0..app.peek.measures.len() {
+        for i in 0..app.peek.measures[n].asked.len() {
+            let (id, entry) = app.peek.measures[n].asked[i]
+            if id != e.id { continue }
+            if e.answer is .Shot(s) { app.peek.measures[n].found.push(strata.fs.browser.Measure { i: entry, width: s.width, height: s.height }) }
+            let _ = app.peek.measures[n].asked.try_remove(i)
+            if app.peek.measures[n].found.len() >= BATCH { tell(mut app, n, now, .None) }
+            return .None
+        }
+    }
+    .Some(e)
+}

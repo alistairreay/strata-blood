@@ -1,0 +1,114 @@
+namespace strata.view.peek
+
+priv fn photos(n: u64) -> strata.fs.Listing {
+    let l = strata.fs.Listing.new(strata.fs.Location.local("/photos"))
+    for i in 0..n {
+        let e = strata.fs.Entry { at: 0, len: 0, kind: .File }
+        e.set_size(1000)
+        e.set_modified(i.to_i64())
+        let _ = l.push(e, "p$i.jpg")
+    }
+    l
+}
+/// A helper that never makes anything: the tests answer in its place.
+priv fn no_helper() -> strata.preview.Previews needs { strata.sys.Sys } {
+    strata.preview.Previews.new(strata.preview.Options { program: "/nowhere" }, strata.fs.Activity.new())
+}
+priv fn picture_of(w: u32, h: u32) -> strata.preview.Answer {
+    .Picture(strata.preview.Picture { w, h, pixels: [], words: Vec.filled(w.to_u64() * h.to_u64(), 0xff112233) })
+}
+/// A pass that shows some rows, and what is done after it. Answers how many had a picture.
+priv fn pass(mut t: Thumbs, mut p: strata.preview.Previews, l: strata.fs.Listing, from: u32, to: u32, edge: u32, now: i64) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let had: u64 = 0
+    for e in from..to { if t.get(l, e, edge) is .Some(_) { had += 1 } }
+    t.settle(now, mut p)
+    had
+}
+
+test "rows get their pictures, keep the old one until a new one is there, and are forgotten when they leave" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let l = photos(100)
+        let t = Thumbs.new(0)
+        let p = no_helper()
+        let all = strata.ui.canvas.Pictures.new()
+        assert t.budget == 12_582_912
+        assert pass(mut t, mut p, l, 0, 10, 32, 0) == 0 && t.open.len() == 10 && t.due() == NO_LIMIT
+        for i in 0..10u64 { assert t.slots[i].phase == .Asked; let mine = t.land(mut all, 0, strata.preview.Event { id: t.slots[i].job, answer: picture_of(32, 24) }) is .None; assert mine }
+        assert t.open.is_empty() && t.bytes == 10 * 32 * 24 * 4
+        // What isn't for a row is given back.
+        let other = t.land(mut all, 0, strata.preview.Event { id: 9999, answer: picture_of(1, 1) }) is .Some(_)
+        assert other
+        assert pass(mut t, mut p, l, 0, 10, 32, 500) == 10 && t.open.is_empty()
+        // Larger ones are wanted: the small ones stay until then.
+        assert pass(mut t, mut p, l, 0, 10, 64, 1000) == 10 && t.open.len() == 10
+        let had = t.slots[0].picture
+        let _ = t.land(mut all, 0, strata.preview.Event { id: t.slots[0].job, answer: picture_of(64, 48) })
+        assert t.slots[0].held == 64 && t.slots[0].picture is .Some(n) && had is .Some(o) && n.w == 64 && all.size(o.id).0 != 32
+        // The file is another one now.
+        let e = l.entries[1]
+        e.set_modified(99)
+        l.set(1, e)
+        assert pass(mut t, mut p, l, 0, 2, 64, 1500) == 2
+        // Only the one that changed is still asked for: 0 has its picture, and the others left.
+        assert t.open.len() == 1 && t.open[0] == 1
+        // No picture can be made of it, until it changes again.
+        let _ = t.land(mut all, 0, strata.preview.Event { id: t.slots[1].job, answer: .Failed(.Damaged) })
+        assert pass(mut t, mut p, l, 1, 2, 64, 2000) == 1 && t.open.is_empty()
+        e.set_modified(100)
+        l.set(1, e)
+        assert pass(mut t, mut p, l, 1, 2, 64, 2500) == 1 && t.open.len() == 1
+        t.forget(mut all, "/photos")
+        assert t.bytes == 0
+        p.stop()
+    } }
+}
+
+test "names without pictures, folders, and entries that nothing is known of are left alone" {
+    let l = strata.fs.Listing.new(strata.fs.Location.local("/x"))
+    let e = strata.fs.Entry { at: 0, len: 0, kind: .File }
+    let _ = l.push(e, "unknown.jpg")
+    e.set_modified(1)
+    let _ = l.push(e, "words.txt")
+    e.kind = .Folder
+    let _ = l.push(e, "folder.jpg")
+    let t = Thumbs.new(0)
+    for i in 0..3u32 { assert t.get(l, i, 32) is .None }
+    assert t.slots.is_empty()
+}
+
+test "nothing is asked for while rows fly past" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let l = photos(1000)
+        let t = Thumbs.new(0)
+        let p = no_helper()
+        let _ = pass(mut t, mut p, l, 0, 20, 32, 1000)
+        assert t.slots[0].phase == .Asked
+        for k in 1..10u32 { let _ = pass(mut t, mut p, l, k * 20, k * 20 + 20, 32, 1000 + k.to_i64() * 16) }
+        assert t.open.len() == 20 && t.slots[t.open[0].to_u64()].phase == .Wanted && t.due() == 1000 + 9 * 16 + SETTLE
+        // It stays there.
+        t.settle(t.due(), mut p)
+        assert t.slots[t.open[0].to_u64()].phase == .Asked && t.due() == NO_LIMIT
+        p.stop()
+    } }
+}
+
+test "memory stays within its limit, and what is shown stays" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let l = photos(400)
+        let t = Thumbs.new(0)
+        let p = no_helper()
+        let all = strata.ui.canvas.Pictures.new()
+        t.budget = 100 * 64 * 64 * 4
+        for k in 0..20u32 {
+            let _ = pass(mut t, mut p, l, k * 20, k * 20 + 20, 64, k.to_i64() * 1000)
+            while !t.open.is_empty() { let _ = t.land(mut all, 0, strata.preview.Event { id: t.slots[t.open[0].to_u64()].job, answer: picture_of(64, 64) }) }
+            assert t.bytes <= t.budget
+            assert pass(mut t, mut p, l, k * 20, k * 20 + 20, 64, k.to_i64() * 1000 + 500) == 20
+        }
+        // Going back a little finds them, going back far doesn't.
+        assert pass(mut t, mut p, l, 360, 380, 64, 30000) == 20 && pass(mut t, mut p, l, 0, 20, 64, 31000) == 0
+        t.tidy()
+        assert t.slots.len() <= 141 && t.open.len() == 20
+        p.stop()
+    } }
+}
