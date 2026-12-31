@@ -58,7 +58,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Other programs: `org.freedesktop.Application`, `org.gtk.Application`, and `org.freedesktop.FileManager1` (folders, items selected in their folder, their properties)
 - [~] Several windows: they open, close and share operations and devices; what a part of the screen remembers isn't apart for each window everywhere yet
 - [ ] `--unlock-volume`: it is read and checked, but no volume is unlocked yet
-- [-] Phones that KDE names `mtp:udi=…`: told as unavailable
+- [~] Phones that KDE names `mtp:udi=…`: looked up in /sys (tested with made-up devices; no phone here)
 - [>] `--portal`
 
 ## File operations (src/ops)
