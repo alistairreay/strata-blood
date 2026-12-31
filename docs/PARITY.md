@@ -118,9 +118,10 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Animated GIF, WebP and PNG play when they are clicked, frame by frame from the helper
 - [x] Text with colours, line numbers, all encodings, wrapping, search and selection; logs from their end, followed as they grow; long files in windows
 - [x] Pictures of files in the lists: the shared cache of freedesktop (read and written), rows in sight first, memory with a limit, none written for private volumes
-- [x] Size of pictures and data of the camera from EXIF
+- [x] Size of pictures and data of the camera from EXIF, in Properties
 - [x] The preview beside the files, compared with the original step by step (`tools/pair`): follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
-- [~] Files on servers: details only. The original fetches pictures up to 64 MiB
+- [x] Files on servers: pictures up to 64 MiB and the first MiB of a text are fetched for the preview, as the original does, and removed afterwards
+- [~] Files on servers in the lists have icons. The original also shows small pictures there, through GVfs' folder
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
 - [>] PDF, office documents, sheets, 3D models, routes, archives; Markdown and HTML as a page (they are shown as text)
