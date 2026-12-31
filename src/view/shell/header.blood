@@ -2,22 +2,99 @@
 /// done with the whole folder. Columns have headers of their own.
 namespace strata.view.shell
 
-fn header(mut ui: strata.ui.Ui, mut app: strata.view.App, whole: strata.ui.Box) needs { strata.ui.Kit } {
+/// How long Back is held until it lists where it leads, in ms, and how many places it lists.
+priv const HOLD: i64 = 500
+priv const MOST_BACK: u64 = 50
+
+/// The press on Back: since when, and whether it opened the list already.
+struct Back { since: i64 = 0, opened: bool = false }
+
+fn header(mut ui: strata.ui.Ui, mut app: strata.view.App, whole: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
     ui.fill(whole, ui.look.pane.header_fill)
     let b = whole
     ui.fill(b.cut_bottom(1.0), ui.look.pane.header_border)
-    grip(mut ui, ui.area(strata.ui.id("header"), b, strata.ui.DRAGS))
+    let id = strata.ui.id("header")
+    grip(mut ui, ui.area(id, b, strata.ui.DRAGS))
     let at = app.win.at
     let c = ui.look.control
     let ink = ui.look.icon_accent
-    let id = strata.ui.id("header")
     b.cut_left(ui.look.sm)
     b.cut_right(trail(ui.look))
-    let (back, ahead, up) = (app.win.tabs[at].b.can_go_back(), app.win.tabs[at].b.can_go_forward(), app.win.tabs[at].b.can_go_up())
-    if ui.icon_button(id.with("back"), b.cut_left(c, ui.look.inset).center(c, c), "arrow-left", with_keys(app, "Back (%{keys})", "Back", .HistoryBack), enabled: back, color: ink) { asks(mut app, .HistoryBack) }
+    back_button(mut ui, mut app, id.with("back"), b.cut_left(c, ui.look.inset).center(c, c))
+    let (ahead, up) = (app.win.tabs[at].b.can_go_forward(), app.win.tabs[at].b.can_go_up())
     if ui.icon_button(id.with("ahead"), b.cut_left(c, ui.look.inset).center(c, c), "arrow-right", with_keys(app, "Forward (%{keys})", "Forward", .HistoryForward), enabled: ahead, color: ink) { asks(mut app, .HistoryForward) }
     if ui.icon_button(id.with("up"), b.cut_left(c, ui.look.xs + ui.look.md).center(c, c), "arrow-up", with_keys(app, "Parent folder (%{keys})", "Go to the parent folder", .ParentFolder), enabled: up, color: ink) { asks(mut app, .ParentFolder) }
-    if ui.icon_button(id.with("filter"), b.cut_right(c, ui.look.inset).center(c, c), "funnel", with_keys(app, "Filter (%{keys})", "Filter", .Filter), color: ink) { asks(mut app, .Filter) }
-    if ui.icon_button(id.with("refresh"), b.cut_right(c, ui.look.md).center(c, c), "refresh", with_keys(app, "Refresh (%{keys})", "Refresh", .Refresh), color: ink) { asks(mut app, .Refresh) }
-    if app.win.tabs[at].b.here() is .Some(l) { let _ = ui.label(b, l.display_name(), ui.look.ui_medium.in_font(strata.ui.UI_BOLD).in_color(ui.look.text_accent), .Start, true) }
+
+    // From the right: the filter, sorting, and what the folder itself offers.
+    let depth = app.win.tabs[at].b.active
+    let on = strata.view.find.is_on(app, depth)
+    if ui.icon_button(id.with("filter"), b.cut_right(c, ui.look.inset).center(c, c), "funnel", if on { strata.words.t("Close filter") } else { with_keys(app, "Filter (%{keys})", "Filter", .Filter) }, on: on, color: ink) { strata.view.find.toggle(mut ui, mut app, depth) }
+    if depth < app.win.tabs[at].b.columns.len() {
+        strata.view.files.sort_buttons(mut ui, mut app, depth, id, mut b)
+        if ui.icon_button(id.with("refresh"), b.cut_right(c, ui.look.inset).center(c, c), "refresh", with_keys(app, "Refresh (%{keys})", "Refresh", .Refresh), color: ink) { asks(mut app, .Refresh) }
+        folder_buttons(mut ui, mut app, depth, id, mut b)
+    }
+    b.cut_right(ui.look.md - ui.look.inset)
+
+    let .Some(l) = app.win.tabs[at].b.here() else { return }
+    let name = strata.fs.browser.place_name(l, app.home.text)
+    let short = depth < app.win.tabs[at].b.columns.len() && app.win.tabs[at].b.columns[depth].loaded.truncated
+    let st = ui.look.ui_medium.in_font(strata.ui.UI_BOLD).in_color(ui.look.text_accent)
+    let mark = ui.look.icon_sm
+    let w = std.num.min(ui.text_width(name, st).ceil(), b.w - if short { mark + ui.look.xs } else { 0.0 })
+    let title = b.cut_left(w, ui.look.xs)
+    let _ = ui.label(title, name, st, .Start, true)
+    ui.say(id.with("title"), .Heading, name, title)
+    if short {
+        let m = b.cut_left(mark).center(mark, mark)
+        ui.icon(m, "triangle-alert", ink, mark)
+        ui.tip(id.with("short"), m, strata.words.t("This directory has more entries than could be loaded; showing a partial listing."))
+    }
+}
+
+/// Buttons that only some folders have: what an operation left behind, and emptying the trash. The
+/// headers of columns have them too.
+pub fn folder_buttons(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, own: strata.ui.Id, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let n = app.win.at
+    let c = ui.look.control
+    let ink = ui.look.icon_accent
+    let folder: strata.fs.Location = app.win.tabs[n].b.columns[depth].list.folder.clone()
+    if folder.is_trash_root() {
+        let any = app.win.tabs[n].b.columns[depth].list.count() > 0
+        if ui.icon_button(own.with("empty"), b.cut_right(c, ui.look.inset).center(c, c), "trash", strata.words.t("Empty Trash"), enabled: any, color: ink) { let _ = strata.view.act.act_on(mut ui, mut app, folder, "empty-trash") }
+    }
+    if !app.win.tabs[n].b.leftovers(depth).is_empty() {
+        if ui.icon_button(own.with("left"), b.cut_right(c, ui.look.inset).center(c, c), "triangle-alert", strata.words.t("Items left by an interrupted operation"), color: ink) { let _ = strata.view.act.act_on(mut ui, mut app, folder, "leftovers") }
+    }
+}
+
+/// Back; a right click, a long press or the menu key lists where it leads.
+priv fn back_button(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let n = app.win.at
+    let can = app.win.tabs[n].b.can_go_back()
+    let t = ui.area(id, b)
+    let clicked = ui.icon_button(id, b, "arrow-left", with_keys(app, "Back (%{keys})", "Back", .HistoryBack), enabled: can, color: ui.look.icon_accent)
+    let menu = id.with("list")
+    let open = t.right || can && ui.own_key(id, "Menu|Shift+F10")
+    if t.pressed { app.shell.back = Back { since: ui.now } }
+    if t.down && can && !app.shell.back.opened {
+        let left = app.shell.back.since + HOLD - ui.now
+        if left <= 0 { app.shell.back.opened = true; open = true } else { ui.again_in(left.to_f64()) }
+    }
+    if open && can { ui.open_menu(menu, b.x, b.bottom(), back_menu(app.win.tabs[n].b.back_list(), app.home), strata.ui.MenuLook { starts: true }) }
+    if clicked && !app.shell.back.opened { asks(mut app, .HistoryBack) }
+    if clicked { app.shell.back.opened = false }
+    if ui.menu(menu) is .Some(a) {
+        let i = std.text.parse_u64(a) ?? return
+        app.win.tabs[n].b.go_back(i + 1)
+    }
+}
+
+/// The places behind, the last one first, with their paths.
+fn back_menu(back: [strata.fs.Location], home: strata.fs.Location) -> Vec<strata.ui.MenuItem> needs { strata.sys.Sys } {
+    let out: Vec<strata.ui.MenuItem> = [strata.ui.title(strata.words.t("BACK TO"))]
+    for i in 0..std.num.min(back.len(), MOST_BACK) {
+        out.push(strata.ui.item("$i", strata.fs.browser.place_name(back[i], home.text), detail: strata.view.act.compact(back[i], home)))
+    }
+    out
 }
