@@ -1,0 +1,732 @@
+/// The windows for those who can't see them: screen readers ask over AT-SPI what is in a window,
+/// hear what changes, and press what can be pressed.
+///
+/// Nothing of this exists until the session says that someone listens: `Readers` only has a
+/// connection to the session's bus then, on which it hears of that.
+namespace strata.ui.access
+
+/// A window as it was told last.
+struct Told {
+    window: u32,
+    title: str = "",
+    nodes: Vec<strata.ui.Node> = [],
+    /// In which node each one is, or `NONE` for the window itself.
+    inside: Vec<u64> = [],
+    active: bool = false,
+    /// What was last said to have the keyboard.
+    focus: strata.ui.Id = strata.ui.NOBODY,
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+}
+priv const NONE: u64 = 0xffff_ffff
+
+/// What a screen reader wants done: press a part, or give it the keyboard.
+@derive(Copy)
+pub struct Wish { pub window: u32, pub id: strata.ui.Id, pub at: strata.ui.Box, pub press: bool }
+
+pub struct Readers {
+    session: strata.bus.Bus = strata.bus.Bus.none(),
+    bus: strata.bus.Bus = strata.bus.Bus.none(),
+    begun: bool = false,
+    /// Numbers of calls that are waited for: whether anyone listens, where, and the greeting.
+    asked: Vec<u32> = [],
+    wanted: bool = false,
+    locale: str = "en",
+    address: u32 = 0,
+    embed: u32 = 0,
+    desktop: (str, str) = strata.ui.access.nowhere(),
+    windows: Vec<Told> = [],
+}
+fn nowhere() -> (str, str) { ("", "") }
+
+pub fn Readers.new() -> Readers { Readers {} }
+
+/// The things that can be asked about.
+@derive(Copy, Eq)
+enum Thing { Program, Window(u64), Part(u64, u64), Cache, Nothing }
+
+priv const ROOT: str = "/org/a11y/atspi/accessible/"
+priv const STATUS: str = "org.a11y.Status"
+priv const ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+priv const APPLICATION: str = "org.a11y.atspi.Application"
+priv const COMPONENT: str = "org.a11y.atspi.Component"
+priv const ACTION: str = "org.a11y.atspi.Action"
+priv const TEXT: str = "org.a11y.atspi.Text"
+priv const VALUE: str = "org.a11y.atspi.Value"
+
+// ---- whether anyone listens
+
+/// Whether windows should say what is in them.
+pub fn Readers.listens(r: Readers) -> bool { r.bus.fd >= 0 }
+
+/// Begins to hear whether anyone listens. Cheap, but not for the first picture to wait for.
+pub fn Readers.begin(mut r: Readers) needs { strata.sys.Sys } {
+    if r.begun { return }
+    r.begun = true
+    if strata.sys.env("NO_AT_BRIDGE") == "1" { return }
+    let own = strata.sys.env("AT_SPI_BUS_ADDRESS")
+    if !own.is_empty() { r.join(own); return }
+    r.session = strata.bus.Bus.connect(strata.bus.session_address())
+    if r.session.fd < 0 { return }
+    r.session.watch("org.a11y.Bus")
+    r.session.listen("path='/org/a11y/bus',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged'")
+    r.ask()
+    r.session.flush()
+}
+priv fn Readers.ask(mut r: Readers) {
+    r.asked = []
+    r.wanted = false
+    for name in ["IsEnabled", "ScreenReaderEnabled"] {
+        let b = strata.bus.Body.new()
+        b.text(STATUS)
+        b.text(name)
+        r.asked.push(r.session.call("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Get", "ss", b, strata.bus.NO_START))
+    }
+}
+fn Readers.join(mut r: Readers, address: str) needs { strata.sys.Sys } {
+    if r.bus.fd >= 0 || address.is_empty() { return }
+    r.bus = strata.bus.Bus.connect(address)
+    r.embed = 0
+    r.locale = strata.words.here().language.code().replace("-", "_")
+    r.desktop = nowhere()
+    r.bus.flush()
+}
+priv fn Readers.quit(mut r: Readers) needs { strata.sys.Sys } {
+    r.bus.close()
+    r.bus = strata.bus.Bus.none()
+    r.windows = []
+}
+
+pub fn Readers.fds(r: Readers) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if r.session.fd >= 0 { out.push(r.session.fd) }
+    if r.bus.fd >= 0 { out.push(r.bus.fd) }
+    out
+}
+
+/// Takes what came, and answers what is to be done. `listens` may have changed after it.
+pub fn Readers.take(mut r: Readers, ready: Vec<i32>) -> Vec<Wish> needs { strata.sys.Sys } {
+    let out: Vec<Wish> = []
+    if r.session.fd >= 0 && ready.contains(r.session.fd) {
+        for m in move r.session.receive() { r.heard(m) }
+        r.session.flush()
+    }
+    if r.bus.fd >= 0 && ready.contains(r.bus.fd) {
+        let all = r.bus.receive()
+        if r.bus.fd < 0 { r.quit(); return out }
+        if r.embed == 0 && !r.bus.name.is_empty() {
+            let b = strata.bus.Body.new()
+            r.put(mut b, .Program)
+            r.embed = r.bus.call("org.a11y.atspi.Registry", "${ROOT}root", "org.a11y.atspi.Socket", "Embed", "(so)", b)
+        }
+        for m in all {
+            if m.kind == strata.bus.ANSWER && m.reply_to == r.embed {
+                let at: u64 = 0
+                let owner = strata.bus.text(m.body, mut at)
+                r.desktop = (owner, strata.bus.text(m.body, mut at))
+            }
+            if m.kind != strata.bus.CALL { continue }
+            let b = strata.bus.Body.new()
+            match r.answer(m, mut b, mut out) { .Some(signature) => r.bus.answer(m, signature, b), .None => r.bus.refuse(m) }
+        }
+        r.bus.flush()
+    }
+    out
+}
+
+priv fn Readers.heard(mut r: Readers, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let at: u64 = 0
+    if m.kind == strata.bus.SIGNAL {
+        if strata.bus.owner_changed(m) is .Some(c) { if c.new.is_empty() { r.quit() } else { r.ask() }; return }
+        if m.member == "PropertiesChanged" { r.ask() }
+        return
+    }
+    if m.kind != strata.bus.ANSWER || m.reply_to == 0 { return }
+    if m.reply_to == r.address { r.address = 0; r.join(strata.bus.text(m.body, mut at)); return }
+    for i in 0..r.asked.len() { if r.asked[i] == m.reply_to {
+        let _ = r.asked.try_remove(i)
+        if strata.bus.value(m.body, mut at).is_true() {
+            r.wanted = true
+            if r.bus.fd < 0 && r.address == 0 { r.address = r.session.call("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress", "", strata.bus.Body.new()) }
+        } else if r.asked.is_empty() && !r.wanted { r.address = 0; r.quit() }
+        break
+    } }
+}
+
+// ---- what is in the windows
+
+/// Forgets a window that is closed.
+pub fn Readers.closed(mut r: Readers, window: u32) needs { strata.sys.Sys } {
+    for i in 0..r.windows.len() { if r.windows[i].window == window {
+        let b = strata.bus.Body.new()
+        event(mut b, "remove", i.to_i32())
+        b.variant("(so)")
+        r.put(mut b, .Window(i))
+        r.emit(.Program, "Object", "ChildrenChanged", mut b)
+        let _ = r.windows.try_remove(i)
+        r.bus.flush()
+        return
+    } }
+}
+
+/// Which node each one is in: the last one before it that holds others, on the same layer, whose
+/// box it lies in.
+fn insides(nodes: Vec<strata.ui.Node>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let holds: Vec<u64> = []
+    for i in 0..nodes.len() {
+        let n: view strata.ui.Node = nodes[i]
+        let (x, y) = (n.box.x + n.box.w / 2.0, n.box.y + n.box.h / 2.0)
+        while !holds.is_empty() {
+            let h: view strata.ui.Node = nodes[holds[holds.len() - 1]]
+            if h.depth == n.depth && h.box.has(x, y) && !(h.role == n.role && h.id == n.id) { break }
+            let _ = holds.try_pop()
+        }
+        out.push(if holds.is_empty() { NONE } else { holds[holds.len() - 1] })
+        if n.role is .Dialog | .List | .Menu | .Tabs | .Table | .Tree | .Group { holds.push(i) }
+    }
+    out
+}
+
+/// The part that has the keyboard, for a listener: an item of the menu that is open, what has the
+/// focus, or the row that is selected in what has it.
+fn focus_of(nodes: Vec<strata.ui.Node>) -> strata.ui.Id {
+    let (item, row, own) = (strata.ui.NOBODY, strata.ui.NOBODY, strata.ui.NOBODY)
+    for n in nodes {
+        if n.flags & strata.ui.SELECTED != 0 { if n.role == .MenuItem { item = n.id } else if n.role == .Row && row == strata.ui.NOBODY { row = n.id } }
+        if n.flags & strata.ui.FOCUSED != 0 { own = n.id }
+    }
+    if item != strata.ui.NOBODY { item } else if own != strata.ui.NOBODY { own } else { row }
+}
+
+/// Tells what a window shows now, after a pass over it.
+pub fn Readers.see(mut r: Readers, window: u32, title: str, move nodes: Vec<strata.ui.Node>, active: bool, size: (f64, f64)) needs { strata.sys.Sys } {
+    if r.bus.fd < 0 || r.bus.name.is_empty() { return }
+    let w = r.windows.len()
+    for i in 0..w { if r.windows[i].window == window { w = i; break } }
+    let fresh = w == r.windows.len()
+    if fresh { r.windows.push(Told { window, title: title.clone() }) }
+    let inside = insides(nodes)
+    let focus = focus_of(nodes)
+    let old = std.mem.replace(mut r.windows[w], Told { window, title: title.clone(), nodes: move nodes, inside: move inside, active, focus, w: size.0, h: size.1 })
+    if fresh {
+        let b = strata.bus.Body.new()
+        event(mut b, "add", w.to_i32())
+        b.variant("(so)")
+        r.put(mut b, .Window(w))
+        r.emit(.Program, "Object", "ChildrenChanged", mut b)
+    }
+    if active != old.active {
+        let b = strata.bus.Body.new()
+        event(mut b, "", 0)
+        b.variant("s")
+        b.text(title)
+        r.emit(.Window(w), "Window", if active { "Activate" } else { "Deactivate" }, mut b)
+        r.state(.Window(w), "active", active)
+    }
+    if !fresh { r.changes(w, old) }
+    if active && focus != strata.ui.NOBODY && (focus != old.focus || !old.active) {
+        if r.windows[w].place_of(focus) is .Some(i) { r.state(.Part(w, i), "focused", true) }
+    }
+    r.bus.flush()
+}
+
+/// The first node with an id.
+fn Told.place_of(t: Told, id: strata.ui.Id) -> Option<u64> { for i in 0..t.nodes.len() { if t.nodes[i].id == id { return .Some(i) } }; .None }
+
+/// What is new, gone or different since `old`.
+priv fn Readers.changes(mut r: Readers, w: u64, old: Told) {
+    let count = r.windows[w].nodes.len()
+    // Those that went, each by its place among those that are left then.
+    let gone: Vec<(u64, str, i32)> = []
+    for i in 0..old.nodes.len() { if r.windows[w].place_of(old.nodes[i].id) is .None {
+        let k: i32 = 0
+        for j in 0..i { if old.inside[j] == old.inside[i] && r.windows[w].place_of(old.nodes[j].id).is_some() { k += 1 } }
+        gone.push((old.inside[i], part_path(old.window, old.nodes[i].id), k))
+    } }
+    // A page that is another altogether is told in one go.
+    let many = gone.len() > 150
+    if !many { for (inside, path, k) in gone {
+        let of: Thing = if inside == NONE { .Window(w) } else { match r.windows[w].place_of(old.nodes[inside].id) { .Some(p) => .Part(w, p), .None => continue } }
+        let b = strata.bus.Body.new()
+        event(mut b, "remove", k)
+        b.variant("(so)")
+        b.align(8)
+        b.text(r.bus.name)
+        b.text(path)
+        r.emit(of, "Object", "ChildrenChanged", mut b)
+    } }
+    for i in 0..count {
+        let id = r.windows[w].nodes[i].id
+        if r.windows[w].place_of(id) != .Some(i) { continue }
+        let .Some(p) = old.place_of(id) else {
+            let inside = r.windows[w].inside[i]
+            let k: i32 = 0
+            for j in 0..i { if r.windows[w].inside[j] == inside { k += 1 } }
+            if !many {
+                let b = strata.bus.Body.new()
+                event(mut b, "add", k)
+                b.variant("(so)")
+                r.put(mut b, .Part(w, i))
+                r.emit(if inside == NONE { .Window(w) } else { .Part(w, inside) }, "Object", "ChildrenChanged", mut b)
+            }
+            // What comes up by itself is read out.
+            if r.windows[w].nodes[i].role == .Alert {
+                let b = strata.bus.Body.new()
+                event(mut b, "", 1)
+                b.variant("s")
+                b.text(r.windows[w].nodes[i].name)
+                r.emit(.Part(w, i), "Object", "Announcement", mut b)
+            }
+            continue
+        }
+        let was: view strata.ui.Node = old.nodes[p]
+        let (flags, role) = (r.windows[w].nodes[i].flags, r.windows[w].nodes[i].role)
+        if r.windows[w].nodes[i].name != was.name {
+            let b = strata.bus.Body.new()
+            event(mut b, "accessible-name", 0)
+            b.variant("s")
+            b.text(r.windows[w].nodes[i].name)
+            r.emit(.Part(w, i), "Object", "PropertyChange", mut b)
+        }
+        for (bit, name) in [(strata.ui.CHECKED, "checked"), (strata.ui.SELECTED, "selected"), (strata.ui.EXPANDED, "expanded")] {
+            if (flags ^ was.flags) & bit != 0 { r.state(.Part(w, i), name, flags & bit != 0) }
+        }
+        if (flags ^ was.flags) & strata.ui.DISABLED != 0 { r.state(.Part(w, i), "enabled", flags & strata.ui.DISABLED == 0); r.state(.Part(w, i), "sensitive", flags & strata.ui.DISABLED == 0) }
+        if r.windows[w].nodes[i].value != was.value {
+            if role == .Field { r.typed(w, i, was.value) } else {
+                let b = strata.bus.Body.new()
+                event(mut b, "accessible-value", 0)
+                b.variant("d")
+                b.float(number_in(r.windows[w].nodes[i].value))
+                r.emit(.Part(w, i), "Object", "PropertyChange", mut b)
+            }
+        }
+        if role == .Field && flags & strata.ui.SECRET == 0 && (r.windows[w].nodes[i].cursor != was.cursor || r.windows[w].nodes[i].anchor != was.anchor) {
+            let b = strata.bus.Body.new()
+            event(mut b, "", letters(r.windows[w].nodes[i].value, r.windows[w].nodes[i].cursor))
+            b.variant("i")
+            b.int(0)
+            r.emit(.Part(w, i), "Object", "TextCaretMoved", mut b)
+            if r.windows[w].nodes[i].cursor != r.windows[w].nodes[i].anchor || was.cursor != was.anchor {
+                let b = strata.bus.Body.new()
+                event(mut b, "", 0)
+                b.variant("i")
+                b.int(0)
+                r.emit(.Part(w, i), "Object", "TextSelectionChanged", mut b)
+            }
+        }
+    }
+}
+
+/// What was typed in a field, or deleted: what is between the beginning and the end that stayed.
+priv fn Readers.typed(mut r: Readers, w: u64, i: u64, was: str) {
+    let now: Vec<u32> = points(r.windows[w].nodes[i].value)
+    let had = points(was)
+    let from: u64 = 0
+    while from < now.len() && from < had.len() && now[from] == had[from] { from += 1 }
+    let end: u64 = 0
+    while end < now.len() - from && end < had.len() - from && now[now.len() - 1 - end] == had[had.len() - 1 - end] { end += 1 }
+    for (all, what) in [(had, "delete"), (now, "insert")] {
+        let n = all.len() - from - end
+        if n == 0 { continue }
+        let b = strata.bus.Body.new()
+        b.text(what)
+        b.int(from.to_i32())
+        b.int(n.to_i32())
+        b.variant("s")
+        b.text(part(all, from.to_i32(), (from + n).to_i32()))
+        r.emit(.Part(w, i), "Object", "TextChanged", mut b)
+    }
+}
+
+/// The beginning of any event: what it is about, and two numbers.
+priv fn event(mut b: strata.bus.Body, what: str, first: i32) { b.text(what); b.int(first); b.int(0) }
+
+priv fn Readers.state(mut r: Readers, t: Thing, name: str, on: bool) {
+    let b = strata.bus.Body.new()
+    event(mut b, name, if on { 1 } else { 0 })
+    b.variant("i")
+    b.int(0)
+    r.emit(t, "Object", "StateChanged", mut b)
+}
+
+priv fn Readers.emit(mut r: Readers, t: Thing, group: str, member: str, mut b: strata.bus.Body) {
+    // An empty dictionary ends it.
+    let end = b.open(8)
+    b.close(end)
+    r.bus.signal(r.path(t), "org.a11y.atspi.Event.$group", member, "siiva{sv}", b)
+}
+
+// ---- paths
+
+priv fn part_path(window: u32, id: strata.ui.Id) -> str { "${ROOT}w${window}_${id.n}" }
+priv fn Readers.path(r: Readers, t: Thing) -> str {
+    match t {
+        .Program => "${ROOT}root", .Window(w) => "${ROOT}w${r.windows[w].window}", .Part(w, i) => part_path(r.windows[w].window, r.windows[w].nodes[i].id),
+        _ => "/org/a11y/atspi/null",
+    }
+}
+/// Anyone can ask for any path, with a number of any length.
+@overflow(wrap)
+priv fn number_of_path(t: str) -> u64 {
+    let d: [u8] = t
+    let v: u64 = 0
+    for c in d { if c < '0' || c > '9' { return 0 }; v = v * 10 + (c - '0').to_u64() }
+    v
+}
+priv fn Readers.thing(r: Readers, path: str) -> Thing {
+    if path == "/org/a11y/atspi/cache" { return .Cache }
+    if !path.starts_with(ROOT) { return .Nothing }
+    let name = path[ROOT.len()..].clone()
+    if name == "root" { return .Program }
+    if !name.starts_with("w") { return .Nothing }
+    let parts = name[1..].clone().split("_")
+    let window = number_of_path(parts[0])
+    for w in 0..r.windows.len() {
+        if r.windows[w].window.to_u64() != window { continue }
+        if parts.len() < 2 { return .Window(w) }
+        return match r.windows[w].place_of(strata.ui.Id { n: number_of_path(parts[1]) }) { .Some(i) => .Part(w, i), .None => .Nothing }
+    }
+    .Nothing
+}
+/// A reference to a thing.
+priv fn Readers.put(r: Readers, mut b: strata.bus.Body, t: Thing) {
+    b.align(8)
+    b.text(if t == .Nothing { "" } else { r.bus.name })
+    b.text(r.path(t))
+}
+
+priv fn Readers.children(r: Readers, t: Thing) -> Vec<Thing> {
+    let out: Vec<Thing> = []
+    match t {
+        .Program => for w in 0..r.windows.len() { out.push(.Window(w)) },
+        .Window(w) => for i in 0..r.windows[w].nodes.len() { if r.windows[w].inside[i] == NONE { out.push(.Part(w, i)) } },
+        .Part(w, n) => for i in n + 1..r.windows[w].nodes.len() { if r.windows[w].inside[i] == n { out.push(.Part(w, i)) } },
+        _ => {},
+    }
+    out
+}
+priv fn Readers.parent(r: Readers, t: Thing) -> Thing {
+    match t { .Window(_) => .Program, .Part(w, i) => if r.windows[w].inside[i] == NONE { .Window(w) } else { .Part(w, r.windows[w].inside[i]) }, _ => .Nothing }
+}
+
+/// Role numbers of AT-SPI, and their names.
+priv fn Readers.role(r: Readers, t: Thing) -> (u32, str) {
+    let .Part(w, i) = t else { return if t == .Program { (75, "application") } else { (23, "frame") } }
+    let n: view strata.ui.Node = r.windows[w].nodes[i]
+    match n.role {
+        .Window => (23, "frame"), .Group => (39, "panel"), .Label => (29, "label"), .Button => (43, "button"), .Toggle => (62, "toggle button"), .Check => (7, "check box"),
+        .Radio => (44, "radio button"), .Slider => (51, "slider"), .Field => if n.flags & strata.ui.SECRET != 0 { (40, "password text") } else if n.flags & strata.ui.LINES != 0 { (61, "text") } else { (79, "entry") },
+        .List => (31, "list"), .Row => (32, "list item"), .Menu => (33, "menu"), .MenuItem => if n.flags & strata.ui.CHECKED != 0 { (8, "check menu item") } else { (35, "menu item") },
+        .Dialog => (16, "dialog"), .Tab => (37, "page tab"), .Tabs => (38, "page tab list"), .Tree => (65, "tree"), .Table => (55, "table"), .Cell => (56, "table cell"),
+        .Header => (57, "table column header"), .Image => (27, "image"), .Link => (88, "link"), .Progress => (42, "progress bar"), .Scroll => (48, "scroll bar"),
+        .Alert => (101, "notification"), .Heading => (83, "heading"),
+    }
+}
+priv fn can_press(role: strata.ui.Role) -> bool { role is .Button | .Toggle | .Check | .Radio | .Row | .MenuItem | .Tab | .Link | .Header | .Heading }
+priv fn has_text(role: strata.ui.Role) -> bool { role is .Field | .Label | .Heading }
+priv fn has_value(role: strata.ui.Role) -> bool { role is .Slider | .Progress | .Scroll }
+
+/// The states of AT-SPI, as bits.
+priv fn Readers.states(r: Readers, t: Thing) -> u64 {
+    // Enabled, sensitive, showing, visible.
+    let out: u64 = 1u64 << 8 | 1u64 << 24 | 1u64 << 25 | 1u64 << 30
+    match t {
+        .Window(w) => { if r.windows[w].active { out |= 2 }; out },
+        .Part(w, i) => {
+            let n: view strata.ui.Node = r.windows[w].nodes[i]
+            if n.flags & strata.ui.DISABLED != 0 { out &= ~(1u64 << 8 | 1u64 << 24) }
+            if n.flags & strata.ui.CHECKED != 0 { out |= 1u64 << 4 }
+            if n.role is .Check | .Radio | .Toggle { out |= 1u64 << 41 }
+            if n.flags & strata.ui.SELECTED != 0 { out |= 1u64 << 23 }
+            if n.role is .Row | .Tab | .Cell | .MenuItem { out |= 1u64 << 22 }
+            if n.flags & strata.ui.EXPANDED != 0 { out |= 1u64 << 9 | 1u64 << 10 }
+            if can_press(n.role) || n.role is .Field | .Slider { out |= 1u64 << 11 }
+            if n.id == r.windows[w].focus && r.windows[w].active { out |= 1u64 << 12 }
+            if n.role == .Field { out |= (if n.flags & strata.ui.EDITABLE != 0 { 1u64 << 7 } else { 1u64 << 43 }) | (if n.flags & strata.ui.LINES != 0 { 1u64 << 17 } else { 1u64 << 26 }) }
+            if n.role == .Dialog { out |= 1u64 << 16 }
+            out
+        },
+        _ => out,
+    }
+}
+
+priv fn Readers.name(r: Readers, t: Thing) -> str { match t { .Program => "strata", .Window(w) => r.windows[w].title.clone(), .Part(w, i) => r.windows[w].nodes[i].name.clone(), _ => "" } }
+priv fn Readers.box(r: Readers, t: Thing) -> strata.ui.Box { match t { .Window(w) => strata.ui.box(0.0, 0.0, r.windows[w].w, r.windows[w].h), .Part(w, i) => r.windows[w].nodes[i].box, _ => strata.ui.box(0.0, 0.0, 0.0, 0.0) } }
+
+// ---- answers
+
+/// Works out the answer to a call, and tells its signature. `.None` for what is not known here.
+priv fn Readers.answer(r: Readers, m: strata.bus.Message, mut b: strata.bus.Body, mut wishes: Vec<Wish>) -> Option<str> needs { strata.sys.Sys } {
+    let t = r.thing(m.path)
+    let d: [u8] = m.body
+    let at: u64 = 0
+    if m.interface == "org.freedesktop.DBus.Peer" && m.member == "Ping" { return .Some("") }
+    if t == .Cache {
+        // Nothing is given in advance: each thing answers for itself.
+        if m.member != "GetItems" { return .None }
+        let all = b.open(8)
+        b.close(all)
+        return .Some("a((so)(so)(so)iiassusau)")
+    }
+    if t == .Nothing { return .None }
+    let role: Option<strata.ui.Role> = match t { .Part(w, i) => .Some(r.windows[w].nodes[i].role), _ => .None }
+    match m.interface {
+        "org.freedesktop.DBus.Properties" => {
+            let interface = strata.bus.text(d, mut at)
+            match m.member {
+                "Get" => { let what = strata.bus.text(d, mut at); if r.property(t, interface, what, mut b) { .Some("v") } else { .None } },
+                "GetAll" => {
+                    let all = b.open(8)
+                    for n in PROPERTIES.split(" ") {
+                        let one = strata.bus.Body.new()
+                        if !r.property(t, interface, n, mut one) { continue }
+                        b.align(8)
+                        b.text(n)
+                        let _ = r.property(t, interface, n, mut b)
+                    }
+                    b.close(all)
+                    .Some("a{sv}")
+                },
+                // The registry numbers programs; nobody asks for the number.
+                "Set" => .Some(""),
+                _ => .None,
+            }
+        },
+        "org.a11y.atspi.Accessible" => match m.member {
+            "GetRole" => { b.number(r.role(t).0); .Some("u") },
+            "GetRoleName" | "GetLocalizedRoleName" => { b.text(r.role(t).1); .Some("s") },
+            "GetState" => {
+                let s = r.states(t)
+                let list = b.open(4)
+                b.number((s & 0xffff_ffff).to_u32())
+                b.number((s >> 32).to_u32())
+                b.close(list)
+                .Some("au")
+            },
+            "GetChildAtIndex" => {
+                let n = strata.bus.int(d, mut at)
+                let all = r.children(t)
+                r.put(mut b, if n >= 0 && n.to_u64() < all.len() { all[n.to_u64()] } else { .Nothing })
+                .Some("(so)")
+            },
+            "GetChildren" => {
+                let list = b.open(8)
+                for c in r.children(t) { r.put(mut b, c) }
+                b.close(list)
+                .Some("a(so)")
+            },
+            "GetIndexInParent" => {
+                let all = r.children(r.parent(t))
+                let found: i32 = -1
+                for n in 0..all.len() { if all[n] == t { found = n.to_i32() } }
+                b.int(found)
+                .Some("i")
+            },
+            "GetApplication" => { r.put(mut b, .Program); .Some("(so)") },
+            "GetInterfaces" => {
+                let list: Vec<str> = [ACCESSIBLE]
+                if t == .Program { list.push(APPLICATION.clone()) } else { list.push(COMPONENT.clone()) }
+                if role is .Some(k) {
+                    if can_press(k) { list.push(ACTION.clone()) }
+                    if has_text(k) { list.push(TEXT.clone()) }
+                    if has_value(k) { list.push(VALUE.clone()) }
+                }
+                b.texts(list)
+                .Some("as")
+            },
+            "GetAttributes" => { let list = b.open(8); b.close(list); .Some("a{ss}") },
+            "GetRelationSet" => { let list = b.open(8); b.close(list); .Some("a(ua(so))") },
+            _ => .None,
+        },
+        "org.a11y.atspi.Application" => match m.member { "GetLocale" => { b.text(r.locale); .Some("s") }, _ => .None },
+        "org.a11y.atspi.Component" => r.component(t, m, mut b, mut wishes),
+        "org.a11y.atspi.Action" => {
+            let .Part(w, i) = t else { return .None }
+            let n: view strata.ui.Node = r.windows[w].nodes[i]
+            if !can_press(n.role) { return .None }
+            match m.member {
+                "GetName" => { b.text("click"); .Some("s") },
+                "GetLocalizedName" => { b.text(strata.words.t("Open")); .Some("s") },
+                "GetDescription" | "GetKeyBinding" => { b.text(""); .Some("s") },
+                "GetActions" => {
+                    let list = b.open(8)
+                    b.align(8)
+                    for s in ["click", "", ""] { b.text(s) }
+                    b.close(list)
+                    .Some("a(sss)")
+                },
+                "DoAction" => {
+                    let ok = strata.bus.int(d, mut at) == 0 && n.flags & strata.ui.DISABLED == 0
+                    if ok { wishes.push(Wish { window: r.windows[w].window, id: n.id, at: n.box, press: true }) }
+                    b.flag(ok)
+                    .Some("b")
+                },
+                _ => .None,
+            }
+        },
+        "org.a11y.atspi.Text" => { let .Part(w, i) = t else { return .None }; text(r.windows[w].nodes[i], m, mut b) },
+        _ => .None,
+    }
+}
+
+/// The text of a node: what is in a field, or what a label says.
+priv fn said(n: strata.ui.Node) -> str { if n.role == .Field { if n.flags & strata.ui.SECRET != 0 { "" } else { n.value.clone() } } else { n.name.clone() } }
+
+/// The characters of a text.
+fn points(s: str) -> Vec<u32> { let out: Vec<u32> = []; for c in s.chars() { out.push(c + 0) }; out }
+/// How many characters are before a byte.
+fn letters(s: str, at: u64) -> i32 { let d: [u8] = s; let n: i32 = 0; for i in 0..std.num.min(at, d.len()) { if d[i] & 0xc0 != 0x80 { n += 1 } }; n }
+
+priv fn wordy(c: u32) -> bool { c >= 128 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// The stretch around a character: 0 itself, 1 its word with what follows it, 2 its line.
+fn around(all: Vec<u32>, at: u64, kind: u32) -> (u64, u64) {
+    let at = std.num.min(at, all.len())
+    if kind == 0 { return (at, std.num.min(at + 1, all.len())) }
+    let (a, b) = (at, at)
+    if kind == 2 {
+        while a > 0 && all[a - 1] != '\n' { a -= 1 }
+        while b < all.len() && all[b] != '\n' { b += 1 }
+        return (a, std.num.min(b + 1, all.len()))
+    }
+    // From between two words, back to the one before.
+    if at < all.len() && !wordy(all[at]) { while a > 0 && all[a - 1] != '\n' && !wordy(all[a - 1]) { a -= 1 } }
+    while a > 0 && wordy(all[a - 1]) { a -= 1 }
+    while b < all.len() && wordy(all[b]) { b += 1 }
+    while b < all.len() && !wordy(all[b]) && all[b] != '\n' { b += 1 }
+    (a, std.num.max(b, std.num.min(at + 1, all.len())))
+}
+
+priv fn text(n: strata.ui.Node, m: strata.bus.Message, mut b: strata.bus.Body) -> Option<str> {
+    if !has_text(n.role) { return .None }
+    let s = said(n)
+    let list = points(s)
+    let count = list.len().to_i32()
+    let d: [u8] = m.body
+    let at: u64 = 0
+    let some = n.role == .Field && n.cursor != n.anchor && !s.is_empty()
+    match m.member {
+        "GetText" => {
+            let from = strata.bus.int(d, mut at)
+            let to = strata.bus.int(d, mut at)
+            b.text(part(list, from, if to < 0 { count } else { to }))
+            .Some("s")
+        },
+        "GetCharacterAtOffset" => { let k = strata.bus.int(d, mut at); b.number(if k >= 0 && k < count { list[k.to_u64()] } else { 0 }); .Some("i") },
+        "GetStringAtOffset" | "GetTextAtOffset" => {
+            let k = std.num.max(strata.bus.int(d, mut at), 0).to_u64()
+            let by = strata.bus.number(d, mut at)
+            // The two calls count kinds differently.
+            let kind: u32 = if m.member == "GetStringAtOffset" { match by { 0 => 0, 1 => 1, _ => 2 } } else { match by { 0 => 0, 1 | 2 => 1, _ => 2 } }
+            let (from, to) = around(list, k, kind)
+            b.text(part(list, from.to_i32(), to.to_i32()))
+            b.int(from.to_i32())
+            b.int(to.to_i32())
+            .Some("sii")
+        },
+        "GetNSelections" => { b.int(if some { 1 } else { 0 }); .Some("i") },
+        "GetSelection" => { let (x, y) = (letters(s, n.cursor), letters(s, n.anchor)); b.int(if some { std.num.min(x, y) } else { 0 }); b.int(if some { std.num.max(x, y) } else { 0 }); .Some("ii") },
+        "GetCharacterExtents" | "GetRangeExtents" => { for v in [n.box.x, n.box.y, n.box.w, n.box.h] { b.int(v.to_i32()) }; .Some("iiii") },
+        "GetOffsetAtPoint" => { b.int(-1); .Some("i") },
+        "GetAttributes" | "GetAttributeRun" => { let all = b.open(8); b.close(all); b.int(0); b.int(count); .Some("a{ss}ii") },
+        "GetDefaultAttributes" | "GetDefaultAttributeSet" => { let all = b.open(8); b.close(all); .Some("a{ss}") },
+        "SetCaretOffset" | "AddSelection" | "RemoveSelection" | "SetSelection" | "ScrollSubstringTo" | "ScrollSubstringToPoint" => { b.flag(false); .Some("b") },
+        _ => .None,
+    }
+}
+
+priv fn part(list: Vec<u32>, from: i32, to: i32) -> str {
+    let out = ""
+    for n in std.num.max(from, 0)..std.num.min(to, list.len().to_i32()) { if std.text.Char.check(list[n.to_u64()]) is .Some(c) { out.push_char(c) } }
+    out
+}
+
+/// Where things are, in the window: one on Wayland does not know its place on the screen.
+priv fn Readers.component(r: Readers, t: Thing, m: strata.bus.Message, mut b: strata.bus.Body, mut wishes: Vec<Wish>) -> Option<str> {
+    let p = r.box(t)
+    let d: [u8] = m.body
+    let at: u64 = 0
+    match m.member {
+        "GetExtents" => {
+            b.align(8)
+            for v in [p.x, p.y, p.w, p.h] { b.int(v.to_i32()) }
+            .Some("(iiii)")
+        },
+        "GetPosition" => { b.int(p.x.to_i32()); b.int(p.y.to_i32()); .Some("ii") },
+        "GetSize" => { b.int(p.w.to_i32()); b.int(p.h.to_i32()); .Some("ii") },
+        "Contains" => { let x = strata.bus.int(d, mut at).to_f64(); b.flag(p.has(x, strata.bus.int(d, mut at).to_f64())); .Some("b") },
+        "GetAccessibleAtPoint" => {
+            let x = strata.bus.int(d, mut at).to_f64()
+            let y = strata.bus.int(d, mut at).to_f64()
+            let found: Thing = if p.has(x, y) { t } else { .Nothing }
+            // The last one that was declared there lies above.
+            if t is .Window(w) { for i in 0..r.windows[w].nodes.len() { if r.windows[w].nodes[i].box.has(x, y) { found = .Part(w, i) } } }
+            r.put(mut b, found)
+            .Some("(so)")
+        },
+        "GetLayer" => { b.number(if t is .Window(_) { 7 } else { 3 }); .Some("u") },
+        "GetMDIZOrder" => { b.small(0); .Some("n") },
+        "GetAlpha" => { b.float(1.0); .Some("d") },
+        "GrabFocus" => {
+            if t is .Part(w, i) { wishes.push(Wish { window: r.windows[w].window, id: r.windows[w].nodes[i].id, at: p, press: false }); b.flag(true) } else { b.flag(false) }
+            .Some("b")
+        },
+        "SetExtents" | "SetPosition" | "SetSize" | "ScrollTo" | "ScrollToPoint" => { b.flag(false); .Some("b") },
+        _ => .None,
+    }
+}
+
+priv const PROPERTIES: str = "Name Description Parent ChildCount Locale AccessibleId HelpText ToolkitName Version AtspiVersion ToolkitVersion Id NActions CharacterCount CaretOffset MinimumValue MaximumValue MinimumIncrement CurrentValue Text"
+
+/// The number that a value begins with: "40", or "40 %".
+fn number_in(s: str) -> f64 {
+    let d: [u8] = s
+    let n: u64 = 0
+    while n < d.len() && (d[n] >= '0' && d[n] <= '9' || d[n] == '.' || d[n] == '-') { n += 1 }
+    strata.sys.parse.to_f64(s[0..n].clone())
+}
+
+/// Writes a property as a variant. False for one that is not known.
+priv fn Readers.property(r: Readers, t: Thing, interface: str, what: str, mut b: strata.bus.Body) -> bool {
+    let (role, value): (Option<strata.ui.Role>, str) = match t { .Part(w, i) => (.Some(r.windows[w].nodes[i].role), said_value(r.windows[w].nodes[i])), _ => (.None, "") }
+    let said_: Option<str> = match interface {
+        "org.a11y.atspi.Accessible" => match what {
+            "Name" => .Some(r.name(t)),
+            // What a control is set to, or more about a row.
+            "Description" => .Some(if role is .Some(.Field) { "" } else { value.clone() }),
+            "HelpText" => .Some(""),
+            "Locale" => .Some(r.locale.clone()),
+            "AccessibleId" => .Some(""),
+            _ => .None,
+        },
+        "org.a11y.atspi.Application" => match what { "ToolkitName" => .Some("strata"), "Version" | "ToolkitVersion" => .Some(strata.VERSION), "AtspiVersion" => .Some("2.1"), _ => .None },
+        "org.a11y.atspi.Value" => if what == "Text" { .Some(value.clone()) } else { .None },
+        _ => .None,
+    }
+    if said_ is .Some(s) { b.variant("s"); b.text(s); return true }
+    if interface == ACCESSIBLE && what == "Parent" {
+        b.variant("(so)")
+        if t == .Program { b.align(8); b.text(r.desktop.0); b.text(if r.desktop.1.is_empty() { "/org/a11y/atspi/null" } else { r.desktop.1.clone() }) } else { r.put(mut b, r.parent(t)) }
+        return true
+    }
+    if interface == VALUE {
+        let v = match what { "MinimumValue" => 0.0, "MaximumValue" => 100.0, "MinimumIncrement" => 0.0, "CurrentValue" => number_in(value), _ => return false }
+        b.variant("d")
+        b.float(v)
+        return true
+    }
+    let count: i32 = match what {
+        "ChildCount" => if interface == ACCESSIBLE { r.children(t).len().to_i32() } else { return false },
+        "Id" => if interface == APPLICATION { 0 } else { return false },
+        "NActions" => if interface == ACTION { 1 } else { return false },
+        "CharacterCount" => { let .Part(w, i) = t else { return false }; if interface == TEXT { points(said(r.windows[w].nodes[i])).len().to_i32() } else { return false } },
+        "CaretOffset" => { let .Part(w, i) = t else { return false }; if interface == TEXT { letters(said(r.windows[w].nodes[i]), r.windows[w].nodes[i].cursor) } else { return false } },
+        _ => return false,
+    }
+    b.variant("i")
+    b.int(count)
+    true
+}
+priv fn said_value(n: strata.ui.Node) -> str { if n.flags & strata.ui.SECRET != 0 { "" } else { n.value.clone() } }

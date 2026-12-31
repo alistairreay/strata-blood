@@ -1,0 +1,163 @@
+/// A screen reader made of one connection, on a bus of its own, asks a window what is in it.
+namespace strata.ui.access
+
+struct Reader { bus: strata.bus.Bus, to: str = "", events: Vec<str> = [], wishes: Vec<Wish> = [] }
+
+/// Both ends take turns until the reader has the answer to a call; 0 for "until nothing comes".
+priv fn Reader.turn(mut a: Reader, mut r: Readers, serial: u32) -> Option<strata.bus.Message> needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + 3000
+    let quiet: u32 = 0
+    while strata.sys.now_ms() < end && quiet < 4 {
+        a.bus.flush()
+        let _ = strata.sys.wait(a.bus.fd, 5, a.bus.events())
+        for w in move r.take(r.fds()) { a.wishes.push(w) }
+        let came = false
+        for m in move a.bus.receive() {
+            came = true
+            if m.kind == strata.bus.CALL && m.member == "Embed" {
+                let at: u64 = 0
+                a.to = strata.bus.text(m.body, mut at)
+                let b = strata.bus.Body.new()
+                b.align(8)
+                b.text(a.bus.name)
+                b.text("/org/a11y/atspi/accessible/root")
+                a.bus.answer(m, "(so)", b)
+            } else if m.kind == strata.bus.SIGNAL && m.interface.starts_with("org.a11y.atspi.Event") {
+                let at: u64 = 0
+                let what = strata.bus.text(m.body, mut at)
+                let first = strata.bus.int(m.body, mut at)
+                a.events.push("${m.path[27..].clone()} ${m.member} $what $first")
+            } else if serial != 0 && m.reply_to == serial { return .Some(m) }
+        }
+        quiet = if came || serial != 0 { 0 } else { quiet + 1 }
+    }
+    .None
+}
+priv fn Reader.ask(mut a: Reader, mut r: Readers, path: str, interface: str, member: str, signature: str, body: strata.bus.Body) -> strata.bus.Message needs { strata.sys.Sys } {
+    let serial = a.bus.call(a.to, "$ROOT$path", "org.a11y.atspi.$interface", member, signature, body, 0, 3000)
+    a.turn(mut r, serial) ?? strata.bus.Message { kind: 0 }
+}
+priv fn Reader.get(mut a: Reader, mut r: Readers, path: str, interface: str, what: str) -> strata.bus.Value needs { strata.sys.Sys } {
+    let b = strata.bus.Body.new()
+    b.text("org.a11y.atspi.$interface")
+    b.text(what)
+    let serial = a.bus.call(a.to, "$ROOT$path", "org.freedesktop.DBus.Properties", "Get", "ss", b, 0, 3000)
+    let m = a.turn(mut r, serial) ?? strata.bus.Message { kind: 0 }
+    let at: u64 = 0
+    strata.bus.value(m.body, mut at)
+}
+priv fn Reader.children(mut a: Reader, mut r: Readers, path: str) -> Vec<str> needs { strata.sys.Sys } {
+    let m = a.ask(mut r, path, "Accessible", "GetChildren", "", strata.bus.Body.new())
+    let out: Vec<str> = []
+    if m.signature != "a(so)" { return out }
+    let at: u64 = 0
+    let end = strata.bus.number(m.body, mut at).to_u64() + 8
+    at = 8
+    while at < end {
+        at = (at + 7) / 8 * 8
+        let _ = strata.bus.text(m.body, mut at)
+        out.push(strata.bus.text(m.body, mut at)[ROOT.len()..].clone())
+    }
+    out
+}
+priv fn number_of(n: i32) -> strata.bus.Body { let b = strata.bus.Body.new(); b.int(n); b }
+
+struct Page { typed: str = "abc äö", chosen: u64 = 1, clicks: u32 = 0, on: bool = false, rows: u64 = 3 }
+
+priv fn page(mut ui: strata.ui.Ui, mut p: Page, mut r: Readers) needs { strata.ui.Kit } {
+    let more = true
+    while more {
+        ui.begin(1, 400.0, 400.0, 1.0, 1000)
+        if ui.button(strata.ui.id("go"), strata.ui.box(10.0, 10.0, 80.0, 30.0), "Go") { p.clicks += 1 }
+        let _ = ui.field(strata.ui.id("name"), strata.ui.box(10.0, 50.0, 200.0, 30.0), mut p.typed, "Name")
+        let list = strata.ui.id("files")
+        ui.say(list, .List, "Files", strata.ui.box(0.0, 100.0, 400.0, 300.0))
+        for i in 0..p.rows { ui.say(list.at(i), .Row, "File $i", strata.ui.box(0.0, 100.0 + i.to_f64() * 20.0, 400.0, 20.0), if p.chosen == i { strata.ui.SELECTED } else { 0 }) }
+        more = ui.end()
+    }
+    r.see(1, "Home", std.mem.take(mut ui.nodes), true, (400.0, 400.0))
+}
+
+test "a screen reader is told what is in a window, what changes in it, and can press" {
+    provide { std.Unsafe } { provide { strata.ui.Kit, std.sys.Host } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-access")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some(stage) = strata.bus.Stage.start(dir.path()) else { std.r#test.TempDir.close_quiet(move dir); return }
+        let a = Reader { bus: stage.join() }
+        let _ = a.bus.reply(a.bus.own("org.a11y.atspi.Registry"))
+        a.bus.listen("interface='org.a11y.atspi.Event.Object'")
+        a.bus.flush()
+        let r = Readers.new()
+        r.join(stage.address)
+        assert r.listens()
+        let ui = strata.ui.Ui.new(strata.ui.derive(strata.ui.theme.plain(), strata.ui.Tastes {}, strata.ui.overrides.none()))
+        ui.listened = true
+        let p = Page {}
+        let _ = a.turn(mut r, 0)
+        assert !a.to.is_empty()
+        page(mut ui, mut p, mut r)
+        let _ = a.turn(mut r, 0)
+
+        assert a.get(mut r, "root", "Accessible", "Name").text() == "strata"
+        assert a.children(mut r, "root") == ["w1"]
+        assert a.get(mut r, "w1", "Accessible", "Name").text() == "Home"
+        let parts = a.children(mut r, "w1")
+        assert parts.len() == 3
+        let rows = a.children(mut r, parts[2])
+        assert rows.len() == 3
+        assert a.get(mut r, rows[2], "Accessible", "Name").text() == "File 2"
+        let first: u64 = 0
+        assert strata.bus.text(a.ask(mut r, parts[1], "Accessible", "GetRoleName", "", strata.bus.Body.new()).body, mut first) == "entry"
+        let at: u64 = 0
+        let states = a.ask(mut r, rows[1], "Accessible", "GetState", "", strata.bus.Body.new())
+        let _ = strata.bus.number(states.body, mut at)
+        assert strata.bus.number(states.body, mut at) & (1u32 << 23) != 0
+        // Letters are counted, not bytes.
+        assert a.get(mut r, parts[1], "Text", "CharacterCount").number() == 6.0
+        let b = number_of(4)
+        b.int(6)
+        at = 0
+        assert strata.bus.text(a.ask(mut r, parts[1], "Text", "GetText", "ii", b).body, mut at) == "äö"
+
+        // It presses the button, which is a click for the window.
+        a.events = []
+        assert a.ask(mut r, parts[0], "Action", "DoAction", "i", number_of(0)).kind == strata.bus.ANSWER
+        assert a.wishes.len() == 1 && a.wishes[0].press
+        ui.press_for(a.wishes[0].window, a.wishes[0].id)
+        page(mut ui, mut p, mut r)
+        assert p.clicks == 1
+        page(mut ui, mut p, mut r)
+        assert p.clicks == 1
+
+        // What changes is told, and nothing else.
+        let _ = a.turn(mut r, 0)
+        a.events = []
+        page(mut ui, mut p, mut r)
+        let _ = a.turn(mut r, 0)
+        assert a.events.is_empty()
+        p.typed = "abc xäö"
+        p.chosen = 2
+        p.rows = 4
+        page(mut ui, mut p, mut r)
+        let _ = a.turn(mut r, 0)
+        assert a.events.contains("${parts[1]} TextChanged insert 4")
+        assert a.events.contains("${rows[1]} StateChanged selected 0")
+        assert a.events.contains("${rows[2]} StateChanged selected 1")
+        assert a.events.contains("${parts[2]} ChildrenChanged add 3")
+        assert a.events.contains("${rows[2]} StateChanged focused 1")
+        r.closed(1)
+        assert a.children(mut r, "root").is_empty()
+        a.bus.close()
+        stage.stop()
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}
+
+test "words and lines around a place in a text" {
+    let s = points("one two,  three\nfour")
+    assert around(s, 1, 1) == (0, 4)
+    assert around(s, 5, 1) == (4, 10)
+    assert around(s, 8, 1) == (4, 10)
+    assert around(s, 12, 2) == (0, 16)
+    assert around(s, 17, 2) == (16, 20)
+    assert around(s, 20, 0) == (20, 20)
+}

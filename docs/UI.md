@@ -15,8 +15,8 @@ draw text or icons need `strata.ui.Kit`, which includes `strata.sys.Sys`: write 
         shell.take(ready fds, now)
         shell.wake(win)                      // when something it shows has changed by itself
 
-`shell.closing(win)` says that the user wants it closed, `shell.lost()` that the display went away. One window for now;
-several are coming with the same calls.
+`shell.closing(win)` says that the user wants it closed, `shell.lost()` that the display went away. There can be
+several windows: see below.
 
 `begin` answers false while nothing happened: an idle window makes no passes. A pass takes at most one press, key, drop
 or paste, so a part never sees two at once. `ui.again()` asks for another pass before anything is shown: when a part
@@ -227,9 +227,13 @@ apart. `close(number)`, `closing(number)`, `present(number, token)` (to the fron
 
 ## Accessibility
 
-`ui.say(id, role, name, b, flags, value)` tells a screen reader what is there; controls do it themselves, views do it for rows. It
-costs nothing while no one listens.
+`ui.say(id, role, name, b, flags, value)` tells a screen reader what is there; controls do it themselves, views do it for rows, tiles,
+lists, tabs and dialogs. It costs nothing while no one listens (`ui.listened`). The kit makes the AT-SPI tree of it, says what
+changes, and has the area with that id clicked when the reader presses it: so `id` is that of the `ui.area` or `ui.press`, and what is said
+first (`.List`, `.Dialog`, `.Tabs`, `.Table`, `.Group`) holds what is said after it on the same layer and lies inside its box. The selected
+`.Row` of a list counts as the one with the keyboard while no control has it. What one can't see on a row (its size, that it is a link)
+belongs in `value`. The connection is there only while the session says that a screen reader is on (`org.a11y.Status`).
 
 ## Coming
 
-In this order: touch and scale 2 checked; pictures that move; AT-SPI; X11.
+X11.
