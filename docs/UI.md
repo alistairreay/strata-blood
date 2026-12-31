@@ -1,74 +1,174 @@
 # The interface kit
 
-`strata.ui` is immediate mode. The signatures here are the plan the views are written against; the
-kit's owner may refine them, keeps this file true, and tells the others.
+`strata.ui` is immediate mode: in each pass the program declares the whole window, and each part learns in the same
+call what the user does to it. This file says how to use it; the doc comments in `src/ui` say the rest. Functions that
+draw text or icons need `strata.ui.Kit`, which includes `strata.sys.Sys`: write `needs { strata.ui.Kit }` on views.
+`tools/ui-demo` builds a window with all controls (`src/ui/demo/demo.blood`): the shortest examples are there.
 
-## A pass
+## The loop
 
-    ui.begin(size, scale, now)          // takes the queued input events, one press or key per pass
-    ...parts declare themselves...
-    ui.end()                            // settles hover, focus and layers; says whether to paint
+    let shell = strata.ui.Shell.new(strata.ui.derive(theme, tastes, overrides))
+    let win = shell.window(strata.ui.Spec { title: "Strata" })        // 0: there is no display; shell.error
+    loop:
+        while shell.begin(win, now) { app.show(mut shell.ui); shell.end(now) }
+        poll(shell.fds() and the program's own, until shell.due(now) or its own due())
+        shell.take(ready fds, now)
+        shell.wake(win)                      // when something it shows has changed by itself
 
-Hit testing uses the areas of the previous pass, top layer first, so what is drawn over something also takes
-its input. A pass that changed what an earlier part of it showed asks for another one: `ui.again()`.
+`shell.closing(win)` says that the user wants it closed, `shell.lost()` that the display went away. One window for now;
+several are coming with the same calls.
 
-## Identity
+`begin` answers false while nothing happened: an idle window makes no passes. A pass takes at most one press, key, drop
+or paste, so a part never sees two at once. `ui.again()` asks for another pass before anything is shown: when a part
+changed what an earlier part of this pass showed. `ui.again_in(ms)` asks for one later. Hit testing uses the areas of the
+previous pass.
 
-`Id` is a 64-bit hash: `strata.ui.id("sidebar")`, `id.with("home")`, `id.at(row)`. State that belongs to the
-kit (scroll offsets, text cursors, animations, open menus) is kept by `Id` and dropped when it wasn't declared for
-some passes. State that belongs to the program stays in the program.
+## Labelled options
+
+Blood takes labelled arguments only for the fields of a last parameter that is a struct. Controls use that:
+`ui.button(id, b, "Save", kind: .Confirm, icon: "check")` fills a `ButtonLook`. Text options are owned: `.clone()` what
+you still need. Other trailing defaults go by position.
+
+## Names
+
+`strata.ui.id("sidebar")`, `id.with("home")`, `id.at(row)`: a 64-bit hash. The kit keeps scroll offsets, text cursors,
+animations and what is open by `Id`, and drops them some passes after they were last declared. State that belongs to the
+program stays in the program.
+
+## Boxes
+
+`Box { x, y, w, h }`, `strata.ui.box(x, y, w, h)`. A part cuts its box from the outside in; each cut answers the piece and
+shrinks the rest: `b.cut_top(h, gap)`, `cut_bottom`, `cut_left`, `cut_right` (`b` must be a variable). Others answer a new box:
+`inset(by)`, `trim(left: 4.0, top: ..)`, `center(w, h)`, `row(n, i, gap)`, `column(n, i, gap)`, `wide(w)`, `high(h)`, `move_by(dx, dy)`, `and(other)`;
+`has(x, y)`, `right()`, `bottom()`, `empty()`.
 
 ## Look
 
-`ui.look` has the theme as tokens (`Look`): `bg`, `surface`, `raised`, `well`, `fg`, `bright`, `secondary`, `muted`, `accent`,
-`on_accent`, `line`, `hover`, `pressed`, `selection`, `danger`, `warning`, `success`, `scrim`, `shadow` ..., and the
-metrics that depend on density and text size: `ui.look.row`, `.pad`, `.gap`, `.radius`, `.icon`, `.text`, `.small`. They
-correspond to strata-kit's tokens, with its rules for deriving them from a Base16 or Omarchy theme.
+`ui.look` has the theme's tokens, named as in strata-kit: grounds (`bg_base`, `bg_deep`, `layer_01`..`layer_04`, `surface_raised`,
+`bg_accent`, `fill_muted`), states (`hover`, `pressed`, `selected()`), ink (`text_base`, `text_muted`, `text_faint`, `text_accent`, `icon_base`,
+`icon_muted`, `icon_accent`), lines (`border_muted`, `border_base`, `border_strong`, `border_focus`, `std_border`), tones (`success`, `warning`,
+`danger`, `info`, each `fg`, `bg`, `border`, `icon`), measures (`xxs`..`xxl`, `radius_xs`..`radius_xl`, `row_list`, `row_columns`, `row_sidebar`, `bar`,
+`control`, `icon_sm/md/lg`), and the slots of single parts (`sidebar`, `list`, `collection`, `columns`, `icons`, `tabs`, `pane`, `scroll`, `media`).
+Colours are 0xAARRGGBB; `strata.ui.color` has `fade`, `mix`, `blend`, `parse` ... `look.round(r)` is a radius under the setting for roundness,
+`look.px(v)` a length that grows with the text, `look.between(compact, airy)` one that follows density.
 
-## Areas and input
+A `Style` is a font, size, colour and line height: `look.ui`, `ui_medium`, `ui_compact`, `small`, `small_medium`, `body`, `text_small`, `mono`, `title`,
+`heading`, and `look.gtk(em, font)` for dialogs. `st.in_color(c)`, `st.in_font(strata.ui.UI_BOLD)`.
 
-    ui.area(id, box, flags = 0) -> Touch
-        // Touch: hovered, pressed (button went down now), down, released, clicked, double,
-        //   triple, right (context click), middle, held (long press), dragging, dx, dy, x, y, mods, wheel
-    ui.focusable(id, box) -> bool             // takes part in Tab; answers whether it has the focus
-    ui.focus(id) / ui.has_focus(id) / ui.unfocus()
-    ui.key(stroke) -> bool                    // takes this key when it was pressed in this pass and nobody did
-    ui.typed() -> str                         // text typed in this pass that nobody took
-    ui.cursor(shape)                          // what the pointer looks like here
+Themes: `strata.ui.theme.bundled("tokyo-night")`, `read(id, toml)`, `omarchy(..)`; `derive(theme, tastes, overrides, active)` makes the `Look`; `ui.set_look(look)`.
 
-    ui.layer(kind) ... ui.layer_end()         // Popover, Dialog (with scrim), Tooltip, Drag: over everything before
-    ui.clip(box) ... ui.unclip()
+## Areas
+
+    let t = ui.area(id, b, flags)        // what is declared later lies above
+    let t = ui.press(id, b)              // an area that Space and Enter press too
+
+`Touch`: `hovered`, `pressed` (went down now), `down`, `released`, `clicked`, `count` (2: a double click; set for presses too), `right`
+(a context menu is asked for: right button, or a finger that stays), `middle`, `dragging` (moved more than 8 px since the press),
+`dx`, `dy` (since the last pass), `x`, `y`, `from_x`, `from_y`, `mods`, `finger`. Flags: `SCROLLS`, `TRACKS` (every move of the pointer on it makes a
+pass), `DRAGS` (a finger drags it instead of scrolling), `PASSIVE` (only tells `hovered`), `DROPS`.
+
+The pointer moving within one area makes no pass. For a list with thousands of rows declare one area for the list with
+`TRACKS`, or one per visible row; `ui.over(b)` says whether the pointer is in a box. `ui.holds(id)`, `ui.pointer()`, `ui.mods()`,
+`ui.cursor(.Hand)`, `ui.pinch()`, `ui.wheel(id)`.
+
+## Focus and keys
+
+    ui.focusable(id, by_press = true) -> bool   // takes part in Tab; answers whether it has the focus
+    ui.focus(id, shown = false)  ui.unfocus()  ui.has_focus(id)  ui.focused()  ui.ring(id)
+    ui.key("Ctrl+C") -> bool                    // takes the key if it was pressed and no one took it; "Enter|Space" for several
+    ui.own_key(id, "Down") -> bool              // the same, only while id has the focus
+    ui.stroke()  ui.take_key()                  // the key itself, to look up in a keymap
+    ui.typed() -> str                           // text that no one took, for finding by first letters
+
+While text is typed in a field, the keys that edit text are kept from `key` and `stroke`; Enter, Escape, Tab, Up, Down and
+those with other modifiers are not. While a dialog or menu is open only it gets keys. `strata.ui.chord("Ctrl+Shift+P")` reads a shortcut,
+`Chord.label()` writes it, `Stroke.is(chord)` compares. The mouse's side buttons are the keys Back and Forward.
+
+## Layers, clips, fading
+
+    ui.layer(.Popover, keys = false) ... ui.layer_end()     // Popover < Dialog < Menu < Toast < Tooltip < Drag
+    let was = ui.clip(b) ... ui.unclip(was)
+    let had = ui.fade(0.5) ... ui.unfade(had)
+    ui.sees(b)                                               // whether any of it can be seen
 
 ## Drawing
 
-`ui.fill`, `ui.frame`, `ui.lines`, `ui.text`, `ui.label`, `ui.paragraph`, `ui.icon(box, name, color)`, `ui.image(box, picture, fit)`,
-`ui.shadow`, `ui.gradient`, `ui.fade(alpha) ... ui.unfade()`, and `ui.shader(box, kind, params)` for the 10xer effects.
-Pictures are `strata.ui.Picture` handles made by `ui.pictures.add(w, h, bgra)`, dropped by a budget.
+`fill(b, color, radius)`, `frame(b, color, radius, line)`, `lines(b, points, color, width)`, `rule(b)`, `shadow(b, blur, down, radius)`,
+`gradient(b, from, to, down, radius)`, `surface(b, fill, radius)` (the ground of a panel), `text(x, y, s, st)`, `label(b, s, st, align, middle)` (one line,
+cut with "…"), `paragraph(b, s, st, max: 3, align: .Center, anywhere: true)`, `paragraph_height(w, s, st, ..)`, `text_width(s, st)`,
+`icon(b, "folder", color, size)`, `color_icon(..)` (in the icon's own colours, for the `ctp-` ones), `picture(b, id, radius)`. Names of icons are those in
+`data/interface-icons` without `strata-`. Pictures: `ui.c.pictures.add(w, h, pixels)` answers the id, `drop(id)` frees it; `strata.ui.fit(b, w, h)` is the box
+that keeps the sides.
+
+Drawing records; what is painted are the tiles whose contents changed.
 
 ## Motion
 
-    ui.ease(id, target, ms = 120, curve = .Out) -> f64      // moves towards target; asks for frames only while it moves
-    ui.spring(id, target) -> f64
-    ui.again_at(ms)                                         // a pass at that time
-
-All are instant when motion is reduced (settings or the desktop).
+`ui.ease(id, target, ms = 120, curve = .Out, from)` moves towards the target and makes passes only while it does;
+`ease_color(id, on, off_color, on_color)`; `cycle(ms)` goes round for as long as it is called. All stand still when motion is reduced
+(`ui.still`).
 
 ## Controls
 
-Each takes an `Id` and a `Box`, handles pointer, keyboard, focus ring and accessibility, and answers what
-happened: `button`, `icon_button`, `toggle`, `checkbox`, `radio`, `segmented`, `slider`, `stepper`, `field` (one line, with
-selection, undo, clipboard, IME, placeholder, error), `editor` (several lines), `dropdown`, `menu` (nested, with
-shortcuts, icons, sections, typeahead), `popover`, `dialog` (header, body, actions, Escape and Enter), `tooltip`, `scroll`
-(kinetic, bars, keyboard), `split` (drag to resize), `tabs`, `list` (virtual rows, any height), `table` (columns that resize and
-sort), `grid`, `progress`, `spinner`, `badge`, `link`, `swatch`, `banner`, `toast`, `skeleton`, `empty`, `rich` (styled text with
-selection and links), `code` (highlighted text, line numbers, selection, search).
+| Call | Answers |
+| --- | --- |
+| `button(id, b, label, kind:, icon:, enabled:, tip:, on:)`, `button_width(label, icon)` | pressed |
+| `icon_button(id, b, icon, tip, enabled:, on:, size:, color:)` | pressed |
+| `check(id, b, label, mut on)`, `toggle(id, b, name, mut on)`, `radio(id, b, label, on)` | changed |
+| `segmented(id, b, labels, on)`, `dropdown(id, b, name, options, on)` | `Option<u64>`: the one chosen now |
+| `slider(id, b, name, mut value, from, to, step:, ticks:)` | changed |
+| `field(id, b, mut text, name, hint:, secret:, wrong:, bare:, most:, style:, pad:)` | `Edited`: `changed`, `submitted`, `cancelled`, `focused`, `gained`, `lost` |
+| `select(id, from, to)`, `select_all(id)`, `selection(id)` | of a field, in bytes |
+| `link`, `swatch` | pressed |
+| `split(id, b)` | how far a divider was dragged |
+| `tip(id, b, text, delay)` | after the area it belongs to |
+| `progress(id, b, part)`, `spinner`, `badge`, `keycaps`, `banner`, `empty`, `skeleton` | |
 
-## Layout helpers
+What is open is known by its id: `ui.open(id, at)`, `close(id)`, `toggle_open`, `is_open(id)`, `any_open()`.
 
-`Box.cut_top(mut b, h) -> Box`, `cut_bottom`, `cut_left`, `cut_right`, `inset`, `split_h(n, gap)`, `center(w, h)`: a part cuts
-its box into pieces from the outside in.
+    if t.right { ui.open_menu(id, t.x, t.y, [item("open", "Open", icon: "folder", keys: "Enter"), line(), ...], header: [..]) }
+    if ui.menu(id) is .Some(action) { ... }             // call it in every pass
+
+`item(action, label, icon:, keys:, detail:, enabled:, danger:, checked:, sub:)`, `line()`, `title(label, icon)`. `set_menu(id, items)` changes an open one.
+
+    if ui.dialog(id, "Rename", subtitle: .., icon: .., width: ..) is .Some(p) {
+        let d = p
+        ... d.body.cut_top(42.0, 12.0) ...              // it becomes as high as what is cut from it
+        let a = ui.actions(mut d, "Rename", "Cancel", danger, enabled)    // Enter and Escape as well
+        ui.dialog_end(move d)
+        if a != .None { ui.close(id) }
+    }
+    if ui.popover(id, 260.0) is .Some(p) { ...; ui.popover_end(move p) }      // closes by itself
+
+`ui.toast(text, icon:, danger:, ms:, action:)`; `ui.toasted()` answers the action that was pressed.
+
+## Scrolling and lists
+
+    let v = ui.scroll(id, b, w, h, bars) ... ui.scroll_end(v)       // v.at(x, y, w, h): from contents to the window
+    let rows = ui.list(id, b, count, row_height, pad, bars)
+    for i in rows.first..rows.end { let b = rows.row(i) ... }
+    ui.list_end(rows)
+
+`rows.row_at(y)`; `reveal_row(id, row, high, pad, smooth)`, `reveal(id, box, margin, smooth)`, `scroll_to(id, x, y, smooth)`, `scroll_offset(id)`,
+`is_scrolling(id)`, `scroll_keys(id)`. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it.
+
+## The clipboard and dragging
+
+`ui.copy_text(s)`, `ui.copy_as([Clip { kind, bytes }, ..])`, `ui.paste(id, kinds)`, then `ui.pasted(id) -> Option<Clip>` in a later pass.
+`ui.drag(Drag { clips, actions, label, icon, count })` when a touch starts `dragging`; `ui.drop_over(id)`, `ui.dropped(id)` for an area with `DROPS`;
+`ui.drag_has(kind)`, `ui.drag_is_own()`, `ui.drag_over()`. (Not wired to the window system yet, but for text.)
+
+## The window
+
+`ui.w`, `ui.h`, `ui.window` (`maximized`, `fullscreen`, `tiled`, `server`; `floats()`), `ui.active()`. The program draws its own bar:
+`ui.asks.push(.Move)`, `.Minimize`, `.Maximize`, `.Fullscreen`, `.Close`, `.WindowMenu { x, y }`, `.Title { text }`.
 
 ## Accessibility
 
-`ui.say(id, role, name, state)` puts a node into the tree that AT-SPI answers from; controls do it themselves. The tree is
-kept only while a screen reader is listening.
+`ui.say(id, role, name, b, flags, value)` tells a screen reader what is there; controls do it themselves, views do it for rows. It
+costs nothing while no one listens.
+
+## Coming
+
+In this order, with these names: `table`, `grid`, `code`, `editor`; several windows; clipboard and drag and drop with all kinds; touch on real
+hardware; effects on the graphics processor; AT-SPI; X11.

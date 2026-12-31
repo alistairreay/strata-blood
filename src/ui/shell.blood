@@ -1,0 +1,228 @@
+/// The windows of the program on whatever display there is, and what the kit needs from it: input
+/// goes in, pictures and requests go out. The program's loop waits for `fds()` and `due()` together
+/// with everything else it waits for.
+namespace strata.ui
+
+/// How a window is to be. A size of 0 opens it maximized.
+pub struct Spec {
+    pub title: str,
+    pub w: f64 = 1080.0,
+    pub h: f64 = 720.0,
+    pub least_w: f64 = 360.0,
+    pub least_h: f64 = 240.0,
+    pub app_id: str = "strata",
+    /// Lets it come to the front: from XDG_ACTIVATION_TOKEN or a program that asked for it.
+    pub token: str = "",
+}
+
+struct Pane {
+    number: u32,
+    w: f64,
+    h: f64,
+    scale: f64 = 1.0,
+    /// A size has come: before that nothing may be shown.
+    ready: bool = false,
+    closing: bool = false,
+    /// Wants a pass whatever the kit thinks.
+    woken: bool = true,
+    /// A picture was given that the display has not shown yet, since when.
+    waits: bool = false,
+    since: i64 = 0,
+    wayland: strata.ui.wayland.Window,
+}
+
+pub struct Shell {
+    pub ui: Ui,
+    panes: Vec<Pane> = [],
+    last: u32 = 0,
+    /// The pane between `begin` and `end`, by its place.
+    now: u64 = 0,
+    passes: u32 = 0,
+    /// A key that is down and repeats, and when next.
+    held: Option<Stroke> = .None,
+    held_in: u32 = 0,
+    next: i64 = 0,
+    /// For what a paste is.
+    paste_to: Id = NOBODY,
+    paste_marked: bool = false,
+    copied: Vec<(str, std.bytes.Bytes)> = [],
+    pub error: str = "",
+}
+
+pub fn Shell.new(move look: Look) -> Shell { Shell { ui: Ui.new(move look) } }
+
+/// Opens a window and answers its number, or 0 when that can't be; `error` says why.
+pub fn Shell.window(mut s: Shell, spec: Spec) -> u32 needs { Kit } {
+    if !s.panes.is_empty() { s.error = "one window only, for now"; return 0 }
+    let env = strata.sys.env("WAYLAND_SOCKET")
+    let token = if spec.token.is_empty() { strata.sys.env("XDG_ACTIVATION_TOKEN") } else { spec.token.clone() }
+    let opened = strata.ui.wayland.Window.open(strata.sys.env("WAYLAND_DISPLAY"), strata.sys.env("XDG_RUNTIME_DIR"), (spec.w.to_i32(), spec.h.to_i32()), (spec.least_w.to_i32(), spec.least_h.to_i32()), spec.title, spec.app_id, env, token)
+    if opened is .Some(one) {
+        let w = one
+        w.keys = Keyboard.new(locale())
+        w.home = strata.sys.env("HOME")
+        let theme = strata.sys.env("XCURSOR_THEME")
+        if !theme.is_empty() { w.cursor_theme = theme }
+        let size = strata.sys.parse.to_u64(strata.sys.env("XCURSOR_SIZE"))
+        if size >= 8 && size <= 512 { w.cursor_size = size.to_u32() }
+        s.last += 1
+        s.panes.push(Pane { number: s.last, w: if spec.w > 0.0 { spec.w } else { 1080.0 }, h: if spec.h > 0.0 { spec.h } else { 720.0 }, wayland: w })
+        return s.last
+    }
+    s.error = "no display"
+    0
+}
+
+priv fn locale() -> str needs { Kit } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] { let v = strata.sys.env(name); if !v.is_empty() { return v } }
+    "C"
+}
+
+/// The windows that are open.
+pub fn Shell.windows(s: Shell) -> Vec<u32> { let out: Vec<u32> = []; for p in s.panes { out.push(p.number) }; out }
+/// Whether the user asked for a window to close. It stays until `close`.
+pub fn Shell.closing(mut s: Shell, window: u32) -> bool { for i in 0..s.panes.len() { if s.panes[i].number == window && s.panes[i].closing { s.panes[i].closing = false; return true } }; false }
+pub fn Shell.close(mut s: Shell, window: u32) needs { Kit } {
+    s.ui.leave(window)
+    for i in 0..s.panes.len() { if s.panes[i].number == window { let _ = strata.sys.Sys.close(s.panes[i].wayland.fd); let _ = s.panes.try_remove(i); return } }
+}
+/// Whether the display went away: nothing can be shown any more.
+pub fn Shell.lost(s: Shell) -> bool { for p in s.panes { if p.wayland.broken { return true } }; false }
+
+/// Something that a window shows has changed by itself.
+pub fn Shell.wake(mut s: Shell, window: u32) { for i in 0..s.panes.len() { if s.panes[i].number == window { s.panes[i].woken = true } } }
+pub fn Shell.wake_all(mut s: Shell) { for i in 0..s.panes.len() { s.panes[i].woken = true } }
+
+/// What to wait for.
+pub fn Shell.fds(s: Shell) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for p in s.panes { out.push(p.wayland.fd); if p.wayland.paste_fd >= 0 { out.push(p.wayland.paste_fd) } }
+    out
+}
+
+/// When there is something to do though nothing comes: `now` or before for at once, a very late time
+/// for never.
+pub fn Shell.due(mut s: Shell, now: i64) -> i64 {
+    let out = if s.held.is_some() { s.next } else { NEVER }
+    for i in 0..s.panes.len() {
+        if !s.panes[i].ready { continue }
+        let at = if s.panes[i].woken { 0 } else { s.ui.due(s.panes[i].number) }
+        // The next picture waits until the last one is shown; one that never is has 1 s.
+        if s.panes[i].waits && at != NEVER { at = std.num.max(at, s.panes[i].since + 1000) }
+        out = std.num.min(out, at)
+    }
+    out
+}
+
+/// Takes what came from the display. `ready` are the descriptors of `fds()` that are readable.
+pub fn Shell.take(mut s: Shell, ready: Vec<i32>, now: i64) needs { Kit } {
+    for i in 0..s.panes.len() {
+        if ready.contains(s.panes[i].wayland.fd) { s.panes[i].wayland.receive() }
+        if s.panes[i].wayland.paste_fd >= 0 && ready.contains(s.panes[i].wayland.paste_fd) { s.panes[i].wayland.paste_ready() }
+        for e in std.mem.take(mut s.panes[i].wayland.events) { s.event(i, e, now) }
+        s.panes[i].wayland.flush()
+    }
+    if s.held is .Some(k) { if now >= s.next {
+        // A program that was busy does not catch up.
+        s.next = std.num.max(s.next, now - 100) + s.pause()
+        s.ui.push(s.held_in, .Key { stroke: k })
+    } }
+}
+
+priv fn Shell.pause(s: Shell) -> i64 { for p in s.panes { if p.number == s.held_in && p.wayland.keys.rate > 0 { return std.num.max(1000 / p.wayland.keys.rate.to_i64(), 5) } }; 40 }
+
+priv fn Shell.event(mut s: Shell, i: u64, e: strata.ui.wayland.Event, now: i64) {
+    let n = s.panes[i].number
+    match e {
+        .Configure { w, h } => {
+            if w > 0 { s.panes[i].w = w.to_f64() }
+            if h > 0 { s.panes[i].h = h.to_f64() }
+            s.panes[i].ready = true
+            s.panes[i].woken = true
+        },
+        .Scale { scale } => { s.panes[i].scale = scale; s.panes[i].woken = true },
+        .Close => s.panes[i].closing = true,
+        .Active { on } => { s.ui.push(n, .Active { on }); s.panes[i].woken = true },
+        .Frame => s.panes[i].waits = false,
+        .Motion { x, y } => s.ui.push(n, .Motion { x, y }),
+        .Leave => s.ui.push(n, .Leave),
+        .Button { n: which, down } => s.ui.push(n, .Button { n: which, down }),
+        .Wheel { dx, dy, notches } => s.ui.push(n, .Wheel { dx, dy, turns: notches, stop: false }),
+        .WheelStop => s.ui.push(n, .Wheel { dx: 0.0, dy: 0.0, turns: false, stop: true }),
+        .Pinch { scale } => s.ui.push(n, .Pinch { by: scale }),
+        .TouchDown { id, x, y } => if id == 0 { s.ui.push(n, .Finger { x, y, phase: .Down }) },
+        .TouchMove { id, x, y } => if id == 0 { s.ui.push(n, .Finger { x, y, phase: .Move }) },
+        .TouchUp { id } => if id == 0 { s.ui.push(n, .Finger { x: 0.0, y: 0.0, phase: .Up }) },
+        .TouchCancel => s.ui.push(n, .Finger { x: 0.0, y: 0.0, phase: .Cancel }),
+        .Key { stroke } => {
+            if stroke.down {
+                s.held = if stroke.repeat && s.panes[i].wayland.keys.rate > 0 { .Some(stroke) } else { .None }
+                s.held_in = n
+                s.next = now + s.panes[i].wayland.keys.delay.to_i64()
+                s.ui.push(n, .Key { stroke })
+            } else if s.held is .Some(k) { if k.code == stroke.code { s.held = .None } }
+        },
+        .KeyboardLeave => s.held = .None,
+        .Insert { text, before, after } => s.ui.push(n, .Text { text: text.clone(), before, after }),
+        .Preedit { text, cursor } => s.ui.push(n, .Preedit { text: text.clone(), cursor }),
+        .Paste { text } => {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(text)
+            s.ui.push(n, .Paste { clip: Clip { to: s.paste_to, kind: "text/plain;charset=utf-8", bytes: move b, marked: s.paste_marked } })
+        },
+        _ => {},
+    }
+}
+
+/// Starts a pass over a window if it wants one now: then declare it with `ui`, and call `end`. Do
+/// that until this says no.
+pub fn Shell.begin(mut s: Shell, window: u32, now: i64) -> bool {
+    for i in 0..s.panes.len() {
+        if s.panes[i].number != window { continue }
+        if !s.panes[i].ready { return false }
+        if s.panes[i].waits && now - s.panes[i].since < 1000 { return false }
+        let wants = s.ui.wants(window, now) || s.panes[i].woken
+        if !wants { return false }
+        s.now = i
+        s.panes[i].woken = false
+        s.passes += 1
+        let p: view strata.ui.wayland.Window = s.panes[i].wayland
+        s.ui.window = Frame { maximized: p.maximized, fullscreen: p.fullscreen, tiled: p.tiled, server: p.server }
+        s.ui.begin(window, s.panes[i].w, s.panes[i].h, s.panes[i].scale, now)
+        return true
+    }
+    false
+}
+
+/// Ends a pass, and shows what it drew once nothing is left to be done.
+pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
+    let i = s.now
+    let again = s.ui.end()
+    for a in std.mem.take(mut s.ui.asks) { s.ask(i, a) }
+    // Passes that follow from one another come before anything is shown; there is an end to them.
+    if again && s.passes < 12 { s.panes[i].woken = true; return }
+    s.passes = 0
+    if again { s.panes[i].woken = true }
+    s.panes[i].wayland.cursor(match s.ui.win.cursor { .Text => .Text, .Columns | .Right => .Right, .Rows | .Bottom => .Bottom, .Left => .Left, .Top => .Top, .TopLeft => .TopLeft, .TopRight => .TopRight, .BottomLeft => .BottomLeft, .BottomRight => .BottomRight, _ => .Arrow })
+    match s.ui.win.typing {
+        .Some(t) => s.panes[i].wayland.set_typing(true, t.secret, (t.at.x.to_i32(), t.at.y.to_i32(), t.at.w.to_i32(), t.at.h.to_i32()), t.text, t.cursor, t.anchor),
+        .None => s.panes[i].wayland.set_typing(false, false, (0, 0, 0, 0), "", 0, 0),
+    }
+    s.panes[i].wayland.present(mut s.ui.c, s.panes[i].w.to_i32(), s.panes[i].h.to_i32())
+    s.panes[i].waits = s.panes[i].wayland.waiting
+    s.panes[i].since = now
+    s.panes[i].wayland.flush()
+}
+
+priv fn Shell.ask(mut s: Shell, i: u64, a: Ask) needs { Kit } {
+    match a {
+        .Copy { clips, marked } => for c in clips { if c.kind.starts_with("text/plain") { s.panes[i].wayland.copy_text(c.text(), marked); break } },
+        .Paste { to, marked, .. } => { s.paste_to = to; s.paste_marked = marked; s.panes[i].wayland.paste(marked) },
+        .Move => s.panes[i].wayland.start_move(),
+        .Minimize => s.panes[i].wayland.minimize(),
+        .Maximize => s.panes[i].wayland.toggle_maximized(),
+        .Close => s.panes[i].closing = true,
+        .WindowMenu { x, y } => s.panes[i].wayland.menu(x, y),
+        _ => {},
+    }
+}
