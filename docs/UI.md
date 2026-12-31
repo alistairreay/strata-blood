@@ -138,10 +138,12 @@ and `~/.local/state/strata/renderer` keeps that driver from being tried again; d
 
 What is open is known by its id: `ui.open(id, at)`, `close(id)`, `toggle_open`, `is_open(id)`, `any_open()`.
 
-    if t.right { ui.open_menu(id, t.x, t.y, [item("open", "Open", icon: "folder", keys: "Enter"), line(), ...], header: [..]) }
+    if t.right { ui.open_menu(id, t.x, t.y, [item("open", "Open", icon: "folder", keys: "Enter"), line(), ...], MenuLook { header: [..], across: true }) }
     if ui.menu(id) is .Some(action) { ... }             // call it in every pass
 
 `item(action, label, icon:, keys:, detail:, enabled:, danger:, checked:, sub:)`, `line()`, `title(label, icon)`. `set_menu(id, items)` changes an open one.
+`MenuLook` has `header`, `starts` (at `x`, not centred there), `least` (width), `hidden` (until `set_menu`) and `across` (lines go to the edges,
+as the original has it in the menus of files only).
 
     if ui.dialog(id, "Rename", subtitle: .., icon: .., width: ..) is .Some(p) {
         let d = p
