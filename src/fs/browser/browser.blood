@@ -1,0 +1,1095 @@
+/// The state behind the three views of a tab: the path of open folders, which of them has the
+/// keyboard, where one came from, and what is being read.
+///
+/// Nothing here waits for a disk. `take_asks` is what to do, `answer` takes what came of it, and
+/// `take` says what the rest of the program should know.
+namespace strata.fs.browser
+
+pub struct Options {
+    /// For folders without an order of their own.
+    pub order: strata.fs.Order = strata.fs.Order {},
+    pub show_hidden: bool = false,
+    /// Headings by type.
+    pub grouping: bool = false,
+    /// A change of the order is remembered for its folder and isn't for all.
+    pub own_orders: bool = false,
+    /// In the file chooser, archives are files like others and leftovers aren't mentioned.
+    pub chooser: bool = false,
+    /// Folders of others can be opened as administrator.
+    pub administrator: bool = false,
+    /// Nothing outside of this folder can be opened.
+    pub within: Option<strata.fs.Location> = .None,
+}
+
+/// A folder that is looked into without opening it.
+pub struct Peek { pub depth: u64, pub column: Column }
+
+/// Why something is being looked up.
+priv enum Why {
+    /// To go there and select these, or do as the wish says.
+    Go { want: Want, reveal: Vec<strata.fs.Location> },
+    /// To open it beside the column that shows `parent`.
+    Descend { depth: u64, parent: strata.fs.Location, want: Want },
+    /// It seems to be gone. `told` when the system said so; then it's shown again if it is there.
+    Gone { depth: u64, told: bool },
+    /// It is gone from where it was, and may have another name.
+    Trace { depth: u64 },
+    /// It is gone, and this one above it may still be there; then the ones above that.
+    Above { rest: Vec<strata.fs.Location> },
+}
+priv struct Check { id: u64, at: strata.fs.Location, why: Why }
+
+/// How the columns were when another view was chosen.
+priv struct Departure { depth: u64, parent: strata.fs.Location, child: strata.fs.Location, revision: u64, generation: u64 }
+
+/// Changes that wait: for a file operation to end, or because they come too fast to show each.
+priv struct Waiting { watch: u64, changes: Vec<Change> }
+
+/// Changes are shown as they come while they go through fewer entries than this in a burst.
+priv const BURST_ENTRIES: u64 = 100_000
+priv const BURST_GAP: i64 = 100
+priv const BURST_FLUSH: i64 = 100
+
+pub struct Browser {
+    pub columns: Vec<Column> = [],
+    /// The column with the keyboard.
+    pub active: u64 = 0,
+    pub peek: Option<Peek> = .None,
+    pub options: Options = Options {},
+    /// The orders that folders have for themselves, by the text of their location.
+    pub orders: std.Map<Vec<u8>, strata.fs.Order>,
+    /// Goes up when the path changes.
+    pub generation: u64 = 0,
+    priv back: Vec<Vec<strata.fs.Location>> = [],
+    priv ahead: Vec<Vec<strata.fs.Location>> = [],
+    priv visits: Visits,
+    priv checks: Vec<Check> = [],
+    /// What to select in a folder when it is opened after all: its server had to be connected first.
+    priv deferred: Option<(strata.fs.Location, Vec<strata.fs.Location>)> = .None,
+    /// A file that was asked for by its name and gets a preview when it is shown.
+    priv to_preview: Option<strata.fs.Location> = .None,
+    priv departure: Option<Departure> = .None,
+    priv held: Vec<Waiting> = [],
+    priv holding: bool = false,
+    priv burst_at: i64 = std.i64.MIN,
+    priv burst: u64 = 0,
+    priv flush_at: i64 = std.i64.MAX,
+    /// Folders whose leftovers were mentioned.
+    priv mentioned: Vec<strata.fs.Location> = [],
+    priv last: u64 = 0,
+    priv asks: Vec<Ask> = [],
+    priv events: Vec<Event> = [],
+}
+
+pub fn Browser.new(move options: Options) -> Browser { Browser { options, orders: std.Map.new(), visits: Visits.new() } }
+
+pub fn Browser.take_asks(mut b: Browser) -> Vec<Ask> { std.mem.take(mut b.asks) }
+pub fn Browser.take(mut b: Browser) -> Vec<Event> { std.mem.take(mut b.events) }
+
+priv fn Browser.number(mut b: Browser) -> u64 {
+    b.last += 1
+    b.last
+}
+
+/// The folder at a depth.
+pub fn Browser.at(b: Browser, depth: u64) -> Option<view strata.fs.Location> from { b } {
+    if depth < b.columns.len() { .Some(b.columns[depth].list.folder) } else { .None }
+}
+/// The folder with the keyboard.
+pub fn Browser.here(b: Browser) -> Option<view strata.fs.Location> from { b } { b.at(b.active) }
+pub fn Browser.depth_of(b: Browser, at: strata.fs.Location) -> Option<u64> {
+    for i in 0..b.columns.len() { if b.columns[i].list.folder == at { return .Some(i) } }
+    .None
+}
+pub fn Browser.path(b: Browser) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = Vec.with_capacity(b.columns.len())
+    for c in b.columns { out.push(c.list.folder.clone()) }
+    out
+}
+/// The entry whose folder is open in the next column, or `NONE`.
+pub fn Browser.open_child(mut b: Browser, depth: u64) -> u32 {
+    if depth + 1 >= b.columns.len() { return NONE }
+    let watch = b.columns[depth + 1].watch
+    if b.columns[depth].child_watch != watch || b.columns[depth].child_revision != b.columns[depth].revision {
+        b.columns[depth].child = b.columns[depth].find(b.columns[depth + 1].list.folder) ?? NONE
+        b.columns[depth].child_watch = watch
+        b.columns[depth].child_revision = b.columns[depth].revision
+    }
+    b.columns[depth].child
+}
+pub fn Browser.is_open_child(b: Browser, depth: u64, at: strata.fs.Location) -> bool { b.at(depth + 1) is .Some(l) && l == at }
+
+pub fn Browser.allows(b: Browser, at: strata.fs.Location) -> bool {
+    let .Some(root) = b.options.within else { return true }
+    at.within(root)
+}
+
+/// The order a folder is shown in.
+pub fn Browser.order_of(b: Browser, at: strata.fs.Location) -> strata.fs.Order {
+    let order = b.options.order
+    if b.options.own_orders {
+        if b.orders.get_view(at.text) is .Some(own) { order = strata.fs.Order { folders_first: order.folders_first, ..own.to_owned() } }
+    }
+    order_in(at, order)
+}
+
+// Opening and closing columns.
+
+/// Another place is shown: what was being looked up for the last one doesn't matter any more.
+priv fn Browser.bump(mut b: Browser) {
+    b.generation += 1
+    for c in std.mem.take(mut b.checks) { b.asks.push(.Drop(c.id)) }
+}
+/// Whether a place is being looked up to go there.
+pub fn Browser.is_going(b: Browser) -> bool {
+    for c in b.checks { if c.why is .Go { .. } | .Descend { .. } { return true } }
+    false
+}
+
+priv fn Browser.check(mut b: Browser, move at: strata.fs.Location, move why: Why) {
+    let id = b.number()
+    b.asks.push(.Check { id, at: at.clone() })
+    b.checks.push(Check { id, at, why })
+}
+
+/// Adds a column and starts to read it.
+priv fn Browser.open(mut b: Browser, move at: strata.fs.Location, move want: Want, order: Option<strata.fs.Order> = .None) {
+    let visit = b.visits.take(at)
+    if move visit is .Some(v) {
+        // Coming back from a folder in it counts more than where the cursor was left.
+        let fits = match want { .These(_) => false, .Near(key, _) => key == v.cursor, _ => true }
+        if fits { want = .Again(v) }
+    }
+    let id = b.number()
+    let watch = b.number()
+    let order = order ?? b.order_of(at)
+    let c = Column.new(at, id, order, b.options.show_hidden, b.options.grouping, want)
+    c.watch = watch
+    b.asks.push(.Watch { id: watch, at: c.list.folder.clone() })
+    b.asks.push(.Load { id, at: c.list.folder.clone(), order: c.order, peek: false })
+    b.columns.push(c)
+}
+
+/// Removes the columns from `depth` on.
+priv fn Browser.shut(mut b: Browser, depth: u64) {
+    while b.columns.len() > depth {
+        let .Some(c) = b.columns.try_pop() else { return }
+        if c.busy() { b.asks.push(.Drop(c.id)) }
+        b.asks.push(.Drop(c.watch))
+        if c.state is .Listed { if c.visit() is .Some(v) { b.visits.put(c.list.folder.clone(), v) } }
+        b.held.retain { h => h.watch != c.watch }
+    }
+}
+
+pub fn Browser.close_peek(mut b: Browser) -> bool {
+    let .Some(p) = std.mem.take(mut b.peek) else { return false }
+    if p.column.busy() { b.asks.push(.Drop(p.column.id)) }
+    true
+}
+
+priv fn Browser.record(mut b: Browser) {
+    if b.columns.is_empty() { return }
+    b.back.push(b.path())
+    b.ahead.clear()
+}
+
+// Going somewhere.
+
+/// Shows a folder that is known to be one, with nothing else open.
+pub fn Browser.go(mut b: Browser, move at: strata.fs.Location, move want: Want) {
+    if !b.allows(at) { return }
+    if std.mem.take(mut b.deferred) is .Some((folder, targets)) {
+        if folder == at && !(want is .These(_)) { want = .These(keys_in(at, targets)) }
+    }
+    if b.to_preview is .Some(file) {
+        let wished = false
+        if want is .These(keys) { wished = has_key(keys, key_in(at, file)) }
+        if !wished { b.to_preview = .None }
+    }
+    b.bump()
+    if b.here() is .Some(l) { if l == at { return } }
+    b.close_peek()
+    b.record()
+    b.shut(0)
+    b.open(at, want)
+    b.active = 0
+    b.events.push(.Went { history: false })
+    b.events.push(.Focus(0))
+}
+
+/// Goes to a folder of which it isn't known whether it is there. A local one is shown at once and
+/// says itself if it can't be read; for others the server is asked first.
+pub fn Browser.go_to(mut b: Browser, move at: strata.fs.Location, first: bool = true) {
+    let want: Want = if first { .First } else { .Nothing }
+    if at.remote { b.look_and_go(at, want, []) } else { b.go(at, want) }
+}
+
+/// Goes to a place that someone typed. If it is a file, its folder is opened with it selected.
+pub fn Browser.go_typed(mut b: Browser, move at: strata.fs.Location) { b.look_and_go(at, .First, []) }
+
+priv fn Browser.look_and_go(mut b: Browser, move at: strata.fs.Location, move want: Want, move reveal: Vec<strata.fs.Location>) {
+    b.bump()
+    b.check(at, .Go { want, reveal })
+}
+
+/// Goes to a folder above this one, with the cursor on the folder come from.
+pub fn Browser.go_above(mut b: Browser, move at: strata.fs.Location) {
+    let want: Want = if b.came_from(at) is .Some(child) { .Near(key_in(at, child), .None) } else { .First }
+    b.go(at, want)
+}
+
+/// What is under `at` on the way to the deepest folder.
+priv fn Browser.came_from(b: Browser, at: strata.fs.Location) -> Option<strata.fs.Location> {
+    if b.columns.is_empty() { return .None }
+    let below = b.columns[b.columns.len() - 1].list.folder.clone()
+    while below.parent() is .Some(up) {
+        if up == at { return .Some(below) }
+        below = up
+    }
+    .None
+}
+
+/// Shows these entries of a folder and selects them. True when they are selected already.
+pub fn Browser.reveal(mut b: Browser, move folder: strata.fs.Location, move targets: Vec<strata.fs.Location>, types: strata.fs.Types) -> bool {
+    if targets.is_empty() { b.go_to(folder); return false }
+    if folder.remote && b.depth_of(folder).is_none() {
+        b.look_and_go(folder, .Nothing, targets)
+        return false
+    }
+    b.reveal_in(folder, targets, types)
+}
+
+priv fn Browser.reveal_in(mut b: Browser, move folder: strata.fs.Location, move targets: Vec<strata.fs.Location>, types: strata.fs.Types) -> bool {
+    let keys = keys_in(folder, targets)
+    let .Some(depth) = b.depth_of(folder) else { b.go(folder, .These(keys)); return false }
+    b.show_open(depth)
+    let there = true
+    for id in find_keys(b.columns[depth].list, keys) { if id == NONE { there = false } }
+    if !there && !b.columns[depth].busy() { b.refresh(depth) }
+    b.columns[depth].wish(.These(keys))
+    b.settle(depth, types)
+    there
+}
+
+/// The same for a folder in the column `depth`, which is opened beside it.
+pub fn Browser.reveal_below(mut b: Browser, depth: u64, move folder: strata.fs.Location, move targets: Vec<strata.fs.Location>, types: strata.fs.Types) {
+    if b.is_open_child(depth, folder) { b.reveal(folder, targets, types); return }
+    let keys = keys_in(folder, targets)
+    b.descend(depth, folder, .These(keys))
+}
+
+/// Selects entries of an open folder that an operation made there, if they are listed.
+pub fn Browser.show_made(mut b: Browser, folder: strata.fs.Location, targets: [strata.fs.Location], types: strata.fs.Types) -> bool {
+    let .Some(depth) = b.depth_of(folder) else { return false }
+    b.show_open(depth)
+    b.columns[depth].wish(.These(keys_in(folder, targets)))
+    b.settle(depth, types)
+    b.columns[depth].sel.count() > 0
+}
+
+/// Closes what is open below a column and gives it the keyboard.
+priv fn Browser.show_open(mut b: Browser, depth: u64) {
+    b.bump()
+    b.close_from(depth + 1)
+    let _ = b.focus(depth)
+}
+
+/// Forgets what was to be selected in a folder that couldn't be opened.
+pub fn Browser.forget_reveal(mut b: Browser) {
+    b.deferred = .None
+    b.to_preview = .None
+}
+
+pub fn keys_in(folder: strata.fs.Location, targets: [strata.fs.Location]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(targets.len())
+    for t in targets { out.push(key_in(folder, t)) }
+    out
+}
+priv fn has_key(keys: [Vec<u8>], key: [u8]) -> bool {
+    for k in keys { if k.view_of().eq(key) { return true } }
+    false
+}
+
+/// Opens a folder of column `depth` beside it, once it is known to be one.
+pub fn Browser.descend(mut b: Browser, depth: u64, move at: strata.fs.Location, move want: Want) {
+    b.forget_reveal()
+    b.bump()
+    if b.is_open_child(depth, at) || depth >= b.columns.len() { return }
+    b.close_peek()
+    let parent = b.columns[depth].list.folder.clone()
+    b.check(at, .Descend { depth, parent, want })
+}
+
+/// Opens the folder the cursor rests on beside it, and leaves the keyboard where it is.
+pub fn Browser.show_child(mut b: Browser, depth: u64, move at: strata.fs.Location) {
+    if depth >= b.columns.len() || b.columns[depth].disconnected { return }
+    if b.is_going() { b.bump() }
+    if b.is_open_child(depth, at) { return }
+    b.close_peek()
+    b.go_down(depth, at, .Nothing, true)
+}
+
+priv fn Browser.go_down(mut b: Browser, depth: u64, move at: strata.fs.Location, move want: Want, stay: bool) {
+    if !b.allows(at) || depth >= b.columns.len() { return }
+    b.record()
+    b.shut(depth + 1)
+    b.open(at, want)
+    b.active = if stay { depth } else { depth + 1 }
+    b.events.push(.Went { history: false })
+    if !stay { b.events.push(.Focus(depth + 1)) }
+}
+
+/// Looks into a folder of column `depth` without opening it.
+pub fn Browser.begin_peek(mut b: Browser, depth: u64, move at: strata.fs.Location) {
+    if depth >= b.columns.len() || b.columns[depth].disconnected { return }
+    b.close_peek()
+    if b.is_open_child(depth, at) { return }
+    let id = b.number()
+    let order = b.order_of(at)
+    let column = Column.new(at, id, order, b.options.show_hidden, false, .Nothing)
+    b.asks.push(.Load { id, at: column.list.folder.clone(), order: column.order, peek: true })
+    b.peek = .Some(Peek { depth, column })
+}
+
+/// Opens the folder that is looked into.
+pub fn Browser.commit_peek(mut b: Browser) {
+    if std.mem.take(mut b.peek) is .Some(p) {
+        if p.column.busy() { b.asks.push(.Drop(p.column.id)) }
+        b.descend(p.depth, p.column.list.folder.clone(), .Nothing)
+    }
+}
+
+/// Escape: closes the peek, or clears the selection, or closes the last column. False when there
+/// was nothing of it.
+pub fn Browser.escape(mut b: Browser) -> bool {
+    if b.close_peek() { return true }
+    if b.active < b.columns.len() && b.columns[b.active].sel.count() > 0 {
+        b.columns[b.active].sel.clear()
+        return true
+    }
+    if b.columns.len() < 2 { return false }
+    b.truncate(b.columns.len() - 1, true)
+    true
+}
+
+/// Closes the columns from `depth` on. The first one stays.
+pub fn Browser.close_from(mut b: Browser, depth: u64) { b.truncate(depth, true) }
+
+priv fn Browser.truncate(mut b: Browser, depth: u64, record: bool) {
+    b.close_peek()
+    if depth == 0 || depth >= b.columns.len() { return }
+    if b.is_going() { b.bump() }
+    if record { b.record() }
+    b.shut(depth)
+    b.events.push(.Went { history: false })
+    if b.active >= depth {
+        b.active = depth - 1
+        b.events.push(.Focus(b.active))
+    }
+}
+
+/// Gives a column the keyboard.
+pub fn Browser.focus(mut b: Browser, depth: u64) -> bool {
+    if depth >= b.columns.len() { return false }
+    if b.active != depth {
+        b.active = depth
+        b.events.push(.Focus(depth))
+    }
+    true
+}
+
+/// To the column before. If it has no cursor, the folder that is open from it gets it.
+pub fn Browser.focus_parent(mut b: Browser) -> bool {
+    if b.active == 0 { return false }
+    let depth = b.active - 1
+    if b.columns[depth].cursor().is_none() && !b.columns[depth].wishes() {
+        let child = key_in(b.columns[depth].list.folder, b.columns[depth + 1].list.folder)
+        b.columns[depth].wish(.Child(child))
+    }
+    b.focus(depth)
+}
+
+/// To the next column. If it has no cursor yet, the first row gets it.
+pub fn Browser.focus_child(mut b: Browser) -> bool {
+    let depth = b.active + 1
+    if depth >= b.columns.len() { return false }
+    if b.columns[depth].cursor().is_none() && !b.columns[depth].wishes() { b.columns[depth].wish(.First) }
+    b.focus(depth)
+}
+
+// History.
+
+pub fn Browser.can_go_back(b: Browser) -> bool { !b.back.is_empty() }
+pub fn Browser.can_go_forward(b: Browser) -> bool { !b.ahead.is_empty() }
+pub fn Browser.can_go_up(b: Browser) -> bool {
+    let .Some(at) = b.here() else { return false }
+    let .Some(up) = at.parent() else { return false }
+    b.allows(up)
+}
+/// Where `go_back(1)`, `go_back(2)` and so on lead.
+pub fn Browser.back_list(b: Browser) -> Vec<strata.fs.Location> { last_of(b.back) }
+pub fn Browser.forward_list(b: Browser) -> Vec<strata.fs.Location> { last_of(b.ahead) }
+priv fn last_of(paths: [Vec<strata.fs.Location>]) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    let i = paths.len()
+    while i > 0 {
+        i -= 1
+        out.push(paths[i][paths[i].len() - 1].clone())
+    }
+    out
+}
+
+pub fn Browser.go_back(mut b: Browser, steps: u64 = 1) {
+    if steps == 0 || steps > b.back.len() { return }
+    if !b.columns.is_empty() { b.ahead.push(b.path()) }
+    for _ in 1..steps { if b.back.try_pop() is .Some(p) { b.ahead.push(p) } }
+    if b.back.try_pop() is .Some(p) { b.restore(p) }
+}
+pub fn Browser.go_forward(mut b: Browser, steps: u64 = 1) {
+    if steps == 0 || steps > b.ahead.len() { return }
+    if !b.columns.is_empty() { b.back.push(b.path()) }
+    for _ in 1..steps { if b.ahead.try_pop() is .Some(p) { b.back.push(p) } }
+    if b.ahead.try_pop() is .Some(p) { b.restore(p) }
+}
+
+/// The folder above, in one column. With several columns open it is the last one that closes.
+pub fn Browser.go_up(mut b: Browser) {
+    if !b.can_go_up() || b.columns.is_empty() { return }
+    let path = b.path()
+    if path.len() > 1 { path.truncate(path.len() - 1) }
+    else if path[0].parent() is .Some(up) { path = [up] }
+    else { return }
+    b.record()
+    b.restore(path)
+}
+
+/// Shows a path again. Columns that are open at the same place stay as they are.
+priv fn Browser.restore(mut b: Browser, move path: Vec<strata.fs.Location>) {
+    if path.is_empty() { return }
+    let end = path[path.len() - 1].clone()
+    let from = b.came_from(end)
+    let row: Option<u64> = .None
+    if b.depth_of(end) is .Some(d) {
+        if d + 1 < b.columns.len() { from = .Some(b.columns[d + 1].list.folder.clone()) }
+        if from is .Some(child) { if b.columns[d].find(child) is .Some(id) { row = b.columns[d].row_of(id) } }
+    }
+    let want: Want = if from is .Some(child) { .Near(key_in(end, child), row) } else { .First }
+    b.restore_at(path, std.u64.MAX, want)
+}
+
+priv fn Browser.restore_at(mut b: Browser, move path: Vec<strata.fs.Location>, focus: u64, move want: Want) {
+    b.forget_reveal()
+    for l in path { if !b.allows(l) { return } }
+    b.bump()
+    b.close_peek()
+    let depth = std.num.min(focus, path.len() - 1)
+    let same: u64 = 0
+    while same < path.len() && same < b.columns.len() && b.columns[same].list.folder == path[same] && b.columns[same].state is .Listed { same += 1 }
+    // Folders that stay open somewhere else in the path keep how they are sorted.
+    let orders: Vec<(strata.fs.Location, strata.fs.Order)> = []
+    if !b.options.own_orders { for c in b.columns { orders.push((c.list.folder.clone(), c.order)) } }
+    b.shut(same)
+    if depth < same {
+        let stays = match want {
+            .Near(key, _) => b.columns[depth].cursor() is .Some(id) && key_of(b.columns[depth].list, id).eq(key),
+            .First => b.columns[depth].cursor().is_some(),
+            _ => false,
+        }
+        if !stays { b.columns[depth].wish(want.clone()) }
+    }
+    for i in same..path.len() {
+        let order: Option<strata.fs.Order> = .None
+        for (at, o) in orders { if at == path[i] { order = .Some(o); break } }
+        b.open(path[i].clone(), if i == depth { want.clone() } else { .Nothing }, order)
+    }
+    b.active = depth
+    b.events.push(.Went { history: true })
+    b.events.push(.Focus(depth))
+}
+
+/// Shows a path that was saved, or the one of another tab.
+pub fn Browser.open_path(mut b: Browser, move path: Vec<strata.fs.Location>) {
+    if path.is_empty() { return }
+    b.record()
+    b.restore_at(path, std.u64.MAX, .First)
+}
+
+/// Makes the folder of a column the first one: what another view shows of it, or a click on the
+/// path. What is selected stays selected.
+pub fn Browser.make_first(mut b: Browser, depth: u64) -> bool {
+    if depth == 0 || depth >= b.columns.len() { return false }
+    for i in depth..b.columns.len() { if !b.allows(b.columns[i].list.folder) { return false } }
+    b.record()
+    b.close_peek()
+    b.bump()
+    // The columns are the same, one folder is only at another place.
+    let kept: Vec<Column> = []
+    while b.columns.len() > depth { if b.columns.try_pop() is .Some(c) { kept.push(c) } }
+    b.shut(0)
+    while kept.try_pop() is .Some(c) { b.columns.push(c) }
+    b.active = 0
+    b.events.push(.Went { history: true })
+    b.events.push(.Focus(0))
+    true
+}
+
+/// The columns are left for another view.
+pub fn Browser.leave_columns(mut b: Browser) {
+    b.departure = .None
+    let depth = b.active
+    if depth + 1 >= b.columns.len() { return }
+    b.departure = .Some(Departure {
+        depth, parent: b.columns[depth].list.folder.clone(), child: b.columns[depth + 1].list.folder.clone(),
+        revision: b.columns[depth].sel.revision, generation: b.generation,
+    })
+}
+
+/// The columns are shown again. What is open beside the selected folder must fit to it: if it
+/// doesn't, it is closed, and when columns follow the selection, that folder is opened.
+pub fn Browser.return_to_columns(mut b: Browser, follows: bool) {
+    let depth = b.active
+    if b.is_going() || depth >= b.columns.len() || b.columns[depth].state is .Loading { return }
+    let left = std.mem.take(mut b.departure)
+    let child = b.open_child(depth)
+    if child != NONE && b.columns[depth].sel.has(child) { return }
+    if depth + 1 < b.columns.len() {
+        if !follows && left is .Some(l) {
+            if l.depth == depth && l.generation == b.generation && l.revision == b.columns[depth].sel.revision && l.parent == b.columns[depth].list.folder && child != NONE { return }
+        }
+        b.truncate(depth + 1, false)
+    }
+    if !follows || b.columns[depth].sel.automatic || b.columns[depth].sel.count() != 1 { return }
+    let picked = b.columns[depth].sel.listed(b.columns[depth].rows)
+    if picked.len() != 1 || !b.columns[depth].list.entries[picked[0].to_u64()].is_folder() { return }
+    b.show_child(depth, b.columns[depth].list.location(picked[0]))
+}
+
+// Opening entries.
+
+priv fn Browser.unreachable(mut b: Browser, depth: u64, at: strata.fs.Location) -> bool {
+    if !b.columns[depth].disconnected { return false }
+    b.events.push(.Unreachable(at.clone()))
+    true
+}
+
+/// The same folder for an administrator, if that is offered.
+pub fn Browser.as_administrator(b: Browser, at: strata.fs.Location) -> Option<strata.fs.Location> { if b.options.administrator { at.as_administrator() } else { .None } }
+
+/// A click on an entry in the columns: a folder opens beside it or closes again, a file gets its
+/// preview.
+pub fn Browser.preview(mut b: Browser, depth: u64, id: u32) {
+    if depth >= b.columns.len() || !b.columns[depth].shows(id) { return }
+    let at = b.columns[depth].list.location(id)
+    if b.unreachable(depth, at) { return }
+    let folder = b.columns[depth].list.entries[id.to_u64()].is_folder()
+    if folder && b.is_open_child(depth, at) { b.close_from(depth + 1); return }
+    b.columns[depth].sel.only(id)
+    b.focus(depth)
+    if folder { b.descend(depth, at, .Nothing); return }
+    b.close_from(depth + 1)
+    b.events.push(.Preview { at, automatic: false })
+}
+
+/// Opens an entry of the columns: a folder beside it, a file with its program. With the keyboard
+/// the first entry of the folder gets the cursor.
+pub fn Browser.activate(mut b: Browser, depth: u64, id: u32, keyboard: bool = false) {
+    if depth >= b.columns.len() || !b.columns[depth].shows(id) { return }
+    let at = b.columns[depth].list.location(id)
+    let e = b.columns[depth].list.entries[id.to_u64()]
+    if !keyboard { b.columns[depth].sel.only(id) }
+    b.focus(depth)
+    if b.unreachable(depth, at) { return }
+    if !e.is_folder() { b.open_file(at); return }
+    if e.locked() { if b.as_administrator(at) is .Some(other) { b.go_to(other, keyboard); return } }
+    if b.is_open_child(depth, at) { b.focus_child(); return }
+    b.descend(depth, at, if keyboard { .First } else { .Nothing })
+}
+
+/// Opens an entry of a view that shows one folder: another one takes its place.
+pub fn Browser.activate_in_place(mut b: Browser, depth: u64, id: u32, keyboard: bool = false) {
+    if depth >= b.columns.len() || !b.columns[depth].shows(id) { return }
+    let at = b.columns[depth].list.location(id)
+    let e = b.columns[depth].list.entries[id.to_u64()]
+    if !keyboard { b.columns[depth].sel.only(id) }
+    if b.unreachable(depth, at) { return }
+    if !e.is_folder() { b.open_file(at); return }
+    if e.locked() { if b.as_administrator(at) is .Some(other) { b.go_to(other, keyboard); return } }
+    b.go_to(at, keyboard)
+}
+
+priv fn Browser.open_file(mut b: Browser, move at: strata.fs.Location) {
+    if !b.options.chooser && is_archive(at) { b.events.push(.Extract(at)) } else { b.events.push(.Open(at)) }
+}
+
+/// Archives that are opened by unpacking them.
+priv fn is_archive(at: strata.fs.Location) -> bool {
+    let .Some(name) = at.name() else { return false }
+    let lower = std.text.lower(std.text.from_utf8_lossy(name))
+    for end in [".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".rar"] { if lower.ends_with(end) { return true } }
+    false
+}
+
+/// Enter or Right in the columns: into the folder, or into the open column when a file has the
+/// cursor. Without a cursor the first row gets it.
+pub fn Browser.enter(mut b: Browser) {
+    if b.columns.is_empty() { return }
+    let depth = b.active
+    let .Some(id) = b.columns[depth].cursor() else { b.columns[depth].wish(.First); return }
+    if b.columns[depth].list.entries[id.to_u64()].is_folder() { b.activate(depth, id, true) } else { let _ = b.focus_child() }
+}
+
+/// A new file or folder is there: a folder is opened beside it, and the cursor stays on it.
+pub fn Browser.show_created(mut b: Browser, depth: u64, id: u32) {
+    if depth >= b.columns.len() || !b.columns[depth].shows(id) { return }
+    b.columns[depth].sel.only(id)
+    b.columns[depth].look = id
+    if b.columns[depth].list.entries[id.to_u64()].is_folder() {
+        b.bump()
+        b.close_peek()
+        b.go_down(depth, b.columns[depth].list.location(id), .Nothing, true)
+    } else { b.close_from(depth + 1) }
+    let _ = b.focus(depth)
+}
+
+// How folders are shown.
+
+/// Sorts a column by a choice of the user, and keeps the choice: for the folder if it can have its
+/// own, for all otherwise.
+pub fn Browser.sort(mut b: Browser, depth: u64, order: strata.fs.Order, types: strata.fs.Types) {
+    if depth >= b.columns.len() { return }
+    let at = b.columns[depth].list.folder.clone()
+    if at.is_recent_root() { return }
+    b.columns[depth].set_order(order, types)
+    if b.options.own_orders {
+        b.orders.insert(at.text.clone(), order)
+        b.events.push(.SortChosen { at, order })
+    } else {
+        b.options.order = order
+        b.events.push(.DefaultSort(order))
+    }
+}
+
+/// Another order for folders without one of their own, from the settings.
+pub fn Browser.set_order(mut b: Browser, order: strata.fs.Order, types: strata.fs.Types) {
+    b.options.order = order
+    b.sort_again(types)
+}
+
+/// Lets folders have their own order, or not, with the ones that are known.
+pub fn Browser.set_own_orders(mut b: Browser, on: bool, move orders: std.Map<Vec<u8>, strata.fs.Order>, types: strata.fs.Types) {
+    b.options.own_orders = on
+    b.orders = orders
+    if on { b.sort_again(types) }
+}
+
+priv fn Browser.sort_again(mut b: Browser, types: strata.fs.Types) {
+    for i in 0..b.columns.len() {
+        let now = b.columns[i].order
+        // Without orders of their own, folders keep how they were sorted by hand.
+        let next = if b.options.own_orders { b.order_of(b.columns[i].list.folder) } else { strata.fs.Order { folders_first: b.options.order.folders_first, ..now } }
+        if !b.columns[i].list.folder.is_recent_root() { b.columns[i].set_order(next, types) }
+    }
+}
+
+pub fn Browser.set_hidden(mut b: Browser, show: bool, types: strata.fs.Types) {
+    b.options.show_hidden = show
+    for i in 0..b.columns.len() { b.columns[i].set_hidden(show, types) }
+}
+
+/// Headings by type, for the views that have them.
+pub fn Browser.set_grouping(mut b: Browser, on: bool, types: strata.fs.Types) {
+    b.options.grouping = on
+    for i in 0..b.columns.len() { b.columns[i].set_grouping(on, types) }
+}
+
+// Reading again.
+
+/// Reads a folder again. What is shown stays until the new list is complete; if the server is slow
+/// or gone, it stays for good.
+pub fn Browser.refresh(mut b: Browser, depth: u64) {
+    if depth >= b.columns.len() { return }
+    if b.columns[depth].busy() { b.asks.push(.Drop(b.columns[depth].id)) }
+    let id = b.number()
+    b.columns[depth].reload(id)
+    b.asks.push(.Load { id, at: b.columns[depth].list.folder.clone(), order: b.columns[depth].order, peek: false })
+}
+
+/// F5: every open folder.
+pub fn Browser.refresh_all(mut b: Browser) { for i in 0..b.columns.len() { b.refresh(i) } }
+
+/// Reads the open ones of these folders again, unless they are watched and don't need it.
+pub fn Browser.refresh_at(mut b: Browser, folders: [strata.fs.Location]) {
+    for i in 0..b.columns.len() {
+        if b.columns[i].watched { continue }
+        for at in folders { if b.columns[i].list.folder == at { b.refresh(i); break } }
+    }
+}
+
+/// While a file operation runs, changes wait for its end, so that rows don't jump about.
+pub fn Browser.hold(mut b: Browser, on: bool, types: strata.fs.Types) {
+    if b.holding == on { return }
+    b.holding = on
+    if !on { b.flush(types) }
+}
+
+/// An operation gave an open folder another name, or a folder it is in.
+pub fn Browser.relocate(mut b: Browser, from: strata.fs.Location, to: strata.fs.Location) {
+    let first = b.columns.len()
+    for i in 0..b.columns.len() {
+        let .Some(at) = b.columns[i].list.folder.rebase(from, to) else { continue }
+        if at == b.columns[i].list.folder { continue }
+        if first == b.columns.len() { first = i; b.close_peek() }
+        if b.columns[i].busy() { b.asks.push(.Drop(b.columns[i].id)) }
+        b.asks.push(.Drop(b.columns[i].watch))
+        b.columns[i].list.folder = at.clone()
+        b.columns[i].watched = false
+        let watch = b.number()
+        b.columns[i].watch = watch
+        b.asks.push(.Watch { id: watch, at })
+        let id = b.number()
+        b.columns[i].reload(id)
+        b.asks.push(.Load { id, at: b.columns[i].list.folder.clone(), order: b.columns[i].order, peek: false })
+    }
+    if first == b.columns.len() { return }
+    if b.departure is .Some(d) {
+        b.departure = .Some(Departure { parent: d.parent.rebase(from, to) ?? d.parent.clone(), child: d.child.rebase(from, to) ?? d.child.clone(), ..d.clone() })
+    }
+    b.events.push(.Relocated { from: from.clone(), to: to.clone() })
+}
+
+// Answers.
+
+pub fn Browser.due(b: Browser) -> i64 { b.flush_at }
+/// Shows the changes that were held back because there were too many.
+pub fn Browser.tick(mut b: Browser, now: i64, types: strata.fs.Types) {
+    if now < b.flush_at { return }
+    b.flush_at = std.i64.MAX
+    if !b.holding { b.flush(types) }
+}
+
+priv fn Browser.flush(mut b: Browser, types: strata.fs.Types) {
+    for h in move std.mem.take(mut b.held) {
+        if b.watcher(h.watch) is .Some(depth) { b.change(depth, h.changes, types) }
+    }
+}
+
+priv fn Browser.loader(b: Browser, id: u64) -> Option<u64> {
+    for i in 0..b.columns.len() { if b.columns[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn Browser.watcher(b: Browser, id: u64) -> Option<u64> {
+    for i in 0..b.columns.len() { if b.columns[i].watch == id { return .Some(i) } }
+    .None
+}
+
+pub fn Browser.answer(mut b: Browser, move a: Answer, now: i64, types: strata.fs.Types) {
+    match move a {
+        .Batch { id, listing } => {
+            if b.loader(id) is .Some(d) {
+                if b.columns[d].busy() { b.columns[d].not_responding = false; b.columns[d].add(listing, types); b.settle(d, types) }
+            } else if std.mem.take(mut b.peek) is .Some(p) {
+                if p.column.id == id { p.column.add(listing, types) }
+                b.peek = .Some(p)
+            }
+        },
+        .Done { id, ending } => {
+            if b.loader(id) is .Some(d) { b.loaded(d, ending, types) }
+            else if std.mem.take(mut b.peek) is .Some(p) {
+                if p.column.id == id { p.column.finish(ending, .None, types) }
+                b.peek = .Some(p)
+            }
+        },
+        .Failed { id, why } => {
+            if b.loader(id) is .Some(d) { b.failed(d, why, types) }
+            else if std.mem.take(mut b.peek) is .Some(p) {
+                if p.column.id == id { p.column.fail(why, false, types) }
+                b.peek = .Some(p)
+            }
+        },
+        .Slow(id) => { if b.loader(id) is .Some(d) { b.columns[d].not_responding = true } },
+        .Checked { id, why } => { if b.pop_check(id) is .Some(c) { b.checked(c, why, types) } },
+        .Traced { id, at } => { if b.pop_check(id) is .Some(c) { b.traced(c, at) } },
+        .Changed { id, changes } => {
+            let .Some(d) = b.watcher(id) else { return }
+            b.columns[d].watched = true
+            if b.waits(b.columns[d].list.len(), now) { b.wait(id, changes, now) } else { b.change(d, changes, types) }
+        },
+        .Rescan(id) => {
+            let .Some(d) = b.watcher(id) else { return }
+            b.held.retain { h => h.watch != id }
+            b.refresh(d)
+        },
+        .Gone(id) => {
+            let .Some(d) = b.watcher(id) else { return }
+            b.columns[d].watched = false
+            // A column beside it would have said that it has another name.
+            let told = d == 0 || !b.columns[d - 1].watched
+            if !b.is_checking(d) { b.check(b.columns[d].list.folder.clone(), .Gone { depth: d, told }) }
+        },
+    }
+}
+
+/// Whether changes have to wait: an operation runs, or a burst of them went through too many
+/// entries to go on like that.
+priv fn Browser.waits(mut b: Browser, entries: u64, now: i64) -> bool {
+    if b.holding || b.flush_at != std.i64.MAX { return true }
+    if b.burst_at == std.i64.MIN || now - b.burst_at >= BURST_GAP { b.burst = 0 }
+    b.burst_at = now
+    b.burst += entries + 1
+    b.burst > BURST_ENTRIES
+}
+priv fn Browser.wait(mut b: Browser, watch: u64, move changes: Vec<Change>, now: i64) {
+    if !b.holding && b.flush_at == std.i64.MAX { b.flush_at = now + BURST_FLUSH }
+    for i in 0..b.held.len() { if b.held[i].watch == watch { b.held[i].changes.append_move(changes); return } }
+    b.held.push(Waiting { watch, changes })
+}
+
+priv fn Browser.is_checking(b: Browser, depth: u64) -> bool {
+    for c in b.checks {
+        match c.why {
+            .Gone { depth: d, .. } | .Trace { depth: d } => { if d == depth { return true } },
+            .Above { .. } => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn Browser.pop_check(mut b: Browser, id: u64) -> Option<Check> {
+    for i in 0..b.checks.len() {
+        if b.checks[i].id == id { return .Some(b.checks.remove(i) catch { std.NotFound {} => return .None }) }
+    }
+    .None
+}
+
+priv fn Browser.loaded(mut b: Browser, d: u64, ending: Ending, types: strata.fs.Types) {
+    if !b.columns[d].busy() { return }
+    let child: Option<Vec<u8>> = .None
+    if d + 1 < b.columns.len() { child = .Some(key_in(b.columns[d].list.folder, b.columns[d + 1].list.folder)) }
+    // A list that was cut short is worse than the whole one from before.
+    if ending.truncated && b.columns[d].is_shorter() { b.columns[d].fail(Failure {}, true, types) } else { b.columns[d].finish(ending, child, types) }
+    b.columns[d].disconnected = false
+    b.settle(d, types)
+    b.mention_leftovers(d)
+    b.child_left(d)
+}
+
+/// The open folder of a column isn't listed in it any more: is it still there?
+priv fn Browser.child_left(mut b: Browser, d: u64) {
+    if d + 1 >= b.columns.len() || b.holding || !(b.columns[d].state is .Listed) { return }
+    let child = b.columns[d + 1].list.folder.clone()
+    if child.parent() is .Some(up) { if up != b.columns[d].list.folder { return } } else { return }
+    if b.columns[d].find(child).is_some() || b.is_checking(d + 1) { return }
+    b.check(child, .Gone { depth: d + 1, told: false })
+}
+
+priv fn Browser.failed(mut b: Browser, d: u64, move why: Failure, types: strata.fs.Types) {
+    if !b.columns[d].busy() { return }
+    let lost = why.not_mounted
+    // Where the server went away, what it said last is still worth seeing.
+    let keep = lost || b.columns[d].not_responding || b.columns[d].list.folder.remote && !why.missing
+    let shown = b.columns[d].state is .Listed
+    b.columns[d].fail(why, keep, types)
+    if lost && shown { b.columns[d].disconnected = true }
+    if shown && !lost && d == 0 && !b.is_checking(0) { b.check(b.columns[0].list.folder.clone(), .Gone { depth: 0, told: false }) }
+}
+
+/// Does what follows from entries that came: hidden files are shown for one that was looked for,
+/// the keyboard goes to it, and someone hears of what isn't there.
+priv fn Browser.settle(mut b: Browser, d: u64, types: strata.fs.Types) {
+    if std.mem.replace(mut b.columns[d].found_hidden, false) && !b.options.show_hidden {
+        b.set_hidden(true, types)
+        b.events.push(.ShowHidden)
+    }
+    if std.mem.replace(mut b.columns[d].found, false) {
+        if b.active == d { b.events.push(.Focus(d)) }
+        if std.mem.take(mut b.to_preview) is .Some(file) {
+            if b.columns[d].find(file) is .Some(id) { if b.columns[d].sel.has(id) { b.events.push(.Preview { at: file, automatic: false }) } }
+        }
+    }
+    if std.mem.take(mut b.columns[d].lost) is .Some(key) {
+        let at = b.columns[d].list.folder.child(key) ?? strata.fs.Location.from_text(key)
+        b.events.push(.NotFound(at))
+    }
+}
+
+priv fn Browser.checked(mut b: Browser, move c: Check, move why: Option<Failure>, types: strata.fs.Types) {
+    let at = c.at
+    match move c.why {
+        .Go { want, reveal } => {
+            match move why {
+                .None => { if reveal.is_empty() { b.go(at, want) } else { let _ = b.reveal_in(at, reveal, types) } },
+                .Some(f) => {
+                    if f.not_folder {
+                        if at.parent() is .Some(up) {
+                            b.to_preview = .Some(at.clone())
+                            b.look_and_go(up, .Nothing, [at])
+                            return
+                        }
+                    }
+                    if f.not_mounted && !reveal.is_empty() { b.deferred = .Some((at.clone(), reveal)) } else { b.to_preview = .None }
+                    b.events.push(.Rejected { at, why: f })
+                },
+            }
+        },
+        .Descend { depth, parent, want } => {
+            if !(b.at(depth) is .Some(l) && l == parent) { return }
+            match move why {
+                .None => { b.go_down(depth, at, want, false) },
+                .Some(f) => { b.events.push(.Rejected { at, why: f }); b.events.push(.Focus(b.active)) },
+            }
+        },
+        .Gone { depth, told } => {
+            if !(b.at(depth) is .Some(l) && l == at) { return }
+            match move why {
+                .None => {
+                    // The same place, another folder.
+                    if told { b.truncate(depth + 1, false); b.watch_again(depth); b.refresh(depth) }
+                },
+                .Some(f) => {
+                    if !(f.missing || f.not_folder) { return }
+                    if depth > 0 { b.leave(depth); return }
+                    let id = b.number()
+                    b.asks.push(.Trace { id, at: at.clone() })
+                    b.checks.push(Check { id, at, why: .Trace { depth } })
+                },
+            }
+        },
+        .Trace { .. } => {},
+        .Above { rest } => {
+            if why.is_none() { b.restore([at]); return }
+            b.try_above(rest)
+        },
+    }
+}
+
+priv fn Browser.watch_again(mut b: Browser, depth: u64) {
+    b.asks.push(.Drop(b.columns[depth].watch))
+    let watch = b.number()
+    b.columns[depth].watch = watch
+    b.asks.push(.Watch { id: watch, at: b.columns[depth].list.folder.clone() })
+}
+
+/// Closes the column of a folder that is gone and those after it.
+priv fn Browser.leave(mut b: Browser, depth: u64) {
+    let path = b.path()
+    path.truncate(depth)
+    b.restore(path)
+}
+
+priv fn Browser.traced(mut b: Browser, move c: Check, move now: Option<strata.fs.Location>) {
+    if !(b.at(0) is .Some(l) && l == c.at) { return }
+    if move now is .Some(to) {
+        if to != c.at && b.allows(to) {
+            // The folder that has another name may be one above it.
+            let from = c.at
+            while true {
+                if from.name() != to.name() { break }
+                let .Some(a) = from.parent() else { break }
+                let .Some(z) = to.parent() else { break }
+                if a == z { break }
+                from = a
+                to = z
+            }
+            b.relocate(from, to)
+            return
+        }
+    }
+    let above: Vec<strata.fs.Location> = []
+    let at = c.at
+    while at.parent() is .Some(up) {
+        if b.allows(up) { above.push(up.clone()) }
+        at = up
+    }
+    above.reverse()
+    b.try_above(above)
+}
+
+/// `rest` has the nearest folder last.
+priv fn Browser.try_above(mut b: Browser, move rest: Vec<strata.fs.Location>) {
+    let .Some(at) = rest.try_pop() else { b.refresh(0); return }
+    b.check(at, .Above { rest })
+}
+
+/// Applies changes to a column and to those that show what is below it.
+priv fn Browser.change(mut b: Browser, d: u64, move changes: Vec<Change>, types: strata.fs.Types) {
+    let folder = b.columns[d].list.folder.clone()
+    let moved: Vec<(strata.fs.Location, strata.fs.Location)> = []
+    let shut = false
+    let child: Vec<u8> = if d + 1 < b.columns.len() { key_in(folder, b.columns[d + 1].list.folder) } else { [] }
+    for ch in changes {
+        match ch {
+            .Remove(key) => {
+                if !folder.is_recent_root() { b.events.push(.Vanished(place_of(folder, key))) }
+                if !child.is_empty() && key == child { shut = true }
+            },
+            .Move(key, item) => {
+                let from = place_of(folder, key)
+                if !folder.is_recent_root() { b.events.push(.Vanished(from.clone())) }
+                let hides = item.entry.hidden() && !b.options.show_hidden
+                if !child.is_empty() && key == child {
+                    if hides { shut = true } else {
+                        shut = false
+                        child = item.name.clone()
+                        moved.push((from, place_of(folder, item.name)))
+                    }
+                }
+            },
+            .Upsert(item) => { if !child.is_empty() && item.name == child { shut = false } },
+        }
+    }
+    let row: Option<u64> = .None
+    if shut {
+        let id = b.open_child(d)
+        row = b.columns[d].row_of(id)
+    }
+    b.columns[d].change(changes, types)
+    for (from, to) in moved { b.relocate(from, to) }
+    if shut {
+        b.truncate(d + 1, false)
+        if b.columns[d].cursor().is_none() && !b.columns[d].busy() { b.columns[d].wish(.Near(child, row)) }
+    }
+    b.mention_leftovers(d)
+}
+
+priv fn place_of(folder: strata.fs.Location, key: [u8]) -> strata.fs.Location {
+    if std.bytes.find_byte_opt(key, '/').is_some() { return strata.fs.Location.from_text(key) }
+    folder.child(key) ?? folder.clone()
+}
+
+// Leftovers.
+
+/// Files that an operation left behind when the program or the machine stopped.
+pub fn Browser.leftovers(b: Browser, depth: u64) -> Vec<(u32, strata.ops.Leftover)> {
+    let out: Vec<(u32, strata.ops.Leftover)> = []
+    if depth >= b.columns.len() || b.options.chooser || b.holding { return out }
+    if !(b.columns[depth].state is .Listed) { return out }
+    let l = b.columns[depth].list
+    if l.folder.is_trash() || l.folder.is_recent() { return out }
+    for i in 0..l.len() {
+        if !l.entries[i].hidden() { continue }
+        if strata.ops.leftover_of(l.name(i.to_u32())) is .Some(kind) { out.push((i.to_u32(), kind)) }
+    }
+    out
+}
+
+/// Tells once about a folder with files that someone may miss, and has the empty ones removed.
+priv fn Browser.mention_leftovers(mut b: Browser, d: u64) {
+    let left = b.leftovers(d)
+    if left.is_empty() { return }
+    let probes: Vec<Vec<u8>> = []
+    let originals = false
+    for (id, kind) in left {
+        match kind {
+            .Probe => probes.push(b.columns[d].list.name(id).to_vec()),
+            .IncompleteCopy => {},
+            _ => { originals = true },
+        }
+    }
+    let at = b.columns[d].list.folder.clone()
+    if !probes.is_empty() && !at.remote { b.events.push(.Sweep { at: at.clone(), names: probes }) }
+    if !originals { return }
+    for l in b.mentioned { if l == at { return } }
+    b.mentioned.push(at)
+    b.events.push(.Leftovers(d))
+}

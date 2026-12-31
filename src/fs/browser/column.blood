@@ -15,6 +15,8 @@ pub struct Failure {
     pub not_mounted: bool = false,
     /// There is no such folder.
     pub missing: bool = false,
+    /// It is something else than a folder.
+    pub not_folder: bool = false,
 }
 
 /// What is known of a folder when its listing is complete.
@@ -56,6 +58,8 @@ pub enum Want {
     These(Vec<Vec<u8>>),
     /// The one with this key; without it the one at this row, or the first.
     Near(Vec<u8>, Option<u64>),
+    /// The folder that is open in the next column; if it isn't there, nothing.
+    Child(Vec<u8>),
     /// As it was at the last visit.
     Again(Visit),
 }
@@ -64,6 +68,9 @@ pub struct Column {
     pub list: strata.fs.Listing,
     /// The request whose answers this column takes.
     pub id: u64,
+    /// The number of its watch, and whether that has shown to work.
+    pub watch: u64 = 0,
+    pub watched: bool = false,
     pub state: State = .Loading,
     pub ending: Ending = Ending {},
     pub order: strata.fs.Order,
@@ -107,6 +114,10 @@ pub struct Column {
     /// The keys of entries whose removal takes the cursor away with it.
     priv leaving: Vec<Vec<u8>> = [],
     priv anchor: Anchor = Anchor {},
+    /// The entry whose folder is open in the next column, for that column and these rows.
+    child: u32 = NONE,
+    child_watch: u64 = 0,
+    child_revision: u64 = 0,
 }
 
 /// Which row is at the top of the view, so that it can stay there.
@@ -375,6 +386,12 @@ pub fn Column.fail(mut c: Column, move why: Failure, keep: bool, types: strata.f
     c.sel.set([], NONE, NONE, false)
 }
 
+/// Whether the list that was read again is shorter than the whole one that is shown.
+pub fn Column.is_shorter(c: Column) -> bool {
+    let .Some(next) = c.next else { return false }
+    !c.ending.truncated && next.count() < c.list.count()
+}
+
 /// The folder will be read again as request `id`. What is shown stays until all of it is there.
 pub fn Column.reload(mut c: Column, id: u64) {
     c.id = id
@@ -452,12 +469,12 @@ pub fn Column.wish(mut c: Column, move want: Want) {
     c.found = false
     c.lost = .None
     if c.want is .These(_) && c.state is .Loading { c.sel.set([], NONE, NONE, false); c.untouched = c.sel.revision }
-    c.pursue(!c.busy())
+    c.pursue(!c.busy(), true)
 }
 pub fn Column.wishes(c: Column) -> bool { !(c.want is .Nothing) && c.sel.revision == c.untouched }
 
 /// Does what was wished, as far as the entries for it are there. `all` tells that no more come.
-priv fn Column.pursue(mut c: Column, all: bool) {
+priv fn Column.pursue(mut c: Column, all: bool, fresh: bool = false) {
     if c.want is .Nothing { return }
     if c.next.is_some() { return }
     if c.sel.revision != c.untouched { c.want = .Nothing; return }
@@ -473,6 +490,10 @@ priv fn Column.pursue(mut c: Column, all: bool) {
             else if !all { c.want = .Near(key, row) }
             else if !c.rows.is_empty() { c.rest(c.rows[std.num.min(row ?? 0, c.rows.len() - 1)]) }
         },
+        .Child(key) => {
+            let id = find_key(c.list, key) ?? NONE
+            if c.shows(id) { c.sel.only(id); c.look = id } else if !all { c.want = .Child(key) }
+        },
         .These(keys) => {
             let ids = find_keys(c.list, keys)
             let missing: u64 = 0
@@ -483,9 +504,11 @@ priv fn Column.pursue(mut c: Column, all: bool) {
                 return
             }
             for id in ids { if !c.visible(id) { c.found_hidden = true } }
-            c.sel.set(ids, ids[0], ids[0], false)
-            c.look = ids[0]
-            c.found = true
+            if fresh || c.sel.count() != ids.len() || c.sel.cursor != ids[0] {
+                c.sel.set(ids, ids[0], ids[0], false)
+                c.look = ids[0]
+                c.found = true
+            }
             if missing > 0 && !all { c.want = .These(keys) }
         },
         .Again(visit) => { if all { c.revisit(visit) } else { c.want = .Again(visit) } },

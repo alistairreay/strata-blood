@@ -1,0 +1,836 @@
+namespace strata.fs.browser
+
+/// A disk that answers at once, or when it is told to.
+priv struct Disk {
+    folders: Vec<(str, Vec<str>)> = [],
+    /// Where a folder that is gone went.
+    renamed: Vec<(str, str)> = [],
+    unmounted: Vec<str> = [],
+    denied: Vec<str> = [],
+    held: bool = false,
+    waiting: Vec<Ask> = [],
+    dropped: Vec<u64> = [],
+    loads: Vec<str> = [],
+    watches: Vec<(u64, str)> = [],
+    checks: u64 = 0,
+}
+
+priv fn disk(move folders: Vec<(str, Vec<str>)>) -> Disk { Disk { folders } }
+priv fn loc(text: str) -> strata.fs.Location { strata.fs.Location.from_text(text) }
+priv fn say(l: strata.fs.Location) -> str { std.text.from_utf8_lossy(l.text) }
+priv fn Disk.put(mut d: Disk, at: str, move names: Vec<str>) {
+    for i in 0..d.folders.len() { if d.folders[i].0 == at { d.folders[i].1 = names; return } }
+    d.folders.push((at.clone(), names))
+}
+priv fn Disk.remove(mut d: Disk, at: str) { d.folders.retain { f => f.0 != at && !f.0.starts_with("${at}/") } }
+priv fn Disk.is_file(d: Disk, at: str) -> bool {
+    let l = loc(at)
+    let .Some(up) = l.parent() else { return false }
+    let name = std.text.from_utf8_lossy(l.name() ?? [])
+    for f in d.folders { if f.0 == say(up) { for n in f.1 { if n == name { return true } } } }
+    false
+}
+priv fn Disk.watch_of(d: Disk, at: str) -> u64 {
+    let id: u64 = 0
+    for w in d.watches { if w.1 == at { id = w.0 } }
+    id
+}
+
+priv fn Disk.reply(mut d: Disk, mut b: Browser, move ask: Ask) {
+    match move ask {
+        .Load { id, at, .. } => {
+            let path = say(at)
+            d.loads.push(path.clone())
+            for u in d.unmounted { if u == path { b.answer(.Failed { id, why: Failure { not_mounted: true } }, 0, types()); return } }
+            for f in d.folders {
+                if f.0 != path { continue }
+                b.answer(.Batch { id, listing: listing(path, f.1) }, 0, types())
+                b.answer(.Done { id, ending: Ending {} }, 0, types())
+                return
+            }
+            b.answer(.Failed { id, why: Failure { missing: true, message: "gone" } }, 0, types())
+        },
+        .Check { id, at } => {
+            d.checks += 1
+            let path = say(at)
+            let why: Option<Failure> = .Some(if d.is_file(path) { Failure { not_folder: true } } else { Failure { missing: true } })
+            for f in d.folders { if f.0 == path { why = .None } }
+            for u in d.unmounted { if u == path { why = .Some(Failure { not_mounted: true }) } }
+            for u in d.denied { if u == path { why = .Some(Failure { denied: true }) } }
+            b.answer(.Checked { id, why }, 0, types())
+        },
+        .Trace { id, at } => {
+            let found: Option<strata.fs.Location> = .None
+            for r in d.renamed { if r.0 == say(at) { found = .Some(loc(r.1)) } }
+            b.answer(.Traced { id, at: found }, 0, types())
+        },
+        .Watch { id, at } => { d.watches.push((id, say(at))) },
+        .Drop(id) => { d.dropped.push(id) },
+    }
+}
+/// Answers until nothing is asked any more.
+priv fn Disk.serve(mut d: Disk, mut b: Browser) {
+    while true {
+        let asks = b.take_asks()
+        if asks.is_empty() { return }
+        for a in move asks {
+            if d.held && !(a is .Watch { .. } | .Drop(_)) { d.waiting.push(a) } else { d.reply(mut b, a) }
+        }
+    }
+}
+priv fn Disk.release(mut d: Disk, mut b: Browser) {
+    d.held = false
+    for a in move std.mem.take(mut d.waiting) { d.reply(mut b, a) }
+    d.serve(mut b)
+}
+priv fn Disk.tell(mut d: Disk, mut b: Browser, at: str, move changes: Vec<Change>) {
+    b.answer(.Changed { id: d.watch_of(at), changes }, 0, types())
+    d.serve(mut b)
+}
+
+priv fn browser() -> Browser { Browser.new(Options {}) }
+priv fn go(mut b: Browser, mut d: Disk, at: str) { b.go(loc(at), .First); d.serve(mut b) }
+priv fn down(mut b: Browser, mut d: Disk, depth: u64, at: str) { b.descend(depth, loc(at), .First); d.serve(mut b) }
+priv fn show(mut b: Browser, mut d: Disk, depth: u64, at: str) { b.show_child(depth, loc(at)); d.serve(mut b) }
+priv fn path_of(b: Browser) -> str {
+    let out = ""
+    for c in b.columns {
+        if out != "" { out.push(" ") }
+        out.push(say(c.list.folder))
+    }
+    out
+}
+priv fn cursor_at(b: Browser) -> str { on(b.columns[b.active]) }
+priv fn chosen(b: Browser) -> str { picked(b.columns[b.active]) }
+priv fn choose(mut b: Browser, depth: u64, names: [str]) {
+    let ids: Vec<u32> = []
+    for n in names { ids.push(id_of(b.columns[depth], n)) }
+    let last = if ids.is_empty() { NONE } else { ids[ids.len() - 1] }
+    b.columns[depth].sel.set(ids, last, last, false)
+}
+priv fn opened(mut b: Browser, depth: u64) -> str {
+    let id = b.open_child(depth)
+    if id == NONE { "" } else { b.columns[depth].list.text(id) }
+}
+/// The events as short words, and forgets them.
+priv fn heard(mut b: Browser) -> str {
+    let out = ""
+    for e in b.take() {
+        if out != "" { out.push(" ") }
+        match e {
+            .Went { .. } => out.push("went"),
+            .Focus(d) => out.push("focus:${d}"),
+            .Open(at) => out.push("open:${say(at)}"),
+            .Extract(at) => out.push("extract:${say(at)}"),
+            .Preview { at, automatic } => out.push("${if automatic { "look" } else { "preview" }}:${say(at)}"),
+            .Rejected { at, .. } => out.push("rejected:${say(at)}"),
+            .NotFound(at) => out.push("missing:${say(at)}"),
+            .Unreachable(at) => out.push("unreachable:${say(at)}"),
+            .Vanished(at) => out.push("vanished:${say(at)}"),
+            .Relocated { to, .. } => out.push("relocated:${say(to)}"),
+            .ShowHidden => out.push("hidden"),
+            .SortChosen { at, .. } => out.push("sort:${say(at)}"),
+            .DefaultSort(_) => out.push("sort"),
+            .Leftovers(d) => out.push("leftovers:${d}"),
+            .Sweep { names, .. } => out.push("sweep:${names.len()}"),
+        }
+    }
+    out
+}
+
+test "only what is allowed can be opened" {
+    let d = disk([("/fx/dev", ["child/"]), ("/fx/dev/child", []), ("/fx/out", [])])
+    let b = Browser.new(Options { within: .Some(loc("/fx/dev")) })
+    go(mut b, mut d, "/fx/dev")
+    assert !b.can_go_up()
+    b.go_up()
+    go(mut b, mut d, "/fx/out")
+    down(mut b, mut d, 0, "/fx/out")
+    show(mut b, mut d, 0, "/fx/out")
+    assert path_of(b) == "/fx/dev" && d.loads.len() == 1
+    go(mut b, mut d, "/fx/dev/child")
+    assert b.can_go_up()
+    b.go_up()
+    b.go_back()
+    assert path_of(b) == "/fx/dev/child"
+    b.go_forward()
+    assert path_of(b) == "/fx/dev"
+}
+
+test "a folder is looked at before its column opens" {
+    let d = disk([("/fx", ["child/"]), ("/fx/child", ["shown/"]), ("/fx/child/shown", []), ("/else", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    d.held = true
+    b.descend(0, loc("/fx/child"), .First)
+    d.serve(mut b)
+    assert path_of(b) == "/fx" && b.is_going()
+    d.release(mut b)
+    assert path_of(b) == "/fx /fx/child" && b.active == 1
+    // What only rests under the cursor is opened without.
+    let checks = d.checks
+    let generation = b.generation
+    show(mut b, mut d, 1, "/fx/child/shown")
+    assert d.checks == checks && b.generation == generation && b.active == 1
+    assert path_of(b) == "/fx /fx/child /fx/child/shown"
+    d.held = true
+    b.go_typed(loc("/else"))
+    d.serve(mut b)
+    assert b.active == 1
+    d.release(mut b)
+    assert path_of(b) == "/else"
+}
+
+test "an answer to an old question is nothing" {
+    let d = disk([("/a", ["x/"]), ("/a/x", []), ("/b", ["y"])])
+    let b = browser()
+    go(mut b, mut d, "/a")
+    d.held = true
+    b.descend(0, loc("/a/x"), .First)
+    d.serve(mut b)
+    b.go(loc("/b"), .First)
+    d.serve(mut b)
+    b.go(loc("/a"), .First)
+    d.serve(mut b)
+    let last = b.columns[0].id
+    d.release(mut b)
+    assert path_of(b) == "/a" && b.columns[0].id == last && shown(b.columns[0]) == "x"
+    assert d.dropped.len() == 4
+    // The same folder again is nothing new.
+    let loads = d.loads.len()
+    heard(mut b)
+    go(mut b, mut d, "/a")
+    assert d.loads.len() == loads && heard(mut b) == ""
+}
+
+test "a folder that can't be opened leaves everything as it is" {
+    let d = disk([("/fx", ["child/", "bad/"]), ("/fx/child", [])])
+    d.denied = ["/fx/bad"]
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    down(mut b, mut d, 0, "/fx/child")
+    b.focus(0)
+    heard(mut b)
+    down(mut b, mut d, 0, "/fx/bad")
+    assert path_of(b) == "/fx /fx/child" && heard(mut b) == "rejected:/fx/bad focus:0"
+}
+
+test "a typed file is shown in its folder" {
+    let d = disk([("/fx", ["a", "file.txt"]), ("/start", [])])
+    let b = browser()
+    go(mut b, mut d, "/start")
+    heard(mut b)
+    b.go_typed(loc("/fx/file.txt"))
+    d.serve(mut b)
+    assert path_of(b) == "/fx" && chosen(b) == "file.txt"
+    assert heard(mut b) == "went focus:0 focus:0 preview:/fx/file.txt"
+    b.go_typed(loc("/nothing"))
+    d.serve(mut b)
+    assert path_of(b) == "/fx" && heard(mut b) == "rejected:/nothing"
+}
+
+test "reading a folder that failed again" {
+    let d = disk([])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    assert b.columns[0].state is .Failed(_)
+    d.put("/fx", ["a"])
+    heard(mut b)
+    b.refresh(0)
+    d.serve(mut b)
+    assert shown(b.columns[0]) == "a" && heard(mut b) == "" && !b.can_go_back()
+}
+
+test "looking into a folder" {
+    let d = disk([("/fx", ["child/"]), ("/fx/child", ["in", ".h"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.begin_peek(0, loc("/fx/child"))
+    d.serve(mut b)
+    assert b.peek is .Some(p) && shown(p.column) == "in" && p.column.state is .Listed
+    assert !b.can_go_back() && b.escape() && b.peek.is_none()
+    b.begin_peek(0, loc("/fx/child"))
+    d.serve(mut b)
+    b.commit_peek()
+    d.serve(mut b)
+    assert path_of(b) == "/fx /fx/child" && b.can_go_back()
+    b.begin_peek(0, loc("/fx/child"))
+    assert b.peek.is_none()
+}
+
+test "clicks, Escape and opening in place" {
+    let d = disk([("/fx", ["child/", "z.conf"]), ("/fx/child", ["child/"]), ("/fx/child/child", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    let child = id_of(b.columns[0], "child")
+    b.preview(0, child)
+    d.serve(mut b)
+    assert b.active == 1
+    b.preview(0, child)
+    assert b.active == 0 && b.columns.len() == 1
+    b.activate(0, child)
+    d.serve(mut b)
+    b.focus_parent()
+    let loads = d.loads.len()
+    b.activate(0, child)
+    d.serve(mut b)
+    assert b.active == 1 && d.loads.len() == loads
+    b.begin_peek(1, loc("/fx/child/child"))
+    assert b.escape() && b.columns.len() == 2
+    b.columns[1].sel.only(0)
+    assert b.escape() && chosen(b) == "" && b.active == 1
+    assert b.escape() && path_of(b) == "/fx" && !(b.columns[0].sel.count() > 0 && !b.escape())
+    b.activate_in_place(0, child)
+    d.serve(mut b)
+    assert path_of(b) == "/fx/child"
+}
+
+test "a file closes the folder beside it, and then gets its preview" {
+    let d = disk([("/fx", ["child/", "z.conf"]), ("/fx/child", ["in"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.enter()
+    d.serve(mut b)
+    assert b.active == 1
+    b.focus_parent()
+    let file = id_of(b.columns[0], "z.conf")
+    b.columns[0].sel.only(file)
+    b.enter()
+    assert b.active == 1
+    heard(mut b)
+    b.preview(0, file)
+    assert path_of(b) == "/fx" && heard(mut b) == "focus:0 went preview:/fx/z.conf"
+    b.enter()
+    assert heard(mut b) == ""
+    b.activate(0, file)
+    assert heard(mut b) == "open:/fx/z.conf"
+}
+
+test "archives are unpacked, but not in the chooser" {
+    let d = disk([("/fx", ["a.tar.gz", "d.zip/"]), ("/fx/d.zip", [])])
+    for chooser in [false, true] {
+        let b = Browser.new(Options { chooser })
+        go(mut b, mut d, "/fx")
+        heard(mut b)
+        b.activate(0, id_of(b.columns[0], "a.tar.gz"))
+        assert heard(mut b) == if chooser { "open:/fx/a.tar.gz" } else { "extract:/fx/a.tar.gz" }
+        b.activate(0, id_of(b.columns[0], "d.zip"))
+        d.serve(mut b)
+        assert path_of(b) == "/fx /fx/d.zip"
+    }
+}
+
+test "a locked folder opens as administrator" {
+    let d = disk([("/fx", ["child/"])])
+    for offered in [true, false] {
+        let b = Browser.new(Options { administrator: offered })
+        go(mut b, mut d, "/fx")
+        b.columns[0].list.entries[0].set_locked(true)
+        d.held = true
+        b.activate_in_place(0, 0)
+        d.serve(mut b)
+        let at = ""
+        for a in d.waiting { match a { .Check { at: l, .. } => { at = say(l) }, .Load { at: l, .. } => { at = say(l) }, _ => {} } }
+        assert at == if offered { "admin:///fx/child" } else { "/fx/child" }
+        d.held = false
+        d.waiting.clear()
+    }
+}
+
+test "coming back lands on the folder come from" {
+    let folders: Vec<(str, Vec<str>)> = [("/fx", ["aa/", "docs/"]), ("/fx/docs", ["a1/", "b2/", "sub/"]), ("/fx/docs/b2", ["in"]), ("/fx/docs/sub", ["leaf"])]
+    for route in ["back", "up", "above"] {
+        let d = disk(folders.clone())
+        let b = browser()
+        let child = "sub"
+        if route == "back" {
+            go(mut b, mut d, "/fx/docs")
+            go(mut b, mut d, "/fx/docs/b2")
+            child = "b2"
+            b.go_back()
+        } else {
+            go(mut b, mut d, "/fx")
+            down(mut b, mut d, 0, "/fx/docs")
+            down(mut b, mut d, 1, "/fx/docs/sub")
+            if route == "up" { b.go_up() } else { b.go_above(loc("/fx/docs")) }
+        }
+        d.serve(mut b)
+        assert say(b.columns[b.active].list.folder) == "/fx/docs" && cursor_at(b) == child && chosen(b) == child
+        assert b.active + 1 == b.columns.len()
+    }
+}
+
+test "a child that is gone or hidden gives the cursor to the first" {
+    let cases: Vec<(str, Vec<str>)> = [("b2", ["a1", "c3"]), (".b2", ["a1", ".b2/", "c3"])]
+    for (child, after) in cases {
+        let d = disk([("/docs", ["a1", "b2/", ".b2/", "c3"]), ("/docs/b2", []), ("/docs/.b2", [])])
+        let b = browser()
+        go(mut b, mut d, "/docs")
+        go(mut b, mut d, "/docs/${child}")
+        d.put("/docs", after.clone())
+        heard(mut b)
+        b.go_back()
+        d.serve(mut b)
+        assert cursor_at(b) == "a1" && !b.options.show_hidden && heard(mut b) == "went focus:0"
+    }
+}
+
+test "a column becomes the first, and history brings the others back" {
+    let d = disk([("/a", ["a1", "b/"]), ("/a/b", ["c/", "d"]), ("/a/b/c", ["e"]), ("/x", ["x1"])])
+    let b = browser()
+    go(mut b, mut d, "/a")
+    go(mut b, mut d, "/x")
+    b.go_back()
+    d.serve(mut b)
+    assert cursor_at(b) == "b"
+    down(mut b, mut d, 0, "/a/b")
+    down(mut b, mut d, 1, "/a/b/c")
+    choose(mut b, 1, ["c", "d"])
+    let loads = d.loads.len()
+    assert b.make_first(1)
+    d.serve(mut b)
+    assert path_of(b) == "/a/b /a/b/c" && b.active == 0 && chosen(b) == "c d" && d.loads.len() == loads
+    assert !b.make_first(0) && !b.make_first(2)
+    b.go_back()
+    d.serve(mut b)
+    assert path_of(b) == "/a /a/b /a/b/c"
+}
+
+test "back and forward by several steps" {
+    let d = disk([("/home", ["p/"]), ("/home/p", []), ("/tmp", []), ("/var", [])])
+    let b = browser()
+    assert !b.can_go_back() && !b.can_go_forward() && !b.can_go_up()
+    for at in ["/home", "/home/p", "/tmp", "/var"] { go(mut b, mut d, at) }
+    let names: Vec<str> = []
+    for l in b.back_list() { names.push(say(l)) }
+    assert names == ["/tmp", "/home/p", "/home"]
+    b.go_back(0)
+    b.go_back(4)
+    assert path_of(b) == "/var"
+    b.go_back(2)
+    assert path_of(b) == "/home/p" && b.back_list().len() == 1 && b.forward_list().len() == 2
+    b.go_forward()
+    assert path_of(b) == "/tmp"
+    b.go_forward()
+    assert path_of(b) == "/var" && !b.can_go_forward() && b.back_list().len() == 3
+    // Going somewhere else forgets what was ahead; closing a column can be undone.
+    b.go_back()
+    go(mut b, mut d, "/home")
+    assert !b.can_go_forward()
+    down(mut b, mut d, 0, "/home/p")
+    b.close_from(1)
+    assert path_of(b) == "/home"
+    b.go_back()
+    assert path_of(b) == "/home /home/p"
+    b.go_up()
+    assert path_of(b) == "/home"
+}
+
+test "back while the folders are still being read" {
+    for gone in [false, true] {
+        let d = disk([("/fx", ["aa/", "alpha/"]), ("/fx/alpha", ["a0", "sub/"]), ("/fx/alpha/sub", ["inner/"]), ("/fx/alpha/sub/inner", ["x"]), ("/else", ["e"])])
+        let b = browser()
+        b.go(loc("/fx"), .Nothing)
+        d.serve(mut b)
+        let paths = ["/fx/alpha", "/fx/alpha/sub", "/fx/alpha/sub/inner"]
+        for i in 0..3 { b.descend(i, loc(paths[i]), .Nothing); d.serve(mut b) }
+        go(mut b, mut d, "/else")
+        d.held = true
+        b.go_back()
+        d.serve(mut b)
+        b.focus_parent()
+        b.focus_parent()
+        if gone { d.put("/fx/alpha", ["a0"]) }
+        d.release(mut b)
+        // What is done to the selection in a column is done to its own open folder, or nothing.
+        assert b.active == 1 && chosen(b) == if gone { "" } else { "sub" }
+    }
+}
+
+test "showing files in their folder" {
+    let d = disk([("/fx", ["a.txt", "b.txt", "sub/"]), ("/fx/sub", ["x"]), ("/start", [])])
+    let b = browser()
+    go(mut b, mut d, "/start")
+    heard(mut b)
+    b.reveal(loc("/fx"), [loc("/fx/b.txt"), loc("/fx/missing.txt"), loc("/fx/a.txt")], types())
+    d.serve(mut b)
+    assert chosen(b) == "a.txt b.txt" && cursor_at(b) == "b.txt" && heard(mut b) == "went focus:0 focus:0"
+    down(mut b, mut d, 0, "/fx/sub")
+    let loads = d.loads.len()
+    assert b.reveal(loc("/fx"), [loc("/fx/a.txt")], types())
+    d.serve(mut b)
+    assert path_of(b) == "/fx" && b.active == 0 && d.loads.len() == loads && chosen(b) == "a.txt"
+    // What isn't listed yet is looked for.
+    d.put("/fx", ["a.txt", "copy.txt"])
+    assert !b.reveal(loc("/fx"), [loc("/fx/copy.txt"), loc("/fx/a.txt")], types())
+    d.serve(mut b)
+    assert chosen(b) == "a.txt copy.txt" && cursor_at(b) == "copy.txt"
+    heard(mut b)
+    b.reveal(loc("/fx"), [loc("/fx/nothing")], types())
+    d.serve(mut b)
+    assert heard(mut b) == "missing:/fx/nothing"
+}
+
+test "a hidden file that is looked for shows the hidden ones" {
+    let d = disk([("/fx", ["a", ".b"])])
+    let b = browser()
+    b.reveal(loc("/fx"), [loc("/fx/.b")], types())
+    d.serve(mut b)
+    assert b.options.show_hidden && chosen(b) == ".b" && shown(b.columns[0]) == ".b a" && heard(mut b) == "went focus:0 hidden focus:0"
+}
+
+test "names that aren't text are told apart" {
+    let l = strata.fs.Listing.new(loc("/fx"))
+    let e = strata.fs.Entry { at: 0, len: 0, kind: .File }
+    l.push(e, b"bad\xe8name")
+    l.push(e, b"bad\xe9name")
+    let b = browser()
+    b.reveal(loc("/fx"), [strata.fs.Location.local(b"/fx/bad\xe9name")], types())
+    let id = b.columns[0].id
+    b.answer(.Batch { id, listing: l }, 0, types())
+    b.answer(.Done { id, ending: Ending {} }, 0, types())
+    assert b.columns[0].sel.cursor == 1 && b.columns[0].sel.count() == 1
+}
+
+test "a server that has to be connected first" {
+    let share = "sftp://host/share"
+    let d = disk([(share.clone(), ["report.pdf", "sub/"]), ("sftp://host/share/sub", ["w", "x"])])
+    d.unmounted = ["sftp://host/share"]
+    let b = browser()
+    b.reveal(loc(share), [loc("sftp://host/share/report.pdf")], types())
+    d.serve(mut b)
+    assert b.columns.is_empty() && heard(mut b) == "rejected:sftp://host/share"
+    d.unmounted.clear()
+    b.go_to(loc(share))
+    d.serve(mut b)
+    assert chosen(b) == "report.pdf"
+    b.reveal_below(0, loc("sftp://host/share/sub"), [loc("sftp://host/share/sub/x")], types())
+    d.serve(mut b)
+    assert path_of(b) == "sftp://host/share sftp://host/share/sub" && chosen(b) == "x"
+}
+
+test "a move of the cursor ends the search for more" {
+    let b = browser()
+    b.reveal(loc("/fx"), [loc("/fx/c"), loc("/fx/a")], types())
+    let id = b.columns[0].id
+    b.answer(.Batch { id, listing: listing("/fx", ["a", "b"]) }, 0, types())
+    assert chosen(b) == "a"
+    b.columns[0].sel.move_cursor(1, false)
+    heard(mut b)
+    b.answer(.Batch { id, listing: listing("/fx", ["c"]) }, 0, types())
+    b.answer(.Done { id, ending: Ending {} }, 0, types())
+    assert cursor_at(b) == "b" && chosen(b) == "a" && heard(mut b) == ""
+}
+
+priv fn with_child() -> (Browser, Disk) {
+    let d = disk([("/fx", ["art/", "docs/", "pics/"]), ("/fx/docs", ["inner/"]), ("/fx/docs/inner", []), ("/fx/pics", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    show(mut b, mut d, 0, "/fx/docs")
+    show(mut b, mut d, 1, "/fx/docs/inner")
+    b.focus(0)
+    (b, d)
+}
+
+test "the columns come back as the selection wants them" {
+    let cases: Vec<(Vec<str>, str)> = [([], "/fx"), (["docs", "pics"], "/fx /fx/docs /fx/docs/inner"), (["pics"], "/fx /fx/pics")]
+    for (names, expected) in cases {
+        let (b, d) = with_child()
+        choose(mut b, 0, names)
+        let back = b.back_list().len()
+        b.return_to_columns(true)
+        assert b.back_list().len() == back + if names == ["pics"] { 1 } else { 0 }
+        d.serve(mut b)
+        assert path_of(b) == expected
+    }
+    // While something is being opened, nothing is closed.
+    let (b, d) = with_child()
+    choose(mut b, 0, [])
+    b.go_to(loc("smb://host/share"))
+    b.return_to_columns(true)
+    assert b.columns.len() == 3
+}
+
+test "the columns come back as they were left" {
+    for how in ["same", "changed", "elsewhere", "removed", "renamed"] {
+        let (b, d) = with_child()
+        choose(mut b, 0, ["art"])
+        b.leave_columns()
+        let expected = "/fx"
+        match how {
+            "same" => { expected = "/fx /fx/docs /fx/docs/inner" },
+            "changed" => { choose(mut b, 0, []) },
+            "elsewhere" => { go(mut b, mut d, "/fx/pics"); expected = "/fx/pics" },
+            "removed" => { d.put("/fx", ["art/", "pics/"]); d.remove("/fx/docs"); b.refresh(0); d.serve(mut b) },
+            _ => {
+                d.put("/fx", ["art/", "notes/", "pics/"])
+                d.put("/fx/notes", ["inner/"])
+                d.put("/fx/notes/inner", [])
+                d.tell(mut b, "/fx", [renamed("docs", "notes/")])
+                expected = "/fx /fx/notes /fx/notes/inner"
+            },
+        }
+        b.return_to_columns(false)
+        d.serve(mut b)
+        assert path_of(b) == expected
+    }
+}
+
+test "an open folder gets another name" {
+    let d = disk([("/fx", ["old/", "sibling"]), ("/fx/old", ["nested/"]), ("/fx/old/nested", ["leaf"]), ("/fx/new", ["nested/"]), ("/fx/new/nested", ["leaf"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    down(mut b, mut d, 0, "/fx/old")
+    down(mut b, mut d, 1, "/fx/old/nested")
+    let first = b.columns[0].id
+    let last = b.columns[2].id
+    let watch = d.watch_of("/fx/old/nested")
+    let back = b.back_list().len()
+    heard(mut b)
+    d.tell(mut b, "/fx", [renamed("old", "new/")])
+    assert path_of(b) == "/fx /fx/new /fx/new/nested" && b.active == 2
+    assert b.columns[0].id == first && b.columns[2].id != last && b.back_list().len() == back
+    assert cursor_at(b) == "leaf" && chosen(b) == "leaf" && picked(b.columns[1]) == "nested" && picked(b.columns[0]) == "new"
+    assert heard(mut b) == "vanished:/fx/old relocated:/fx/new"
+    // What its old watch still says isn't about it.
+    b.answer(.Changed { id: watch, changes: [removed("leaf")] }, 0, types())
+    assert cursor_at(b) == "leaf"
+}
+
+test "an open folder is removed" {
+    let d = disk([("/fx", ["a/", "b/", "c/"]), ("/fx/b", ["in/"]), ("/fx/b/in", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    choose(mut b, 0, ["b"])
+    down(mut b, mut d, 0, "/fx/b")
+    down(mut b, mut d, 1, "/fx/b/in")
+    let back = b.back_list().len()
+    d.tell(mut b, "/fx", [removed("b")])
+    assert path_of(b) == "/fx" && b.active == 0 && cursor_at(b) == "c" && b.back_list().len() == back
+    // Renamed to a hidden name, it is as good as gone.
+    let d = disk([("/fx", ["a/", "b/"]), ("/fx/b", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    down(mut b, mut d, 0, "/fx/b")
+    d.tell(mut b, "/fx", [renamed("b", ".b/")])
+    assert path_of(b) == "/fx" && cursor_at(b) == "a"
+}
+
+test "the first folder goes away" {
+    // What happened; where the browser is then; what it says.
+    for how in ["renamed", "above renamed", "removed", "removed with the one above", "there again", "can't tell"] {
+        let d = disk([("/fx", ["a/"]), ("/fx/a", ["b/"]), ("/fx/a/b", ["x"])])
+        let b = browser()
+        go(mut b, mut d, "/fx/a/b")
+        heard(mut b)
+        let expected = "/fx/a"
+        match how {
+            "renamed" => {
+                d.remove("/fx/a/b")
+                d.put("/fx/a/z", ["x"])
+                d.renamed = [("/fx/a/b", "/fx/a/z")]
+                expected = "/fx/a/z"
+            },
+            "above renamed" => {
+                d.remove("/fx/a")
+                d.put("/fx/a2/b", ["x"])
+                d.renamed = [("/fx/a/b", "/fx/a2/b")]
+                expected = "/fx/a2/b"
+            },
+            "removed" => d.remove("/fx/a/b"),
+            "removed with the one above" => { d.remove("/fx/a"); expected = "/fx" },
+            "there again" => { expected = "/fx/a/b" },
+            _ => { d.denied = ["/fx/a/b"]; expected = "/fx/a/b" },
+        }
+        let loads = d.loads.len()
+        b.answer(.Gone(d.watch_of("/fx/a/b")), 0, types())
+        d.serve(mut b)
+        assert path_of(b) == expected && !b.can_go_back()
+        assert d.loads.len() == loads + if how == "can't tell" { 0 } else { 1 }
+        let said = heard(mut b)
+        assert said == if how == "renamed" { "relocated:/fx/a/z" } else if how == "above renamed" { "relocated:/fx/a2" } else if how is "there again" | "can't tell" { "" } else { "went focus:0" }
+    }
+}
+
+test "the first folder can't be left behind its limit" {
+    let d = disk([("/fx/dev", ["a"])])
+    let b = Browser.new(Options { within: .Some(loc("/fx/dev")) })
+    go(mut b, mut d, "/fx/dev")
+    d.remove("/fx/dev")
+    d.renamed = [("/fx/dev", "/fx/other")]
+    b.answer(.Gone(d.watch_of("/fx/dev")), 0, types())
+    d.serve(mut b)
+    assert path_of(b) == "/fx/dev" && b.columns[0].state is .Failed(_)
+}
+
+test "changes were lost" {
+    for missing in [false, true] {
+        let d = disk([("/fx", ["b/"]), ("/fx/b", [])])
+        let b = browser()
+        go(mut b, mut d, "/fx")
+        show(mut b, mut d, 0, "/fx/b")
+        if missing { d.put("/fx", []); d.remove("/fx/b") } else { d.put("/fx", ["b/", "new"]) }
+        b.answer(.Rescan(d.watch_of("/fx")), 0, types())
+        d.serve(mut b)
+        assert path_of(b) == if missing { "/fx" } else { "/fx /fx/b" }
+        assert shown(b.columns[0]) == if missing { "" } else { "b new" }
+    }
+}
+
+test "changes wait for the end of an operation" {
+    let d = disk([("/fx", ["a", "b/"]), ("/fx/b", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    show(mut b, mut d, 0, "/fx/b")
+    b.hold(true, types())
+    d.tell(mut b, "/fx", [removed("a")])
+    d.tell(mut b, "/fx", [removed("b"), .Upsert(item("c"))])
+    assert shown(b.columns[0]) == "b a" && b.due() == std.i64.MAX
+    b.hold(false, types())
+    assert shown(b.columns[0]) == "c" && path_of(b) == "/fx"
+}
+
+test "a burst of changes is shown ten times a second" {
+    let names: Vec<str> = []
+    for i in 0..30000 { names.push("f${i}") }
+    let d = disk([("/fx", names)])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    let watch = d.watch_of("/fx")
+    let change = b.columns[0].revision
+    for i in 0..10 { b.answer(.Changed { id: watch, changes: [.Upsert(item("new${i}"))] }, 1000 + i.to_i64(), types()) }
+    assert b.columns[0].revision == change + 3 && b.due() == 1103
+    b.tick(1050, types())
+    assert b.columns[0].revision == change + 3
+    b.tick(1103, types())
+    assert b.columns[0].revision == change + 4 && b.columns[0].rows.len() == 30010 && b.due() == std.i64.MAX
+    // With a pause between them, each is shown.
+    for i in 0..5 { b.answer(.Changed { id: watch, changes: [removed("new${i}")] }, 2000 + i.to_i64() * 200, types()) }
+    assert b.columns[0].revision == change + 9
+}
+
+test "a server that goes away" {
+    let d = disk([("sftp://h/s", ["a/", "b"])])
+    let b = browser()
+    b.go_to(loc("sftp://h/s"))
+    d.serve(mut b)
+    d.unmounted = ["sftp://h/s"]
+    b.refresh(0)
+    d.serve(mut b)
+    assert shown(b.columns[0]) == "a b" && b.columns[0].disconnected
+    heard(mut b)
+    b.activate(0, id_of(b.columns[0], "a"))
+    b.begin_peek(0, loc("sftp://h/s/a"))
+    b.show_child(0, loc("sftp://h/s/a"))
+    assert heard(mut b) == "unreachable:sftp://h/s/a" && b.peek.is_none() && b.columns.len() == 1
+    d.unmounted.clear()
+    b.refresh(0)
+    d.serve(mut b)
+    assert !b.columns[0].disconnected
+}
+
+test "a list that was cut short doesn't replace a whole one" {
+    let b = browser()
+    let d = disk([("/fx", ["a", "b", "c"])])
+    go(mut b, mut d, "/fx")
+    b.refresh(0)
+    let id = b.columns[0].id
+    b.answer(.Batch { id, listing: listing("/fx", ["a"]) }, 0, types())
+    b.answer(.Slow(id), 0, types())
+    assert b.columns[0].not_responding
+    b.answer(.Done { id, ending: Ending { truncated: true } }, 0, types())
+    assert shown(b.columns[0]) == "a b c" && !b.columns[0].ending.truncated
+}
+
+test "each folder has its order" {
+    let d = disk([("/fx", ["a=1", "b=2", "s/"]), ("/fx/s", ["c=1", "d=2"]), ("/other", ["a=1", "b=2"])])
+    let b = Browser.new(Options { own_orders: true })
+    go(mut b, mut d, "/fx")
+    heard(mut b)
+    let by_size = strata.fs.Order { key: .Size, descending: true }
+    b.sort(0, by_size, types())
+    assert shown(b.columns[0]) == "s b a" && heard(mut b) == "sort:/fx"
+    down(mut b, mut d, 0, "/fx/s")
+    assert shown(b.columns[1]) == "c d"
+    go(mut b, mut d, "/other")
+    b.set_order(strata.fs.Order { descending: true }, types())
+    assert shown(b.columns[0]) == "b a"
+    go(mut b, mut d, "/fx")
+    assert shown(b.columns[0]) == "s b a"
+    b.sort(0, strata.fs.Order { key: .Size }, types())
+    b.set_order(strata.fs.Order { folders_first: false }, types())
+    assert shown(b.columns[0]) == "a b s"
+}
+
+test "one order for all folders" {
+    let d = disk([("/fx", ["a=1", "b=2", "s/"]), ("/fx/s", ["c=1", "d=2"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    show(mut b, mut d, 0, "/fx/s")
+    heard(mut b)
+    b.sort(0, strata.fs.Order { key: .Size, descending: true }, types())
+    // Folders that are open keep theirs; those opened later get it.
+    assert shown(b.columns[0]) == "s b a" && shown(b.columns[1]) == "c d" && heard(mut b) == "sort"
+    b.close_from(1)
+    show(mut b, mut d, 0, "/fx/s")
+    assert shown(b.columns[1]) == "d c"
+    b.sort(0, strata.fs.Order { key: .Size }, types())
+    b.set_order(strata.fs.Order { folders_first: false }, types())
+    assert shown(b.columns[0]) == "a b s"
+}
+
+test "what an interrupted operation left behind" {
+    let old = ".strata-originals-01234567-89ab-cdef-0123-456789abcdef"
+    let probe = ".strata-probe-01234567-89ab-cdef-0123-456789abcdef"
+    let d = disk([("/fx", ["a", old.clone(), probe.clone()]), ("/b", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    assert heard(mut b) == "went focus:0 sweep:1 leftovers:0" && b.leftovers(0).len() == 2
+    d.tell(mut b, "/fx", [removed(probe)])
+    go(mut b, mut d, "/b")
+    d.put("/fx", ["a", old])
+    heard(mut b)
+    go(mut b, mut d, "/fx")
+    assert heard(mut b) == "went focus:0" && b.leftovers(0).len() == 1
+    let c = Browser.new(Options { chooser: true })
+    go(mut c, mut d, "/fx")
+    assert heard(mut c) == "went focus:0" && c.leftovers(0).is_empty()
+}
+
+test "a new folder opens beside the list" {
+    let d = disk([("/fx", ["a", "n/"]), ("/fx/n", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.show_created(0, id_of(b.columns[0], "n"))
+    d.serve(mut b)
+    assert path_of(b) == "/fx /fx/n" && b.active == 0 && chosen(b) == "n"
+    b.show_created(0, id_of(b.columns[0], "a"))
+    assert path_of(b) == "/fx" && chosen(b) == "a"
+}
+
+test "the open folder is found again after rows changed" {
+    let d = disk([("/fx", ["a/", "b/"]), ("/fx/b", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    assert b.open_child(0) == NONE
+    show(mut b, mut d, 0, "/fx/b")
+    assert opened(mut b, 0) == "b"
+    d.put("/fx", ["b/", "0"])
+    b.refresh(0)
+    d.serve(mut b)
+    assert opened(mut b, 0) == "b"
+    d.put("/fx/a", [])
+    show(mut b, mut d, 0, "/fx/a")
+    assert b.open_child(0) == NONE
+}
+
+test "a folder is left and entered again" {
+    let d = disk([("/fx", ["a", "b", "c", "d"]), ("/x", [])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    choose(mut b, 0, ["b", "c"])
+    go(mut b, mut d, "/x")
+    b.go_to(loc("/fx"))
+    d.serve(mut b)
+    assert chosen(b) == "b c" && cursor_at(b) == "c"
+}
