@@ -112,13 +112,13 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 
 - [x] Files are read by a helper in a sandbox, never by the program itself: bubblewrap, Landlock, seccomp, limits of memory, CPU time, file size and time, no network, one process for each file. Without bubblewrap or Landlock nothing is decoded and the preview says why
 - [x] One helper for all windows, kept while it is used, started again when it dies; what isn't wanted any more is cancelled
-- [x] Pictures: PNG, JPEG, GIF, BMP, WebP, SVG, TIFF, ICO, and those that ImageMagick or a library of the system can read (AVIF, HEIC, JPEG XL, PSD ...); the orientation of EXIF; large ones are made smaller while they are decoded
+- [x] Pictures: PNG, JPEG, GIF, BMP, WebP, SVG, TIFF, ICO, and those that ImageMagick or a library of the system can read (AVIF, HEIC, JPEG XL, PSD ...); the orientation of EXIF (the original shows such JPEGs lying on their side); large ones are made smaller while they are decoded
 - [~] HEIC: goes the way of the other formats of the system, but there was no file to test it with
 - [x] Animated GIF, WebP and PNG play when they are clicked, frame by frame from the helper
 - [x] Text with colours, line numbers, all encodings, wrapping, search and selection; logs from their end, followed as they grow; long files in windows
 - [x] Pictures of files in the lists: the shared cache of freedesktop (read and written), rows in sight first, memory with a limit, none written for private volumes
 - [x] Size of pictures and data of the camera from EXIF
-- [x] The preview beside the files: follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
+- [x] The preview beside the files, compared with the original step by step (`tools/pair`): follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
 - [~] Files on servers: details only. The original fetches pictures up to 64 MiB
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
