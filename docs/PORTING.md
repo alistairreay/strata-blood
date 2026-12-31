@@ -66,6 +66,8 @@ nothing from `omacam-blood`: it is GPL, this program is MIT.
     tools/build                       # release build into out/strata
     tools/build armv7                 # the same for ARMv7, and a smoke test under qemu
 
+GitHub builds only what is tagged or started by hand, to save its minutes: don't start it, test here.
+
 The machine is shared by several agents: 4 cores, 16 GB. Check and test only your own folder while
 working. Never run a test suite in a loop, never leave a program running.
 
