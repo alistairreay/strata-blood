@@ -20,15 +20,18 @@ priv struct Opened {
     known: u64 = 0,
     /// Until when it isn't drawn while they haven't answered, or 0.
     hidden_until: i64 = 0,
+    /// It belongs to the bar for fingers.
+    bar: bool = false,
+    leftovers: bool = false,
 }
 
 /// Opens the menu of a row, or of the folder's blank space with `.None`, under a place of the window.
-pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Option<u32>, x: f64, y: f64, by_key: bool = false) needs { strata.sys.Sys, std.sys.Threads } {
+pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Option<u32>, x: f64, y: f64, by_key: bool = false, bar: bool = false) needs { strata.sys.Sys, std.sys.Threads } {
     let s = (match row { .Some(r) => scene_at(app, depth, r), .None => scene_of(app, depth) }) ?? return
     let t = app.win.at
     if app.win.tabs[t].b.active != depth { let _ = app.win.tabs[t].b.focus(depth) }
     strata.view.files.focus(mut ui, app)
-    let m = Opened { s, devices: devices_of(app.shell.devices), about: if strata.view.choose.is_on(app) { .None } else { asked_about(s) } }
+    let m = Opened { s, devices: devices_of(app.shell.devices), about: if strata.view.choose.is_on(app) { .None } else { asked_about(s) }, bar, leftovers: bar && app.win.tabs[app.win.at].b.has_leftovers(depth) && !hides_leftovers(app, s.at) }
     let groups = groups_of(mut ui, mut app, mut m)
     if m.about.is_some() && app.providers.is_awaited(ui.now) { m.hidden_until = ui.now + strata.desktop.providers.MENU_WAIT }
     let s = m.s
@@ -73,7 +76,22 @@ priv fn groups_of(mut ui: strata.ui.Ui, mut app: strata.view.App, mut m: Opened)
         for t in app.act.actions.templates { names.push(t.name.clone()); m.templates.push(t.path.clone()) }
         with_templates(mut groups, app.keys, names)
     }
+    if ui.look.touch { for_fingers(ui, app, m, mut groups) }
     groups
+}
+/// Selecting several with taps begins in the menu of one, and what bars have no button for is here.
+priv fn for_fingers(ui: strata.ui.Ui, app: strata.view.App, m: Opened, mut groups: Vec<Vec<strata.ui.MenuItem>>) needs { strata.sys.Sys } {
+    if !m.s.items.is_empty() {
+        if !strata.view.files.is_picking(app) && !strata.view.choose.is_on(app) { groups.insert(0, [row(app.keys, "select")]) catch { std.NotFound { .. } => () } }
+        return
+    }
+    if m.s.is_real() { groups.push([row(app.keys, "copy-path")]) }
+    if !m.bar { return }
+    let n = app.win.at
+    with_bar(mut groups, app.keys, Around {
+        forward: app.win.tabs[n].b.can_go_forward(), up: app.win.tabs[n].b.can_go_up(), closes: !ui.window.floats(), columns: app.win.tabs[n].mode == .List,
+        leftovers: m.leftovers, chooser: strata.view.choose.is_on(app),
+    })
 }
 /// Whether one is open that is about files.
 pub fn has_menu(app: strata.view.App) -> bool { app.win.act.menu is .Some(_) }
@@ -148,7 +166,35 @@ fn show_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.K
         if action == "open-with" { ask_program(mut app, s.tab, o, false); return }
         if action == "open" && s.items.len() > 1 && o.choices.default is .Some(one) { let first = one.clone(); open_files_with(mut app, s.tab, o, first, false); return }
     }
+    let about = !s.items.is_empty()
     if !act(mut ui, mut app, s, action) { ui.toast(strata.words.t("Unable to complete operation"), danger: true) }
+    if ui.look.touch && about { strata.view.files.picked_for(mut ui, mut app, action) }
+}
+
+/// The actions that can be done now with what is selected where the keyboard is: the bar that fingers
+/// have for them asks.
+pub fn possible(app: strata.view.App) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    let .Some(s) = scene_here(app) else { return out }
+    if s.away || s.items.is_empty() { return out }
+    for g in item_rows(app.keys, facts_of(app, s)) { for r in g { if r.enabled { out.push(r.action.clone()) } } }
+    out
+}
+/// Does one of them. False when it can't be done.
+pub fn act_here(mut ui: strata.ui.Ui, mut app: strata.view.App, action: str) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(s) = scene_here(app) else { return false }
+    if s.items.is_empty() { return false }
+    let done = act(mut ui, mut app, s, action)
+    if !done { ui.toast(strata.words.t("Unable to complete operation"), danger: true) }
+    done
+}
+/// Whether what is on the clipboard can be put into the folder that is shown.
+pub fn can_paste_here(ui: strata.ui.Ui, app: strata.view.App) -> bool {
+    match scene_of(app, app.win.tabs[app.win.at].b.active) { .Some(s) => s.can_create() && may_paste(ui, s), .None => false }
+}
+/// Puts it there.
+pub fn paste_here(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+    if scene_of(app, app.win.tabs[app.win.at].b.active) is .Some(s) { begin_paste(mut ui, mut app, s.tab, s.at) }
 }
 
 /// Does an action of these menus to a folder that no list shows: a place of the sidebar.
@@ -230,6 +276,15 @@ fn act(mut ui: strata.ui.Ui, mut app: strata.view.App, move s: Scene, action: st
             app.run(mut ui, .Preview)
         },
         "connect" => { strata.view.ask.connect(mut app); true },
+        "select" => { strata.view.files.pick(mut ui, mut app, s.depth, s.items); true },
+        "bar:forward" => app.run(mut ui, .HistoryForward),
+        "bar:up" => app.run(mut ui, .ParentFolder),
+        "bar:tab" => app.run(mut ui, .TabNew),
+        "bar:filter" => app.run(mut ui, .Filter),
+        "bar:sort" => { strata.view.shell.show_sorting(mut ui, mut app); true },
+        "bar:columns" => { strata.view.files.customize_columns(mut ui, mut app); true },
+        "bar:settings" => app.run(mut ui, .Settings),
+        "bar:close" => app.run(mut ui, .CloseWindow),
         _ => false,
     }
 }
