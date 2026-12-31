@@ -18,6 +18,17 @@ priv fn open(mut b: strata.bus.Bus, handle: str, folder: [u8]) -> u32 needs { st
     n
 }
 priv fn reply(mut b: strata.bus.Bus, n: u32) -> strata.bus.Message needs { strata.sys.Sys } { b.reply(n) ?? strata.bus.Message { kind: 0 } }
+/// The answer of a service that has no news meanwhile.
+priv fn heard(mut s: Service, mut b: strata.bus.Bus, n: u32) -> strata.bus.Message needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + 5000
+    b.flush()
+    while strata.sys.now_ms() < end {
+        if !s.take(strata.sys.now_ms()).is_empty() { break }
+        for m in move b.receive() { if m.reply_to == n { return m } }
+        let _ = strata.sys.wait(b.fd, 5, b.events())
+    }
+    strata.bus.Message { kind: 0 }
+}
 priv fn response(m: strata.bus.Message) -> i64 { if m.kind != strata.bus.ANSWER { return -1 }; let at: u64 = 0; strata.bus.number(m.body, mut at).to_i64() }
 
 test "a program asks, the user chooses, and the answer comes back" {
@@ -34,9 +45,7 @@ test "a program asks, the user chooses, and the answer comes back" {
 
         let b = stage.join()
         let version = b.call(BACKEND, OBJECT, "org.freedesktop.DBus.Properties", "Get", "ss", { let o = strata.bus.Body.new(); o.text(CHOOSER); o.text("version"); o })
-        b.flush()
-        let _ = news(mut s, 60)
-        let v = reply(mut b, version)
+        let v = heard(mut s, mut b, version)
         let at: u64 = 0
         assert strata.bus.value(v.body, mut at).number() == 4.0
 
@@ -53,8 +62,7 @@ test "a program asks, the user chooses, and the answer comes back" {
         assert r2.folder == std.bytes.of_str(dir.path()) && r2.id != r.id
         // The same request twice.
         let twice = open(mut b, "a/2", [])
-        let _ = news(mut s, 60)
-        assert reply(mut b, twice).error_text() == "file chooser request token is already active"
+        assert heard(mut s, mut b, twice).error_text() == "file chooser request token is already active"
         // Taken back by the user.
         s.cancel(r2.id, 0)
         assert response(reply(mut b, again)) == 1
@@ -64,8 +72,7 @@ test "a program asks, the user chooses, and the answer comes back" {
         let r3 = shown(mut s) ?? Request { kind: .Save { name: .None } }
         let other = stage.join()
         let foreign = other.call(BACKEND, r3.handle, REQUEST, "Close", "", strata.bus.Body.new())
-        other.flush()
-        assert news(mut s, 60).is_empty() && reply(mut other, foreign).kind == strata.bus.ERROR && s.is_open(r3.id)
+        assert heard(mut s, mut other, foreign).kind == strata.bus.ERROR && s.is_open(r3.id)
         let close = b.call(BACKEND, r3.handle, REQUEST, "Close", "", strata.bus.Body.new())
         b.flush()
         let gone = news(mut s)
@@ -79,8 +86,7 @@ test "a program asks, the user chooses, and the answer comes back" {
         while count < 16 { let got = news(mut s); if got.is_empty() { break }; count += got.len() }
         assert count == 16
         let much = open(mut b, "b/16", [])
-        let _ = news(mut s, 60)
-        assert reply(mut b, much).error_text() == "too many active file chooser requests"
+        assert heard(mut s, mut b, much).error_text() == "too many active file chooser requests"
         // Who asked for them is gone.
         other.close()
         while count > 0 { let got = news(mut s); if got.is_empty() { break }; count -= got.len() }
@@ -89,6 +95,8 @@ test "a program asks, the user chooses, and the answer comes back" {
         // It ends when nobody has asked for a while, but not before.
         let now = strata.sys.now_ms()
         s.idle = now
+        // Without a look whether the program was replaced: under qemu /proc/self/exe is qemu.
+        s.looked = now + IDLE
         assert !s.rests(now + IDLE - 1) && s.rests(now + IDLE)
         b.close()
         s.close()
