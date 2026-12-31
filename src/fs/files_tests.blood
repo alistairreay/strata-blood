@@ -1,0 +1,305 @@
+namespace strata.fs
+
+/// A new folder for a test.
+priv fn t_dir() -> str needs { strata.sys.Sys } {
+    let top = std.text.from_utf8_lossy(strata.sys.env_bytes("TMPDIR"))
+    let path = "${if top == "" { "/tmp" } else { top }}/strata-fs-${strata.sys.Sys.getpid()}-${std.perf.now_ns()}"
+    strata.sys.make_dirs(path)
+    path
+}
+/// Removes it with everything in it.
+priv fn t_clean(path: [u8]) needs { strata.sys.Sys } {
+    let names: Vec<Vec<u8>> = []
+    let dir = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_directory())
+    if dir >= 0 {
+        strata.sys.each_name(dir) { n => names.push(join_path(path, n)) }
+        let _ = strata.sys.Sys.close(dir)
+    }
+    for n in names {
+        let c = n.clone()
+        c.push(0)
+        let gone = (strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, c, 0) catch { _ => -1i32 }) == 0
+        if !gone { t_clean(n) }
+    }
+    let c = path.to_vec()
+    c.push(0)
+    let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, c, 0x200) catch { _ => -1i32 }
+}
+priv fn t_write(path: str, data: [u8]) needs { strata.sys.Sys } {
+    let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, "$path\0", strata.sys.O_WRONLY | strata.sys.O_CREAT | strata.sys.O_TRUNC, 0o644) catch { _ => -1i32 }
+    assert fd >= 0
+    if data.len() > 0 { assert strata.sys.put(fd, data) == data.len().to_i64() }
+    let _ = strata.sys.Sys.close(fd)
+}
+priv fn t_link(to: str, path: str) needs { strata.sys.Sys } { assert (strata.sys.Sys.symlinkat("$to\0", strata.sys.AT_FDCWD, "$path\0") catch { _ => -1i32 }) == 0 }
+priv fn t_move(from: str, to: str) needs { strata.sys.Sys } {
+    assert (strata.sys.Sys.renameat(strata.sys.AT_FDCWD, "$from\0", strata.sys.AT_FDCWD, "$to\0") catch { _ => -1i32 }) == 0
+}
+priv fn t_delete(path: str, folder: bool = false) needs { strata.sys.Sys } {
+    assert (strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, "$path\0", if folder { 0x200 } else { 0 }) catch { _ => -1i32 }) == 0
+}
+
+/// Waits for events until `ms` have passed or the last one is `end`-like for this request.
+priv fn t_events(mut f: Files, id: u64, ms: i64 = 5000) -> Vec<Event> needs { strata.sys.Sys, std.sys.Threads } {
+    let out: Vec<Event> = []
+    let stop = strata.sys.now_ms() + ms
+    while strata.sys.now_ms() < stop {
+        let done = false
+        for e in move f.take(strata.sys.now_ms()) {
+            if e.id() != id { continue }
+            if e is .Done { .. } | .Failed { .. } | .FillDone { .. } | .Checked { .. } | .Changed { .. } | .Summed { done: true, .. } { done = true }
+            out.push(e)
+        }
+        if done { return out }
+        let p: Vec<strata.sys.PollFd> = []
+        for fd in f.fds() { p.push(strata.sys.PollFd { fd, events: strata.sys.POLLIN, revents: 0 }) }
+        let wait = std.num.clamp(std.num.min(f.due(), stop) - strata.sys.now_ms(), 0, 1000)
+        let _ = strata.sys.Sys.poll(mut p, wait.to_i32()) catch { _ => 0i32 }
+    }
+    out
+}
+priv fn t_at(l: Listing, name: [u8]) -> Entry { l.entries[(l.find(name) ?? 0).to_u64()] }
+priv fn t_names(l: Listing) -> str {
+    let out: Vec<str> = []
+    for i in l.ids() { out.push(l.text(i)) }
+    std.text.join(out, " ")
+}
+/// Loads a whole folder.
+priv fn t_load(mut f: Files, path: str, o: LoadOptions = LoadOptions {}) -> (Listing, Loaded) needs { strata.sys.Sys, std.sys.Threads } {
+    let id = f.load(Location.local(path), o)
+    let all = Listing.new(Location.local(path))
+    let end = Loaded {}
+    for e in move t_events(mut f, id) {
+        match move e {
+            .Batch { listing, .. } => all.append(listing),
+            .Done { loaded, .. } => end = loaded,
+            _ => assert false,
+        }
+    }
+    (all, end)
+}
+
+test "a folder is listed with kinds, sizes, links and hidden names" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        strata.sys.make_dirs("$at/sub")
+        t_write("$at/b.txt", b"hello")
+        t_write("$at/a10", b"")
+        t_write("$at/a9", b"xx")
+        t_write("$at/.dot", b"")
+        t_write("$at/listed", b"")
+        t_write("$at/.hidden", b"listed\n")
+        t_link("sub", "$at/to-folder")
+        t_link("b.txt", "$at/to-file")
+        t_link("nowhere", "$at/to-nothing")
+        let f = Files.new(Types.none())
+        let (l, end) = t_load(mut f, at)
+        assert t_names(l) == "sub to-folder .dot .hidden a9 a10 b.txt listed to-file to-nothing"
+        assert end.count == 10 && !end.truncated && end.can_write && end.can_delete
+        let e = t_at(l, b"b.txt")
+        assert e.kind == .File && e.size == 5 && e.has_size() == .Yes && e.modified > 1_600_000_000 && !e.hidden()
+        assert t_at(l, b"to-folder").kind == .FolderLink
+        let e = t_at(l, b"to-file")
+        assert e.kind == .FileLink && e.size == 5
+        assert t_at(l, b"to-nothing").kind == .BrokenLink
+        assert t_at(l, b"listed").hidden() && t_at(l, b".dot").hidden()
+        let (l, _) = t_load(mut f, at, LoadOptions { order: Order { key: .Size, descending: true, folders_first: false } })
+        assert l.text(0) == "listed" || l.entries[0].size >= l.entries[1].size
+        let (_, end) = t_load(mut f, at, LoadOptions { most: 3 })
+        assert end.truncated && end.count == 3
+        f.close()
+        t_clean(at)
+    }
+}
+
+test "a folder that can't be read says why" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        t_write("$at/file", b"")
+        let f = Files.new(Types.none())
+        let id = f.load(Location.local("$at/none"))
+        let e = t_events(mut f, id)
+        assert e.len() == 1
+        assert e[0] is .Failed { why, .. } && why.code == strata.sys.ENOENT && !why.denied
+        let id = f.load(Location.local("$at/file"))
+        let e = t_events(mut f, id)
+        assert e[0] is .Failed { why, .. } && why.code == ENOTDIR
+        let id = f.load(Location.uri("smb://server/share"))
+        let e = t_events(mut f, id)
+        assert e[0] is .Failed { why, .. } && why.code == EOPNOTSUPP
+        // One that nobody waits for any more says nothing.
+        let id = f.load(Location.local(at))
+        f.cancel(id)
+        assert t_events(mut f, id, 100).is_empty()
+        f.close()
+        t_clean(at)
+    }
+}
+
+test "names that aren't text survive, and thousands come sorted" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        for i in 0..3000 { t_write("$at/file ${i * 7 % 3000}.txt", b"") }
+        let raw: Vec<u8> = std.bytes.of_str("$at/x")
+        raw.push_bytes([0xff, 0xfe, 0])
+        let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, raw, strata.sys.O_WRONLY | strata.sys.O_CREAT, 0o644) catch { _ => -1i32 }
+        let _ = strata.sys.Sys.close(fd)
+        let f = Files.new(Types.none())
+        let (l, end) = t_load(mut f, at)
+        assert end.count == 3001 && l.count() == 3001
+        assert l.text(0) == "file 0.txt" && l.text(1) == "file 1.txt" && l.text(2999) == "file 2999.txt"
+        assert l.name(3000).eq([120, 0xff, 0xfe])
+        // Only what shows first is looked up; the rest on request.
+        assert l.entries[0].filled() && !l.entries[2000].filled()
+        let id = f.fill(l, l.ids())
+        let n: u64 = 0
+        for e in move t_events(mut f, id) {
+            if e is .Filled { rows, .. } { for r in rows { l.set(r.i, r.entry); n += 1; assert !r.gone } }
+        }
+        assert n == 3001 && l.entries[2000].filled() && l.text(2000) == "file 2000.txt" && l.entries[2000].size == 0
+        let (l, _) = t_load(mut f, at, LoadOptions { order: Order { key: .Modified, ..Order {} } })
+        assert l.count() == 3001 && l.entries[2999].filled()
+        f.close()
+        t_clean(at)
+    }
+}
+
+test "filling counts the items in folders and tells what is gone" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        strata.sys.make_dirs("$at/sub/deep")
+        t_write("$at/sub/.a", b"")
+        t_write("$at/one", b"1")
+        let f = Files.new(Types.none())
+        let (l, _) = t_load(mut f, at)
+        t_delete("$at/one")
+        let id = f.fill(l, l.ids(), true)
+        let e = t_events(mut f, id)
+        assert e[0] is .Filled { rows, .. } && rows.len() == 2 && rows[0].children == 2 && rows[1].gone && rows[1].children == std.u64.MAX
+        f.close()
+        t_clean(at)
+    }
+}
+
+priv fn t_changes(mut f: Files, id: u64) -> str needs { strata.sys.Sys, std.sys.Threads } {
+    let out: Vec<str> = []
+    for e in move t_events(mut f, id, 2000) {
+        if e is .Changed { changes, .. } {
+            for c in changes {
+                out.push(match c {
+                    .Upsert { name, entry } => "+${std.text.from_utf8_lossy(name)}:${entry.size}",
+                    .Remove { name } => "-${std.text.from_utf8_lossy(name)}",
+                    .Move { from, name, .. } => "${std.text.from_utf8_lossy(from)}>${std.text.from_utf8_lossy(name)}",
+                    .Rescan => "rescan",
+                    .Gone => "gone",
+                })
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "changes in a watched folder are gathered and looked up" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        strata.sys.make_dirs("$at/w")
+        t_write("$at/w/old", b"1")
+        t_write("$at/w/a", b"")
+        t_write("$at/w/b", b"")
+        let f = Files.new(Types.none())
+        let id = f.load(Location.local("$at/w"), LoadOptions { watch: true })
+        assert t_events(mut f, id).len() == 2
+        t_write("$at/w/new", b"abc")
+        assert t_changes(mut f, id) == "+new:3"
+        t_delete("$at/w/new")
+        t_move("$at/w/old", "$at/w/renamed")
+        assert t_changes(mut f, id) == "old>renamed -new"
+        // Twice moved is one move; what came and went is a removal nobody minds.
+        t_move("$at/w/renamed", "$at/w/x")
+        t_move("$at/w/x", "$at/w/y")
+        assert t_changes(mut f, id) == "renamed>y -x"
+        // Over another file, and out of the folder.
+        t_move("$at/w/y", "$at/w/b")
+        t_move("$at/w/a", "$at/a")
+        assert t_changes(mut f, id) == "y>b -a"
+        // Two that change places can't be told one after the other.
+        t_write("$at/w/a", b"")
+        assert t_changes(mut f, id) == "+a:0"
+        t_move("$at/w/a", "$at/w/t")
+        t_move("$at/w/b", "$at/w/a")
+        t_move("$at/w/t", "$at/w/b")
+        assert t_changes(mut f, id) == "rescan"
+        t_write("$at/w/.hidden", b"a")
+        assert t_changes(mut f, id) == "rescan"
+        t_move("$at/w", "$at/v")
+        assert t_changes(mut f, id) == "gone"
+        f.unwatch(id)
+        f.close()
+        t_clean(at)
+    }
+}
+
+test "a storm of changes asks for a new reading" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let t = Touched {}
+        for i in 0..5000 { t.touch(std.bytes.of_str("n$i")) }
+        assert t.rescan && t.names.is_empty()
+    }
+}
+
+test "checking tells how folders are" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        strata.sys.make_dirs("$at/one")
+        t_write("$at/file", b"")
+        let f = Files.new(Types.none())
+        let id = f.check([std.bytes.of_str("$at/one"), std.bytes.of_str("$at/none"), std.bytes.of_str("$at/file")])
+        let e = t_events(mut f, id)
+        assert e[0] is .Checked { looks, .. } && looks.len() == 3 && looks[1] is .Missing && looks[2] is .NotFolder
+        let first = if e[0] is .Checked { looks, .. } { if looks[0] is .Ok(s) { s } else { Stamp {} } } else { Stamp {} }
+        assert first.ino != 0
+        let _ = strata.sys.wait(-1, 20, 0)
+        t_write("$at/one/x", b"")
+        let id = f.check([std.bytes.of_str("$at/one")])
+        let e = t_events(mut f, id)
+        assert e[0] is .Checked { looks, .. } && looks[0] is .Ok(s) && s.moved_since(first) && !s.replaced(first)
+        t_delete("$at/one/x")
+        t_delete("$at/one", true)
+        strata.sys.make_dirs("$at/other")
+        strata.sys.make_dirs("$at/one")
+        let id = f.check([std.bytes.of_str("$at/one")])
+        let e = t_events(mut f, id)
+        assert e[0] is .Checked { looks, .. } && looks[0] is .Ok(s) && s.replaced(first)
+        f.close()
+        t_clean(at)
+    }
+}
+
+test "everything in folders is added up" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let at = t_dir()
+        strata.sys.make_dirs("$at/s/a/b")
+        strata.sys.make_dirs("$at/s/.h")
+        t_write("$at/s/one", b"123")
+        t_write("$at/s/a/two", b"4567")
+        t_write("$at/s/a/b/three", b"89")
+        t_write("$at/s/.h/four", b"0")
+        t_link("one", "$at/s/link")
+        let f = Files.new(Types.none())
+        let id = f.sum([std.bytes.of_str("$at/s")])
+        let e = t_events(mut f, id)
+        let last = if e[e.len() - 1] is .Summed { sum, .. } { sum } else { Summary {} }
+        assert last == Summary { items: 8, children: 4, size: 10, files: 4, folders: 2 }
+        let id = f.sum([std.bytes.of_str("$at/s")], SumLimits { depth: 0, ..SumLimits {} })
+        let e = t_events(mut f, id)
+        assert e[e.len() - 1] is .Summed { sum, .. } && sum.too_deep && sum.items == 4 && sum.truncated()
+        // An operation that has the folder keeps the counting out.
+        let fence = f.activity.fence([std.bytes.of_str("$at/s")])
+        let id = f.sum([std.bytes.of_str("$at/s")])
+        let e = t_events(mut f, id)
+        assert e[e.len() - 1] is .Summed { sum, .. } && sum.unreadable && sum.items == 0
+        f.activity.lift(fence)
+        f.close()
+        t_clean(at)
+    }
+}

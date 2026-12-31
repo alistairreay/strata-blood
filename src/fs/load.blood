@@ -1,0 +1,440 @@
+/// Reading a folder and looking files up. All of this runs on threads of `Files`.
+namespace strata.fs
+
+/// What the kernel says in a directory about the kind of an entry.
+priv const DT_UNKNOWN: u8 = 0
+priv const DT_DIR: u8 = 4
+priv const DT_REG: u8 = 8
+priv const DT_LNK: u8 = 10
+
+/// A folder shows what it has after so long, and then each time twice as long has passed.
+priv const FIRST_AFTER: i64 = 40
+/// So many rows are complete when a folder shows; more than fit in most windows.
+priv const FIRST_ROWS: u64 = 64
+
+priv const S_IFMT: u16 = 0o170000
+priv const S_IFDIR: u16 = 0o040000
+priv const S_IFREG: u16 = 0o100000
+priv const S_IFLNK: u16 = 0o120000
+priv const S_ISVTX: u16 = 0o1000
+
+/// Fills in what a look at the file says. `link` when the name itself is a symbolic link.
+pub fn Entry.take_stat(mut e: Entry, s: strata.sys.Stat, link: bool) {
+    let format = s.mode & S_IFMT
+    e.kind = if format == S_IFDIR { if link { .FolderLink } else { .Folder } }
+        else if format == S_IFREG { if link { .FileLink } else { .File } }
+        else if format == S_IFLNK { .BrokenLink } else { .Other }
+    e.mode = s.mode
+    if !e.kind.is_folder() { e.set_size(s.size) }
+    e.set_modified(s.mtime.sec)
+    if s.mask & strata.sys.STATX_BTIME != 0 && s.btime.sec > 0 { e.set_created(s.btime.sec) } else { e.set_created(0, .Never) }
+}
+pub fn Entry.no_stat(mut e: Entry) {
+    if !e.kind.is_folder() { e.set_size(0, .Never) }
+    e.set_modified(0, .Never)
+    e.set_created(0, .Never)
+}
+
+/// Who runs the program, for the permissions of folders.
+@derive(Copy)
+priv struct Me { uid: u32 }
+pub fn Me.new() -> Me needs { strata.sys.Sys } { Me { uid: strata.sys.Sys.geteuid() } }
+
+/// Looks up the entry whose name, with a zero at its end, is `name`. Answers false when it is gone.
+priv fn look_up(dir: i32, name: [u8], mut e: Entry, me: Me) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    let link = e.kind.is_link() || e.kind is .Other
+    if link {
+        // The kernel didn't say what it is, or said that it is a link.
+        let err = strata.sys.stat_c(dir, name, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+        if err != 0 { e.no_stat(); return err != strata.sys.ENOENT }
+        link = s.mode & S_IFMT == S_IFLNK
+        if link {
+            let to = strata.sys.Stat.empty()
+            if strata.sys.stat_c(dir, name, 0, mut to) == 0 { s = to }
+        }
+    } else {
+        // Between reading the folder and now it may have become a link: then this is what it points to.
+        let err = strata.sys.stat_c(dir, name, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+        if err != 0 { e.no_stat(); return err != strata.sys.ENOENT }
+        if s.mode & S_IFMT == S_IFLNK { e.kind = .BrokenLink; return look_up(dir, name, mut e, me) }
+    }
+    e.take_stat(s, link)
+    if e.kind.is_folder() && me.uid != 0 {
+        let sure = if s.uid == me.uid { s.mode & 0o500 == 0o500 } else { s.mode & 0o055 == 0o055 }
+        // R_OK | X_OK with the rights of the effective user.
+        e.set_locked(!sure && (strata.sys.Sys.faccessat(dir, name, 5, 0x200) catch { std.os.Errno { .. } => -1i32 }) != 0)
+    }
+    true
+}
+
+/// Entries to look up together, with their names one after the other.
+priv struct Chunk {
+    names: Vec<u8> = [],
+    entries: Vec<Entry> = [],
+    /// Entries that are gone.
+    gone: Vec<u32> = [],
+}
+
+/// Looks up everything in the chunk. The names end with zeros.
+pub fn Chunk.run(mut c: Chunk, dir: i32, p: Pipe, end: i64) -> bool needs { strata.sys.Sys } {
+    let me = Me.new()
+    let at: u64 = 0
+    for i in 0..c.entries.len() {
+        if i & 63 == 63 && (p.stopped() || strata.sys.now_ms() >= end) { return false }
+        let stop = std.bytes.find_byte(c.names, at, c.names.len(), 0)
+        let e = c.entries[i]
+        if !look_up(dir, c.names[at..stop + 1], mut e, me) { c.gone.push(i.to_u32()) }
+        c.entries[i] = e
+        at = stop + 1
+    }
+    true
+}
+
+priv fn workers() -> u64 needs { strata.sys.Sys } { std.num.clamp(strata.sys.Sys.sysconf(84), 1, 8).to_u64() }
+
+priv linear struct ChunkWork { chunk: Chunk, dir: i32, pipe: Pipe, end: i64 }
+priv fn run_chunk(move w: ChunkWork) -> Chunk needs { strata.sys.Sys } {
+    let ChunkWork { chunk, dir, pipe, end } = move w
+    let _ = chunk.run(dir, pipe, end)
+    pipe.close()
+    chunk
+}
+
+/// Runs the chunks on a thread each, but the first one here.
+priv fn run_all(p: Pipe, dir: i32, move chunks: Vec<Chunk>, end: i64) -> Vec<Chunk> needs { strata.sys.Sys, std.sys.Threads } {
+    let out: Vec<Chunk> = []
+    let threads: Vec<std.sys.Thread<Chunk>> = Vec.new_linear()
+    let first: Option<Chunk> = .None
+    for c in move chunks {
+        if first.is_none() { first = .Some(c); continue }
+        let options = std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(131072) }
+        match std.sys.Thread.spawn(move ChunkWork { chunk: c, dir, pipe: p.share(), end }, options, { move w => run_chunk(move w) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                out.push(run_chunk(move arg))
+            },
+        }
+    }
+    match move first { .Some(c) => { let _ = c.run(dir, p, end); out.push(c) }, .None => {} }
+    threads.drain_with({ move t => out.push(t.join()) })
+    out
+}
+
+/// Looks up the entries `ids` of a listing that is being built. `inos` are the inode numbers of all
+/// its entries: on a disk that turns, in their order there is less to seek.
+priv fn look_up_all(p: Pipe, dir: i32, mut l: Listing, move ids: Vec<u32>, inos: Vec<u64>, end: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let n = ids.len()
+    if n == 0 { return }
+    if n > 1000 { ids.sort_by_key(|i| inos[i.to_u64()]) }
+    let parts = if n < 512 { 1 } else { std.num.min(workers(), n / 256) }
+    let each = (n + parts - 1) / parts
+    let chunks: Vec<Chunk> = []
+    let from: u64 = 0
+    while from < n {
+        let to = std.num.min(from + each, n)
+        let c = Chunk { entries: Vec.with_capacity(to - from), names: Vec.with_capacity((to - from) * 24) }
+        for k in from..to {
+            let e = l.entries[ids[k].to_u64()]
+            // The place in the listing is not touched by looking up.
+            c.entries.push(Entry { extra: ids[k], ..e })
+            c.names.push_bytes(l.name_of(e))
+            c.names.push_byte(0)
+        }
+        chunks.push(c)
+        from = to
+    }
+    for c in run_all(p, dir, chunks, end) {
+        for e in c.entries { let i = e.extra; l.set(i, e) }
+        for g in c.gone { let i = c.entries[g.to_u64()].extra; l.entries[i.to_u64()].kind = .Other }
+    }
+}
+
+priv fn has_name(m: std.Map<Vec<u8>, bool>, name: [u8]) -> bool {
+    let _ = m.index_of_slice(name) catch { _ => return false }
+    true
+}
+/// The names in the folder's `.hidden`.
+priv fn hidden_names(dir: i32) -> std.Map<Vec<u8>, bool> needs { strata.sys.Sys } {
+    let out: std.Map<Vec<u8>, bool> = std.Map.new()
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if strata.sys.read_at(dir, ".hidden", mut d) != 0 { return out }
+    let all = d.view_of()
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), '\n')
+        if end > at { out.insert(all[at..end].to_vec(), true) }
+        at = end + 1
+    }
+    out
+}
+priv fn is_hidden(name: [u8], more: std.Map<Vec<u8>, bool>) -> bool {
+    name.len() > 0 && name[0] == '.' || more.len() > 0 && has_name(more, name)
+}
+
+/// How a folder is now.
+priv fn look_at(path: [u8], mounts: Mounts) -> Look needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    let err = strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s)
+    if err != 0 { return Look.of(err) }
+    if s.mode & S_IFMT != S_IFDIR { return .NotFolder }
+    .Ok(Stamp.of(s, mounts.by_id(s.mnt_id), strata.sys.epoch_ms()))
+}
+pub fn Look.of(err: i32) -> Look {
+    match err {
+        // ESTALE: the server deleted it.
+        2 | 116 => .Missing,
+        20 => .NotFolder,
+        1 | 13 => .Denied,
+        _ => .Failed(err),
+    }
+}
+
+priv fn load(p: Pipe, id: u64, at: Location, o: LoadOptions, types: Types, mounts: Mounts, inotify: i32) needs { strata.sys.Sys, std.sys.Threads } {
+    if at.is_trash() { load_trash(p, id, at, o, types, mounts); return }
+    if at.is_recent() { load_recent(p, id, at, o, types); return }
+    let dir = strata.sys.open_read(strata.sys.AT_FDCWD, at.text, strata.sys.o_directory())
+    if inotify != -2 { watch_folder(p, id, inotify, dir, mounts) }
+    if dir < 0 { p.tell(.Failed { id, why: Failure.of(-dir) }); return }
+    let err = load_folder(p, id, at, dir, o, types, mounts)
+    let _ = strata.sys.Sys.close(dir)
+    if err != 0 { p.tell(.Failed { id, why: Failure.of(err) }) }
+}
+
+/// What is read of a folder but not sent yet.
+priv struct Part {
+    list: Listing,
+    inos: Vec<u64> = [],
+    /// Links, and what the kernel didn't name the kind of.
+    unsure: Vec<u32> = [],
+}
+
+/// Completes, sorts and sends it.
+priv fn send_part(p: Pipe, id: u64, dir: i32, move part: Part, o: LoadOptions, types: Types, skip: Vec<Vec<u8>>, first: bool, end: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let Part { list, inos, unsure } = move part
+    let late: Vec<u32> = []
+    for i in 0..skip.len() { if list.find(skip[i]) is .Some(k) { late.push(k) } }
+    let all = o.order.key.needs_stat()
+    let ids = if all { list.ids() } else { unsure }
+    if !late.is_empty() { ids.retain(|i| !late.contains(i)) }
+    look_up_all(p, dir, mut list, ids, inos, end)
+    if p.stopped() { return }
+    list.sort(o.order, types)
+    if first && !all {
+        let some: Vec<u32> = []
+        for i in 0..std.num.min(FIRST_ROWS, list.len()) {
+            let e = list.entries[i]
+            if e.filled() || skip.any(|s| s.view_of().eq(list.name_of(e))) { continue }
+            some.push(i.to_u32())
+        }
+        look_up_all(p, dir, mut list, some, [], end)
+    }
+    p.tell(.Batch { id, listing: list })
+}
+
+/// Answers an errno, or 0 when everything was sent.
+priv fn load_folder(p: Pipe, id: u64, at: Location, dir: i32, o: LoadOptions, types: Types, mounts: Mounts) -> i32 needs { strata.sys.Sys, std.sys.Threads } {
+    let began = strata.sys.now_ms()
+    let end = began + o.budget
+    let s = strata.sys.Stat.empty()
+    let err = strata.sys.stat_c(dir, "\0", strata.sys.AT_EMPTY_PATH, mut s)
+    if err != 0 { return err }
+    let loaded = Loaded { stamp: Stamp.of(s, mounts.by_id(s.mnt_id), strata.sys.epoch_ms()) }
+    let more = hidden_names(dir)
+    // A server that doesn't answer must not hold up the folder that its mount point is in.
+    let skip: Vec<Vec<u8>> = []
+    for i in 0..mounts.all.len() {
+        if is_remote_kind(mounts.all[i].kind) && (parent_path(mounts.all[i].point) ?? "").eq(at.text) { skip.push(base_name(mounts.all[i].point).to_vec()) }
+    }
+    let part = Part { list: Listing.new(at.clone()) }
+    let buf: Vec<u8> = Vec.filled(131072, 0)
+    let sent: u64 = 0
+    let last = began
+    let gap = FIRST_AFTER
+    let probe: Vec<u8> = []
+    while true {
+        if p.stopped() { return 0 }
+        let n = strata.sys.Sys.getdents64(dir, mut buf.view_of_mut()) catch { std.os.Errno { code } => 0i64 - code.to_i64() }
+        if n == 0 { break }
+        if n < 0 {
+            if n == 0 - strata.sys.EINTR.to_i64() { continue }
+            if loaded.count == 0 { return (0 - n).to_i32() }
+            loaded.truncated = true
+            break
+        }
+        let i: u64 = 0
+        let stop = n.to_u64()
+        while i + 19 <= stop {
+            // struct linux_dirent64: ino u64, off u64, reclen u16, type u8, name.
+            let size = std.bytes.load_u16_le(buf, i + 16).to_u64()
+            let name = buf[i + 19..std.bytes.find_byte(buf, i + 19, i + size, 0)]
+            let ino = std.bytes.load_u64_le(buf, i)
+            let what = buf[i + 18]
+            i += size
+            if name[0] == '.' && (name.len() == 1 || name.len() == 2 && name[1] == '.') { continue }
+            if loaded.count == o.most { loaded.truncated = true; break }
+            loaded.count += 1
+            loaded.digest = std.u64.wrapping_add(loaded.digest, std.hash.xxh64(name, 0))
+            if probe.is_empty() && !mounts.is_point(join_path(at.text, name)) { probe = name.to_vec() }
+            let kind: Kind = match what { DT_DIR => .Folder, DT_REG => .File, DT_LNK => .BrokenLink, _ => .Other }
+            let e = Entry { at: 0, len: 0, kind }
+            if is_hidden(name, more) { e.set_hidden(true) }
+            let k = part.list.push(e, name)
+            part.inos.push(ino)
+            if what == DT_LNK || what == DT_UNKNOWN { part.unsure.push(k) }
+        }
+        let now = strata.sys.now_ms()
+        if now >= end { loaded.truncated = true }
+        if loaded.truncated { break }
+        if now - last >= gap && part.list.len() > 0 {
+            send_part(p, id, dir, std.mem.replace(mut part, Part { list: Listing.new(at.clone()) }), o, types, skip, sent == 0, end)
+            sent += 1
+            last = strata.sys.now_ms()
+            gap *= 2
+        }
+    }
+    if part.list.len() > 0 || sent == 0 { send_part(p, id, dir, part, o, types, skip, sent == 0, std.num.max(end, strata.sys.now_ms() + 1000)) }
+    if p.stopped() { return 0 }
+    let rights = folder_rights(dir, at.text, s, probe, mounts)
+    loaded.can_write = rights.0
+    loaded.can_delete = rights.1
+    loaded.can_trash = rights.2
+    p.tell(.Done { id, loaded })
+    0
+}
+
+/// Whether the user may write in an open folder, delete its entries, and throw them away. `probe` is
+/// one of them: in a folder like /tmp only the owner of a file may delete it.
+priv fn folder_rights(dir: i32, path: [u8], s: strata.sys.Stat, probe: Vec<u8>, mounts: Mounts) -> (bool, bool, bool) needs { strata.sys.Sys } {
+    let write = (strata.sys.Sys.faccessat(dir, ".\0", 3, 0x200) catch { std.os.Errno { .. } => -1i32 }) == 0
+    if !write { return (false, false, false) }
+    let uid = strata.sys.Sys.geteuid()
+    let delete = true
+    if s.mode & S_ISVTX != 0 && uid != 0 && s.uid != uid && !probe.is_empty() {
+        let one = strata.sys.Stat.empty()
+        delete = strata.sys.stat(dir, probe, strata.sys.AT_SYMLINK_NOFOLLOW, mut one) != 0 || one.uid == uid
+    }
+    (true, delete, delete && has_trash(path, s.dev(), mounts))
+}
+
+/// Entries to look up for `Files.fill`.
+priv struct FillWork {
+    /// Names are in here; empty when all of them are whole paths.
+    folder: Vec<u8> = [],
+    chunk: Chunk = Chunk {},
+    ids: Vec<u32> = [],
+    children: bool = false,
+    budget: i64 = 5000,
+}
+
+pub fn FillWork.of(l: Listing, ids: [u32], mounts: Mounts, children: bool, budget: i64) -> FillWork {
+    let w = FillWork { children, budget }
+    if !l.folder.remote { w.folder = l.folder.text.clone() }
+    // What may not answer goes last, when the rest is told already.
+    let late: Vec<u32> = []
+    let careful = false
+    for m in mounts.all { if is_remote_kind(m.kind) && (parent_path(m.point) ?? "").eq(w.folder) { careful = true } }
+    for i in ids {
+        if l.is_gone(i) { continue }
+        if careful { let path = l.path(i) ?? []; if mounts.all.any(|m| is_remote_kind(m.kind) && m.point.view_of().eq(path)) { late.push(i); continue } }
+        w.add(l, i)
+    }
+    for i in late { w.add(l, i) }
+    w
+}
+pub fn FillWork.add(mut w: FillWork, l: Listing, i: u32) {
+    let e = l.entries[i.to_u64()]
+    if e.extra != 0 || l.folder.remote {
+        let .Some(path) = l.path(i) else { return }
+        w.chunk.names.push_bytes(path)
+    } else { w.chunk.names.push_bytes(l.name_of(e)) }
+    w.chunk.names.push_byte(0)
+    // A link that was broken may not be any more: `look_up` asks again by these kinds.
+    w.chunk.entries.push(e)
+    w.ids.push(i)
+}
+
+/// How many items are in a folder, or `std.u64.MAX`.
+priv fn count_items(dir: i32, name: [u8], end: i64, p: Pipe) -> u64 needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(dir, name, strata.sys.o_directory() | strata.sys.O_NONBLOCK)
+    if fd < 0 { return std.u64.MAX }
+    let n: u64 = 0
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    while true {
+        let got = strata.sys.Sys.getdents64(fd, mut buf.view_of_mut()) catch { std.os.Errno { .. } => -1i64 }
+        if got < 0 || p.stopped() || strata.sys.now_ms() >= end { n = std.u64.MAX; break }
+        if got == 0 { break }
+        let i: u64 = 0
+        while i + 19 <= got.to_u64() {
+            let dots = buf[i + 19] == '.' && (buf[i + 20] == 0 || buf[i + 20] == '.' && buf[i + 21] == 0)
+            if !dots { n += 1 }
+            i += std.bytes.load_u16_le(buf, i + 16).to_u64()
+        }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    n
+}
+
+/// Rows are told together that take less than this, in milliseconds.
+priv const TOGETHER: i64 = 24
+
+priv fn fill(p: Pipe, id: u64, move w: FillWork) needs { strata.sys.Sys, std.sys.Threads } {
+    let FillWork { folder, chunk, ids, children, budget } = move w
+    let end = strata.sys.now_ms() + budget
+    let dir = if folder.is_empty() { strata.sys.AT_FDCWD } else { strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory()) }
+    if dir < 0 && dir != strata.sys.AT_FDCWD { p.tell(.FillDone { id, complete: false }); return }
+    let complete = true
+    if !children && ids.len() >= 1024 {
+        // Many at once: sorting by size or time waits for all of them.
+        let parts = std.num.min(workers(), ids.len() / 256)
+        let each = (ids.len() + parts - 1) / parts
+        let chunks: Vec<Chunk> = []
+        let starts: Vec<u64> = []
+        let at: u64 = 0
+        for i in 0..ids.len() {
+            if i % each == 0 { chunks.push(Chunk {}); starts.push(i) }
+            let c = chunks.len() - 1
+            let stop = std.bytes.find_byte(chunk.names, at, chunk.names.len(), 0)
+            chunks[c].names.push_bytes(chunk.names[at..stop + 1])
+            chunks[c].entries.push(Entry { extra: i.to_u32(), ..chunk.entries[i] })
+            at = stop + 1
+        }
+        let rows: Vec<Row> = Vec.with_capacity(ids.len())
+        for c in run_all(p, dir, chunks, end) {
+            let g: u64 = 0
+            for k in 0..c.entries.len() {
+                let e = c.entries[k]
+                if !e.filled() { complete = false; continue }
+                let gone = g < c.gone.len() && c.gone[g].to_u64() == k
+                if gone { g += 1 }
+                rows.push(Row { i: ids[e.extra.to_u64()], entry: Entry { extra: 0, ..e }, gone })
+            }
+        }
+        p.tell(.Filled { id, rows })
+    } else {
+        let me = Me.new()
+        let rows: Vec<Row> = []
+        let at: u64 = 0
+        let last = strata.sys.now_ms()
+        for i in 0..ids.len() {
+            let now = strata.sys.now_ms()
+            if p.stopped() { break }
+            if now >= end { complete = false; break }
+            if now - last >= TOGETHER && !rows.is_empty() {
+                p.tell(.Filled { id, rows: std.mem.take(mut rows) })
+                last = now
+            }
+            let stop = std.bytes.find_byte(chunk.names, at, chunk.names.len(), 0)
+            let e = chunk.entries[i]
+            let there = look_up(dir, chunk.names[at..stop + 1], mut e, me)
+            let row = Row { i: ids[i], entry: e, gone: !there }
+            if children && there && e.is_folder() && !e.locked() { row.children = count_items(dir, chunk.names[at..stop], end, p) }
+            rows.push(row)
+            at = stop + 1
+        }
+        if !rows.is_empty() { p.tell(.Filled { id, rows }) }
+    }
+    if dir >= 0 { let _ = strata.sys.Sys.close(dir) }
+    p.tell(.FillDone { id, complete })
+}

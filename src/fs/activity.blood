@@ -1,0 +1,151 @@
+/// Who reads and who changes files right now. Reading that goes on for long (adding sizes up, the
+/// search index, a preview) holds what it reads; an operation that is about to move or delete
+/// something asks for it back and waits until nobody has it open.
+namespace strata.fs
+
+priv struct Read {
+    id: u64,
+    paths: Vec<Vec<u8>>,
+    /// An `eventfd` to write to when the reader should stop, or -1.
+    ring: i32,
+    stop: bool,
+}
+priv struct Doing {
+    id: u64,
+    /// Items that are being changed, with everything in them.
+    roots: Vec<Vec<u8>>,
+    /// Folders in which names come and go.
+    folders: Vec<Location>,
+    /// Folders that are written to at any depth.
+    trees: Vec<Location>,
+}
+priv struct Fence { id: u64, roots: Vec<Vec<u8>> }
+
+priv struct Acts { last: u64 = 0, reads: Vec<Read> = [], changes: Vec<Doing> = [], fences: Vec<Fence> = [] }
+
+pub linear struct Activity { priv acts: std.sync.Shared<std.sync.Mutex<Acts>> }
+
+pub fn Activity.new() -> Activity { Activity { acts: std.sync.Shared.new_mutex(Acts {}) } }
+/// Another handle to the same register, for a thread.
+pub fn Activity.share(a: Activity) -> Activity { Activity { acts: a.acts.share() } }
+pub fn Activity.release(move a: Activity) {
+    let Activity { acts } = move a
+    std.sync.Shared.release_mutex(move acts)
+}
+
+priv fn covers(roots: Vec<Vec<u8>>, path: [u8]) -> bool {
+    for i in 0..roots.len() { if path_within(path, roots[i].view_of()) { return true } }
+    false
+}
+/// The path without symbolic links, as far as it exists.
+pub fn real_path(path: [u8]) -> Vec<u8> needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_PATH)
+    if fd < 0 { return path.to_vec() }
+    let c: Vec<u8> = std.bytes.of_str("/proc/self/fd/$fd\0")
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, c, mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+    let _ = strata.sys.Sys.close(fd)
+    if n <= 0 || buf[0] != '/' { path.to_vec() } else { buf[0..n.to_u64()].to_vec() }
+}
+
+/// Says that `path` is about to be read for a while. `.None` when an operation has it: leave it
+/// alone. End with `let_go`.
+pub fn Activity.hold(a: Activity, path: [u8], ring: i32 = -1) -> Option<u64> needs { strata.sys.Sys } {
+    let real = real_path(path)
+    let paths: Vec<Vec<u8>> = [path.to_vec()]
+    if !real.view_of().eq(path) { paths.push(real) }
+    std.sync.Shared.with_mutex(a.acts, { mut s =>
+        for i in 0..s.fences.len() { for k in 0..paths.len() { if covers(s.fences[i].roots, paths[k].view_of()) { return .None } } }
+        s.last += 1
+        s.reads.push(Read { id: s.last, paths: paths.clone(), ring, stop: false })
+        .Some(s.last)
+    })
+}
+/// Whether an operation waits for this reader: stop, close what is open, and `let_go`.
+pub fn Activity.wanted(a: Activity, hold: u64) -> bool {
+    std.sync.Shared.with_mutex(a.acts, { mut s =>
+        for i in 0..s.reads.len() { if s.reads[i].id == hold { return s.reads[i].stop } }
+        false
+    })
+}
+pub fn Activity.let_go(a: Activity, hold: u64) {
+    std.sync.Shared.with_mutex(a.acts, { mut s => s.reads.retain(|r| r.id != hold) })
+}
+
+/// An operation starts. End with `end`.
+pub fn Activity.begin(a: Activity, move roots: Vec<Vec<u8>>, move folders: Vec<Location>) -> u64 {
+    std.sync.Shared.with_mutex(a.acts, { mut s =>
+        s.last += 1
+        s.changes.push(Doing { id: s.last, roots: roots.clone(), folders: folders.clone(), trees: [] })
+        s.last
+    })
+}
+/// It turns out to change more: whole folders, at any depth.
+pub fn Activity.include(a: Activity, op: u64, roots: Vec<Vec<u8>>, folders: Vec<Location>, trees: Vec<Location>) {
+    std.sync.Shared.with_mutex(a.acts, { mut s =>
+        for i in 0..s.changes.len() {
+            if s.changes[i].id != op { continue }
+            s.changes[i].roots.append_cloned(roots)
+            s.changes[i].folders.append_cloned(folders)
+            s.changes[i].trees.append_cloned(trees)
+        }
+    })
+}
+pub fn Activity.end(a: Activity, op: u64) {
+    std.sync.Shared.with_mutex(a.acts, { mut s => s.changes.retain(|c| c.id != op) })
+}
+
+/// Asks everyone back who reads in `roots`, and lets nobody in until `lift`.
+pub fn Activity.fence(a: Activity, roots: Vec<Vec<u8>>) -> u64 needs { strata.sys.Sys } {
+    let all = roots.clone()
+    for i in 0..roots.len() {
+        let real = real_path(roots[i].view_of())
+        if !real.view_of().eq(roots[i].view_of()) { all.push(real) }
+    }
+    let rings: Vec<i32> = []
+    let id = std.sync.Shared.with_mutex(a.acts, { mut s =>
+        for i in 0..s.reads.len() {
+            if s.reads[i].stop || !s.reads[i].paths.any(|p| covers(all, p.view_of())) { continue }
+            s.reads[i].stop = true
+            if s.reads[i].ring >= 0 { rings.push(s.reads[i].ring) }
+        }
+        s.last += 1
+        s.fences.push(Fence { id: s.last, roots: all.clone() })
+        s.last
+    })
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    for fd in rings { let _ = strata.sys.put(fd, one) }
+    id
+}
+/// Nobody reads there any more.
+pub fn Activity.drained(a: Activity, fence: u64) -> bool {
+    std.sync.Shared.with_mutex(a.acts, { mut s =>
+        for f in 0..s.fences.len() {
+            if s.fences[f].id != fence { continue }
+            for i in 0..s.reads.len() { if s.reads[i].paths.any(|p| covers(s.fences[f].roots, p.view_of())) { return false } }
+        }
+        true
+    })
+}
+/// Waits for that, at most `ms`; for the thread of an operation.
+pub fn Activity.wait(a: Activity, fence: u64, ms: i64) -> bool needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + ms
+    while !a.drained(fence) {
+        if strata.sys.now_ms() >= end { return false }
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, 2) catch { std.os.Errno { .. } => 0i32 }
+    }
+    true
+}
+pub fn Activity.lift(a: Activity, fence: u64) {
+    std.sync.Shared.with_mutex(a.acts, { mut s => s.fences.retain(|f| f.id != fence) })
+}
+
+/// Whether an operation is changing this item, or something it is in.
+pub fn Activity.is_changing(a: Activity, path: [u8]) -> bool {
+    std.sync.Shared.with_mutex(a.acts, { mut s => s.changes.any(|c| covers(c.roots, path)) || s.fences.any(|f| covers(f.roots, path)) })
+}
+/// Whether names in this folder come and go because of an operation.
+pub fn Activity.is_active_at(a: Activity, folder: Location) -> bool {
+    std.sync.Shared.with_mutex(a.acts, { mut s => s.changes.any(|c| c.folders.any(|f| f == folder) || c.trees.any(|t| t == folder || folder.within(t))) })
+}

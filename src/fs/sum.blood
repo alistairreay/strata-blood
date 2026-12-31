@@ -1,0 +1,206 @@
+/// Adding up everything in folders.
+namespace strata.fs
+
+@derive(Copy, Eq, Show)
+pub struct Summary {
+    /// Everything at any depth, the hidden too.
+    pub items: u64 = 0,
+    /// What is directly in the folders asked about.
+    pub children: u64 = 0,
+    /// Bytes in files, as they say; links count for nothing.
+    pub size: u64 = 0,
+    /// Files and folders that aren't hidden, nor in a hidden folder.
+    pub files: u64 = 0,
+    pub folders: u64 = 0,
+    /// Some couldn't be read.
+    pub unreadable: bool = false,
+    /// The time ran out.
+    pub timed_out: bool = false,
+    /// Folders in folders in folders, too many to go on.
+    pub too_deep: bool = false,
+    /// `children` isn't all of them.
+    pub partial: bool = false,
+}
+/// There may be more than it says.
+pub fn Summary.truncated(s: Summary) -> bool { s.unreadable || s.timed_out || s.too_deep }
+pub fn Summary.add(mut s: Summary, o: Summary) {
+    s.items += o.items
+    s.children += o.children
+    s.size = std.u64.saturating_add(s.size, o.size)
+    s.files += o.files
+    s.folders += o.folders
+    s.unreadable = s.unreadable || o.unreadable
+    s.timed_out = s.timed_out || o.timed_out
+    s.too_deep = s.too_deep || o.too_deep
+    s.partial = s.partial || o.partial
+}
+
+@derive(Copy)
+pub struct SumLimits {
+    pub depth: u64 = 64,
+    /// Milliseconds.
+    pub budget: i64 = 300_000,
+}
+
+/// A folder to add up.
+priv struct Dir_ { path: Vec<u8>, depth: u64, hidden: bool }
+
+/// What the threads that add up share.
+priv struct Adding {
+    todo: Vec<Dir_> = [],
+    /// Threads that are in a folder and may still find more.
+    active: u64 = 0,
+    total: Summary = Summary {},
+    told: i64 = 0,
+}
+
+priv linear struct SumWork {
+    id: u64,
+    pipe: Pipe,
+    adding: std.sync.Shared<std.sync.Mutex<Adding>>,
+    /// Kernel data: neither gone into nor counted in bytes.
+    pseudo: Vec<Vec<u8>>,
+    limits: SumLimits,
+    end: i64,
+}
+
+priv fn sum(p: Pipe, id: u64, paths: Vec<Vec<u8>>, limits: SumLimits, mounts: Mounts) needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + limits.budget
+    let start = Adding { told: strata.sys.now_ms() }
+    let far = false
+    let holds: Vec<u64> = []
+    let buf: Vec<u8> = []
+    for path in paths {
+        if mounts.of(path) is .Some(m) { if is_remote_kind(m.kind) { far = true } }
+        match p.activity.hold(path) { .Some(h) => holds.push(h), .None => { start.total.unreadable = true; start.total.partial = true; continue } }
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { start.total.unreadable = true; continue }
+        let is_folder = s.mode & S_IFMT == S_IFDIR
+        if is_folder { start.todo.push(Dir_ { path: path.clone(), depth: 0, hidden: false }) }
+        else {
+            start.total.items += 1
+            start.total.files += 1
+            if s.mode & S_IFMT == S_IFREG && !(mounts.of(path) is .Some(m) && is_pseudo(m.kind)) { start.total.size += s.size }
+        }
+    }
+    let pseudo: Vec<Vec<u8>> = []
+    for m in mounts.all { if is_pseudo(m.kind) { pseudo.push(m.point.clone()) } }
+    let adding = std.sync.Shared.new_mutex(start)
+    // A server that is slow for one is not faster for eight.
+    let n = if far { 1 } else { std.num.min(workers(), 4) }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    for _ in 1..n {
+        match std.sys.Thread.spawn(move SumWork.of(id, p, adding, pseudo, limits, end), std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(262144) }, { move w => add_up(move w, holds_none()) }) {
+            .Ok(t) => threads.push_linear(t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release() },
+        }
+    }
+    add_up(move SumWork.of(id, p, adding, pseudo, limits, end), holds)
+    threads.drain_with({ move t => t.join() })
+    for h in holds { p.activity.let_go(h) }
+    let total = std.sync.Shared.with_mutex(adding, { mut a => a.total })
+    std.sync.Shared.release_mutex(move adding)
+    if !p.stopped() || total.unreadable { p.tell(.Summed { id, sum: total, done: true }) }
+}
+pub fn SumWork.of(id: u64, p: Pipe, adding: std.sync.Shared<std.sync.Mutex<Adding>>, pseudo: Vec<Vec<u8>>, limits: SumLimits, end: i64) -> SumWork {
+    SumWork { id, pipe: p.share(), adding: adding.share(), pseudo: pseudo.clone(), limits, end }
+}
+priv fn holds_none() -> Vec<u64> { [] }
+pub fn SumWork.release(move w: SumWork) needs { strata.sys.Sys } {
+    let SumWork { pipe, adding, .. } = move w
+    pipe.close()
+    std.sync.Shared.release_mutex(move adding)
+}
+
+/// How often sums are told, in milliseconds.
+priv const TELL: i64 = 120
+
+/// Takes folders from the list until there are none and nobody finds more.
+priv fn add_up(move w: SumWork, holds: Vec<u64>) needs { strata.sys.Sys } {
+    let buf: Vec<u8> = Vec.filled(65536, 0)
+    while true {
+        let (dir, wait) = std.sync.Shared.with_mutex(w.adding, { mut a =>
+            // The last one first: that keeps the list short, as going down into each folder would.
+            let none: Option<Dir_> = .None
+            if a.todo.is_empty() { return (none, a.active > 0) }
+            let d = a.todo.pop() catch { _ => return (none, false) }
+            a.active += 1
+            (.Some(d), false)
+        })
+        match move dir {
+            .Some(d) => {
+                let found: Vec<Dir_> = []
+                let s = w.add_folder(d, mut buf, mut found, holds)
+                let now = strata.sys.now_ms()
+                let tell = std.sync.Shared.with_mutex(w.adding, { mut a =>
+                    a.active -= 1
+                    a.total.add(s)
+                    if s.timed_out || w.pipe.stopped() { a.todo.clear() } else { a.todo.append_move(found) }
+                    if now - a.told < TELL { return (a.total, false) }
+                    a.told = now
+                    (a.total, true)
+                })
+                if tell.1 { w.pipe.tell(.Summed { id: w.id, sum: tell.0, done: false }) }
+            },
+            .None => {
+                if !wait { break }
+                let none: [strata.sys.PollFd; 0] = []
+                let _ = strata.sys.Sys.poll(mut none, 1) catch { std.os.Errno { .. } => 0i32 }
+            },
+        }
+    }
+    w.release()
+}
+
+pub fn SumWork.add_folder(w: SumWork, d: Dir_, mut buf: Vec<u8>, mut found: Vec<Dir_>, holds: Vec<u64>) -> Summary needs { strata.sys.Sys } {
+    let s = Summary {}
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, d.path, strata.sys.o_directory() | strata.sys.o_nofollow())
+    if fd < 0 { s.unreadable = true; s.partial = d.depth == 0; return s }
+    let inside = w.pseudo.any(|p| path_within(d.path, p))
+    let count = 0u64
+    while true {
+        if w.pipe.stopped() { s.partial = d.depth == 0; break }
+        if holds.any(|h| w.pipe.activity.wanted(h)) {
+            std.sync.Shared.with(w.pipe.stop, { a => a.store(1, .Relaxed) })
+            s.unreadable = true
+            s.partial = d.depth == 0
+            break
+        }
+        let n = strata.sys.Sys.getdents64(fd, mut buf.view_of_mut()) catch { std.os.Errno { .. } => -1i64 }
+        if n < 0 { s.unreadable = true; s.partial = d.depth == 0 }
+        if n <= 0 { break }
+        let i: u64 = 0
+        while i + 19 <= n.to_u64() {
+            let size = std.bytes.load_u16_le(buf, i + 16).to_u64()
+            let stop = std.bytes.find_byte(buf, i + 19, i + size, 0)
+            let name = buf[i + 19..stop]
+            let what = buf[i + 18]
+            let c = buf[i + 19..stop + 1]
+            i += size
+            if name[0] == '.' && (name.len() == 1 || name.len() == 2 && name[1] == '.') { continue }
+            count += 1
+            s.items += 1
+            if d.depth == 0 { s.children += 1 }
+            let folder = what == DT_DIR
+            if what == DT_REG && !inside || what == DT_UNKNOWN {
+                let st = strata.sys.Stat.empty()
+                if strata.sys.stat_c(fd, c, strata.sys.AT_SYMLINK_NOFOLLOW, mut st) == 0 {
+                    if st.mode & S_IFMT == S_IFREG && !inside { s.size += st.size }
+                    if st.mode & S_IFMT == S_IFDIR { folder = true }
+                }
+            }
+            let hidden = d.hidden || name[0] == '.'
+            if !hidden { if folder { s.folders += 1 } else { s.files += 1 } }
+            if folder {
+                let path = join_path(d.path, name)
+                if d.depth >= w.limits.depth { s.too_deep = true }
+                else if !w.pseudo.any(|p| p == path) { found.push(Dir_ { path, depth: d.depth + 1, hidden }) }
+            }
+            if count & 255 == 0 && strata.sys.now_ms() >= w.end { s.timed_out = true; s.partial = d.depth == 0; break }
+        }
+        if strata.sys.now_ms() >= w.end { s.timed_out = true; s.partial = d.depth == 0 }
+        if s.timed_out { break }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    s
+}

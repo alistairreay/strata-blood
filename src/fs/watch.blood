@@ -1,0 +1,233 @@
+/// What happens in folders on a disk, as inotify tells it: gathered for a moment, looked up on a
+/// thread, and told as few changes.
+namespace strata.fs
+
+pub enum Change {
+    /// A new entry, or news about one.
+    Upsert { entry: Entry, name: Vec<u8> }
+    Remove { name: Vec<u8> }
+    /// Renamed inside the folder. Whatever had the new name is gone.
+    Move { from: Vec<u8>, entry: Entry, name: Vec<u8> }
+    /// Too much happened to tell: read the folder again.
+    Rescan
+    /// The folder itself went away, or another one is in its place.
+    Gone
+}
+
+/// Changes come at most this often, in milliseconds. The first one after a quiet time comes at once.
+priv const EVERY: i64 = 100
+/// Time for the second half of a move.
+priv const SETTLE: i64 = 5
+priv const MOST_NAMES: u64 = 4096
+
+priv const IN_MODIFY: u32 = 0x2
+priv const IN_ATTRIB: u32 = 0x4
+priv const IN_CLOSE_WRITE: u32 = 0x8
+priv const IN_MOVED_FROM: u32 = 0x40
+priv const IN_MOVED_TO: u32 = 0x80
+priv const IN_CREATE: u32 = 0x100
+priv const IN_DELETE: u32 = 0x200
+priv const IN_DELETE_SELF: u32 = 0x400
+priv const IN_MOVE_SELF: u32 = 0x800
+priv const IN_UNMOUNT: u32 = 0x2000
+priv const IN_Q_OVERFLOW: u32 = 0x4000
+priv const IN_IGNORED: u32 = 0x8000
+priv const IN_ONLYDIR: u32 = 0x1000000
+priv const IN_EXCL_UNLINK: u32 = 0x4000000
+
+/// Names that something happened to.
+pub struct Touched {
+    names: std.Map<Vec<u8>, bool> = std.Map.new(),
+    moves: Vec<(Vec<u8>, Vec<u8>)> = [],
+    rescan: bool = false,
+    /// Something happened to the folder itself.
+    itself: bool = false,
+}
+pub fn Touched.any(t: Touched) -> bool { t.names.len() > 0 || t.rescan || t.itself }
+pub fn Touched.touch(mut t: Touched, name: [u8]) {
+    if t.rescan { return }
+    if t.names.len() >= MOST_NAMES { t.all(); return }
+    if !has_name(t.names, name) { t.names.insert(name.to_vec(), true) }
+}
+pub fn Touched.all(mut t: Touched) { t.rescan = true; t.names = std.Map.new(); t.moves = [] }
+pub fn Touched.moved(mut t: Touched, from: [u8], to: [u8]) {
+    t.touch(from)
+    t.touch(to)
+    if t.rescan { return }
+    let first = from.to_vec()
+    // Moved twice: only where it came from first and where it is now matter.
+    for i in 0..t.moves.len() { if t.moves[i].1.view_of().eq(from) { first = t.moves[i].0.clone(); let _ = t.moves.remove(i) catch { _ => break }; break } }
+    // What was moved to this name before is overwritten.
+    t.moves.retain(|m| !m.1.view_of().eq(to))
+    if !first.view_of().eq(to) { t.moves.push((first, to.to_vec())) }
+    for a in t.moves { for b in t.moves { if a.0 == b.1 { t.all(); return } } }
+}
+
+pub struct Watched {
+    id: u64,
+    path: Vec<u8>,
+    /// -1 until the thread that sets the watch has told.
+    wd: i32 = -1,
+    stamp: Stamp = Stamp {},
+    new: Touched = Touched {},
+    /// When `new` is looked up, at the earliest; `std.i64.MAX` when nothing happened.
+    at: i64 = std.i64.MAX,
+    last: i64 = 0,
+    busy: bool = false,
+}
+
+pub struct Watcher {
+    fd: i32,
+    folders: Vec<Watched> = [],
+    /// Watches being set by threads.
+    adding: u64 = 0,
+    orphans: Vec<i32> = [],
+    /// The first half of a move.
+    half: Option<(i32, u32, Vec<u8>)> = .None,
+}
+
+pub fn Watcher.new() -> Watcher needs { strata.sys.Sys } {
+    Watcher { fd: strata.sys.Sys.inotify_init1(strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+}
+pub fn Watcher.close(w: Watcher) needs { strata.sys.Sys } { if w.fd >= 0 { let _ = strata.sys.Sys.close(w.fd) } }
+
+/// While something is about to be looked up the kernel keeps what else happens, and joins events
+/// that are the same: a file that is written to all the time wakes nobody up in between.
+pub fn Watcher.listens(w: Watcher) -> bool { w.fd >= 0 && !w.folders.is_empty() && !w.folders.any(|f| f.busy || f.at != std.i64.MAX) }
+pub fn Watcher.due(w: Watcher) -> i64 {
+    let at = std.i64.MAX
+    for i in 0..w.folders.len() { if !w.folders[i].busy { at = std.num.min(at, w.folders[i].at) } }
+    at
+}
+
+pub fn Watcher.expect(mut w: Watcher, id: u64, path: [u8]) {
+    w.folders.push(Watched { id, path: path.to_vec() })
+    w.adding += 1
+}
+/// A thread set the watch, or `wd` is negative.
+pub fn Watcher.added(mut w: Watcher, id: u64, wd: i32, stamp: Stamp) needs { strata.sys.Sys } {
+    w.adding -= 1
+    let used = false
+    for i in 0..w.folders.len() {
+        if w.folders[i].id == id { w.folders[i].wd = wd; w.folders[i].stamp = stamp; used = true }
+    }
+    if !used && wd >= 0 { w.orphans.push(wd) }
+    if used && wd < 0 { w.folders.retain(|f| f.id != id) }
+    w.sweep()
+}
+pub fn Watcher.remove(mut w: Watcher, id: u64) needs { strata.sys.Sys } {
+    for i in 0..w.folders.len() { if w.folders[i].id == id && w.folders[i].wd >= 0 { w.orphans.push(w.folders[i].wd) } }
+    w.folders.retain(|f| f.id != id)
+    w.sweep()
+}
+/// A folder that is watched twice has one watch, so one can only be taken away when no thread is
+/// about to use it.
+pub fn Watcher.sweep(mut w: Watcher) needs { strata.sys.Sys } {
+    if w.adding > 0 { return }
+    for wd in std.mem.take(mut w.orphans) {
+        if !w.folders.any(|f| f.wd == wd) { let _ = strata.sys.Sys.inotify_rm_watch(w.fd, wd) }
+    }
+}
+
+/// Runs on a thread. Answers the watch, or -1.
+priv fn set_watch(fd: i32, dir: i32) -> i32 needs { strata.sys.Sys } {
+    if fd < 0 { return -1 }
+    let bits = IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_ONLYDIR | IN_EXCL_UNLINK
+    strata.sys.Sys.inotify_add_watch(fd, "/proc/self/fd/$dir\0", bits) catch { std.os.Errno { .. } => -1i32 }
+}
+
+pub fn Watcher.looked(mut w: Watcher, id: u64) -> bool {
+    for i in 0..w.folders.len() { if w.folders[i].id == id { w.folders[i].busy = false; return true } }
+    false
+}
+
+pub fn Watcher.hear(mut w: Watcher, now: i64, wd: i32, bits: u32, cookie: u32, name: [u8]) {
+    let half = std.mem.replace(mut w.half, .None)
+    for i in 0..w.folders.len() {
+        if bits & IN_Q_OVERFLOW == 0 && w.folders[i].wd != wd { continue }
+        if bits & IN_Q_OVERFLOW != 0 { w.folders[i].new.all() }
+        else if name.is_empty() { w.folders[i].new.itself = true }
+        else if bits & IN_MOVED_TO != 0 && half is .Some(h) && h.0 == wd && h.1 == cookie { w.folders[i].new.moved(h.2, name) }
+        else { w.folders[i].new.touch(name) }
+        if w.folders[i].at == std.i64.MAX { w.folders[i].at = std.num.max(now + SETTLE, w.folders[i].last + EVERY) }
+    }
+    if bits & IN_MOVED_FROM != 0 { w.half = .Some((wd, cookie, name.to_vec())) }
+}
+
+/// Reads what the kernel has, and answers what is to be looked up now.
+pub fn Watcher.take(mut w: Watcher, now: i64) -> Vec<LookWork> needs { strata.sys.Sys } {
+    let out: Vec<LookWork> = []
+    if w.fd < 0 || w.folders.is_empty() { return out }
+    let busy = w.folders.any(|f| f.busy)
+    if !w.listens() && (busy || w.due() > now) { return out }
+    let buf: Vec<u8> = Vec.filled(32768, 0)
+    while true {
+        let n = strata.sys.get(w.fd, mut buf.view_of_mut())
+        if n <= 0 { break }
+        let i: u64 = 0
+        while i + 16 <= n.to_u64() {
+            // struct inotify_event: wd, mask, cookie, length of the name with its padding.
+            let len = std.bytes.load_u32_le(buf, i + 12).to_u64()
+            let stop = std.bytes.find_byte(buf, i + 16, i + 16 + len, 0)
+            w.hear(now, std.bytes.load_u32_le(buf, i).cast_signed(), std.bytes.load_u32_le(buf, i + 4), std.bytes.load_u32_le(buf, i + 8), buf[i + 16..stop])
+            i += 16 + len
+        }
+    }
+    for i in 0..w.folders.len() {
+        if w.folders[i].at > now || w.folders[i].busy { continue }
+        let t = std.mem.replace(mut w.folders[i].new, Touched {})
+        w.folders[i].at = std.i64.MAX
+        w.folders[i].last = now
+        w.folders[i].busy = true
+        out.push(LookWork { id: w.folders[i].id, path: w.folders[i].path.clone(), stamp: w.folders[i].stamp, new: t })
+    }
+    out
+}
+
+pub struct LookWork { id: u64, path: Vec<u8>, stamp: Stamp, new: Touched }
+
+/// On a thread: what became of the names.
+priv fn look(p: Pipe, move w: LookWork) needs { strata.sys.Sys, std.sys.Threads } {
+    let LookWork { id, path, stamp, new } = move w
+    let dir = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_directory())
+    let out: Vec<Change> = []
+    if dir < 0 { out.push(if Look.of(-dir) is .Missing | .NotFolder { .Gone } else { .Rescan }) } else {
+        let s = strata.sys.Stat.empty()
+        let _ = strata.sys.stat_c(dir, "\0", strata.sys.AT_EMPTY_PATH, mut s)
+        let same = Stamp { shared: stamp.shared, coarse: stamp.coarse, ..Stamp.of(s, .None, 0) }
+        if same.replaced(stamp) { out.push(.Gone) }
+        else if new.rescan || has_name(new.names, b".hidden") { out.push(.Rescan) }
+        else { look_at_names(dir, new, mut out) }
+        let _ = strata.sys.Sys.close(dir)
+    }
+    p.post(.Looked { id, changes: out })
+}
+
+priv fn see(dir: i32, name: [u8], me: Me, more: std.Map<Vec<u8>, bool>) -> Option<Entry> needs { strata.sys.Sys } {
+    let c = name.to_vec()
+    c.push(0)
+    let e = Entry { at: 0, len: 0, kind: .Other }
+    if !look_up(dir, c, mut e, me) { return .None }
+    e.set_hidden(is_hidden(name, more))
+    .Some(e)
+}
+priv fn look_at_names(dir: i32, new: Touched, mut out: Vec<Change>) needs { strata.sys.Sys } {
+    let more = hidden_names(dir)
+    let me = Me.new()
+    let done: Vec<Vec<u8>> = []
+    for m in new.moves {
+        match see(dir, m.1, me, more) {
+            .Some(entry) => out.push(.Move { from: m.0.clone(), entry, name: m.1.clone() }),
+            .None => { out.push(.Remove { name: m.0.clone() }); out.push(.Remove { name: m.1.clone() }) },
+        }
+        done.push(m.1.clone())
+    }
+    for name in new.names.keys_view() {
+        if done.any(|d| d == name) { continue }
+        match see(dir, name, me, more) {
+            .Some(entry) => out.push(.Upsert { entry, name: name.clone() }),
+            // A name that was moved away is told by the move.
+            .None => if !new.moves.any(|m| m.0 == name) { out.push(.Remove { name: name.clone() }) },
+        }
+    }
+}

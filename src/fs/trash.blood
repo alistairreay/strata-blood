@@ -1,0 +1,246 @@
+/// What was thrown away, on every disk, as one folder. The names in it are the ones GVfs gives, so
+/// `trash:///` addresses mean the same in other programs.
+namespace strata.fs
+
+/// A trash folder: `files` holds what was thrown away, `info` a description of each.
+pub struct TrashDir {
+    pub path: Vec<u8>,
+    /// Paths in the descriptions start from here; empty in the home folder's trash.
+    pub top: Vec<u8> = [],
+    pub home: bool = false,
+}
+
+pub fn home_trash() -> TrashDir needs { strata.sys.Sys } { TrashDir { path: join_path(data_home(), "Trash"), home: true } }
+
+/// All trash folders there are.
+pub fn trash_dirs(mounts: Mounts) -> Vec<TrashDir> needs { strata.sys.Sys } {
+    let out: Vec<TrashDir> = [home_trash()]
+    let uid = strata.sys.Sys.getuid()
+    for i in 0..mounts.all.len() {
+        let kind = mounts.all[i].kind.clone()
+        // A server that doesn't answer would hold up all the others.
+        if is_virtual(kind) || (is_remote_kind(kind) && !is_local_overlay(kind)) { continue }
+        let top = mounts.all[i].point.clone()
+        for k in 0..2 {
+            let path = if k == 0 { join_path(join_path(top, ".Trash"), "$uid") } else { join_path(top, ".Trash-$uid") }
+            if out.any(|d| d.path == path) || !usable_trash(path, uid) { continue }
+            out.push(TrashDir { path, top: top.clone() })
+        }
+    }
+    out
+}
+
+/// A folder of the user's own; `.Trash` above a shared one must have the sticky bit and be no link.
+priv fn usable_trash(path: [u8], uid: u32) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { return false }
+    if s.mode & S_IFMT != S_IFDIR || s.uid != uid { return false }
+    let up = parent_path(path) ?? ""
+    if !base_name(up).eq(b".Trash") { return true }
+    strata.sys.stat(strata.sys.AT_FDCWD, up, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 && s.mode & S_IFMT == S_IFDIR && s.mode & S_ISVTX != 0
+}
+
+/// Whether something in a folder on device `dev` could be moved to a trash: the one of the home
+/// folder, or one on the same disk, which may have to be made first.
+pub fn has_trash(folder: [u8], dev: u64, mounts: Mounts) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, home(), 0, mut s) == 0 && s.dev() == dev { return true }
+    let .Some(m) = mounts.of(folder) else { return false }
+    if m.has_option("x-gvfs-notrash") { return false }
+    if !m.has_option("x-gvfs-trash") && is_internal(m) { return false }
+    let uid = strata.sys.Sys.getuid()
+    let top = m.point.clone()
+    let shared = join_path(top, ".Trash")
+    if strata.sys.stat(strata.sys.AT_FDCWD, shared, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 && s.mode & S_IFMT == S_IFDIR && s.mode & S_ISVTX != 0 {
+        let own = join_path(shared, "$uid")
+        if strata.sys.stat(strata.sys.AT_FDCWD, own, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { if can_write(shared) { return true } }
+        else if s.mode & S_IFMT == S_IFDIR && s.uid == uid && can_write(own) { return true }
+    }
+    let own = join_path(top, ".Trash-$uid")
+    if strata.sys.stat(strata.sys.AT_FDCWD, own, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { return can_write(top) }
+    s.mode & S_IFMT == S_IFDIR && s.uid == uid && can_write(own)
+}
+priv fn can_write(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let c = path.to_vec()
+    c.push(0)
+    (strata.sys.Sys.faccessat(strata.sys.AT_FDCWD, c, 2, 0x200) catch { std.os.Errno { .. } => -1i32 }) == 0
+}
+/// Parts of the system, where GLib doesn't make trash folders.
+priv fn is_internal(m: Mount) -> bool {
+    if is_virtual(m.kind) || m.kind is "devfs" | "ecryptfs" { return true }
+    let p = m.point.view_of()
+    for x in ["/", "/bin", "/boot", "/compat/linux/proc", "/dev", "/etc", "/home", "/lib", "/lib64", "/libexec", "/live/cow", "/live/image", "/media", "/mnt", "/opt", "/rescue", "/root", "/sbin",
+        "/srv", "/tmp", "/usr", "/usr/X11R6", "/usr/local", "/usr/obj", "/usr/ports", "/usr/src", "/usr/xobj", "/var", "/var/crash", "/var/local", "/var/log", "/var/log/audit", "/var/mail", "/var/run",
+        "/var/tmp", "/proc", "/sbin", "/net", "/sys"] { if p.eq(x) { return true } }
+    path_within(p, "/dev") || path_within(p, "/proc") || path_within(p, "/sys")
+}
+
+/// The name of an item in `trash:///`.
+pub fn trash_name(d: TrashDir, name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if d.home {
+        if name.len() > 0 && (name[0] == '\\' || name[0] == '`') { out.push('`') }
+        out.push_bytes(name)
+        return out
+    }
+    for b in join_path(join_path(d.path, "files"), name) {
+        if b == '/' { out.push('\\') } else {
+            if b == '\\' || b == '`' { out.push('`') }
+            out.push(b)
+        }
+    }
+    out
+}
+
+/// What `Listing.name` of an item in the trash is, and the first name of its address, back to the
+/// file on a disk.
+pub fn trash_path(name: [u8]) -> Vec<u8> needs { strata.sys.Sys } {
+    if name.len() > 0 && name[0] == '\\' {
+        let out: Vec<u8> = []
+        let i: u64 = 0
+        while i < name.len() {
+            if name[i] == '`' && i + 1 < name.len() { i += 1; out.push(name[i]) } else { out.push(if name[i] == '\\' { '/' } else { name[i] }) }
+            i += 1
+        }
+        return out
+    }
+    let plain = if name.len() >= 2 && name[0] == '`' && (name[1] == '\\' || name[1] == '`') { name[1..name.len()] } else { name }
+    join_path(join_path(home_trash().path, "files"), plain)
+}
+
+/// What a `.trashinfo` file says.
+pub struct TrashInfo {
+    /// Where it was.
+    pub origin: Vec<u8>,
+    /// When it was thrown away, in seconds since 1970.
+    pub deleted: Option<i64> = .None,
+}
+/// `top` is where a relative path starts.
+pub fn TrashInfo.parse(text: [u8], top: [u8]) -> Option<TrashInfo> needs { strata.sys.Sys } {
+    let path: Option<Vec<u8>> = .None
+    let deleted: Option<i64> = .None
+    let inside = false
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = strata.sys.parse.trim(text[at..end])
+        at = end + 1
+        if line.len() > 0 && line[0] == '[' { inside = line.eq(b"[Trash Info]"); continue }
+        if !inside { continue }
+        if path.is_none() && strata.sys.parse.starts(line, b"Path=") {
+            let raw = unescape(line[5..line.len()]) ?? line[5..line.len()].to_vec()
+            path = .Some(if raw.len() > 0 && raw[0] == '/' { normal_path(raw) } else { join_path(top, raw) })
+        }
+        if deleted.is_none() && strata.sys.parse.starts(line, b"DeletionDate=") { deleted = local_seconds(line[13..line.len()]) }
+    }
+    let .Some(origin) = move path else { return .None }
+    .Some(TrashInfo { origin, deleted })
+}
+
+/// Days since 1970 of a date.
+priv fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = (if y >= 0 { y } else { y - 399 }) / 400
+    let of_era = y - era * 400
+    let of_year = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719468
+}
+/// `2024-05-01T12:34:56`, as if in Greenwich.
+priv fn civil_seconds(t: [u8]) -> Option<i64> {
+    if t.len() < 19 || t[4] != '-' || t[7] != '-' || t[10] != 'T' || t[13] != ':' || t[16] != ':' { return .None }
+    let month = part(t, 5, 7)
+    let day = part(t, 8, 10)
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    .Some(day_number(part(t, 0, 4), month, day) * 86400 + part(t, 11, 13) * 3600 + part(t, 14, 16) * 60 + part(t, 17, 19))
+}
+priv fn part(t: [u8], from: u64, to: u64) -> i64 { strata.sys.parse.to_u64(t[from..to]).to_i64() }
+priv fn local_seconds(t: [u8]) -> Option<i64> needs { strata.sys.Sys } {
+    let .Some(s) = civil_seconds(t) else { return .None }
+    // Twice, for a time just after the clock was moved.
+    let guess = s - strata.sys.local_time(s).offset.to_i64()
+    .Some(s - strata.sys.local_time(guess).offset.to_i64())
+}
+
+/// The description of an item: `info/NAME.trashinfo` beside `files/NAME`.
+pub fn read_trash_info(d: TrashDir, name: [u8]) -> Option<TrashInfo> needs { strata.sys.Sys } {
+    let path = join_path(join_path(d.path, "info"), name)
+    path.push_bytes(b".trashinfo")
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, path, mut text) != 0 { return .None }
+    TrashInfo.parse(text.view_of(), if d.home { "/" } else { d.top.view_of() })
+}
+
+/// The file on a disk for an address in the trash. `.None` for the trash itself.
+pub fn Location.in_trash(l: Location) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if !l.is_trash() || l.is_trash_root() { return .None }
+    let (from, end) = path_span(l.text)
+    let path: Option<Vec<u8>> = .None
+    let at = from
+    while at < end {
+        let stop = std.bytes.find_byte(l.text, at, end, '/')
+        if stop > at {
+            let .Some(raw) = unescape(l.text[at..stop]) else { return .None }
+            path = .Some(match move path { .None => trash_path(raw), .Some(p) => join_path(p, raw) })
+        }
+        at = stop + 1
+    }
+    path
+}
+
+priv fn load_trash(p: Pipe, id: u64, at: Location, o: LoadOptions, types: Types, mounts: Mounts) needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + o.budget
+    let list = Listing.new(at.clone())
+    let loaded = Loaded { can_delete: true }
+    let me = Me.new()
+    if at.in_trash() is .Some(path) {
+        // A folder that was thrown away: its entries are what they are, and lie where they lie.
+        let dir = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_directory())
+        if dir < 0 { p.tell(.Failed { id, why: Failure.of(-dir) }); return }
+        strata.sys.each_name(dir) { name =>
+            if loaded.count >= o.most || strata.sys.now_ms() >= end { loaded.truncated = true } else {
+                add_trashed(mut list, mut loaded, dir, name, name, me, Extra { source: join_path(path, name) })
+            }
+        }
+        let _ = strata.sys.Sys.close(dir)
+    } else {
+        for d in trash_dirs(mounts) {
+            let dir = strata.sys.open_read(strata.sys.AT_FDCWD, join_path(d.path, "files"), strata.sys.o_directory())
+            if dir < 0 { continue }
+            strata.sys.each_name(dir) { name =>
+                if p.stopped() { return }
+                if loaded.count >= o.most || strata.sys.now_ms() >= end { loaded.truncated = true; return }
+                let extra = Extra { source: join_path(join_path(d.path, "files"), name) }
+                if read_trash_info(d, name) is .Some(t) { extra.origin = t.origin.clone(); extra.used = t.deleted }
+                add_trashed(mut list, mut loaded, dir, name, trash_name(d, name), me, extra)
+            }
+            let _ = strata.sys.Sys.close(dir)
+        }
+    }
+    if p.stopped() { return }
+    list.sort(o.order, types)
+    p.tell(.Batch { id, listing: list })
+    p.tell(.Done { id, loaded })
+}
+priv fn add_trashed(mut list: Listing, mut loaded: Loaded, dir: i32, name: [u8], shown: [u8], me: Me, move extra: Extra) needs { strata.sys.Sys } {
+    let c = name.to_vec()
+    c.push(0)
+    let e = Entry { at: 0, len: 0, kind: .Other }
+    if !look_up(dir, c, mut e, me) { return }
+    e.set_hidden(name[0] == '.')
+    let _ = list.push(e, shown, .Some(extra))
+    loaded.count += 1
+    loaded.digest = std.u64.wrapping_add(loaded.digest, std.hash.xxh64(shown, 0))
+}
+
+/// Whether there is anything in the trash, for its icon and for "Empty trash".
+pub fn trash_is_empty(mounts: Mounts) -> bool needs { strata.sys.Sys } {
+    for d in trash_dirs(mounts) {
+        let dir = strata.sys.open_read(strata.sys.AT_FDCWD, join_path(d.path, "files"), strata.sys.o_directory())
+        if dir < 0 { continue }
+        let any = false
+        strata.sys.each_name(dir) { _ => any = true }
+        let _ = strata.sys.Sys.close(dir)
+        if any { return false }
+    }
+    true
+}

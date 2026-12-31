@@ -1,0 +1,140 @@
+/// Files used lately, from the list that GTK programs share: `recently-used.xbel`.
+namespace strata.fs
+
+pub fn recent_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(data_home(), "recently-used.xbel") }
+
+/// One `<bookmark>` of the list.
+pub struct RecentItem {
+    /// The address as it is written there; its name for removal.
+    pub uri: str,
+    /// When it was last used, in seconds since 1970.
+    pub used: Option<i64>,
+    pub private: bool = false,
+}
+
+/// The items of the list, in its order.
+pub fn parse_recent(d: [u8]) -> Vec<RecentItem> {
+    let out: Vec<RecentItem> = []
+    let at: u64 = 0
+    while next_bookmark(d, at) is .Some(span) {
+        let tag_end = std.bytes.find_byte(d, span.0, d.len(), '>')
+        let tag = d[span.0..tag_end]
+        at = span.1
+        let .Some(uri) = attribute(tag, b"href") else { continue }
+        let used = civil_seconds(attribute(tag, b"modified") ?? "")
+        out.push(RecentItem { uri, used, private: find_in(d[span.0..span.1], b"<bookmark:private") is .Some(_) })
+    }
+    out
+}
+
+/// Where the next `<bookmark ...>...</bookmark>` begins and ends.
+priv fn next_bookmark(d: [u8], from: u64) -> Option<(u64, u64)> {
+    let open = b"<bookmark "
+    let .Some(start) = find_in(d[from..d.len()], open) else { return .None }
+    let start = from + start
+    let tag_end = std.bytes.find_byte(d, start, d.len(), '>')
+    if tag_end >= d.len() { return .None }
+    if d[tag_end - 1] == '/' { return .Some((start, tag_end + 1)) }
+    let close = b"</bookmark>"
+    let .Some(end) = find_in(d[tag_end..d.len()], close) else { return .None }
+    .Some((start, tag_end + end + close.len()))
+}
+
+priv fn find_in(d: [u8], what: [u8]) -> Option<u64> {
+    let at: u64 = 0
+    while at + what.len() <= d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), what[0])
+        if at + what.len() > d.len() { return .None }
+        if d[at..at + what.len()].eq(what) { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+/// The value of an attribute, with the XML entities resolved.
+priv fn attribute(tag: [u8], name: [u8]) -> Option<str> {
+    let from: u64 = 0
+    while find_in(tag[from..tag.len()], name) is .Some(i) {
+        let at = from + i
+        from = at + name.len()
+        if at == 0 || tag[at - 1] > ' ' || from + 1 >= tag.len() || tag[from] != '=' { continue }
+        let quote = tag[from + 1]
+        if quote != '"' && quote != '\'' { continue }
+        let end = std.bytes.find_byte(tag, from + 2, tag.len(), quote)
+        return .Some(std.text.from_utf8_lossy(resolve_entities(tag[from + 2..end])))
+    }
+    .None
+}
+priv fn resolve_entities(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '&' { out.push(d[i]); i += 1; continue }
+        let end = std.bytes.find_byte(d, i, d.len(), ';')
+        let name = d[i + 1..std.num.min(end, d.len())]
+        let code: u32 = 0
+        if name.eq(b"amp") { code = '&' } else if name.eq(b"lt") { code = '<' } else if name.eq(b"gt") { code = '>' }
+        else if name.eq(b"quot") { code = '"' } else if name.eq(b"apos") { code = '\'' }
+        else if name.len() > 2 && name[0] == '#' && name[1] == 'x' { code = strata.sys.parse.hex_u64(name[2..name.len()]).to_u32() }
+        else if name.len() > 1 && name[0] == '#' { code = strata.sys.parse.to_u64(name[1..name.len()]).to_u32() }
+        if end >= d.len() || code == 0 { out.push('&'); i += 1; continue }
+        match std.text.Char.check(code) { .Some(c) => { let s = ""; s.push_char(c); out.push_bytes(s) }, .None => {} }
+        i = end + 1
+    }
+    out
+}
+
+/// The list without these items; `.None` when none of them is in it.
+pub fn without_recent(d: [u8], uris: [str]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let at: u64 = 0
+    let any = false
+    while next_bookmark(d, at) is .Some(span) {
+        let tag = d[span.0..std.bytes.find_byte(d, span.0, d.len(), '>')]
+        let gone = match attribute(tag, b"href") { .Some(u) => uris.any(|x| x == u), .None => false }
+        if gone {
+            any = true
+            // The indent before it goes too.
+            let from = span.0
+            while from > at && (d[from - 1] == ' ' || d[from - 1] == '\t') { from -= 1 }
+            if from > at && d[from - 1] == '\n' { from -= 1 }
+            out.push_bytes(d[at..from])
+        } else { out.push_bytes(d[at..span.1]) }
+        at = span.1
+    }
+    if !any { return .None }
+    out.push_bytes(d[at..d.len()])
+    .Some(out)
+}
+
+priv fn load_recent(p: Pipe, id: u64, at: Location, o: LoadOptions, types: Types) needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + o.budget
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err = strata.sys.read_at(strata.sys.AT_FDCWD, recent_file(), mut d)
+    if err != 0 && err != strata.sys.ENOENT { p.tell(.Failed { id, why: Failure.of(err) }); return }
+    let list = Listing.new(at.clone())
+    let loaded = Loaded {}
+    let me = Me.new()
+    let seen: std.Map<Vec<u8>, bool> = std.Map.new()
+    for r in parse_recent(d.view_of()) {
+        if p.stopped() { return }
+        if loaded.count >= o.most || strata.sys.now_ms() >= end { loaded.truncated = true; break }
+        if r.private { continue }
+        let .Some(path) = path_of_uri(r.uri) else { continue }
+        if has_name(seen, path) { continue }
+        seen.insert(path.clone(), true)
+        let c = path.clone()
+        c.push(0)
+        let e = Entry { at: 0, len: 0, kind: .Other }
+        // What was deleted since is left out.
+        if !look_up(strata.sys.AT_FDCWD, c, mut e, me) || !e.filled() || e.has_modified() is .Never { continue }
+        let name = base_name(path)
+        e.set_hidden(name.len() > 0 && name[0] == '.')
+        let _ = list.push(e, name, .Some(Extra { place: .Some(Location.local(path)), uri: r.uri.clone(), used: r.used }))
+        loaded.count += 1
+        loaded.digest = std.u64.wrapping_add(loaded.digest, std.hash.xxh64(path, 0))
+    }
+    list.sort(o.order, types)
+    p.tell(.Batch { id, listing: list })
+    p.tell(.Done { id, loaded })
+}

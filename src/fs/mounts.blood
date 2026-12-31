@@ -1,0 +1,137 @@
+/// The mounted file systems, as `/proc/self/mountinfo` lists them. What a mount can do and which
+/// names it takes is learned by `strata.ops`.
+namespace strata.fs
+
+pub struct Mount {
+    pub id: u64,
+    pub major: u32,
+    pub minor: u32,
+    /// Where it is.
+    pub point: Vec<u8>,
+    /// The folder of the file system that is shown there; `/` unless it is a bind mount.
+    pub root: Vec<u8>,
+    /// Such as `ext4` or `fuse.sshfs`.
+    pub kind: str,
+    /// The device or server.
+    pub source: Vec<u8>,
+    /// Options of the mount and of the file system, with commas.
+    pub options: str,
+}
+
+pub struct Mounts { pub all: Vec<Mount> = [] }
+
+/// Decodes `\040` and the like.
+priv fn octal_unescape(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 3 < d.len() {
+            let v: u32 = 0
+            let ok = true
+            for k in 1..4u64 { let c = d[i + k]; if c < '0' || c > '7' { ok = false } else { v = v * 8 + (c - '0').to_u32() } }
+            if ok && v < 256 { out.push(v.to_u8()); i += 4; continue }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+pub fn Mounts.parse(text: [u8]) -> Mounts {
+    let m = Mounts {}
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), '\n')
+        let line = text[at..end]
+        at = end + 1
+        let f: Vec<(u64, u64)> = []
+        let from: u64 = 0
+        while from <= line.len() {
+            let to = std.bytes.find_byte(line, from, line.len(), ' ')
+            f.push((from, to))
+            from = to + 1
+        }
+        // id parent major:minor root point options [optional...] - kind source options
+        let dash: u64 = 6
+        while dash < f.len() && !(f[dash].1 - f[dash].0 == 1 && line[f[dash].0] == '-') { dash += 1 }
+        if dash + 2 >= f.len() { continue }
+        let dev = line[f[2].0..f[2].1]
+        let colon = std.bytes.find_byte(dev, 0, dev.len(), ':')
+        let options = std.text.from_utf8_lossy(line[f[5].0..f[5].1])
+        if dash + 3 < f.len() { options = "${options},${std.text.from_utf8_lossy(line[f[dash + 3].0..f[dash + 3].1])}" }
+        m.all.push(Mount {
+            id: strata.sys.parse.to_u64(line[f[0].0..f[0].1]),
+            major: strata.sys.parse.to_u64(dev[0..colon]).to_u32(),
+            minor: if colon < dev.len() { strata.sys.parse.to_u64(dev[colon + 1..dev.len()]).to_u32() } else { 0 },
+            root: octal_unescape(line[f[3].0..f[3].1]),
+            point: octal_unescape(line[f[4].0..f[4].1]),
+            kind: std.text.from_utf8_lossy(line[f[dash + 1].0..f[dash + 1].1]),
+            source: octal_unescape(line[f[dash + 2].0..f[dash + 2].1]),
+            options,
+        })
+    }
+    m
+}
+
+pub fn Mounts.read() -> Mounts needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !strata.sys.read_path("/proc/self/mountinfo", mut d) { return Mounts {} }
+    Mounts.parse(d.view_of())
+}
+
+/// The number of the mount that `path` is on; the last one mounted there counts.
+pub fn Mounts.find(m: Mounts, path: [u8]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..m.all.len() {
+        let p = m.all[i].point.view_of()
+        if p.len() >= longest && path_within(path, p) { best = .Some(i); longest = p.len() }
+    }
+    best
+}
+pub fn Mounts.of(m: Mounts, path: [u8]) -> Option<view Mount> from { m } {
+    match m.find(path) { .Some(i) => m.all.get_view(i), .None => .None }
+}
+pub fn Mounts.by_id(m: Mounts, id: u64) -> Option<view Mount> from { m } {
+    for i in 0..m.all.len() { if m.all[i].id == id { return m.all.get_view(i) } }
+    .None
+}
+pub fn Mounts.is_point(m: Mounts, path: [u8]) -> bool { m.all.any(|x| x.point.view_of().eq(path)) }
+/// If something is mounted on a folder directly in `path`.
+pub fn Mounts.has_inside(m: Mounts, path: [u8]) -> bool { m.all.any(|x| x.point.len() > 1 && (parent_path(x.point) ?? "").eq(path)) }
+
+pub fn Mount.has_option(m: Mount, name: str) -> bool {
+    for o in std.text.split(m.options, ",") { if o == name { return true } }
+    false
+}
+
+/// Kernel data that looks like files, such as `/proc`; nothing there is worth searching or adding up.
+pub fn is_pseudo(kind: str) -> bool {
+    kind is "proc" | "sysfs" | "devtmpfs" | "cgroup" | "cgroup2" | "securityfs" | "debugfs" | "tracefs" | "hugetlbfs" | "mqueue"
+        | "bpf" | "pstore" | "configfs" | "fusectl" | "rpc_pipefs" | "nsfs" | "binfmt_misc" | "devpts" | "efivarfs" | "selinuxfs"
+}
+pub fn is_virtual(kind: str) -> bool { is_pseudo(kind) || kind is "tmpfs" | "ramfs" | "overlay" | "autofs" }
+/// A server or a program answers for these, and may not answer at all.
+pub fn is_remote_kind(kind: str) -> bool {
+    std.text.starts_with(kind, "fuse") || kind is "nfs" | "nfs4" | "cifs" | "smb" | "smb2" | "smb3" | "smbfs" | "ncpfs" | "afs" | "afp"
+        | "9p" | "ceph" | "coda" | "davfs" | "glusterfs" | "gfs" | "gfs2" | "lustre" | "ocfs2" | "webdav" | "vboxsf" | "virtiofs"
+}
+/// FUSE programs that show local files in another way.
+priv fn is_local_overlay(kind: str) -> bool {
+    kind is "fuseblk" | "fuse.mergerfs" | "fuse.gocryptfs" | "fuse.encfs" | "fuse.cryfs" | "fuse.securefs" | "fuse.bindfs" | "fuse.fuse-overlayfs"
+        | "fuse.unionfs" | "fuse.unionfs-fuse" | "fuse.mhddfs" | "fuse.squashfuse" | "fuse.archivemount" | "fuse.fuse-zip" | "fuse.ciopfs"
+}
+/// Others change files there without inotify saying so.
+pub fn Mount.is_share(m: Mount) -> bool { is_remote_kind(m.kind) && !is_local_overlay(m.kind) }
+pub fn Mount.is_gvfs(m: Mount) -> bool { m.kind == "fuse.gvfsd-fuse" }
+
+/// Size and free space for everyone, in bytes.
+pub fn usage(path: [u8]) -> Option<(u64, u64)> needs { strata.sys.Sys } {
+    let c = path.to_vec()
+    c.push(0)
+    let v = strata.sys.StatVfs {}
+    let rc = strata.sys.Sys.statvfs(c, mut v) catch { std.os.Errno { .. } => -1i32 }
+    if rc != 0 { return .None }
+    let (size, free) = v.sizes()
+    if size == 0 { .None } else { .Some((size, free)) }
+}

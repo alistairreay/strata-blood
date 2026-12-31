@@ -1,0 +1,69 @@
+/// Whether a folder changed since it was read.
+namespace strata.fs
+
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    pub modified: strata.sys.StatTime = strata.sys.StatTime {},
+    pub changed: strata.sys.StatTime = strata.sys.StatTime {},
+    pub born: strata.sys.StatTime = strata.sys.StatTime {},
+    pub dev: u64 = 0,
+    pub ino: u64 = 0,
+    pub mount: u64 = 0,
+    /// When this was asked, in milliseconds since 1970.
+    pub read_at: i64 = 0,
+    /// Times on this file system can miss a second change within so many milliseconds; 0 if they don't.
+    pub coarse: i64 = 0,
+    /// The program behind the mount answers from memory for so many milliseconds.
+    pub cached: i64 = 0,
+    /// Others may change it without inotify saying so.
+    pub shared: bool = false,
+}
+
+/// How a look at a folder went.
+pub enum Look {
+    Ok(Stamp)
+    /// It isn't there, or isn't a folder any more.
+    Missing
+    NotFolder
+    Denied
+    /// Another error, by its number.
+    Failed(i32)
+}
+
+pub fn Stamp.of(s: strata.sys.Stat, mount: Option<view Mount>, now: i64) -> Stamp {
+    let out = Stamp { modified: s.mtime, changed: s.ctime, dev: s.dev(), ino: s.ino, mount: s.mnt_id, read_at: now }
+    if s.mask & strata.sys.STATX_BTIME != 0 { out.born = s.btime }
+    if mount is .Some(m) {
+        let kind = m.kind
+        if kind is "vfat" | "msdos" | "exfat" | "fuseblk" { out.coarse = 2000 }
+        else if kind is "hfs" | "hfsplus" { out.coarse = 1000 }
+        else if kind == "fuse.sshfs" { out.coarse = 3000; out.cached = 21000 }
+        // exFAT's folders report a birth that changes, and SMB servers make one up.
+        if kind is "exfat" | "cifs" | "smb3" { out.born = strata.sys.StatTime {} }
+        out.shared = m.is_share()
+    }
+    if out.coarse == 0 && s.mtime.nsec == 0 { out.coarse = 1000 }
+    out
+}
+
+/// Another folder is in its place.
+pub fn Stamp.replaced(s: Stamp, old: Stamp) -> bool {
+    if s.dev != old.dev { return true }
+    if s.born != old.born && s.born.sec != 0 && old.born.sec != 0 { return true }
+    // FUSE and FAT number a folder anew when the kernel forgets it.
+    s.ino != old.ino && s.coarse != 2000 && !s.shared
+}
+pub fn Stamp.moved_since(s: Stamp, old: Stamp) -> bool { s.modified != old.modified || s.changed != old.changed || s.replaced(old) }
+
+/// When the clock of the file system surely shows another time than the last change's.
+priv fn Stamp.settles_at(s: Stamp) -> i64 {
+    let t = if s.changed > s.modified { s.changed } else { s.modified }
+    t.sec * 1000 + t.nsec.to_i64() / 1000000 + s.coarse
+}
+/// A change just after this was read might leave the same time.
+pub fn Stamp.may_hide_changes(s: Stamp) -> bool { s.coarse != 0 && s.read_at < s.settles_at() }
+/// After how many milliseconds to compare the names once more, if at all.
+pub fn Stamp.confirm_after(s: Stamp) -> Option<i64> {
+    if s.modified.nsec != 0 || s.changed.nsec != 0 || !s.may_hide_changes() { return .None }
+    .Some(std.num.max(std.num.max(s.settles_at() - s.read_at, 0), s.cached))
+}
