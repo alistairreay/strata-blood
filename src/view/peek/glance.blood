@@ -1,0 +1,191 @@
+/// A look into a folder without opening it: a card beside its row in icons and lists, when the pointer rests on
+/// it or a key asks for it. It lists the first entries.
+namespace strata.view.peek
+
+/// How long the pointer rests on a folder, and how long after it left the folder and the card that goes.
+priv const OPENS: i64 = 500
+priv const CLOSES: i64 = 80
+priv const SLIDES: f64 = 150.0
+priv const CARD: f64 = 256.0
+priv const APART: f64 = 8.0
+priv const ROWS: u64 = 8
+priv const LEAST_ROWS: f64 = 4.0
+
+priv struct Spot {
+    depth: u64
+    id: u32
+    /// The row or tile, and the part of the window that the files are in.
+    row: strata.ui.Box
+    view: strata.ui.Box
+    by_key: bool
+    /// The selection, as it was then: once it is another one the card goes.
+    revision: u64
+}
+
+struct Glance {
+    open: Option<Spot> = .None,
+    /// The folder under the pointer, and since when. After the card was closed the same one has to be left first.
+    rest: Option<(u64, u32)> = .None,
+    since: i64 = 0,
+    spent: bool = false,
+    /// A key asks for the folder with the cursor.
+    wish: bool = false,
+    /// What the rows said in the last pass.
+    over: bool = false,
+    seen: bool = false,
+    left: i64 = 0,
+}
+
+/// Call it in each pass of icons and lists, after `ui.scroll`: how the entries are laid out, and the row under the pointer.
+pub fn folders(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, v: strata.ui.View, l: strata.fs.browser.Layout, under: Option<u64>) {
+    let g = app.win.peek.glance
+    let c: view strata.fs.browser.Column = app.win.tabs[app.win.at].b.columns[depth]
+    let revision = c.sel.revision
+    let to_open: Option<(u64, bool)> = .None
+    // Still there?
+    if g.open is .Some(s) {
+        if s.depth == depth {
+            if c.row_of(s.id) is .Some(row) {
+                let now = s
+                now.row = seen_box(v, l, row)
+                g.seen = now.row.bottom() > v.box.y && now.row.y < v.box.bottom()
+                g.open = .Some(now)
+            }
+        }
+    }
+    if g.wish {
+        g.wish = false
+        if c.cursor_row() is .Some(row) { if c.list.entries[c.rows[row].to_u64()].is_folder() { to_open = .Some((row, true)) } }
+    }
+    if under is .Some(row) {
+        let id = c.rows[row]
+        if c.list.entries[id.to_u64()].is_folder() {
+            if !(g.rest is .Some(r) && r == (depth, id)) { g.rest = .Some((depth, id)); g.since = ui.now; g.spent = false }
+            g.over = true
+            let wait = g.since + OPENS - ui.now
+            if app.saved.now.folder_peeking && !g.spent && !ui.any_open() {
+                if wait > 0 { ui.again_in(wait.to_f64()) } else if to_open is .None { to_open = .Some((row, false)) }
+            }
+        }
+    }
+    let .Some((row, by_key)) = to_open else { app.win.peek.glance = g; return }
+    g.spent = true
+    let id = c.rows[row]
+    let at = c.list.location(id)
+    // A narrow window has no room for it.
+    if v.box.w >= CARD {
+        g.seen = true
+        g.left = 0
+        g.open = .Some(Spot { depth, id, row: seen_box(v, l, row), view: v.box, by_key, revision })
+        app.win.tabs[app.win.at].b.begin_peek(depth, at)
+        ui.again()
+    }
+    app.win.peek.glance = g
+}
+priv fn seen_box(v: strata.ui.View, l: strata.fs.browser.Layout, row: u64) -> strata.ui.Box { let b = l.box_of(row); v.at(b.x, b.y, b.w, b.h) }
+
+/// The folder of a column that a card belongs to: its row is marked.
+pub fn glanced(app: strata.view.App, depth: u64) -> Option<u32> { if app.win.peek.glance.open is .Some(s) { if s.depth == depth { return .Some(s.id) } }; .None }
+
+/// Opens the card of the folder with the cursor, or closes the one that is open.
+fn toggle_glance(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if app.win.peek.glance.open.is_some() { end_glance(mut app) } else { app.win.peek.glance.wish = true }
+    ui.again()
+}
+
+fn end_glance(mut app: strata.view.App) -> bool {
+    if app.win.peek.glance.open is .None { return false }
+    app.win.peek.glance.open = .None
+    app.win.peek.glance.spent = true
+    let _ = app.win.tabs[app.win.at].b.close_peek()
+    true
+}
+
+/// Before the files are declared: closes the card when nothing holds it any more, and draws it over everything.
+fn show_glance(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let g = app.win.peek.glance
+    let (over, seen) = (g.over, g.seen)
+    app.win.peek.glance.over = false
+    app.win.peek.glance.seen = false
+    if !over && g.open is .None { app.win.peek.glance.rest = .None; app.win.peek.glance.spent = false }
+    let .Some(s) = g.open else { return }
+    let t = app.win.tabs[app.win.at]
+    let gone = t.mode == .Columns || !seen || ui.any_open() || s.depth >= t.b.columns.len() || t.b.columns[s.depth].sel.revision != s.revision
+    let .Some(p) = t.b.peek else { app.win.peek.glance.open = .None; app.win.peek.glance.spent = true; return }
+    if gone { let _ = end_glance(mut app); return }
+
+    let l: view strata.ui.Look = ui.look
+    let (high, pad, line, edge) = (l.row_columns, l.xs, l.columns.header_inset, std.num.max(l.columns.edge_width, 1.0))
+    let count = std.num.min(p.column.rows.len(), ROWS)
+    let body = std.num.max(count.to_f64(), LEAST_ROWS) * high + 2.0 * pad
+    let tall = high + edge + body + 2.0
+    // To the right of the row, to its left, or over it.
+    let right = s.row.right() + APART
+    let left = s.row.x - APART - CARD
+    let (x, from): (f64, f64) = if right + CARD <= s.view.right() - APART { (right, -16.0) } else if left >= s.view.x { (left, 16.0) } else { (std.num.max(s.view.right() - APART - CARD, s.view.x), -16.0) }
+    let y = std.num.max(std.num.min(s.row.y, ui.h - APART - tall), APART)
+    let id = strata.ui.id("glance")
+    let k = ui.ease(id.with("in").at(s.id.to_u64()), 1.0, SLIDES, .Out, .Some(0.0))
+    let b = strata.ui.box((x + from * (1.0 - k)).round(), y.round(), CARD, tall)
+    ui.layer(.Popover)
+    let had = ui.fade(k)
+    ui.surface(b, ui.look.layer_01, ui.look.round(9.0))
+    let touch = ui.area(id, b)
+    ui.say(id, .Group, strata.words.t("Folder peek"), b)
+    let inside = b.inset(1.0)
+    let head = inside.cut_top(high, edge)
+    ui.fill(strata.ui.box(head.x, head.bottom(), head.w, edge), strata.ui.color.fade(ui.look.std_border, 0.24))
+    let compact = ui.look.ui_compact
+    let title = head.trim(left: line, right: line)
+    if p.column.busy() { ui.spinner(title.cut_right(ui.look.icon_sm, ui.look.xs), ui.look.icon_sm) }
+    let name = if p.column.list.folder.name() is .Some(n) { std.text.from_utf8_lossy(n) } else { "" }
+    let _ = ui.label(title, name, compact.in_color(ui.look.text_muted), .Start, true)
+    let rows = inside.trim(top: pad, bottom: pad)
+    if count > 0 { for i in 0..count { glance_row(mut ui, mut app.peek.thumbs, p.column.list, p.column.rows[i], rows.cut_top(high)) } }
+    else if p.column.state is .Failed(why) {
+        let st = compact.in_color(ui.look.danger.fg)
+        let c = rows.trim(left: ui.look.md, right: ui.look.md)
+        let first = strata.words.t("Unable to read this directory")
+        let (a, z) = (ui.paragraph_height(c.w, first, st), ui.paragraph_height(c.w, why.message, st))
+        c = c.trim(top: std.num.max((c.h - a - z - ui.look.xxs) / 2.0, 0.0))
+        let _ = ui.paragraph(c.cut_top(a, ui.look.xxs), first, st, align: .Center)
+        let _ = ui.paragraph(c, why.message, st, align: .Center)
+    } else if !p.column.busy() { let _ = ui.label(rows, strata.words.t("This directory is empty"), compact.in_color(ui.look.text_muted), .Center) }
+    let _ = ui.fade(had)
+    ui.c.alpha = had
+    ui.layer_end()
+
+    if touch.clicked {
+        app.win.peek.glance.open = .None
+        app.win.peek.glance.spent = true
+        app.win.tabs[app.win.at].b.commit_peek()
+        ui.again()
+        return
+    }
+    if s.by_key || over || touch.hovered { app.win.peek.glance.left = 0; return }
+    if g.left == 0 { app.win.peek.glance.left = ui.now; ui.again_in(CLOSES.to_f64()) }
+    else if ui.now - g.left >= CLOSES { let _ = end_glance(mut app); ui.again() }
+    else { ui.again_in((g.left + CLOSES - ui.now).to_f64()) }
+}
+
+priv fn glance_row(mut ui: strata.ui.Ui, mut thumbs: Thumbs, list: strata.fs.Listing, id: u32, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let l: view strata.ui.Look = ui.look
+    let (md, small, dim, faint) = (l.icon_md, l.icon_sm, l.collection.hidden_opacity, l.collection.file_icon_opacity)
+    let e = list.entries[id.to_u64()]
+    let folder = e.is_folder()
+    let had = ui.c.alpha
+    if e.hidden() && dim > 0.0 { let _ = ui.fade(dim) }
+    let c = b.trim(left: l.collection.row_inset + l.sm, right: l.collection.row_inset + l.sm)
+    let (ink, gap, accent) = (l.ui_compact.in_color(l.text_base), l.sm, l.icon_accent)
+    let mark = c.cut_left(md, gap).center(md, md)
+    let picture: Option<Thumb> = if folder { .None } else { thumbs.get(list, id, (md * ui.c.scale).round().to_u32(), false) }
+    if picture is .Some(t) { ui.picture(t.place(ui, mark), t.id) }
+    else {
+        let was = if !folder && faint > 0.0 && !e.hidden() { ui.fade(faint) } else { ui.c.alpha }
+        strata.view.files.entry_icon(mut ui, mark, md, strata.view.files.glyph(e, list.name(id)), true)
+        ui.c.alpha = was
+    }
+    if folder { ui.icon(c.cut_right(small, gap), "chevron-right", strata.ui.color.fade(accent, 0.55), small) }
+    let _ = ui.label(c, std.text.from_utf8_lossy(list.name(id)), ink, .Start, true)
+    ui.c.alpha = had
+}

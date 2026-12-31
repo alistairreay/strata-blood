@@ -36,6 +36,8 @@ struct Desk {
     idle: u32 = 0,
     stop: bool = false,
     limit: u32 = 1,
+    /// What is mounted, until a thread has looked at it, and which of the volumes are encrypted ones.
+    mounts: Option<strata.fs.Mounts> = .None,
     private: Vec<Vec<u8>> = [],
     trouble: str = "",
     /// Animations that someone has: their numbers, and those of their files in `activity`. The helper stays for them.
@@ -56,7 +58,11 @@ struct Place {
 
 priv fn Place.end(mut p: Place) needs { strata.sys.Sys } { if p.helper is .Some(h) { h.stop(); p.helper = .None } }
 
+/// Whoever has this looks which volumes are encrypted; the others wait for what comes out.
+struct Seer {}
+
 struct Worker {
+    seer: std.sync.Shared<std.sync.Mutex<Seer>>,
     desk: std.sync.Shared<std.sync.Mutex<Desk>>,
     place: std.sync.Shared<std.sync.Mutex<Place>>,
     bell: i32,
@@ -68,6 +74,7 @@ struct Worker {
 }
 
 pub linear struct Previews {
+    priv seer: std.sync.Shared<std.sync.Mutex<Seer>>,
     priv desk: std.sync.Shared<std.sync.Mutex<Desk>>,
     priv place: std.sync.Shared<std.sync.Mutex<Place>>,
     priv threads: Vec<std.sys.Thread<()>>,
@@ -93,6 +100,7 @@ priv fn processors() -> u32 needs { strata.sys.Sys } { std.num.clamp(strata.sys.
 pub fn Previews.new(move o: Options, move activity: strata.fs.Activity) -> Previews needs { strata.sys.Sys } {
     let limit = if o.workers == 0 { processors() } else { std.num.min(o.workers, 16) }
     Previews {
+        seer: std.sync.Shared.new_mutex(Seer {}),
         desk: std.sync.Shared.new_mutex(Desk { limit, left: Vec.new_linear() }),
         place: std.sync.Shared.new_mutex(Place {}),
         threads: [],
@@ -132,13 +140,14 @@ priv fn Previews.add(mut p: Previews, move t: Task) -> u64 needs { strata.sys.Sy
 }
 
 priv fn Previews.hire(mut p: Previews) needs { strata.sys.Sys, Kernel, std.sys.Threads } {
-    let w = Worker { desk: p.desk.share(), place: p.place.share(), bell: p.bell, ready: p.fd, o: p.o.clone(), activity: p.activity.share(), ring: event_fd(0) }
+    let w = Worker { seer: p.seer.share(), desk: p.desk.share(), place: p.place.share(), bell: p.bell, ready: p.fd, o: p.o.clone(), activity: p.activity.share(), ring: event_fd(0) }
     let options = std.sys.Thread.Options { name: .Some("preview"), stack_bytes: .Some(524288) }
     match std.sys.Thread.spawn(move w, options, { move w => toil(move w) }) {
         .Ok(t) => p.threads.push(move t),
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
-            let Worker { desk, place, activity, ring, .. } = move arg
+            let Worker { seer, desk, place, activity, ring, .. } = move arg
+            std.sync.Shared.release_mutex(move seer)
             activity.release()
             shut(ring)
             std.sync.Shared.with_mutex(desk, { mut d => d.threads -= 1 })
@@ -170,10 +179,13 @@ pub fn Previews.cancel(p: Previews, id: u64) needs { strata.sys.Sys, Kernel } {
 /// the same lock. Where there is no one to end the job, its thread does it.
 priv fn Busy.hang_up(b: Busy) needs { Kernel } { if b.line >= 0 { let _ = sys(.Shutdown, b.line.to_u64(), if b.once { 2 } else { 1 }) } }
 
-/// Where encrypted volumes that are not the home folder's are mounted: thumbnails of files there stay there.
-pub fn Previews.set_private(p: Previews, roots: Vec<Vec<u8>>) {
-    std.sync.Shared.with_mutex(p.desk, { mut d => d.private = roots.clone() })
+/// What is mounted now, at first and whenever it changes. Before the next thumbnail is looked for or kept, a thread
+/// finds out which volumes are encrypted apart from the home folder: thumbnails of files on those stay there.
+pub fn Previews.mounted(p: Previews, m: strata.fs.Mounts) {
+    std.sync.Shared.with_mutex(p.desk, { mut d => d.mounts = .Some(m.clone()); d.kept.clear() })
 }
+/// Where those are, as far as it is known.
+pub fn Previews.private_volumes(p: Previews) -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(p.desk, { mut d => d.private.clone() }) }
 
 /// How many thumbnails may be made at the same time.
 pub fn Previews.set_workers(p: Previews, n: u32) needs { strata.sys.Sys } {
@@ -219,8 +231,9 @@ pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
         for i in 0..d.busy.len() { d.busy[i].gone = true; d.busy[i].hang_up() }
     })
     for _ in 0..p.threads.len() { ring(p.bell) }
-    let Previews { desk, place, threads, bell, fd, activity, .. } = move p
+    let Previews { seer, desk, place, threads, bell, fd, activity, .. } = move p
     activity.release()
+    std.sync.Shared.release_mutex(move seer)
     // A thread that waits for a disk or a server that doesn't answer is left behind.
     let end = strata.sys.now_ms() + 300
     let all = true
@@ -322,7 +335,8 @@ priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
             },
         }
     }
-    let Worker { desk, place, activity, ring, .. } = move w
+    let Worker { seer, desk, place, activity, ring, .. } = move w
+    std.sync.Shared.release_mutex(move seer)
     activity.release()
     shut(ring)
     if last {
@@ -405,8 +419,19 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     .Picture(p.reduced(edge))
 }
 
+priv fn Worker.private(w: Worker) -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(w.seer, { _ =>
+        let news = std.sync.Shared.with_mutex(w.desk, { mut d => std.mem.replace(mut d.mounts, .None) })
+        if news is .Some(m) {
+            let roots = m.encrypted(strata.fs.home())
+            std.sync.Shared.with_mutex(w.desk, { mut d => d.private = roots.clone() })
+        }
+        std.sync.Shared.with_mutex(w.desk, { mut d => d.private.clone() })
+    })
+}
+
 priv fn Worker.shelf(w: Worker, path: [u8], open: i32, dev: u64, create: bool) -> Option<Shelf> needs { strata.sys.Sys, Kernel } {
-    let private = std.sync.Shared.with_mutex(w.desk, { mut d => d.private.clone() })
+    let private = w.private()
     let real = strata.sys.read_link(strata.sys.AT_FDCWD, "/proc/self/fd/$open")
     shelf(w.o.cache, private, path, real, dev, create)
 }

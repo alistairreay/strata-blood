@@ -25,6 +25,14 @@ priv enum Phase {
     Failed
 }
 
+/// That a window asked for a picture: in which pass, how large, and whether only near what is in sight.
+@derive(Copy)
+priv struct Sight { win: u32 = 0, turn: u32 = 0, edge: u32 = 0, near: bool = false }
+
+/// The last pass of a window, and the one before that.
+@derive(Copy)
+priv struct Pass { win: u32, turn: u32, before: u32 }
+
 priv struct Slot {
     key: u64,
     modified: i64,
@@ -39,9 +47,9 @@ priv struct Slot {
     job_edge: u32 = 0,
     job_near: bool = false,
     again: i64 = std.i64.MAX,
-    /// The last pass that asked for it, and whether it was in sight then or only near.
-    seen: u32 = 0,
-    near: bool = false,
+    /// The two windows that asked for it last. A third one that shows the same folder takes the place of the
+    /// first, and then all of them get their pictures a pass later.
+    by: [Sight; 2] = [Sight {}, Sight {}],
     path: Vec<u8> = [],
 }
 
@@ -55,9 +63,12 @@ pub struct Thumbs {
     /// Those that are wanted or asked for.
     open: Vec<u32> = [],
     bytes: u64 = 0,
-    /// Counts passes.
-    turn: u32 = 1,
-    /// Something was asked for since the last `take`.
+    /// Counts the passes of all windows.
+    turn: u32 = 0,
+    passes: Vec<Pass> = [],
+    /// The one that goes on, or was last, among `passes`.
+    here: u64 = 0,
+    /// There was a pass since the last `settle`.
     passed: bool = false,
     /// Of this pass: how many rows were asked for, and how many of them for the first time.
     rows: u32 = 0,
@@ -84,6 +95,46 @@ pub fn Thumbs.new(memory: u64) -> Thumbs {
     Thumbs { budget: std.num.clamp(memory / 64, 12_582_912, 67_108_864), index: std.Map.new(), seed: std.perf.now_ns() | 1 }
 }
 
+/// A pass over a window begins: it will ask for all that it shows.
+fn Thumbs.begin(mut t: Thumbs, win: u32) {
+    t.turn += 1
+    t.passed = true
+    for i in 0..t.passes.len() {
+        if t.passes[i].win != win { continue }
+        t.here = i
+        t.passes[i].before = t.passes[i].turn
+        t.passes[i].turn = t.turn
+        return
+    }
+    t.here = t.passes.len()
+    t.passes.push(Pass { win, turn: t.turn, before: 0 })
+}
+/// A window was closed.
+fn Thumbs.leave(mut t: Thumbs, win: u32) {
+    t.passes.retain { p => p.win != win }
+    t.here = 0
+    t.passed = true
+}
+/// Whether a window showed it in its last pass, or does in the one that goes on.
+priv fn Thumbs.sees(t: Thumbs, s: Sight) -> bool {
+    if s.turn != 0 { for p in t.passes { if p.win == s.win { return s.turn >= p.turn } } }
+    false
+}
+priv fn Thumbs.is_shown(t: Thumbs, s: Slot) -> bool { t.sees(s.by[0]) || t.sees(s.by[1]) }
+priv fn Thumbs.is_near(t: Thumbs, s: Slot) -> bool { !((t.sees(s.by[0]) && !s.by[0].near) || (t.sees(s.by[1]) && !s.by[1].near)) }
+
+/// Notes that this window shows it. Answers how large the picture has to be for all that do.
+priv fn Thumbs.see(mut t: Thumbs, at: u64, edge: u32, near: bool) -> u32 {
+    let now = t.passes[t.here]
+    let by = t.slots[at].by
+    let i: u64 = if by[0].win == now.win { 0 } else if by[1].win == now.win { 1 } else if !t.sees(by[0]) { 0 } else if !t.sees(by[1]) || by[1].turn < by[0].turn { 1 } else { 0 }
+    let last = if by[i].win == now.win { by[i].turn } else { 0 }
+    t.rows += 1
+    if last < now.before { t.fresh += 1 }
+    t.slots[at].by[i] = Sight { win: now.win, turn: now.turn, edge, near }
+    if t.sees(by[1 - i]) { std.num.max(by[1 - i].edge, edge) } else { edge }
+}
+
 @overflow(wrap)
 priv fn mix(h: u64, d: [u8]) -> u64 {
     let out = h
@@ -94,9 +145,9 @@ priv fn mix(h: u64, d: [u8]) -> u64 {
 /// The picture of the entry `e` for a place `edge` pixels of the screen wide and high, or nothing
 /// while there is none: then the row shows its icon. To be called in each pass for each row that is
 /// drawn. `near` for rows that come into sight next.
-pub fn Thumbs.get(mut t: Thumbs, list: strata.fs.Listing, e: u32, edge: u32, near: bool = false) -> Option<Thumb> {
+pub fn Thumbs.get(mut t: Thumbs, list: strata.fs.Listing, e: u32, size: u32, near: bool = false) -> Option<Thumb> {
     let it = list.entries[e.to_u64()]
-    if !t.on || !it.is_file() || !it.filled() { return .None }
+    if t.passes.is_empty() || !t.on || !it.is_file() || !it.filled() { return .None }
     let name = list.name_of(it)
     if !strata.preview.has_thumbnail(name) { return .None }
     let key = mix(mix(t.seed, list.folder.text), name)
@@ -105,7 +156,6 @@ pub fn Thumbs.get(mut t: Thumbs, list: strata.fs.Listing, e: u32, edge: u32, nea
         if x.place is .Some(p) { key = mix(t.seed, p.text) }
         if !x.source.is_empty() { key = mix(t.seed, x.source) }
     }
-    t.passed = true
     let at: u64 = 0
     if t.index.index_of_opt(key) is .Some(i) {
         at = t.index.values_view()[i].to_u64()
@@ -121,10 +171,7 @@ pub fn Thumbs.get(mut t: Thumbs, list: strata.fs.Listing, e: u32, edge: u32, nea
         t.slots[at].held = 0
         if t.slots[at].phase == .Failed { t.slots[at].phase = .Rest }
     }
-    t.rows += 1
-    if t.slots[at].seen + 1 < t.turn { t.fresh += 1 }
-    t.slots[at].seen = t.turn
-    t.slots[at].near = near
+    let edge = t.see(at, size, near)
     if t.slots[at].phase == .Failed && t.slots[at].again <= strata.sys.now_ms() { t.slots[at].phase = .Rest }
     if t.slots[at].held != edge && t.slots[at].phase != .Failed {
         if t.slots[at].phase == .Rest {
@@ -151,18 +198,17 @@ fn Thumbs.settle(mut t: Thumbs, now: i64, mut p: strata.preview.Previews) needs 
         t.fresh = 0
         for i in t.open {
             let s = i.to_u64()
-            if t.slots[s].seen == t.turn { continue }
+            if t.is_shown(t.slots[s]) { continue }
             if t.slots[s].phase == .Asked { p.cancel(t.slots[s].job) }
             t.slots[s].phase = .Rest
         }
         t.close_done()
-        t.turn += 1
         if t.slots.len() > REMEMBERED { t.tidy() }
     }
     if now < t.calm { return }
     for i in t.open {
         let s = i.to_u64()
-        let near = t.slots[s].near
+        let near = t.is_near(t.slots[s])
         let rank = if near { strata.preview.RANK_NEAR } else { strata.preview.RANK_VISIBLE }
         if t.slots[s].phase == .Asked {
             if t.slots[s].job_edge == t.slots[s].edge {
@@ -228,13 +274,10 @@ fn Thumbs.land(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, now: i64, move
     .None
 }
 
-/// Whether the last pass, or the one that goes on, had it.
-priv fn Thumbs.is_shown(t: Thumbs, s: Slot) -> bool { s.seen + 1 >= t.turn }
-
 /// Drops the pictures that were not shown for the longest time.
-priv fn Thumbs.shrink(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, to: u64) {
+fn Thumbs.shrink(mut t: Thumbs, mut all: strata.ui.canvas.Pictures, to: u64) {
     let old: Vec<(u32, u32)> = []
-    for i in 0..t.slots.len() { if t.slots[i].picture is .Some(_) && !t.is_shown(t.slots[i]) { old.push((t.slots[i].seen, i.to_u32())) } }
+    for i in 0..t.slots.len() { if t.slots[i].picture is .Some(_) && !t.is_shown(t.slots[i]) { old.push((std.num.max(t.slots[i].by[0].turn, t.slots[i].by[1].turn), i.to_u32())) } }
     std.slice.sort_by(mut old.view_of_mut(), { a, b => a.0.cmp(b.0) })
     for o in old {
         if t.bytes <= to { break }
@@ -253,7 +296,7 @@ fn Thumbs.tidy(mut t: Thumbs) {
     t.index = std.Map.new()
     t.open.clear()
     while had.try_pop() is .Some(s) {
-        if s.picture is .None && s.seen + 1 < t.turn { continue }
+        if s.picture is .None && !t.is_shown(s) { continue }
         let at = t.slots.len().to_u32()
         let _ = t.index.put(s.key, at)
         if s.phase == .Wanted || s.phase == .Asked { t.open.push(at) }
