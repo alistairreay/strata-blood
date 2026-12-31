@@ -1,0 +1,142 @@
+namespace strata.view.play
+
+priv fn near(a: f64, b: f64, by: f64) -> bool { (a - b).abs() <= by }
+
+test "times are read as minutes and seconds, with hours when there are any" {
+    assert clock(0) == "0:00" && clock(59_900_000) == "0:59" && clock(61 * SECOND) == "1:01"
+    assert clock(3599 * SECOND) == "59:59" && clock(3600 * SECOND) == "1:00:00" && clock(-5) == "0:00"
+}
+
+test "a seek to the end shows the last picture" {
+    assert last_tick(100 * SECOND) == 99_966_666
+    assert last_tick(0) == 0 && last_tick(1) == 0
+}
+
+test "another player goes on where this one was, but not at the very ends" {
+    assert handed_over(40 * SECOND, .Some(100 * SECOND)) is .Some(40_000_000)
+    assert handed_over(SECOND, .Some(100 * SECOND)).is_none() && handed_over(99 * SECOND, .Some(100 * SECOND)).is_none()
+    assert handed_over(99 * SECOND, .None).is_some()
+}
+
+test "decoding starts over only for a place that grew by a good deal" {
+    assert wanted_size(3000.0, 5.0) == (1280, 16)
+    assert outgrown((320, 180), (320, 180), (640, 360))
+    assert !outgrown((320, 180), (320, 180), (330, 186)) && !outgrown((640, 360), (640, 360), (320, 180))
+    // The file has no more than that.
+    assert !outgrown((160, 90), (640, 360), (1280, 720))
+    assert !outgrown((0, 0), (640, 360), (1280, 720))
+}
+
+test "names lose their extension" {
+    assert stem("a song.flac") == "a song" && stem(".hidden") == ".hidden" && stem("plain") == "plain" && stem("a.b.c") == "a.b"
+}
+
+test "the badges of a video" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let d = Details { w: 3840, h: 2160, transfer: "smpte2084", pixels: "yuv420p10le", rate: 23.976, video: "hevc", audio: "eac3", channels: 6, layout: "5.1(side)", captions: 2 }
+    assert badges(d) == ["4K", "HDR10", "10-bit", "24 fps", "HEVC", "E-AC-3 5.1", "CC ×2"]
+    assert badges(Details { w: 1080, h: 1920, pixels: "yuv420p", video: "h264", audio: "aac", channels: 2, captions: 1 }) == ["1080p", "H.264", "AAC Stereo", "CC"]
+    assert badges(Details { w: 320, h: 180, transfer: "arib-std-b67", audio: "pcm_s16le", channels: 1 }) == ["SD", "HLG", "PCM Mono"]
+    assert badges(Details { channels: 4, layout: "quad" }) == ["4 ch"] && badges(Details {}).is_empty()
+} } }
+
+test "the wave rises soon and sinks at once where nothing moves" {
+    let l = Levels {}
+    let now: i64 = 1000
+    l.step(now, false)
+    l.put(2, 0, [1.0f32, 0.5f32])
+    for _ in 0..10 { now += 17; l.step(now, false) }
+    assert l.bar(0, 2) > 0.95 && l.moving()
+    l.sink()
+    l.step(now, true)
+    assert !l.moving() && l.bar(0, 2) == 0.0 && l.bar(1, 2) == 0.0
+}
+
+test "a bar stands for the loudest of its part, and silence is no noise" {
+    let l = Levels {}
+    l.put(4, 0, [0.1f32, 0.4f32, 0.2f32, 0.8f32])
+    l.step(0, true)
+    assert near(l.bar(0, 2), 0.5, 0.001) && l.bar(1, 2) == 1.0 && near(l.bar(5, 8), 0.25, 0.001)
+    l.put(2, 0, [0.004f32, 0.0f32])
+    l.step(0, true)
+    assert near(l.bar(0, 2), 0.1, 0.001)
+}
+
+test "after a loud beat a quieter one is seen" {
+    for ms in [16i64, 8i64] {
+        let b = Bars {}
+        let now: i64 = 1000
+        let _ = b.step(1, [], now)
+        now += ms
+        let _ = b.step(1, [1.0], now)
+        let end = now + 150
+        while now < end { now += ms; let _ = b.step(1, [], now) }
+        assert b.of(0).0 < 0.25
+        now += ms
+        assert b.step(1, [0.25], now) && b.of(0).0 == 0.25 && b.of(0).1 > 0.25
+        let moves = true
+        for _ in 0..(600 / ms) { now += ms; moves = b.step(1, [], now) }
+        assert !moves
+    }
+}
+
+priv fn tone(f: f64, loud: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..WINDOW { out.push((loud * (6.283185307179586 * f * i.to_f64() / 48000.0).sin()).to_f32()) }
+    out
+}
+priv fn loudest(v: Vec<f32>) -> u64 { let at: u64 = 0; for i in 0..v.len() { if v[i] > v[at] { at = i } }; at }
+
+test "tones are found where they belong, as loud as they are" {
+    let a = Analyzer.new()
+    let silence = a.levels(Vec.filled(WINDOW, 0.0f32), 48)
+    assert silence.len() == 48 && silence.all({ v => v == 0.0 })
+    for f in [60.0f64, 440.0, 1000.0, 8000.0] {
+        let v = a.levels(tone(f, 0.5), 48)
+        let to = ((f / 40.0).ln() / 400.0f64.ln() * 48.0).to_i64()
+        let top = loudest(v)
+        assert (top.to_i64() - to).abs() <= 1 && v[top] > 0.8 && v[if to > 24 { 0 } else { 47 }] < 0.2
+    }
+    let loud = a.levels(tone(1000.0, 0.5), 32)
+    let quiet = a.levels(tone(1000.0, 0.02), 32)
+    let at = loudest(loud)
+    assert quiet[at] > 0.0 && quiet[at] < loud[at] - 0.3
+}
+
+test "the cover and the bars take what the controls leave" {
+    // Tall: the cover above, the bars below it.
+    let p = plan(480.0, 640.0, 200.0, 12.0, false)
+    assert !p.wide && p.art == 273.0 && p.spectrum == 143.0
+    // Wide: beside each other. It stays wide until it is taller than wide.
+    let w = plan(800.0, 400.0, 200.0, 12.0, false)
+    assert w.wide && w.art == 308.0 && w.spectrum == 188.0
+    assert !plan(400.0, 400.0, 200.0, 12.0, false).wide && plan(400.0, 400.0, 200.0, 12.0, true).wide
+    // No room for bars, then none for a cover either.
+    assert plan(300.0, 330.0, 200.0, 12.0, false) == Plan { art: 118.0 }
+    assert plan(300.0, 280.0, 200.0, 12.0, false) == Plan {} && plan(0.0, 0.0, 200.0, 12.0, false) == Plan {}
+    assert plan(100.0, 300.0, 200.0, 12.0, false) == Plan { spectrum: 88.0 }
+}
+
+test "a file goes on where it was left, unless that was at its beginning" {
+    let p = Places {}
+    p.keep("/a", 40 * SECOND)
+    p.keep("/b", SECOND)
+    assert p.of("/a") is .Some(40_000_000) && p.of("/b").is_none() && p.of("/c").is_none()
+    for i in 0..127 { p.keep("/$i", 9 * SECOND); let _ = p.of("/a") }
+    assert p.of("/a").is_some() && p.of("/b").is_none() && p.of("/126").is_some()
+    p.forget("/a")
+    assert p.of("/a").is_none()
+}
+
+test "the light follows the picture slowly" {
+    let red: Vec<u32> = Vec.filled(256, 0xffdc2814)
+    let g = Glow {}
+    assert !g.lit() && g.follow(red.view_of(), 16, 16, 1000) && g.lit() && g.color(0, 0) == 0xffdc2814
+    let black: Vec<u32> = Vec.filled(256, 0xff000000)
+    assert !g.follow(black.view_of(), 16, 16, 1050)
+    assert g.follow(black.view_of(), 16, 16, 1100) && g.color(5, 3) == 0xff8f1a0d
+    let p = g.picture(24, 16, 0.1, 0.1)
+    // Clear at its edges, strongest in its middle.
+    assert p[0] >> 24 < 4 && p[8 * 24 + 12] >> 24 == 153
+    g.clear()
+    assert !g.lit()
+}

@@ -1,0 +1,127 @@
+/// The spectrum: how loud each range of tones is right now, and bars that jump up with it and fall.
+namespace strata.view.play
+
+/// How many samples are looked at, of so many in a second.
+pub const WINDOW: u64 = 2048
+priv const RATE: f64 = 48000.0
+priv const LOWEST: f64 = 40.0
+priv const HIGHEST: f64 = 16000.0
+priv const FLOOR: f64 = -62.0
+priv const CEILING: f64 = -6.0
+
+/// Tables and room for the transform, made once.
+pub struct Analyzer {
+    priv bell: Vec<f32>,
+    priv cos: Vec<f32>,
+    priv sin: Vec<f32>,
+    /// Where each sample goes at first.
+    priv place: Vec<u32>,
+    priv re: Vec<f32>,
+    priv im: Vec<f32>,
+}
+
+pub fn Analyzer.new() -> Analyzer {
+    let a = Analyzer { bell: [], cos: [], sin: [], place: [], re: Vec.filled(WINDOW, 0.0), im: Vec.filled(WINDOW, 0.0) }
+    let turn = 6.283185307179586 / WINDOW.to_f64()
+    for i in 0..WINDOW {
+        let at = i.to_f64() * turn
+        a.bell.push((0.5 - 0.5 * at.cos()).to_f32())
+        if i < WINDOW / 2 { a.cos.push(at.cos().to_f32()); a.sin.push((0.0 - at.sin()).to_f32()) }
+        let (r, k): (u64, u64) = (0, i)
+        for _ in 0..11 { r = r << 1 | k & 1; k = k >> 1 }
+        a.place.push(r.to_u32())
+    }
+    a
+}
+
+/// The levels of `count` bands from low to high tones, 0 to 1, of the `WINDOW` samples in `heard`. The
+/// power of a band is summed up: so a usual mixture of tones looks flat.
+pub fn Analyzer.levels(mut a: Analyzer, heard: [f32], count: u64) -> Vec<f32> {
+    for i in 0..WINDOW {
+        let to = a.place[i].to_u64()
+        a.re[to] = if i < heard.len() { heard[i] * a.bell[i] } else { 0.0 }
+        a.im[to] = 0.0
+    }
+    a.transform()
+    let scale = 4.0 / WINDOW.to_f64() * 4.0 / WINDOW.to_f64()
+    let bins = WINDOW.to_f64() / RATE
+    let step = ((HIGHEST / LOWEST).ln() / std.num.max(count, 1).to_f64()).exp()
+    let low = LOWEST * bins
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        let high = low * step
+        let sum = 0.0
+        for bin in (low + 0.5).floor().to_u64()..std.num.min((high + 0.5).ceil().to_u64(), WINDOW / 2) {
+            let (re, im) = (a.re[bin].to_f64(), a.im[bin].to_f64())
+            sum += (re * re + im * im) * scale * std.num.max(std.num.min(high, bin.to_f64() + 0.5) - std.num.max(low, bin.to_f64() - 0.5), 0.0)
+        }
+        out.push(std.num.clamp((10.0 * (sum + 0.000000000001).log10() - FLOOR) / (CEILING - FLOOR), 0.0, 1.0).to_f32())
+        low = high
+    }
+    out
+}
+
+/// The fast Fourier transform, in place.
+priv fn Analyzer.transform(mut a: Analyzer) {
+    let half: u64 = 1
+    while half < WINDOW {
+        let stride = WINDOW / 2 / half
+        for k in 0..half {
+            let (c, s) = (a.cos[k * stride], a.sin[k * stride])
+            let even = k
+            while even < WINDOW {
+                let odd = even + half
+                let (x, y) = (a.re[odd], a.im[odd])
+                let (re, im) = (x * c - y * s, x * s + y * c)
+                let (u, v) = (a.re[even], a.im[even])
+                a.re[odd] = u - re
+                a.im[odd] = v - im
+                a.re[even] = u + re
+                a.im[even] = v + im
+                even = odd + half
+            }
+        }
+        half *= 2
+    }
+}
+
+// ---- bars
+
+const BARS_LEAST: u64 = 12
+const BARS_MOST: u64 = 96
+
+/// How many bars a width holds.
+fn bars_in(w: f64, bar: f64, gap: f64) -> u64 { std.num.clamp(std.num.max((w + gap) / (bar + gap), 0.0).floor().to_u64(), BARS_LEAST, BARS_MOST) }
+
+@derive(Copy)
+priv struct Bar { level: f64 = 0.0, cap: f64 = 0.0, hold: f64 = 0.0, speed: f64 = 0.0 }
+
+/// Bars that are at once as high as they shall be and then fall, and caps that stay for a moment.
+pub struct Bars { priv all: Vec<Bar> = [], priv at: i64 = 0 }
+
+/// Goes on to `now`. Without levels the bars fall. True while anything still moves.
+fn Bars.step(mut b: Bars, count: u64, levels: Vec<f32>, now: i64) -> bool {
+    let past = std.num.clamp(now - b.at, 0, 250).to_f64() / 1000.0
+    b.at = now
+    if b.all.len() != count {
+        let n = b.all.len()
+        let had = std.mem.take(mut b.all)
+        for i in 0..count { b.all.push(if n == 0 { Bar {} } else { had[i * n / count] }) }
+    }
+    let moves = false
+    for i in 0..count {
+        let to = if levels.is_empty() { 0.0 } else { levels[i * levels.len() / count].to_f64() }
+        let x = b.all[i]
+        x.level = if to >= x.level { to } else { std.num.max(x.level - 6.5 * past, to) }
+        if x.level >= x.cap { x.cap = x.level; x.hold = 0.12; x.speed = 0.0 } else if x.hold > 0.0 { x.hold -= past } else {
+            x.speed += 8.0 * past
+            x.cap = std.num.max(x.cap - x.speed * past, x.level)
+        }
+        if x.cap > 0.002 { moves = true } else { x.cap = 0.0; x.level = 0.0 }
+        b.all[i] = x
+    }
+    moves
+}
+fn Bars.len(b: Bars) -> u64 { b.all.len() }
+/// A bar's height and that of its cap, 0 to 1.
+fn Bars.of(b: Bars, i: u64) -> (f64, f64) { (b.all[i].level, b.all[i].cap) }
