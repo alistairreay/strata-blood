@@ -1,0 +1,204 @@
+/// The integrations: what there is of them, what is done with them, and which ones the page shows.
+/// `strata.desktop.providers` keeps them; it reads the disk, so all of that is asked of `Hands`.
+namespace strata.view.settings
+
+/// What can be done with one. Afterwards all of them are read again.
+enum Tending { Look, Install { entry: strata.desktop.providers.Entry }, Enable { id: str, on: bool }, Remove { id: str } }
+fn Tending.id(d: Tending) -> str { match d { .Look => "", .Install { entry } => entry.id.clone(), .Enable { id, .. } => id.clone(), .Remove { id } => id.clone() } }
+
+/// What a thread found, and why the deed failed if it did.
+struct Stock {
+    shelf: strata.desktop.providers.Shelf,
+    /// By their ids: how wide and high, and the pixels as the screen has them.
+    pictures: Vec<(str, i32, i32, Vec<u32>)> = [],
+    why: str = "",
+}
+fn stock(d: Tending) -> Stock needs { strata.sys.Sys } {
+    let root = strata.desktop.providers.providers_folder()
+    let why = ""
+    match d {
+        .Look => {},
+        .Install { entry } => { let _: Vec<u8> = entry.install(root) catch { strata.desktop.Refused { why: w } => { why = w; [] } } },
+        .Enable { id, on } => strata.desktop.providers.set_enabled(root, id, on) catch { strata.desktop.Refused { why: w } => { why = w } },
+        .Remove { id } => strata.desktop.providers.remove(root, id) catch { strata.desktop.Refused { why: w } => { why = w } },
+    }
+    let shelf = strata.desktop.providers.Shelf.read(root)
+    let pictures: Vec<(str, i32, i32, Vec<u32>)> = []
+    for e in shelf.entries { if e.0.picture() is .Some(d) { if pixels_of(d) is .Some(p) { pictures.push((e.0.id.clone(), p.0, p.1, p.2.clone())) } } }
+    for s in shelf.strangers { if s.png is .Some(d) { if pixels_of(d) is .Some(p) { pictures.push((s.id.clone(), p.0, p.1, p.2.clone())) } } }
+    Stock { shelf, pictures, why }
+}
+/// Artwork is at most 256 by 256; anything larger isn't looked at.
+priv fn pixels_of(png: [u8]) -> Option<(i32, i32, Vec<u32>)> {
+    if !strata.desktop.providers.is_picture(png) { return .None }
+    let i = image.decode(png, image.Caps { max_pixels: 65_536, max_chunks: 4096 }) catch { _ => return .None }
+    let out: Vec<u32> = Vec.with_capacity(i.pixels.len() / 4)
+    for k in 0..i.pixels.len() / 4 {
+        let a = i.pixels[k * 4 + 3].to_u32()
+        let word = a << 24
+        for n in 0..3u32 { word |= (i.pixels[k * 4 + n.to_u64()].to_u32() * a + 127) / 255 << (16 - n * 8) }
+        out.push(word)
+    }
+    .Some((i.w.to_i32(), i.h.to_i32(), out))
+}
+
+/// One of them, whoever brings it. `entry` is there when the catalog has it.
+struct Offer {
+    id: str,
+    name: str,
+    version: Option<str> = .None,
+    about: str = "",
+    category: strata.desktop.providers.Category = .Other,
+    supported: bool = true,
+    state: strata.desktop.providers.Installed = .ByHand,
+    on: bool = true,
+    entry: Option<strata.desktop.providers.Entry> = .None,
+    /// Everything it is found by, folded.
+    words: str = "",
+}
+fn Offer.is_here(o: Offer) -> bool { o.state is .Yes { .. } | .ByHand }
+fn Offer.has_update(o: Offer) -> bool { o.state is .Yes { update: true, .. } }
+/// What is asked before it is removed; nothing when the catalog could bring all of it back.
+fn Offer.last_word(o: Offer) -> str {
+    match o.state {
+        .ByHand => "This copy was not installed from the catalog. Its folder is deleted.",
+        .Yes { modified: true, .. } => "The installed copy has local changes that are deleted with it.",
+        _ => "",
+    }
+}
+fn offers_of(s: strata.desktop.providers.Shelf) -> Vec<Offer> needs { strata.sys.Sys } {
+    let out: Vec<Offer> = []
+    for e in s.entries { out.push(Offer { id: e.0.id.clone(), name: e.0.name(), version: e.0.version.clone(), about: e.0.description(), category: e.0.category, supported: e.0.supported, state: e.1, on: e.2, entry: .Some(e.0.clone()) }) }
+    for s in s.strangers { out.push(Offer { id: s.id.clone(), name: s.name.clone(), on: s.enabled }) }
+    for i in 0..out.len() {
+        let o = out[i].clone()
+        out[i].words = fold("${o.name} ${o.about} ${o.id} ${strata.words.t(o.category.label())} ${if o.entry is .Some(e) { e.maintainer.clone() } else { "" }}")
+    }
+    out
+}
+
+/// What is known of them, for all windows.
+struct Shop {
+    known: bool = false,
+    all: Vec<Offer> = [],
+    pictures: Vec<(str, u32, f64, f64)> = [],
+    system: Option<strata.desktop.Packages> = .None,
+    /// What each one of the catalog needs, once that was looked for.
+    needs: Vec<(str, Vec<(strata.desktop.providers.Requirement, bool)>)> = [],
+    /// The questions that count: the last look, and the last one after what is needed.
+    asked: u32 = 0,
+    checking: u32 = 0,
+    busy: Vec<(u32, str)> = [],
+    /// Why something failed, by id.
+    told: Vec<(str, str)> = [],
+    /// Commands that were started in a terminal, with why that failed.
+    ran: Vec<(str, Option<str>)> = [],
+    /// The command that was copied, and until when its button says so.
+    copied: str = "",
+    until: i64 = 0,
+    /// See `providers_changed`.
+    changed: bool = false,
+}
+fn Shop.is_busy(s: Shop, id: str) -> bool { s.busy.any(|b| b.1 == id) }
+fn Shop.why(s: Shop, id: str) -> str { for t in s.told { if t.0 == id { return t.1.clone() } }; "" }
+fn Shop.needs_of(s: Shop, id: str) -> Option<Vec<(strata.desktop.providers.Requirement, bool)>> { for n in s.needs { if n.0 == id { return .Some(n.1.clone()) } }; .None }
+
+/// What one window's page has.
+struct Stall {
+    /// They were looked for since the dialog opened.
+    seen: bool = false,
+    typed: str = "",
+    /// All, those that are installed, or those with an update.
+    which: u64 = 0,
+    category: Option<strata.desktop.providers.Category> = .None,
+    /// Those that were installed when the page first had the list lead it for as long as the dialog
+    /// is open, so that no row moves away from below the pointer.
+    leading: Option<Vec<str>> = .None,
+    open: Vec<str> = [],
+    /// What waits for an answer.
+    sure: Vec<(str, Doubt)> = [],
+    /// Where the keyboard was when something was done with one, and which row that was.
+    back: Option<(str, u64, strata.ui.Id)> = .None,
+    /// How high each row was when it was drawn last.
+    highs: Vec<(str, f64)> = [],
+}
+fn Stall.high(s: Stall, id: str) -> f64 { for h in s.highs { if h.0 == id { return h.1 } }; 0.0 }
+fn Stall.grow(mut s: Stall, id: str, high: f64) { s.highs.retain { h => h.0 != id }; s.highs.push((id.clone(), high)) }
+@derive(Copy, Eq)
+enum Doubt { Replace, Remove }
+fn Stall.doubt(s: Stall, id: str) -> Option<Doubt> { for d in s.sure { if d.0 == id { return .Some(d.1) } }; .None }
+
+struct Listed { rows: Vec<u64> = [], per: [u64; 4] = [0; 4] }
+/// The ones the page shows, in their order, and how many each category would. When all of the
+/// settings are searched, it's just what is installed.
+fn listed(all: Vec<Offer>, s: Stall, searching: bool) -> Listed {
+    let words: Vec<str> = []
+    if !searching { for w in std.text.split_whitespace(fold(s.typed)) { words.push(w.clone()) } }
+    let keys: Vec<(str, u64)> = []
+    let per: [u64; 4] = [0; 4]
+    for i in 0..all.len() {
+        let o = all[i]
+        if (searching || s.which == 1) && !o.is_here() || !searching && s.which == 2 && !o.has_update() { continue }
+        if !words.all(|w| o.words.contains(w)) { continue }
+        for k in 0..4 { if strata.desktop.providers.CATEGORIES[k] == o.category { per[k] += 1 } }
+        if !searching && s.category is .Some(c) { if c != o.category { continue } }
+        let leads = if s.leading is .Some(l) { l.contains(o.id) } else { o.is_here() }
+        keys.push(("${if leads { "0" } else { "1" }}${fold(o.name)}\0${o.id}", i))
+    }
+    keys.sort_by(|a, b| a.0.cmp(b.0))
+    let out = Listed { per }
+    for k in keys { out.rows.push(k.1) }
+    out
+}
+
+/// Does something, and looks at all of them again.
+fn tend(mut app: strata.view.App, move d: Tending) needs { strata.sys.Sys, std.sys.Threads } {
+    let id = d.id()
+    if !id.is_empty() {
+        if app.settings.shop.is_busy(id) { return }
+        app.settings.shop.told.retain { t => t.0 != id }
+        app.win.settings.dialog.stall.sure.retain { s => s.0 != id }
+    }
+    let job = app.settings.hands.ask(.Tend { deed: move d })
+    if job == 0 { return }
+    app.settings.shop.asked = job
+    if !id.is_empty() { app.settings.shop.busy.push((job, id)) }
+}
+/// Forgets what was said and looks anew. `whole` also asks again for what they need.
+fn look_again(mut app: strata.view.App, whole: bool) needs { strata.sys.Sys, std.sys.Threads } {
+    app.settings.shop.told = []
+    app.settings.shop.ran = []
+    app.settings.shop.copied = ""
+    if whole {
+        app.settings.shop.needs = []
+        app.settings.shop.changed = true
+        app.win.settings.dialog.stall.sure = []
+        app.win.settings.dialog.stall.back = .None
+    }
+    tend(mut app, .Look)
+}
+/// Whether the providers of files have to be loaded again; says so once.
+fn providers_changed(mut app: strata.view.App) -> bool { std.mem.replace(mut app.settings.shop.changed, false) }
+
+fn hear_stock(mut ui: strata.ui.Ui, mut app: strata.view.App, job: u32, move s: Stock) needs { strata.sys.Sys, std.sys.Threads } {
+    let Stock { shelf, pictures, why } = move s
+    let id = ""
+    for b in app.settings.shop.busy { if b.0 == job { id = b.1.clone() } }
+    app.settings.shop.busy.retain { b => b.0 != job }
+    if !id.is_empty() { if why.is_empty() { app.settings.shop.changed = true } else { app.settings.shop.told.push((id, why)) } }
+    // An older look at them.
+    if job != app.settings.shop.asked { return }
+    for p in app.settings.shop.pictures { ui.c.pictures.drop(p.1) }
+    app.settings.shop.pictures = []
+    for (name, w, h, words) in move pictures { app.settings.shop.pictures.push((name, ui.c.pictures.add(w, h, move words), w.to_f64(), h.to_f64())) }
+    app.settings.shop.all = offers_of(shelf)
+    app.settings.shop.system = shelf.system
+    app.settings.shop.known = true
+    let unknown: Vec<strata.desktop.providers.Entry> = []
+    for e in shelf.entries { if app.settings.shop.needs_of(e.0.id) is .None { unknown.push(e.0.clone()) } }
+    if !unknown.is_empty() { app.settings.shop.checking = app.settings.hands.ask(.Needs { entries: move unknown }) }
+}
+
+/// Commands of this page are numbered from here, those of Diagnostics below.
+const SHOP: u64 = 1000
+fn Shop.heard_of(mut s: Shop, row: u64, why: str) { if row - SHOP < s.ran.len() { s.ran[row - SHOP].1 = .Some(why.clone()) } }
