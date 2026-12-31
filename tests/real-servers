@@ -1,0 +1,107 @@
+#!/bin/sh
+# Runs the tests of src/remote/real_tests.blood against a real OpenSSH and a real Samba server:
+#
+#   tests/real-servers
+#
+# Needs root, and Ubuntu or Debian: the servers' packages are fetched with apt, checked by it and only unpacked,
+# into ~/.cache/strata-real-servers. The servers run in mount, network and process namespaces of their own: they can't be
+# reached from outside and end with this script, the account they know (root, "secret") exists only there, and nothing of this machine
+# is changed. OpenSSH doesn't ask about the keys of a loopback address, so they listen on 10.9.9.1.
+set -eu
+here=$(cd "$(dirname "$0")/.." && pwd)
+base=${XDG_CACHE_HOME:-$HOME/.cache}/strata-real-servers
+root=$base/root
+libs=$root/usr/lib/$(gcc -print-multiarch 2>/dev/null || echo "$(uname -m)-linux-gnu")
+
+if [ "${1:-}" != inside ]; then
+    [ "$(id -u)" = 0 ] || { echo "tests/real-servers: only root can make the namespaces" >&2; exit 2; }
+    if [ ! -x "$root/usr/sbin/smbd" ]; then
+        rm -rf "$base/debs" "$root"; mkdir -p "$base/debs" "$root"
+        (cd "$base/debs" && apt-get -q download openssh-server openssh-client openssh-sftp-server libwrap0 samba samba-common samba-common-bin \
+            python3-samba python3-ldb python3-tdb python3-talloc tdb-tools)
+        for d in "$base"/debs/*.deb; do dpkg-deb -x "$d" "$root"; done
+    fi
+    work=$(mktemp -d /tmp/strata-real-XXXXXX)
+    trap 'rm -rf "$work"' EXIT
+    unshare -m -n -p -f --kill-child --mount-proc sh "$0" inside "$work"
+    exit
+fi
+
+work=$2
+mkdir "$work/bin" "$work/served" "$work/smb"
+for d in private lock state cache pid ncalrpc; do mkdir "$work/smb/$d"; done
+
+/usr/bin/env python3 -I - <<'P'
+import fcntl, socket, struct
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def address(name, a): return struct.pack("16sH2s4s8x", name, socket.AF_INET, b"\0\0", socket.inet_aton(a))
+fcntl.ioctl(s, 0x8916, address(b"lo", "127.0.0.1"))                # SIOCSIFADDR
+fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"lo", 0x49))       # SIOCSIFFLAGS: up, loopback, running
+fcntl.ioctl(s, 0x8916, address(b"lo:1", "10.9.9.1"))
+P
+
+mount -t tmpfs tmpfs /run
+mkdir /run/sshd
+{ cat /etc/passwd; echo 'sshd:x:110:65534::/run/sshd:/usr/sbin/nologin'; } > "$work/passwd"
+printf 'root:%s:19000:0:99999:7:::\nsshd:!:19000::::::\n' "$(openssl passwd -6 secret)" > "$work/shadow"
+chmod 600 "$work/shadow"
+mount --bind "$work/passwd" /etc/passwd
+mount --bind "$work/shadow" /etc/shadow
+# Samba lists its shares with programs that it looks for here.
+mount -t overlay -o "lowerdir=$root/usr/libexec:/usr/libexec" overlay /usr/libexec
+
+run() { LD_LIBRARY_PATH="$libs:$libs/samba" "$@"; }
+run "$root/usr/bin/ssh-keygen" -q -t ed25519 -N "" -f "$work/host"
+run "$root/usr/bin/ssh-keygen" -q -t ed25519 -N "opensesame" -f "$work/key"
+cat > "$work/sshd.conf" <<C
+Port 2222
+ListenAddress 10.9.9.1
+HostKey $work/host
+AuthorizedKeysFile $work/key.pub
+UsePAM no
+PermitRootLogin yes
+StrictModes no
+PidFile none
+Subsystem sftp internal-sftp
+C
+# GVfs calls "ssh", which would use the keys in root's own home.
+cat > "$work/ssh.conf" <<C
+UserKnownHostsFile $work/known
+GlobalKnownHostsFile /dev/null
+IdentityFile $work/identity
+IdentitiesOnly yes
+C
+cat > "$work/bin/ssh" <<C
+#!/bin/sh
+LD_LIBRARY_PATH=$libs exec $root/usr/bin/ssh -F $work/ssh.conf "\$@"
+C
+chmod +x "$work/bin/ssh"
+cat > "$work/smb.conf" <<C
+[global]
+workgroup = WORKGROUP
+server role = standalone server
+smb ports = 445
+interfaces = 10.9.9.1/32
+bind interfaces only = yes
+private dir = $work/smb/private
+lock directory = $work/smb/lock
+state directory = $work/smb/state
+cache directory = $work/smb/cache
+pid directory = $work/smb/pid
+ncalrpc dir = $work/smb/ncalrpc
+passdb backend = smbpasswd:$work/smb/smbpasswd
+log file = $work/smb/log
+load printers = no
+disable spoolss = yes
+[share]
+path = $work/served
+read only = no
+C
+printf 'secret\nsecret\n' | run "$root/usr/bin/smbpasswd" -c "$work/smb.conf" -s -a root > "$work/said" 2>&1
+
+run "$root/usr/sbin/sshd" -D -e -f "$work/sshd.conf" 2> "$work/sshd.log" &
+run "$root/usr/sbin/smbd" -F -s "$work/smb.conf" --debug-stdout -d 1 > "$work/smbd.log" 2>&1 &
+sleep 2
+
+cd "$here"
+PATH="$work/bin:$PATH" STRATA_REAL="$work" blood test src/remote/real_tests.blood

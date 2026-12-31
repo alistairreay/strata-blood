@@ -1,0 +1,161 @@
+/// SFTP and SMB with real servers, which `tests/real-servers` starts; without it these tests do nothing.
+namespace strata.remote
+
+/// Answers what is asked, one after the other: a password, "0" for the first choice, "x" to give up.
+/// Returns what was asked and how it ended, in short.
+priv fn talk(mut d: Devices, at: str, answers: Vec<str>) -> str needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
+    let op = d.connect(uri(at))
+    let out = ""
+    let s = Seen {}
+    let n: u64 = 0
+    loop {
+        s.list = []
+        let _ = s.until(mut d, { _, list => ended(list) || question(list).is_some() })
+        if question(s.list) is .Some(p) { match p {
+            .SignIn(q) => { out.push(if q.secret is .Passphrase { "phrase" } else { "password" }); out.push(if q.error == "" { " " } else { "! " }) },
+            .Question { kind, .. } => out.push(if kind is .HostKey { "key " } else { "question " }),
+            _ => out.push("another "),
+        } }
+        if ended(s.list) { return "$out${if opened(s.list) != "" { "opened" } else { failure(s.list) }}" }
+        if question(s.list).is_none() || n == answers.len() { return "$out..." }
+        let a = answers[n].clone()
+        n += 1
+        if a == "0" { d.reply(op, .Choice(0), 0); continue }
+        if a == "x" { d.reply(op, .Abort, 0); continue }
+        d.reply(op, .SignIn { user: "root", domain: "WORKGROUP", password: std.bytes.of_str(a), remember: .Never }, 0)
+    }
+}
+
+priv fn leave(mut d: Devices) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
+    let s = Seen {}
+    for r in d.rows(Shown {}) {
+        if !r.network { continue }
+        let _ = d.disconnect(r, "server", strata.sys.now_ms())
+        return s.until(mut d, { d, list => { let gone = ended(list); for r in d.rows(Shown {}) { gone = gone && !r.network }; gone } }) && failure(s.list) == ""
+    }
+    false
+}
+
+/// What everyone does with files, in the empty folder `at`, which is `there` on this machine.
+priv fn use_files(at: str, there: str, mine: str, links: bool) needs { strata.sys.Sys, std.sys.Threads, Glib, strata.ops.Files, std.tasks.Tasks, strata.ops.Calls } {
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let tree = "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    fill(mine)
+    let _ = strata.sys.child.run(["touch", "-d", "2020-02-03 04:05:06", "$mine/one.txt"])
+    let o = does(w, .Skip, copying(["$mine/one.txt", "$mine/tree"], at))
+    assert o.why == "" && o.good() && made(o) == "one.txt tree "
+    assert tree_of(there) == tree
+    assert strata.sys.child.run(["date", "-r", "$there/one.txt", "+%F %T"]) == "2020-02-03 04:05:06\n"
+    o = does(w, .KeepBoth, copying(["$mine/one.txt"], at))
+    assert o.why == "" && made(o) == "one (1).txt "
+    let _ = strata.sys.replace_file("$mine/one.txt", "new")
+    o = does(w, .Replace, copying(["$mine/one.txt"], at))
+    assert o.why == "" && tree_of(there).contains(" one.txt=new ")
+    o = does(w, .Skip, .Delete { items: [place("$at/one (1).txt")] })
+    assert o.why == ""
+
+    // Within the server, and back to where it was.
+    o = does(w, .Skip, .Folder { parent: place(at), name: "New", exact: true })
+    assert o.why == "" && made(o) == "New "
+    o = does(w, .Skip, copying(["$at/tree"], "$at/New"))
+    assert o.why == "" && tree_of("$there/New") == "tree/(deep/(ü #1=three) two=two)"
+    o = does(w, .Skip, copying(["$at/one.txt"], "$at/New", true))
+    assert o.why == "" && !strata.sys.exists("$there/one.txt") && strata.sys.exists("$there/New/one.txt")
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Move }, again: false })
+    assert o.why == "" && strata.sys.exists("$there/one.txt") && !strata.sys.exists("$there/New/one.txt")
+    o = does(w, .Skip, .Rename { at: place("$at/New"), name: "Neü" })
+    assert o.why == "" && made(o) == "Neü "
+    o = does(w, .Skip, .Rename { at: place("$at/Neü"), name: "tree" })
+    assert o.why == "“tree” already exists"
+
+    // More than one part, and unchanged.
+    let _ = strata.sys.child.run(["sh", "-c", "head -c 9000001 /dev/urandom > $mine/big"])
+    o = does(w, .Skip, copying(["$mine/big"], at))
+    assert o.why == ""
+    o = does(w, .Skip, copying(["$at/big", "$at/tree"], "$mine/back", true))
+    assert o.why.contains("No such file") // The folder isn't there.
+    strata.sys.make_dirs("$mine/back")
+    o = does(w, .Skip, copying(["$at/big", "$at/tree"], "$mine/back", true))
+    assert o.why == "" && !strata.sys.exists("$there/big") && !strata.sys.exists("$there/tree")
+    assert strata.sys.child.run(["sh", "-c", "cmp $mine/big $mine/back/big && echo same"]) == "same\n"
+    if links {
+        let _ = strata.sys.child.run(["ln", "-s", "../else", "$mine/back/tree/link"])
+        o = does(w, .Skip, copying(["$mine/back/tree"], at, true))
+        assert strata.sys.child.run(["readlink", "$there/tree/link"]) == "../else\n"
+        assert o.why == "" && !strata.sys.exists("$mine/back/tree")
+    }
+    w.drop()
+}
+
+test "a real SSH server" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let real = strata.sys.env("STRATA_REAL")
+    if real == "" { return }
+    let dir = "$real/ssh"
+    let there = "$real/served/ssh"
+    strata.sys.make_dirs(dir)
+    strata.sys.make_dirs(there)
+    let .Some(stage) = strata.bus.Stage.start(dir) else { assert false; return }
+    enter(stage, dir)
+    let d = Devices.start(stage.address, Places { system_bus: stage.address.clone() })
+    let at = "sftp://root@10.9.9.1:2222$there"
+    assert talk(mut d, at, ["x"]) == "key "
+    assert talk(mut d, at, ["0", "x"]) == "key password "
+    assert talk(mut d, at, ["wrong", "secret"]) == "password password! opened"
+    use_files(at, there, "$dir/mine", true)
+
+    let f = Files.new(stage.address)
+    let c = Came {}
+    let _ = strata.sys.child.run(["sh", "-c", "chmod 640 $there/one.txt; ln -s one.txt $there/to; mkfifo $there/pipe"])
+    let _ = f.load(uri(at), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == ""
+    assert c.names() == "Neü/ one.txt:3 pipe:0 to:3 tree/ "
+    let _ = f.learn(uri("$at/one.txt"))
+    assert c.until(mut f, { list => told_of(list).is_some() })
+    let .Some(x) = told_of(c.list) else { assert false; return }
+    assert x.owner == "" && x.size == .Some(3) && x.mode is .Some(m) && m % 512 == 416
+    c.list = []
+    let _ = f.load(uri("$at/none"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "missing No such file or folder"
+    f.close()
+
+    assert leave(mut d)
+    let _ = strata.sys.child.run(["install", "-m", "600", "$real/key", "$real/identity"])
+    assert talk(mut d, at, ["wrong", "opensesame"]) == "phrase phrase! opened"
+    assert leave(mut d)
+    // Another key than before.
+    let _ = strata.sys.child.run(["sh", "-c", "sed -i \"s#ssh-ed25519 .*#$(cut -d' ' -f1,2 $real/key.pub)#\" $real/known"])
+    assert talk(mut d, at, []) == "Unable to connect|The remote computer’s host key could not be verified. Confirm its fingerprint with the server administrator before trying again."
+    assert talk(mut d, "sftp://root@10.9.9.1:2223/", []) == "Unable to connect|The host refused the connection. Check the service and port."
+    d.close()
+    stage.stop()
+} } } }
+
+test "a real Samba server" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let real = strata.sys.env("STRATA_REAL")
+    if real == "" { return }
+    let dir = "$real/samba"
+    let there = "$real/served/samba"
+    strata.sys.make_dirs(dir)
+    strata.sys.make_dirs(there)
+    let .Some(stage) = strata.bus.Stage.start(dir) else { assert false; return }
+    enter(stage, dir)
+    let d = Devices.start(stage.address, Places { system_bus: stage.address.clone() })
+    let at = "smb://root@10.9.9.1/share"
+    assert talk(mut d, at, ["x"]) == "password "
+    assert talk(mut d, at, ["wrong", "secret"]) == "password password! opened"
+    use_files("$at/samba", there, "$dir/mine", false)
+    assert leave(mut d)
+
+    // The shares of a server are a folder, too.
+    assert talk(mut d, "smb://root@10.9.9.1/", ["secret"]) == "password opened"
+    let f = Files.new(stage.address)
+    let c = Came {}
+    let _ = f.load(uri("smb://root@10.9.9.1/"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "" && c.names().contains("share")
+    f.close()
+    d.close()
+    stage.stop()
+} } } }

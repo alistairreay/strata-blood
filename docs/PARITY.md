@@ -65,17 +65,17 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 
 ## Remote places and devices (src/remote)
 
-"Stand-in" is a small UDisks2, Secret Service or polkit of `tests/`; no real disk, phone, Samba or SSH server was there.
+"Stand-in" is a small UDisks2, Secret Service or polkit of `tests/`; no real disk or phone was there. `tests/real-servers` runs OpenSSH and Samba.
 
 - [x] Devices: disks and volumes in GVfs's order, grouped by drive, disks of the system from fstab, shares last, how full they are, what is hidden. With GVfs's own monitor on a stand-in for UDisks2
 - [x] Mounting, unmounting, ejecting and switching off, with the programs that keep a device busy, and what is still being written. Same stand-in
 - [x] Encrypted volumes: unlocking with a passphrase, a wrong one, locking, forgetting the saved one. Same stand-in
 - [x] Formatting what can be taken out: file systems, labels, quick or whole. Same stand-in
 - [~] Phones and cameras: rows, one folder for all photos, addresses as KDE writes them. Only tested with made-up answers of GVfs, never with a device
-- [x] Connecting to servers: names, passwords, domains, anonymous, a password typed with the address, signing in again after a mistake, the warning about connections that aren't encrypted, disconnecting. With real WebDAV and FTP servers
-- [~] The same for SMB, SFTP, FTPS, WebDAV over HTTPS, AFP and NFS: the addresses, keys, certificates and messages are tested, but no such server was tried
+- [x] Connecting to servers: names, passwords, domains, anonymous, a password typed with the address, signing in again after a mistake, the warning about connections that aren't encrypted, disconnecting; keys of SSH servers, passphrases, certificates. With real SFTP, SMB, WebDAV and FTP servers, the last two also over TLS
+- [~] The same for AFP and NFS: the addresses and messages are tested, but no such server was tried
 - [x] Folders on servers: listed in parts, refreshed, watched where the server tells of changes, slow and silent servers. With real WebDAV and FTP servers
-- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links left out where there are none. Tested with real WebDAV and FTP servers, but the windows still refuse it: src/view/act has to call it
+- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out. Tested with real SFTP, SMB, WebDAV and FTP servers, but the windows still refuse it: src/view/act has to call it
 - [~] Renaming, new files and folders, deleting and the trash on servers, undo and redo. The same: tested, not called yet
 - [~] The size of folders, the owner, type and free space of things on servers. Tested; Properties doesn't ask yet
 - [~] Files fetched for previews: at most 64 MB (films 256 MB), four at a time, readable for their user only, removed afterwards. Tested; the preview panel doesn't ask yet

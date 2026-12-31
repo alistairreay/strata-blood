@@ -3,13 +3,15 @@
 both for GVfs. `servers.py DIR` serves DIR/files to user "me" with the password "secret", writes the ports to DIR/ports
 and what it was asked to DIR/asked. While DIR/slow exists, files arrive slowly; while DIR/stuck exists,
 nothing is answered. While DIR/cut exists, the connection ends in the middle of a file; while DIR/edit exists, a file
-is changed as soon as it was read."""
+is changed as soon as it was read. With a certificate and its key in DIR/cert.pem the first is WebDAV over HTTPS, and FTP
+takes AUTH TLS."""
 import base64
 import http.server
 import os
 import shutil
 import socket
 import socketserver
+import ssl
 import sys
 import threading
 import time
@@ -20,6 +22,10 @@ from xml.sax.saxutils import escape
 DIR = sys.argv[1]
 ROOT = os.path.join(DIR, "files")
 USER, WORD = "me", "secret"
+TLS = None
+if os.path.exists(os.path.join(DIR, "cert.pem")):
+    TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    TLS.load_cert_chain(os.path.join(DIR, "cert.pem"))
 LOG = open(os.path.join(DIR, "asked"), "a", buffering=1)
 
 
@@ -192,8 +198,12 @@ class Ftp(socketserver.StreamRequestHandler):
     def data(self, work):
         self.say("150 go")
         c, _ = self.listener.accept()
+        if self.private:
+            c = TLS.wrap_socket(c, server_side=True)
         with c:
             work(c)
+            if self.private:
+                c.unwrap()
         self.say("226 done")
 
     def send(self, c, at):
@@ -227,7 +237,8 @@ class Ftp(socketserver.StreamRequestHandler):
         known = None
         since = None
         self.say("220 files")
-        for line in self.rfile:
+        self.private = False
+        while line := self.rfile.readline():
             line = line.decode(errors="surrogateescape").rstrip("\r\n")
             verb, _, arg = line.partition(" ")
             verb = verb.upper()
@@ -241,6 +252,14 @@ class Ftp(socketserver.StreamRequestHandler):
                 known = USER if good else None
                 since = good
                 self.say("230 in" if good else "530 Login incorrect")
+            elif verb == "AUTH" and TLS:
+                self.say("234 go on")
+                self.connection = TLS.wrap_socket(self.connection, server_side=True)
+                self.rfile = self.connection.makefile("rb")
+                self.wfile = self.connection.makefile("wb", buffering=0)
+            elif verb in ("PBSZ", "PROT") and TLS:
+                self.private = verb == "PROT" and arg == "P"
+                self.say("200 ok")
             elif verb == "QUIT":
                 self.say("221 bye")
                 return
@@ -303,6 +322,8 @@ class Ftp(socketserver.StreamRequestHandler):
 
 os.makedirs(ROOT, exist_ok=True)
 dav = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dav)
+if TLS:
+    dav.socket = TLS.wrap_socket(dav.socket, server_side=True)
 socketserver.ThreadingTCPServer.daemon_threads = True
 ftp = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Ftp)
 threading.Thread(target=ftp.serve_forever, daemon=True).start()

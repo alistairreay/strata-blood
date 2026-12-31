@@ -63,6 +63,7 @@ nothing from `omacam-blood`: it is GPL, this program is MIT.
     tools/test-armv7 src/fs           # the same on 32-bit ARM under qemu: once for all that calls C
     tools/pair my.sh                  # does the same in the port and the original: pictures side by side
     OPT=0 tools/build                 # to try things: a quarter of the time, names where it ends
+    tests/real-servers                # connecting and copying with a real SSH and Samba server, as root
     tools/build                       # release build into out/strata
     tools/build armv7                 # the same for ARMv7, and a smoke test under qemu
 
