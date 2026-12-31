@@ -1,0 +1,89 @@
+#!/bin/bash
+# tools/pair SCRIPT [PROGRAM]: does the same things in the port and in the original, each in a headless
+# Sway of its own, and puts their pictures side by side: the port on the left.
+#
+# SCRIPT is Bash. It starts the program with `start [PLACE]` ($home is a home of its own with a few
+# files) and has these helpers:
+#   key [ctrl+]KEY...   keys by their names in xkbcommon: Down, Return, F2, ctrl+shift+n, comma
+#   txt TEXT            typed
+#   move X Y, click [BUTTON] (0 left, 1 right, 2 middle), drag X Y X Y, wheel NOTCHES
+#   shot                the next picture
+#   files               what is in the home, to see that both did the same
+#   titles              the windows, and which has the keyboard
+# Everything written goes into NAME.txt and oNAME.txt, whose differences are shown at the end.
+#
+# ORIGINAL is the original's program, PAIR_DIR where all of it goes, SIZE the screen: 1280x800.
+# Needs sway, grim, wtype, dbus-run-session and Python with Pillow.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+script=$(realpath "$1"); port=$(realpath "${2:-$here/out/strata}")
+original=${ORIGINAL:-/opt/strata-orig/strata-1.5.1-x86_64-unknown-linux-gnu/strata}
+D=${PAIR_DIR:-${TMPDIR:-/tmp}/strata-pair}; mkdir -p "$D"; D=$(cd "$D" && pwd)
+name=$(basename "$script" .sh)
+
+run() {
+    local n=$1 prog=$2 home=$D/home-$1 dir=$D/run-$1
+    [ -d "$dir" ] && "$here/tools/quit" "$dir" || true
+    rm -rf "${D:?}/home-$n" "${D:?}/run-$n"; rm -f "$D/$n"-[0-9]*.png
+    mkdir -m 700 "$dir"; mkdir -p "$home"/{Documents/reports,Pictures,Music,Downloads}
+    for i in 1 2 3 4 5; do echo "text $i" > "$home/Documents/note$i.txt"; done
+    printf '# Title\n\nSome *text*.\n' > "$home/Documents/read.md"
+    echo 'print("hi")' > "$home/Documents/reports/a.py"
+    python3 -c "
+from PIL import Image
+for i, c in enumerate(((200, 60, 60), (60, 160, 90), (60, 90, 200))): Image.new('RGB', (640, 400), c).save('$home/Pictures/p%d.png' % i)
+Image.radial_gradient('L').resize((800, 500)).convert('RGB').save('$home/Pictures/sky.jpg')"
+    find "$home" -exec touch -d '2026-01-02 03:04:05' {} +
+    local W=${SIZE:-1280x800}
+    cat > "$D/$n.inner" <<IN
+home=$home; cd "\$home"; n=0
+# A keyboard that comes and goes needs a moment until the program has taken it up.
+key() { for k in "\$@"; do a=(); while [[ \$k == *+?* ]]; do a+=(-M "\${k%%+*}"); k=\${k#*+}; done; wtype -s 120 "\${a[@]}" -k "\$k" -s 40; sleep .12; done; }
+txt() { wtype -s 120 -d 15 "\$1" -s 40; sleep .15; }
+point() { echo "\$*" >&9; }
+move() { point m \$1 \$2; sleep .1; }
+click() { point d \${1:-0}; sleep .06; point u \${1:-0}; sleep .1; }
+drag() { move \$1 \$2; point d 0; for i in 1 2 3 4 5 6 7 8; do move \$((\$1 + (\$3 - \$1) * i / 8)) \$((\$2 + (\$4 - \$2) * i / 8)); done; sleep .2; point u 0; sleep .1; }
+wheel() { for i in \$(seq \${1#-}); do if [ \$1 -lt 0 ]; then point w -1; else point w 1; fi; sleep .05; done; }
+shot() { sleep .3; n=\$((n + 1)); grim "$D/$n-\$n.png"; }
+files() { (cd "\$home" && find . \( -path ./.config -o -path ./.cache -o -path ./.state -o -path '*/gvfs-metadata' \) -prune -o -printf '%y %P %s\n' | grep -v '^d' | sort); }
+titles() { swaymsg -t get_tree | python3 -c '
+import json, sys
+def walk(n):
+    if n.get("pid") and n.get("name"): print("window", n["name"], "(keyboard)" if n["focused"] else "")
+    for c in n.get("nodes", []) + n.get("floating_nodes", []): walk(c)
+walk(json.load(sys.stdin))'; }
+exec 9> >(VW=${W%x*} VH=${W#*x} exec "$here/tools/pointer"); sleep .3; move 1 1
+start() { "$prog" "\$@" > "$D/$n.log" 2>&1 & sleep 2.5; }
+. "$script"
+swaymsg exit 2> /dev/null
+IN
+    printf 'output HEADLESS-1 resolution %s\ndefault_border none\nexec bash %s > %s 2>&1\n' "$W" "$D/$n.inner" "$D/$n.txt" > "$D/$n.sway"
+    env -u DISPLAY -u WAYLAND_DISPLAY HOME="$home" XDG_RUNTIME_DIR="$dir" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share" \
+        XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.state" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1 \
+        timeout "${LIMIT:-90}" dbus-run-session -- sway -c "$D/$n.sway" > "$D/$n.sway.log" 2>&1 || true
+    "$here/tools/quit" "$dir" || true
+}
+run "$name" "$port"
+run "o$name" "$original"
+python3 - "$D" "$name" <<'PY'
+import sys, os, glob
+from PIL import Image
+D, n = sys.argv[1:]
+ks = sorted(int(os.path.basename(p)[len(n) + 1:-4]) for p in glob.glob(f'{D}/{n}-[0-9]*.png'))
+for old in glob.glob(f'{D}/{n}-pair*.png'): os.remove(old)
+for part in range(0, len(ks), 3):
+    rows = []
+    for k in ks[part:part + 3]:
+        two = [Image.open(p).convert('RGB') for p in (f'{D}/{n}-{k}.png', f'{D}/o{n}-{k}.png') if os.path.exists(p)]
+        rows.append([p.resize((800, 800 * p.height // p.width), Image.LANCZOS) for p in two])
+    o = Image.new('RGB', (1610, sum(r[0].height + 6 for r in rows)), (255, 0, 255))
+    y = 0
+    for r in rows:
+        for c, p in enumerate(r): o.paste(p, (c * 810, y))
+        y += r[0].height + 6
+    o.save(f'{D}/{n}-pair{part // 3}.png'); print(f'{D}/{n}-pair{part // 3}.png')
+PY
+if grep -E 'blood trap|panicked' -A9 "$D/$name.log"; then echo "the port ended"; fi
+sed -i "s|home-o$name|home-$name|g" "$D/o$name.txt"
+diff "$D/$name.txt" "$D/o$name.txt" && echo "both wrote the same" || true
