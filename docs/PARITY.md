@@ -15,7 +15,7 @@ written of them is on the branch named:
 ## Files and folders (src/fs)
 
 - [x] Places as paths of bytes or URIs, also names that aren't UTF-8; `file://`, `~` and what other programs send; credentials never shown
-- [x] Folders read on threads, the first rows at once, with kinds, sizes, times and links; hidden files and `.hidden`; limits of entries and time; folders that don't answer are said to be slow and hold up nothing else
+- [x] Folders read on threads, the first rows at once, with kinds, sizes, times and links; hidden files and `.hidden`; limits of entries and time; folders that don't answer are said to be slow and given up after 10 seconds, and links that lead to a dead server hold up neither their folder, its size nor a search
 - [x] Order by name (numbers by value, accents and capitals as the original), size, type, extension, times, dimensions, duration; folders first; the filter with several words, one wrong letter and `*`
 - [x] Changes of a folder as they happen (inotify): gathered, renames kept together, a storm of changes read anew, folders that are deleted, renamed or mounted over
 - [x] What a folder holds in all: size, files and folders, with limits of time and depth, without `/proc` and the like
@@ -68,7 +68,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 ## Settings, keys and desktop integration (src/desktop)
 
 - [x] Settings: the file with its values, rules and unknown keys, changes from outside while it runs, tabs of the last time, folder views, icons and colours of items
-- [~] Folder settings kept on an encrypted volume: written and read, but nothing finds out which volumes are encrypted yet
+- [~] Folder settings kept on an encrypted volume: written and read; `src/fs` finds out which volumes are encrypted, but nothing passes it on yet
 - [x] Keys: every command with its keys in both maps, own keys from the settings file, matching a press, sequences, problems of a key, labels and the list of shortcuts
 - [x] Themes: files of one's own written, changed and deleted (choosing and following them is with the settings in src/view)
 - [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
