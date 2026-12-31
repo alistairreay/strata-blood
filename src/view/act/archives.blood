@@ -1,0 +1,285 @@
+/// Archives: packing items into one, and unpacking one or several. Their operations run like all
+/// others; here is what is asked before, what their cards say, and what is done when they are over.
+namespace strata.view.act
+
+// ---- packing
+
+/// Asks for a name and a format. False when there is nothing to pack.
+fn ask_packing(mut app: strata.view.App, s: Scene) -> bool needs { strata.sys.Sys } {
+    if s.items.is_empty() { return false }
+    if s.items.any(|i| i.at.remote) { flash_if_modal(mut app, "Can’t compress these items"); return true }
+    let to = s.items[0].at.parent() ?? s.at.clone()
+    let n = app.ask.ask(s.tab, .Pack(strata.view.ask.Pack { items: asked_items(s.items) }))
+    app.act.asked.push((n, .Pack { tab: s.tab, items: places_of(s.items), to }))
+    true
+}
+/// Only the 10xer mode says why a key does nothing.
+priv fn flash_if_modal(mut app: strata.view.App, why: str) needs { strata.sys.Sys } {
+    if app.keys.map == strata.desktop.keys.Map.Tenxer { strata.view.find.flash(mut app, strata.words.t(why)) }
+}
+
+priv fn format_of(f: strata.view.ask.Format) -> strata.ops.Format { match f { .Zip => .Zip, .SevenZ => .SevenZ, .TarGz => .Tar(.Gzip), .Tar => .Tar(.Plain) } }
+
+fn begin_packing(mut app: strata.view.App, tab: u64, move items: Vec<strata.fs.Location>, move to: strata.fs.Location, move a: strata.view.ask.Archive, now: i64) needs { strata.sys.Sys } {
+    let strata.view.ask.Archive { name, format, password } = move a
+    if app.act.desk.in_front(tab) { strata.view.ask.wipe(mut password); say_busy(mut app, tab); return }
+    let paths: Vec<Vec<u8>> = []
+    for i in items { paths.push(i.text.clone()) }
+    let work: Work = .Pack { items: paths, to: to.text.clone(), name, format: format_of(format), password }
+    queue(mut app, Order { tab, kind: .Pack, work, items, place: place_text(app, to), to: .Some(to), reveal: true }, now)
+}
+
+/// Makes the archive, on the thread of its operation. Whether to replace one that has the name is asked first.
+fn pack_up(items: Vec<Vec<u8>>, to: Vec<u8>, name: str, format: strata.ops.Format, move password: Vec<u8>, bins: strata.ops.Bins) -> strata.ops.Report needs { strata.ops.Files, strata.ops.Job, std.tasks.Tasks, strata.sys.Sys } {
+    let whole = "$name${format.ending()}"
+    let path = strata.ops.join_path(to, std.bytes.of_str(whole))
+    // Another choice than these two never touches what is there.
+    let choice: strata.ops.Choice = .Skip
+    if (try strata.ops.Files.stat(strata.ops.CWD, path, false)) is .Ok(there) {
+        let side = strata.ops.Side { path: path.clone(), kind: there.kind, size: there.size, mtime: there.mtime }
+        choice = strata.ops.Job.ask(strata.ops.Question { coming: side.clone(), there: side, mergeable: false, replaceable: true, more: 0 }).what
+        if choice != .Replace && choice != .KeepBoth { strata.view.ask.wipe(mut password); return strata.ops.Report { left: items.clone(), cancelled: true } }
+    }
+    let secret: Option<Vec<u8>> = if password.is_empty() { .None } else { .Some(password) }
+    let r = strata.ops.pack(items, to, std.bytes.of_str(name), format, secret, choice, bins)
+    forget_secret(secret)
+    r
+}
+fn forget_secret(move secret: Option<Vec<u8>>) { if move secret is .Some(p) { strata.view.ask.wipe(mut p) } }
+
+// ---- unpacking
+
+/// Archives that are unpacked one after another, and what came of them so far. One report is given
+/// when the last is done.
+struct Unpacking {
+    id: u64,
+    tab: u64,
+    /// Where all goes; else each goes beside its archive.
+    to: Option<strata.fs.Location> = .None,
+    /// That folder is shown afterwards, if the tab still shows the one it was chosen in.
+    chosen_in: Option<strata.fs.Location> = .None,
+    /// Archives go to the trash once all that is in them is out.
+    remove: bool = false,
+    rest: Vec<Item>,
+    all: u64,
+    /// The one that is unpacked, or waits for its password.
+    now: Option<Item> = .None,
+    started: u64 = 0,
+    /// Its card stays from one archive to the next.
+    card: u64 = 0,
+    good: u64 = 0,
+    /// What came out, and where.
+    out: Vec<(strata.fs.Location, Vec<strata.fs.Location>)> = [],
+    /// Those that can go.
+    done: Vec<Item> = [],
+    /// Archives with why they weren't unpacked.
+    failed: Vec<(str, str)> = [],
+    report: strata.ops.Report = strata.ops.Report {},
+}
+/// More failures are only counted.
+priv const FAILURES: u64 = 8
+
+/// The next archive and the folder for it.
+fn Unpacking.next(mut u: Unpacking) -> Option<(Item, strata.fs.Location)> needs { strata.sys.Sys } {
+    while !u.rest.is_empty() {
+        let one = u.rest.try_remove(0) ?? break
+        u.started += 1
+        u.now = .Some(one.clone())
+        if u.place_for(one) is .Some(t) { return .Some((one, t)) }
+        u.failed.push((one.name, strata.words.t("This archive has no parent directory.")))
+    }
+    u.now = .None
+    .None
+}
+
+fn Unpacking.place_for(u: Unpacking, one: Item) -> Option<strata.fs.Location> { if u.to is .Some(t) { return .Some(t.clone()) }; one.at.parent() }
+
+/// One is done, or couldn't be.
+fn Unpacking.heard(mut u: Unpacking, move r: strata.ops.Report, to: strata.fs.Location) needs { strata.sys.Sys } {
+    let .Some(one) = std.mem.replace(mut u.now, .None) else { return }
+    if !r.good() { u.failed.push((one.name, with_report(r.why, r))); return }
+    u.good += 1
+    let made: Vec<strata.fs.Location> = []
+    for p in r.made { made.push(place_of(p)) }
+    if !made.is_empty() { u.out.push((to.clone(), made)) }
+    if u.remove && came_out(r) { u.done.push(one) }
+    u.report.renamed.append_move(r.renamed)
+    u.report.skipped.append_move(r.skipped)
+    u.report.kept.append_move(r.kept)
+}
+/// Nothing in the archive was left out.
+fn came_out(r: strata.ops.Report) -> bool { r.good() && r.skipped.is_empty() && r.kept.is_empty() && r.left.is_empty() }
+
+/// What is selected afterwards: all that went where the last one did.
+fn Unpacking.results(u: Unpacking) -> Option<(strata.fs.Location, Vec<strata.fs.Location>)> {
+    if u.out.is_empty() { return .None }
+    let to = u.out[u.out.len() - 1].0.clone()
+    let all: Vec<strata.fs.Location> = []
+    for (at, made) in u.out { if at == to { for m in made { all.push(m.clone()) } } }
+    .Some((to, all))
+}
+
+/// Which archives weren't unpacked and what the others left behind; empty when all is well.
+fn Unpacking.says(u: Unpacking) -> str needs { strata.sys.Sys } {
+    let out = ""
+    if u.all == 1 && !u.failed.is_empty() { out = u.failed[0].1.clone() } else {
+        for i in 0..std.num.min(u.failed.len(), FAILURES) { if i > 0 { out.push("\n\n") }; out.push("• ${strata.words.quoted(u.failed[i].0)}\n${u.failed[i].1}") }
+        if u.failed.len() > FAILURES { out.push("\n\n"); out.push(strata.words.count("more_items", u.failed.len() - FAILURES)) }
+    }
+    with_report(out, u.report).trim().clone()
+}
+
+/// The archives that a command is about, or why it can't be done.
+priv fn archives_of(s: Scene, one: bool) -> Result<Vec<Item>, str> {
+    if one && s.items.len() > 1 { return .Err("Extract one archive at a time") }
+    if s.items.is_empty() { return .Err("Nothing to extract") }
+    if s.items.all(|i| i.is_archive()) { return .Ok(s.items.clone()) }
+    .Err(if s.items.len() == 1 { "Not an archive" } else { "Can’t extract these items" })
+}
+
+/// "Extract here", of all that is selected.
+fn unpack_here(mut app: strata.view.App, s: Scene, remove: bool, now: i64) -> bool needs { strata.sys.Sys } {
+    match archives_of(s, false) {
+        .Ok(all) => unpack(mut app, s.tab, all, .None, remove, false, now),
+        .Err(why) => flash_if_modal(mut app, why),
+    }
+    true
+}
+/// "Extract to folder…", of one.
+fn ask_unpack_to(mut app: strata.view.App, s: Scene, remove: bool) -> bool needs { strata.sys.Sys } {
+    let .Ok(all) = archives_of(s, true) else { return true }
+    let one = all[0].clone()
+    let start = one.at.parent() ?? app.home.clone()
+    let n = app.ask.ask(s.tab, .Place(strata.view.ask.Place { title: strata.words.t("Extract to"), button: strata.words.t(if remove { "Extract here and delete" } else { "Extract here" }), start, summary: one.name.clone() }))
+    app.act.asked.push((n, .Place { tab: s.tab, purpose: .Unpack { archive: one, remove } }))
+    true
+}
+/// The one archive that the 10xer mode asks a folder for; without one it is said why.
+pub fn archive_commanded(mut app: strata.view.App) -> Option<Item> needs { strata.sys.Sys } {
+    let .Some(s) = scene_commanded(app) else { return .None }
+    match archives_of(s, true) { .Ok(all) => .Some(all[0].clone()), .Err(why) => { flash_if_modal(mut app, why); .None } }
+}
+
+/// Unpacks them one after another. `goes`: the folder was chosen for this, and is shown afterwards.
+fn unpack(mut app: strata.view.App, tab: u64, move items: Vec<Item>, to: Option<strata.fs.Location>, remove: bool, goes: bool, now: i64) needs { strata.sys.Sys } {
+    if app.act.desk.in_front(tab) || app.act.unpackings.any(|u| u.tab == tab) { say_busy(mut app, tab); return }
+    let .Some(t) = tab_at(app, tab) else { return }
+    let here: Option<strata.fs.Location> = if goes { here_in(app, t) } else { .None }
+    app.act.last_unpacking += 1
+    let id = app.act.last_unpacking
+    app.act.unpackings.push(Unpacking { id, tab, to: to.clone(), chosen_in: here, remove, all: items.len(), rest: items })
+    next_archive(mut app, id, now)
+}
+priv fn here_in(app: strata.view.App, t: u64) -> Option<strata.fs.Location> { if app.win.tabs[t].b.here() is .Some(l) { .Some(l.to_owned()) } else { .None } }
+priv fn unpacking_at(app: strata.view.App, id: u64) -> Option<u64> {
+    for i in 0..app.act.unpackings.len() { if app.act.unpackings[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn next_archive(mut app: strata.view.App, id: u64, now: i64) needs { strata.sys.Sys } {
+    let .Some(at) = unpacking_at(app, id) else { return }
+    if app.act.unpackings[at].next() is .Some((one, to)) { begin_unpacking(mut app, at, one, to, .None, now) } else { end_unpacking(mut app, id, now) }
+}
+
+priv fn begin_unpacking(mut app: strata.view.App, at: u64, one: Item, to: strata.fs.Location, move password: Option<Vec<u8>>, now: i64) needs { strata.sys.Sys } {
+    let (id, tab, card) = (app.act.unpackings[at].id, app.act.unpackings[at].tab, app.act.unpackings[at].card)
+    let title = unpacking_title(app.act.unpackings[at].started, app.act.unpackings[at].all)
+    let o = Order { tab, kind: .Unpack, work: .Unpack { archive: one.at.text.clone(), to: to.text.clone(), password }, items: [one.at.clone()], to: .Some(to.clone()), place: place_text(app, to), batch: id }
+    if card != 0 && app.win.act.dock.at(card) is .Some(c) {
+        let next = archive_card(o, card, now)
+        next.title = title
+        next.shows_at = app.win.act.dock.cards[c].shows_at
+        app.win.act.dock.cards[c] = next
+        app.act.desk.waiting.push((card, o))
+        return
+    }
+    queue(mut app, o, now)
+    app.act.unpackings[at].card = app.act.cards
+    if app.win.act.dock.at(app.act.cards) is .Some(c) { app.win.act.dock.cards[c].title = title }
+}
+/// "Extracting archive 2 of 5"
+fn unpacking_title(n: u64, all: u64) -> str needs { strata.sys.Sys } {
+    if all < 2 { return strata.words.t("Processing archive…") }
+    strata.words.t2("Extracting archive %{current} of %{total}", "current", strata.words.integer(n), "total", strata.words.integer(all))
+}
+
+/// The operation for one archive has ended.
+fn have_unpacked(mut app: strata.view.App, j: Job, move r: strata.ops.Report, now: i64) needs { strata.sys.Sys } {
+    let id = j.order.batch
+    let .Some(at) = unpacking_at(app, id) else { drop_card(mut app, j.card); return }
+    if r.password != .No && app.act.unpackings[at].now is .Some(one) && tab_at(app, j.order.tab) is .Some(_) {
+        let (name, tab) = (one.name.clone(), j.order.tab)
+        drop_card(mut app, j.card)
+        app.act.unpackings[at].card = 0
+        let n = app.ask.ask(tab, .Password(strata.view.ask.Password { name, wrong: r.password == .Wrong }))
+        app.act.asked.push((n, .Unlock { tab, batch: id }))
+        return
+    }
+    if r.cancelled {
+        // What came out before stays, and so do its archives.
+        let before = app.act.unpackings[at].says()
+        let _ = app.act.unpackings.try_remove(at)
+        drop_card(mut app, j.card)
+        let text = with_report(cancelled_text(r.done.len(), r.failed.len(), r.left.len()), r)
+        trouble(mut app, j.order.tab, strata.words.t("Operation cancelled"), if before.is_empty() { text } else { "$text\n\n$before" })
+        return
+    }
+    if j.order.to is .Some(to) { app.act.unpackings[at].heard(r, to) }
+    next_archive(mut app, id, now)
+}
+
+/// A password was typed, or the prompt was closed: then this archive and those that wait are given up.
+fn unlocked(mut app: strata.view.App, id: u64, move a: strata.view.ask.Answer, now: i64) needs { strata.sys.Sys } {
+    let .Some(at) = unpacking_at(app, id) else { return }
+    let .Password(secret) = move a else { end_unpacking(mut app, id, now); return }
+    let .Some(one) = app.act.unpackings[at].now.clone() else { return }
+    let .Some(to) = app.act.unpackings[at].place_for(one) else { return }
+    begin_unpacking(mut app, at, one, to, .Some(secret), now)
+}
+
+/// Never began, as its tab is gone or its card was closed.
+fn forget_unpacking(mut app: strata.view.App, id: u64) { if unpacking_at(app, id) is .Some(at) { let _ = app.act.unpackings.try_remove(at) } }
+
+/// Shows what came out, throws away the archives that are done with, and tells what went wrong.
+priv fn end_unpacking(mut app: strata.view.App, id: u64, now: i64) needs { strata.sys.Sys } {
+    let .Some(at) = unpacking_at(app, id) else { return }
+    let .Some(u) = app.act.unpackings.try_remove(at) else { return }
+    drop_card(mut app, u.card)
+    if tab_at(app, u.tab) is .Some(t) {
+        let here = here_in(app, t)
+        let (to, made): (Option<strata.fs.Location>, Vec<strata.fs.Location>) = match u.results() { .Some((to, made)) => (.Some(to), made), .None => (u.to.clone(), []) }
+        if to is .Some(to) && u.good > 0 {
+            let there = if here is .Some(h) { h == to } else { false }
+            let goes = if here is .Some(h) && u.chosen_in is .Some(c) { h == c } else { false }
+            if !made.is_empty() && (there || goes) { let _ = app.win.tabs[t].b.reveal(to.clone(), made, app.files.types) } else if goes && !there { app.win.tabs[t].b.go_to(to.clone()) }
+        }
+        if !u.done.is_empty() {
+            if has_no_trash(app, u.tab, u.done) { ask_removing(mut app, u.tab, u.done.clone(), .NoTrash) } else { begin_removing(mut app, u.tab, u.done, false, now) }
+        }
+    }
+    if u.failed.is_empty() { tell_report(mut app, u.tab, u.report, now); return }
+    let text = u.says()
+    if u.good == 0 { trouble(mut app, u.tab, strata.words.t("Unable to complete operation"), text); return }
+    app.ask.tell(u.tab, strata.view.ask.Trouble { title: strata.words.t("Completed with errors"), summary: strata.words.t("Some items could not be processed"), text })
+}
+
+// ---- their cards
+
+/// Shown from the first news on: a name that is taken is asked about before that.
+priv const WITH_NEWS: i64 = std.i64.MAX
+
+fn archive_card(o: Order, id: u64, now: i64) -> Card needs { strata.sys.Sys } {
+    let packs = o.kind == .Pack
+    let info = if o.work is .Pack { name, .. } { name.clone() } else if o.items.is_empty() { "" } else { o.items[0].display_name() }
+    Card {
+        id, icon: "file-archive", title: strata.words.t(if packs { "Compressing items" } else { "Processing archive…" }), info, place: o.place.clone(),
+        shows_at: if packs { WITH_NEWS } else { now + shows_after(o.items.len()) }, status: strata.words.t("Preparing…"),
+        archive: if packs { "Compressing…" } else { "Processing archive…" }, stop: if packs { "Cancel compressing" } else { "Cancel archive processing" },
+    }
+}
+fn tell_archive(mut c: Card, n: strata.ops.Count, now: i64) needs { strata.sys.Sys } {
+    if c.shows_at == WITH_NEWS { c.shows_at = now }
+    if n.items == 0 { c.amount = .Unknown; c.status = strata.words.t(if n.total_items == 0 { "Preparing…" } else { c.archive }) }
+    else if n.total_items == 0 { c.amount = .Count(n.items); c.status = strata.words.count("files", n.items) }
+    else { c.amount = .Items(n.items, n.total_items); c.status = strata.words.t2("%{completed} / %{items}", "completed", strata.words.integer(n.items), "items", strata.words.count("files", n.total_items)) }
+}

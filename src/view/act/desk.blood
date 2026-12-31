@@ -29,11 +29,14 @@ enum Work {
     Sweep { folder: Vec<u8>, names: Vec<Vec<u8>> },
     /// Puts the originals back that one of them holds.
     Recover(Vec<u8>),
+    /// Without the ending of its name; an empty password for none.
+    Pack { items: Vec<Vec<u8>>, to: Vec<u8>, name: str, format: strata.ops.Format, password: Vec<u8> },
+    Unpack { archive: Vec<u8>, to: Vec<u8>, password: Option<Vec<u8>> },
 }
 
 /// What an operation is, for the words around it.
 @derive(Copy, Eq)
-enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Look, Restore, Undo, Redo, Make, Name, Group, Review, Recover }
+enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Look, Restore, Undo, Redo, Make, Name, Group, Review, Recover, Pack, Unpack }
 
 /// An operation that is wanted.
 struct Order {
@@ -62,10 +65,12 @@ struct Order {
     naming: strata.fs.browser.Naming = .Path,
     /// It gets a name that is only to be begun with: its user types the right one afterwards.
     renames: bool = false,
+    /// The archives that this one is unpacked with.
+    batch: u64 = 0,
 }
 
 /// While one of these runs, its tab has to wait with the next.
-fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo | .Make | .Name | .Group | .Recover => true, _ => false } }
+fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo | .Make | .Name | .Group | .Recover | .Unpack => true, _ => false } }
 /// It only looks: nobody has to wait for it, and nobody sees it.
 fn Kind.only_looks(k: Kind) -> bool { k == .Find || k == .Look || k == .Review }
 /// It is done in no time.
@@ -184,7 +189,7 @@ fn Desk.start(mut d: Desk, move order: Order, card: u64, move from: Vec<strata.f
             return .Err(work)
         },
     }
-    let shows_at = now + shows_after(order.items.len())
+    let shows_at = now + if order.kind == .Pack { 0 } else { shows_after(order.items.len()) }
     d.jobs.push(Job { id, card, order, from, shows_at })
     d.next = now + POLL
     .Ok(id)
@@ -333,6 +338,8 @@ priv fn work_on(move h: Hire) needs { strata.sys.Sys, strata.ops.Calls, strata.r
         .Review { folder, names } => .Reviewed(strata.ops.review(folder, names)),
         .Sweep { folder, names } => { let s = strata.ops.Swept.new(); s.sweep(folder, names); .Reviewed([]) },
         .Recover(at) => .Report(strata.ops.recover(at)),
+        .Pack { items, to, name, format, password } => .Report(pack_up(items, to, name, format, password, bins)),
+        .Unpack { archive, to, password } => { let r = strata.ops.unpack(archive, to, password, .None); forget_secret(password); .Report(r) },
         .Nothing => .Report(strata.ops.Report {}),
     } } } }
     if fence != 0 { activity.lift(fence) }
@@ -357,6 +364,7 @@ priv fn Work.touches(w: Work) -> (Vec<Vec<u8>>, Vec<strata.fs.Location>) {
         },
         .Make { parent, .. } => ([], [place_of(parent)]),
         .Recover(at) => { add_parents(mut folders, [at.clone()]); ([at.clone()], folders) },
+        .Pack { to, .. } | .Unpack { to, .. } => ([], [place_of(to)]),
         .Name { from, to, .. } => { add_parents(mut folders, [from.clone(), to.clone()]); ([from.clone()], folders) },
         .Throw(items) | .Erase(items) | .Group { items, .. } => { add_parents(mut folders, items); (items.clone(), folders) },
         .Restore(items) => {
@@ -386,6 +394,7 @@ fn add_parents(mut folders: Vec<strata.fs.Location>, items: [Vec<u8>]) {
 
 /// The card of an operation.
 fn card_of(o: Order, id: u64, now: i64) -> Card needs { strata.sys.Sys } {
+    if o.kind == .Pack || o.kind == .Unpack { return archive_card(o, id, now) }
     // An undo is what it does: it moves, brings back, or takes away.
     let like: Kind = if o.work is .Back { undo, .. } { if !undo.moved.is_empty() { .Move } else if !undo.thrown.is_empty() || !undo.covered.is_empty() { .Restore } else { .Delete } } else if o.kind == .Group { .Move } else { o.kind }
     let (icon, title): (str, str) = match like {
@@ -401,10 +410,11 @@ fn card_of(o: Order, id: u64, now: i64) -> Card needs { strata.sys.Sys } {
     }
 }
 /// What the card says when all went well; nothing if it just goes.
-fn Kind.finished(k: Kind) -> str { match k { .Copy | .Link => "Copy complete", .Trash | .Delete | .Empty => "Deletion complete", _ => "" } }
+fn Kind.finished(k: Kind) -> str { match k { .Copy | .Link => "Copy complete", .Trash | .Delete | .Empty => "Deletion complete", .Pack => "Compression complete", _ => "" } }
 
 fn tell_card(mut c: Card, phase: strata.ops.Phase, n: strata.ops.Count, name: Vec<u8>, now: i64) needs { strata.sys.Sys } {
     if c.end is .Some(_) { return }
+    if !c.archive.is_empty() { tell_archive(mut c, n, now); return }
     if !c.transfer {
         // Nobody counts what is in a folder before it is deleted.
         if n.total_items != 0 { c.amount = .Items(n.items, n.total_items); c.status = "" }

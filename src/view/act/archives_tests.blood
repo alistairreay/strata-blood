@@ -1,0 +1,96 @@
+namespace strata.view.act
+
+priv fn an_archive(path: str) -> Item needs { strata.sys.Sys } { let at = place_of(std.bytes.of_str(path)); Item { name: at.display_name(), at, entry: strata.fs.Entry { at: 0, len: 0, kind: .File } } }
+priv fn unpacked_to(path: str) -> strata.ops.Report { strata.ops.Report { made: [std.bytes.of_str(path)] } }
+
+test "archives go to the trash only when all came out of them, and one report tells of the others" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let u = Unpacking { id: 1, tab: 1, remove: true, all: 4, rest: [an_archive("/f/a.zip"), an_archive("/f/b.zip"), an_archive("/g/c.zip"), an_archive("/g/d.zip")] }
+        assert u.next() is .Some((_, to)) && to == place_of("/f")
+        u.heard(unpacked_to("/f/a"), place_of("/f"))
+        assert u.next() is .Some(_)
+        u.heard(strata.ops.Report { why: "It is damaged." }, place_of("/f"))
+        assert u.next() is .Some((_, to)) && to == place_of("/g")
+        // One link couldn't be stored, so its archive is still needed.
+        let r = unpacked_to("/g/c")
+        r.skipped = [strata.ops.Skipped { path: std.bytes.of_str("/g/c/l"), kind: .Link }]
+        u.heard(r, place_of("/g"))
+        assert u.next() is .Some(_) && u.started == 4
+        u.heard(unpacked_to("/g/d"), place_of("/g"))
+        assert u.next() is .None && u.good == 3
+        assert u.done.len() == 2 && u.done[0].name == "a.zip" && u.done[1].name == "d.zip"
+        // Those in the last folder are selected.
+        assert u.results() is .Some((to, made)) && to == place_of("/g") && made.len() == 2
+        assert u.says().starts_with("• “b.zip”\nIt is damaged.\n\nThis symbolic link can’t be stored")
+    }
+}
+
+test "of many failures only some are listed, and one alone needs no name" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let u = Unpacking { id: 1, tab: 1, all: 10, rest: [] }
+        assert u.says() == ""
+        for i in 0..10 { u.failed.push(("$i.zip", "no")) }
+        assert u.says().contains("“7.zip”") && !u.says().contains("“8.zip”") && u.says().ends_with("2 more items")
+        let one = Unpacking { id: 1, tab: 1, all: 1, rest: [], failed: [("a.zip", "It is damaged.")] }
+        assert one.says() == "It is damaged."
+    }
+}
+
+test "the card of an archive counts files as soon as it knows them" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let o = Order { tab: 1, kind: .Unpack, work: .Nothing, items: [place_of("/f/a.zip")] }
+        let c = archive_card(o, 1, 0)
+        assert c.info == "a.zip" && c.status == "Preparing…" && c.shows_at > 0
+        tell_archive(mut c, strata.ops.Count { total_items: 1200 }, 0)
+        assert c.status == "Processing archive…" && c.fraction() is .None
+        tell_archive(mut c, strata.ops.Count { items: 300, total_items: 1200 }, 0)
+        assert c.status == "300 / 1,200 files" && c.percent() == "25%"
+        // A tar doesn't say how many it has.
+        tell_archive(mut c, strata.ops.Count { items: 1 }, 0)
+        assert c.status == "1 file" && c.fraction() is .None
+        assert unpacking_title(2, 5) == "Extracting archive 2 of 5"
+        // One that is made is shown with the first news, and not while it is asked about its name.
+        o.kind = .Pack
+        c = archive_card(o, 1, 0)
+        assert c.shows_at == WITH_NEWS
+        tell_archive(mut c, strata.ops.Count {}, 7)
+        assert c.shows_at == 7
+    }
+}
+
+priv fn packing(b: strata.ops.Bench, password: str) -> Order { Order { tab: 1, kind: .Pack, items: [], work: .Pack { items: [b.at("from/a")], to: b.at("to"), name: "x", format: .Zip, password: std.bytes.of_str(password) } } }
+priv fn unpacking(b: strata.ops.Bench, move password: Option<Vec<u8>>) -> Order { Order { tab: 1, kind: .Unpack, items: [], work: .Unpack { archive: b.at("to/x.zip"), to: b.at("to"), password } } }
+
+test "archives are made and unpacked beside; a taken name and a password are asked for" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, strata.remote.Glib, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["home", "from", "to"] { b.folder(f) }
+        b.write("from/a", "one")
+        let activity = strata.fs.Activity.new()
+        let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: strata.sys.Sys.getuid() })
+        let dock = Dock {}
+        let _ = desk.start(packing(b, "key"), 1, [], activity, 0)
+        assert ends(mut desk, mut dock).good()
+        for (password, says, made) in [(Option<Vec<u8>>.None, strata.ops.Password.Needed, 0u64), (.Some(std.bytes.of_str("kay")), .Wrong, 0), (.Some(std.bytes.of_str("key")), .No, 1)] {
+            let _ = desk.start(unpacking(b, password.clone()), 1, [], activity, 0)
+            assert desk.in_front(1)
+            let r = ends(mut desk, mut dock)
+            assert r.password == says && r.made.len() == made
+        }
+        assert b.read("to/a") == "one"
+        // Closing the question leaves the first as it is.
+        let old = b.bytes("to/x.zip")
+        for what in [strata.ops.Choice.Ask, .KeepBoth, .Replace] {
+            let _ = desk.start(packing(b, ""), 1, [], activity, 0)
+            assert asks(mut desk, mut dock) != 0
+            assert !desk.is_busy()
+            desk.answer(desk.jobs[0].id, strata.ops.Answer { what })
+            let r = ends(mut desk, mut dock)
+            assert if what == .Ask { r.cancelled && r.made.is_empty() } else { r.good() && r.made == [b.at(if what == .Replace { "to/x.zip" } else { "to/x (1).zip" })] }
+            assert (b.bytes("to/x.zip") == old) == (what != .Replace)
+        }
+        activity.release()
+        desk.close()
+    } }
+}
