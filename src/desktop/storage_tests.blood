@@ -1,0 +1,102 @@
+namespace strata.desktop
+
+/// A folder of its own for a test, which takes it away again.
+pub fn test_dir(name: str) -> str needs { strata.sys.Sys } {
+    let tmp = strata.sys.env("TMPDIR")
+    let at = "${if tmp.is_empty() { "/tmp" } else { tmp }}/strata-desktop-$name-${strata.sys.Sys.getpid()}"
+    clear(at)
+    strata.sys.make_dirs(at)
+    at
+}
+/// Removes a folder of a test and what is in it.
+pub fn clear(at: str) needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    if strata.sys.list_dir(strata.sys.AT_FDCWD, std.bytes.of_str(at), mut names) {
+        for n in names {
+            let s = strata.sys.Stat.empty()
+            let path = "$at/$n"
+            if strata.sys.stat(strata.sys.AT_FDCWD, std.bytes.of_str(path), strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 && s.mode.to_u32() & 0o170000 == 0o040000 { clear(path) }
+            else { let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, "$path\0", 0) catch { std.os.Errno { .. } => 0i32 } }
+        }
+        let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, "$at\0", 0x200) catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+pub fn link(to: str, at: str) needs { strata.sys.Sys } { let _ = strata.sys.Sys.symlinkat("$to\0", strata.sys.AT_FDCWD, "$at\0") catch { std.os.Errno { .. } => 0i32 } }
+pub fn text_at(path: str) -> str needs { strata.sys.Sys } { try { read_text(std.bytes.of_str(path))? ?? "missing" } catch { Refused { why } => why } }
+pub fn put_text(path: str, text: str) needs { strata.sys.Sys } { assert strata.sys.replace_file(path, std.bytes.of_str(text)) }
+priv fn written(path: str, text: str, links: Links) -> str needs { strata.sys.Sys } {
+    try { let _ = write_file(std.bytes.of_str(path), std.bytes.of_str(text), links)?; "" } catch { Refused { why } => why }
+}
+pub fn names_in(at: str) -> Vec<str> needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, std.bytes.of_str(at), mut names)
+    names.sort()
+    names
+}
+
+test "a file is written whole and keeps its place" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let d = test_dir("write")
+        assert written("$d/a", "one", .Refuse) == "" && text_at("$d/a") == "one"
+        assert disk_state(std.bytes.of_str("$d/a")).mode & 0o777 == 0o600
+        // Settings keep the mode somebody gave them, notes don't.
+        put_text("$d/b", "old")
+        let fd = strata.sys.open_read(strata.sys.AT_FDCWD, std.bytes.of_str("$d/b"), 0)
+        let _ = strata.sys.Sys.fchmod(fd, 0o644)?
+        let _ = strata.sys.Sys.close(fd)
+        assert written("$d/b", "new", .Follow) == "" && disk_state(std.bytes.of_str("$d/b")).mode & 0o777 == 0o644
+        assert names_in(d) == ["a", "b"]
+        // Only if nobody else changed it.
+        let was = disk_state(std.bytes.of_str("$d/a"))
+        put_text("$d/a", "theirs")
+        assert write_file(std.bytes.of_str("$d/a"), std.bytes.of_str("mine"), .Follow, .Some(was))? is .None
+        assert text_at("$d/a") == "theirs" && names_in(d) == ["a", "b"]
+        assert write_file(std.bytes.of_str("$d/a"), std.bytes.of_str("mine"), .Follow, .Some(disk_state(std.bytes.of_str("$d/a"))))? is .Some(now) && now == disk_state(std.bytes.of_str("$d/a"))
+        remove_file(std.bytes.of_str("$d/a"), .Refuse)?
+        remove_file(std.bytes.of_str("$d/a"), .Refuse)?
+        assert text_at("$d/a") == "missing"
+        clear(d)
+    }
+}
+
+test "links are followed for settings only" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let d = test_dir("links")
+        strata.sys.make_dirs("$d/dots")
+        put_text("$d/dots/settings", "old")
+        link("dots/settings", "$d/one")
+        link("one", "$d/two")
+        assert written("$d/two", "new", .Follow) == "" && text_at("$d/dots/settings") == "new"
+        assert strata.sys.read_link(strata.sys.AT_FDCWD, std.bytes.of_str("$d/two")) == "one"
+        assert written("$d/two", "x", .Refuse) == "The destination “$d/two” is not a regular file"
+        link("nowhere", "$d/lost")
+        assert written("$d/lost", "x", .Follow) == "The symlink “$d/lost” points to a missing target “$d/nowhere”"
+        link("loop", "$d/loop")
+        assert written("$d/loop", "x", .Follow) == "There are too many levels of symbolic links in “$d/loop”"
+        assert written("$d/dots", "x", .Follow) == "The destination “$d/dots” is not a regular file"
+        assert text_at("$d/dots/settings") == "new" && names_in("$d/dots") == ["settings"]
+        remove_file(std.bytes.of_str("$d/two"), .Follow)?
+        assert names_in(d) == ["dots", "loop", "lost", "one", "two"] && names_in("$d/dots").is_empty()
+        clear(d)
+    }
+}
+
+test "one program at a time changes a folder's files" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let d = test_dir("lock")
+        let a = lock_folder(std.bytes.of_str(d), 0)
+        assert a >= 0 && lock_folder(std.bytes.of_str(d), 20) == -1
+        let _ = strata.sys.Sys.close(a)
+        let b = lock_folder(std.bytes.of_str(d), 0)
+        assert b >= 0
+        let _ = strata.sys.Sys.close(b)
+        clear(d)
+    }
+}
+
+test "paths" {
+    let p = fn_path("/a/b")
+    assert shown(parent(p)) == "/a" && shown(parent(parent(p))) == "/" && shown(parent(fn_path("/a//"))) == "/" && parent(fn_path("a")).is_empty()
+    assert shown(join_str(p, "c")) == "/a/b/c" && shown(join_str(p, "/c")) == "/c" && shown(join_str(fn_path("/"), "c")) == "/c"
+}
+priv fn fn_path(s: str) -> Vec<u8> { std.bytes.of_str(s) }

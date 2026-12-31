@@ -1,0 +1,227 @@
+/// Where the program keeps its files, and how it writes them: whole or not at all.
+namespace strata.desktop
+
+/// What a file of ours may be behind.
+@derive(Copy, Eq)
+pub enum Links {
+    /// Not a link: the program's own notes.
+    Refuse,
+    /// Links of this user, up to eight in a row: settings that people keep elsewhere.
+    Follow,
+}
+
+/// Why a file couldn't be written, in words.
+pub struct Refused { pub why: str }
+
+/// What tells one state of a file from another.
+@derive(Copy, Eq)
+pub struct DiskState {
+    /// 0, or why it can't be looked at.
+    pub error: i32 = 0,
+    pub dev: u64 = 0,
+    pub ino: u64 = 0,
+    pub modified: strata.sys.StatTime = strata.sys.StatTime {},
+    pub changed: strata.sys.StatTime = strata.sys.StatTime {},
+    pub size: u64 = 0,
+    pub mode: u32 = 0,
+}
+
+/// A folder of the XDG kind: the variable if it holds an absolute path, else one under the home folder.
+pub fn xdg_dir(variable: str, under_home: str) -> Vec<u8> needs { strata.sys.Sys } {
+    let set = strata.sys.env_bytes(variable)
+    if !set.is_empty() && set[0] == '/' { return set }
+    join(home_dir(), std.bytes.of_str(under_home))
+}
+/// `$HOME`, or what the user database says.
+pub fn home_dir() -> Vec<u8> needs { strata.sys.Sys } {
+    let home = strata.sys.env_bytes("HOME")
+    if !home.is_empty() && home[0] == '/' { return home }
+    let record = strata.sys.Sys.getpwuid(strata.sys.Sys.getuid())
+    if record == 0 { return std.bytes.of_str("/") }
+    // struct passwd: name, passwd (pointers), uid, gid (ints), gecos, dir (pointers).
+    let raw: [u8; 48] = [0; 48]
+    let _ = strata.sys.Sys.copy_from(mut raw, record, 5 * strata.sys.WORD + 8)
+    let dir = strata.sys.c_string(strata.sys.native_at(raw, 3 * strata.sys.WORD + 8))
+    if dir.is_empty() { std.bytes.of_str("/") } else { std.bytes.of_str(dir) }
+}
+pub fn config_home() -> Vec<u8> needs { strata.sys.Sys } { xdg_dir("XDG_CONFIG_HOME", ".config") }
+pub fn data_home() -> Vec<u8> needs { strata.sys.Sys } { xdg_dir("XDG_DATA_HOME", ".local/share") }
+/// `~/.config/strata`
+pub fn config_dir() -> Vec<u8> needs { strata.sys.Sys } { join(config_home(), std.bytes.of_str("strata")) }
+/// `~/.local/state/strata`
+pub fn state_dir() -> Vec<u8> needs { strata.sys.Sys } { join(xdg_dir("XDG_STATE_HOME", ".local/state"), std.bytes.of_str("strata")) }
+pub fn cache_dir() -> Vec<u8> needs { strata.sys.Sys } { join(xdg_dir("XDG_CACHE_HOME", ".cache"), std.bytes.of_str("strata")) }
+
+/// `name` in the folder; an absolute `name` stays as it is.
+pub fn join(folder: [u8], name: [u8]) -> Vec<u8> {
+    if !name.is_empty() && name[0] == '/' { return name.to_vec() }
+    let out: Vec<u8> = Vec.with_capacity(folder.len() + name.len() + 1)
+    out.push_bytes(folder)
+    if !folder.is_empty() && folder[folder.len() - 1] != '/' { out.push('/') }
+    out.push_bytes(name)
+    out
+}
+pub fn join_str(folder: [u8], name: str) -> Vec<u8> { join(folder, std.bytes.of_str(name)) }
+/// The folder a path is in, or nothing for the root.
+pub fn parent(path: [u8]) -> Vec<u8> {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    while end > 0 && path[end - 1] != '/' { end -= 1 }
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    path[0..end].to_vec()
+}
+pub fn shown(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+pub fn disk_state(path: [u8]) -> DiskState needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    let error = strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s)
+    if error != 0 { return DiskState { error } }
+    state_of(s)
+}
+priv fn state_of(s: strata.sys.Stat) -> DiskState {
+    DiskState { dev: s.dev(), ino: s.ino, modified: s.mtime, changed: s.ctime, size: s.size, mode: s.mode.to_u32() }
+}
+
+/// The file's text, `.None` when there is no such file.
+pub fn read_text(path: [u8]) -> Option<str> needs { strata.sys.Sys } fails { Refused } {
+    let data = std.bytes.Bytes.new()
+    let error = strata.sys.read_at(strata.sys.AT_FDCWD, path, mut data)
+    if error == strata.sys.ENOENT { return .None }
+    if error != 0 { fail Refused { why: strata.words.error(error) } }
+    .Some(std.text.from_utf8_slice(data.view_of()) catch { std.Malformed { .. } => fail Refused { why: "stream did not contain valid UTF-8" } })
+}
+
+pub fn make_folders(path: [u8]) needs { strata.sys.Sys } {
+    let c = std.bytes.Bytes.new()
+    for i in 1..=path.len() {
+        if i == path.len() || path[i] == '/' {
+            strata.sys.cpath(mut c, path[0..i])
+            let _ = strata.sys.Sys.mkdirat(strata.sys.AT_FDCWD, c.view_of(), 0o755) catch { std.os.Errno { .. } => 0i32 }
+        }
+    }
+}
+
+/// Holds the folder of a file for this program while it reads, changes and writes the file. -1 if
+/// another one keeps it for longer than `wait`; the lock ends when the number is closed.
+pub fn lock_folder(folder: [u8], wait: i64) -> i32 needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return -1 }
+    let end = strata.sys.now_ms() + wait
+    while true {
+        let error = strata.sys.Sys.flock(fd, 2 | 4) catch { std.os.Errno { code } => code } // LOCK_EX | LOCK_NB
+        if error == 0 { return fd }
+        if (error != strata.sys.EAGAIN && error != strata.sys.EINTR) || strata.sys.now_ms() >= end { break }
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, 10) catch { std.os.Errno { .. } => 0i32 }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    -1
+}
+
+priv struct Target { path: Vec<u8>, mode: i64 }
+
+/// The file to replace: the path itself, or where its links lead.
+priv fn resolve(path: [u8], links: Links) -> Target needs { strata.sys.Sys } fails { Refused } {
+    let user = strata.sys.Sys.geteuid()
+    let at = path.to_vec()
+    let hops: u32 = 0
+    while true {
+        let s = strata.sys.Stat.empty()
+        let error = strata.sys.stat(strata.sys.AT_FDCWD, at, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+        if error == strata.sys.ENOENT {
+            if hops == 0 { return Target { path: at, mode: -1 } }
+            fail Refused { why: strata.words.t2("The symlink “%{link}” points to a missing target “%{target}”", "link", shown(path), "target", shown(at)) }
+        }
+        if error != 0 { fail Refused { why: strata.words.error(error) } }
+        let kind = s.mode.to_u32() & 0o170000
+        if kind == 0o100000 {
+            if hops > 0 && s.uid != user { fail Refused { why: strata.words.t1("The file “%{path}” belongs to another user", "path", shown(at)) } }
+            return Target { path: at, mode: (s.mode.to_u32() & 0o777).to_i64() }
+        }
+        if kind != 0o120000 || links == Links.Refuse { fail Refused { why: strata.words.t1("The destination “%{path}” is not a regular file", "path", shown(at)) } }
+        if hops == 8 { fail Refused { why: strata.words.t1("There are too many levels of symbolic links in “%{path}”", "path", shown(path)) } }
+        if s.uid != user { fail Refused { why: strata.words.t1("The symlink “%{path}” belongs to another user", "path", shown(at)) } }
+        let to = std.bytes.Bytes.new()
+        strata.sys.cpath(mut to, at)
+        let buf: Vec<u8> = Vec.filled(4096, 0)
+        let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, to.view_of(), mut buf.view_of_mut()) catch { std.os.Errno { code } => fail Refused { why: strata.words.error(code) } }
+        at = join(parent(at), buf[0..n.to_u64()])
+        hops += 1
+    }
+    Target { path: at, mode: -1 }
+}
+
+priv fn trouble(path: [u8], target: [u8], error: i32) -> Refused needs { strata.sys.Sys } {
+    if path == target { return Refused { why: strata.words.error(error) } }
+    Refused { why: strata.words.t2("Could not write the symlink target “%{path}”: %{error}", "path", shown(target), "error", strata.words.error_detail(error)) }
+}
+
+/// Writes a file whole or not at all: into a new one next to it, down to the disk, then in its
+/// place. With `expected`, only if the file still is as it was; `.None` says it isn't.
+pub fn write_file(path: [u8], data: [u8], links: Links, expected: Option<DiskState> = .None) -> Option<DiskState> needs { strata.sys.Sys } fails { Refused } {
+    let target = resolve(path, links)?
+    let folder = parent(target.path)
+    let fd: i32 = -1
+    let new = std.bytes.Bytes.new()
+    for n in 0..1000 {
+        strata.sys.cpath(mut new, join_str(folder, ".strata-write-${strata.sys.Sys.getpid()}-${strata.sys.now_ms() % 1_000_000}-$n.tmp"))
+        fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, new.view_of(), strata.sys.O_WRONLY | strata.sys.O_CREAT | 0o200 | strata.sys.O_CLOEXEC, 0o600) catch { std.os.Errno { code } => -code }
+        if fd != -17 { break } // EEXIST
+    }
+    if fd < 0 { fail trouble(path, target.path, -fd) }
+    let state = DiskState {}
+    let error = fill(fd, data, if links == Links.Follow { target.mode } else { -1 }, mut state)
+    let _ = strata.sys.Sys.close(fd)
+    let skip = false
+    if error == 0 {
+        let now = strata.sys.Stat.empty()
+        let missing = strata.sys.stat(strata.sys.AT_FDCWD, target.path, strata.sys.AT_SYMLINK_NOFOLLOW, mut now)
+        if missing == 0 && now.mode.to_u32() & 0o170000 != 0o100000 {
+            let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, new.view_of(), 0) catch { std.os.Errno { .. } => 0i32 }
+            fail Refused { why: strata.words.t1("The destination “%{path}” is not a regular file", "path", shown(target.path)) }
+        }
+        if expected is .Some(old) { skip = disk_state(target.path) != old }
+        if !skip {
+            let to = std.bytes.Bytes.new()
+            strata.sys.cpath(mut to, target.path)
+            error = strata.sys.Sys.renameat(strata.sys.AT_FDCWD, new.view_of(), strata.sys.AT_FDCWD, to.view_of()) catch { std.os.Errno { code } => code }
+        }
+    }
+    if error != 0 || skip {
+        let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, new.view_of(), 0) catch { std.os.Errno { .. } => 0i32 }
+    }
+    if error != 0 { fail trouble(path, target.path, error) }
+    if skip { return .None }
+    // Being moved changed its time of change.
+    let after = disk_state(target.path)
+    if after.ino == state.ino && after.modified == state.modified && after.size == state.size { .Some(after) } else { .Some(state) }
+}
+
+priv fn fill(fd: i32, data: [u8], mode: i64, mut state: DiskState) -> i32 needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = strata.sys.put(fd, data[at..data.len()])
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n < 0 { return (-n).to_i32() }
+        at += n.to_u64()
+    }
+    if mode >= 0 {
+        let error = strata.sys.Sys.fchmod(fd, mode.to_u32()) catch { std.os.Errno { code } => code }
+        if error != 0 { return error }
+    }
+    let error = strata.sys.Sys.fsync(fd) catch { std.os.Errno { code } => code }
+    if error != 0 { return error }
+    let s = strata.sys.Stat.empty()
+    let error = strata.sys.stat_c(fd, "\0", strata.sys.AT_EMPTY_PATH, mut s)
+    state = state_of(s)
+    error
+}
+
+pub fn remove_file(path: [u8], links: Links) needs { strata.sys.Sys } fails { Refused } {
+    let target = resolve(path, links)?
+    if target.mode < 0 { return }
+    let c = std.bytes.Bytes.new()
+    strata.sys.cpath(mut c, target.path)
+    let error = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, c.view_of(), 0) catch { std.os.Errno { code } => code }
+    if error != 0 && error != strata.sys.ENOENT { fail trouble(path, target.path, error) }
+}
