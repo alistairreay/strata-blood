@@ -1,6 +1,7 @@
 /// The frame: the window's bar with tabs and the location, the sidebar, and the footer.
 namespace strata.view.shell
 
+/// What all windows share.
 pub struct State {
     /// The folders listed in the sidebar, read at the start: a pass must not ask the disk.
     places: Vec<Place>,
@@ -8,15 +9,26 @@ pub struct State {
     /// The requests to `strata.fs.Files` that this part waits for.
     pin_id: u64 = 0,
     asked_pins: bool = false,
+    devices: Vec<strata.remote.Row> = [],
+    remote: Remote = Remote {},
+    trash: Trash = Trash {},
+    /// What goes on in the background, for the bar.
+    busy: Vec<(u32, str)> = [],
+}
+
+/// What belongs to one window.
+pub struct Here {
     path: Path = Path {},
     count: Counted = Counted {},
     strip: Strip = Strip {},
     side: Side = Side {},
     back: Back = Back {},
+    /// The keyboard is to go into the header.
+    to_header: bool = false,
     kept: Kept = Kept {},
     followed: Option<Followed> = .None,
-    /// What goes on in the background, for the bar.
-    busy: Vec<(u32, str)> = [],
+    /// The encrypted volume that is waited for.
+    unlocks: Option<Unlock> = .None,
 }
 
 pub fn State.new() -> State needs { strata.sys.Sys } { State { places: places() } }
@@ -39,6 +51,7 @@ pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box
     foot(mut ui, mut app, b.cut_bottom(FOOT + 2.0 * ui.look.xs))
     side(mut ui, mut app, mut b)
     if app.win.tabs[app.win.at].mode != .Columns { header(mut ui, mut app, b.cut_top(ui.look.bar + 2.0 * ui.look.inset)) }
+    unlock_card(mut ui, mut app)
 }
 
 /// The line around a window that floats, over all that is in it.
@@ -55,9 +68,9 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
         .SidebarFocus => {
             if side_has_keys(ui, app) { strata.view.files.focus(mut ui, app); return true }
             if step(app) == .Hidden { set_step(mut ui, mut app, .Full) }
-            app.shell.side.seek = true
+            app.win.shell.side.seek = true
         },
-        .Location => app.shell.path.begin(mut ui, app.win.tabs[at], app.home),
+        .Location => app.win.shell.path.begin(mut ui, app.win.tabs[at], app.home),
         .HistoryBack => { if !app.win.tabs[at].b.can_go_back() { return false }; app.win.tabs[at].b.go_back() },
         .HistoryForward => { if !app.win.tabs[at].b.can_go_forward() { return false }; app.win.tabs[at].b.go_forward() },
         .ParentFolder => { if !app.win.tabs[at].b.can_go_up() { return false }; app.win.tabs[at].b.go_up() },
@@ -93,7 +106,13 @@ pub fn pin(mut app: strata.view.App, at: strata.fs.Location, name: str) needs { 
 }
 
 pub fn fds(app: strata.view.App) -> Vec<i32> { app.devices.fds() }
-pub fn due(app: strata.view.App) -> i64 { if app.shell.asked_pins { app.devices.due() } else { 0 } }
+pub fn due(app: strata.view.App) -> i64 {
+    if !app.shell.asked_pins { return 0 }
+    let at = std.num.min(app.devices.due(), app.win.shell.due())
+    for w in app.others { at = std.num.min(at, w.shell.due()) }
+    at
+}
+priv fn Here.due(h: Here) -> i64 { match h.unlocks { .Some(u) => u.due(), .None => std.i64.MAX } }
 
 pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, std.sys.Threads } {
     if !app.shell.asked_pins {
@@ -101,21 +120,32 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
         app.shell.pin_id = app.files.pins()
         watch_trash(mut app)
     }
-    if app.win.tabs.is_empty() { return false }
+    let here = app.win.number
     let changed = take_devices(mut ui, mut app, now)
-    if follow_modes(mut app) { changed = true }
-    keep(mut ui, mut app)
-    app.shell.count.update(mut app.win.tabs[app.win.at]) || changed
+    for number in app.windows() {
+        app.turn_to(mut ui, number)
+        if app.win.tabs.is_empty() { continue }
+        if follow_modes(mut app) { changed = true }
+        if app.win.shell.unlocks is .Some(_) { if take_unlock(mut app, now) { changed = true } }
+        keep(mut ui, mut app)
+        if app.win.shell.count.update(mut app.win.tabs[app.win.at]) { changed = true }
+    }
+    app.turn_to(mut ui, here)
+    changed
 }
 
 /// Whether an event of the files is for this part; then `hear` has it.
-pub fn wants(app: strata.view.App, e: strata.fs.Event) -> bool { e is .Pinned { .. } || app.shell.side.trash.wants(e) || app.shell.path.find.wants(e) }
+pub fn wants(app: strata.view.App, e: strata.fs.Event) -> bool { e is .Pinned { .. } || app.shell.trash.wants(e) || app.win.shell.wants(e) || app.others.any(|w| w.shell.wants(e)) }
+priv fn Here.wants(h: Here, e: strata.fs.Event) -> bool { h.path.find.wants(e) || e is .Checked { id, .. } && id != 0 && id == h.side.over.asked }
 
 pub fn hear(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: strata.fs.Event) needs { strata.ui.Kit, std.sys.Threads } {
-    if app.shell.side.trash.wants(e) { hear_trash(mut app, e); return }
+    if app.shell.trash.wants(e) { hear_trash(mut app, e); return }
+    // The window that asked.
+    if !app.win.shell.wants(e) { for w in app.others { if w.shell.wants(e) { app.turn_to(mut ui, w.number); break } } }
     match move e {
+        .Checked { looks, .. } => hear_drops(mut ui, mut app, looks),
         .Pinned { pins, trouble, .. } => if trouble is .None { app.shell.pins = pins; forget_names(mut ui, mut app) } else { ui.toast(strata.words.t("Unable to update pinned folders"), danger: true) },
-        e => if app.shell.path.find.hear(e, mut app.files) is .Some(found) { app.shell.path.arrive(found) },
+        e => if app.win.shell.path.find.hear(e, mut app.files) is .Some(found) { app.win.shell.path.arrive(found) },
     }
 }
 

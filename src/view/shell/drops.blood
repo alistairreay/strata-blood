@@ -1,0 +1,237 @@
+/// Files dragged over the sidebar: onto a folder, onto the trash, and folders between the pinned ones.
+namespace strata.view.shell
+
+/// Where in the sidebar something would go: into the row `i` of the group `g`, or above it.
+@derive(Copy, Eq)
+enum Spot { None, Row { g: u64, i: u64 }, Gap { g: u64, i: u64 } }
+
+/// What is over the sidebar.
+struct Over {
+    spot: Spot = .None,
+    /// It is taken there.
+    taken: bool = false,
+    /// The row it rests on, and since when; 0 once that was opened.
+    key: str = "",
+    since: i64 = 0,
+    /// Folders of another program, until it is known whether they are any.
+    foreign: Option<Pinning> = .None,
+    asked: u64 = 0,
+}
+
+/// Folders that are to be pinned: in which list, and between which others.
+struct Pinning { pins: Vec<strata.fs.Pin>, head: Head, after: Option<strata.fs.Location>, before: Option<strata.fs.Location> }
+
+/// How far a gap between two pins reaches into them.
+priv const REACH: f64 = 8.0
+/// How long something rests on a folder until that opens.
+priv const OPENS: i64 = 750
+
+/// What is at a height of the list. Gaps between pins take part of the rows beside them, where
+/// something can be pinned.
+fn spot_at(all: [Group], slots: [Slot], y: f64, m: Sizes, gaps: bool) -> Spot {
+    if gaps {
+        for n in 0..slots.len() {
+            let s = slots[n]
+            if !all[s.g].has_pins() { continue }
+            if s.part == .Gap {
+                // Without pins below its heading it has all the room up to what comes next.
+                let empty = all[s.g].rows.is_empty()
+                let end = s.y + if !empty { std.num.max(s.h, m.gap + REACH) } else if n + 1 < slots.len() { s.h + m.sm } else { 1.0e9 }
+                if y >= s.y - REACH && y < end { return .Gap { g: s.g, i: s.i } }
+            }
+            if s.part != .Row { continue }
+            if (n == 0 || slots[n - 1].part == .Heading) && y >= s.y - m.gap - REACH && y < s.y + REACH { return .Gap { g: s.g, i: s.i } }
+            if y >= s.y + s.h - REACH && y < s.y + s.h + m.gap + REACH { return .Gap { g: s.g, i: s.i + 1 } }
+        }
+    }
+    for s in slots { if s.part == .Row && y >= s.y && y < s.y + s.h { return .Row { g: s.g, i: s.i } } }
+    .None
+}
+
+fn drops_id() -> strata.ui.Id { strata.ui.id(LIST).with("drops") }
+
+/// Whether folders that could be pinned are being dragged; of other programs nothing is known yet.
+fn can_pin(ui: strata.ui.Ui, app: strata.view.App) -> bool {
+    if !ui.dragged_over() || app.win.shell.side.hold.is_some() { return false }
+    if dragged_files(app) is .Some(d) { return !d.is_empty() && d.all(|x| x.1 && !x.0.is_recent() && !x.0.is_trash()) }
+    !ui.drag_is_own() && ui.drag_has(strata.ui.URI_LIST)
+}
+
+/// Takes what is dragged over the sidebar. It covers all of it meanwhile.
+fn drops(mut ui: strata.ui.Ui, mut app: strata.view.App, all: [Group], slots: [Slot], m: Sizes, whole: strata.ui.Box, v: strata.ui.View) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = drops_id()
+    if !ui.dragged_over() { app.win.shell.side.over.spot = .None; app.win.shell.side.over.key = ""; return }
+    let _ = ui.area(id, whole, strata.ui.DROPS)
+    // A row of the sidebar that came back is moved by `carry`.
+    if app.win.shell.side.hold.is_some() { app.win.shell.side.over.spot = .None; return }
+    let was = app.win.shell.side.over.spot
+    app.win.shell.side.over.spot = .None
+    app.win.shell.side.over.taken = false
+    if !ui.drop_over(id) { app.win.shell.side.over.key = ""; if was != .None { ui.again() }; return }
+    let (px, py) = ui.pointer()
+    let (_, y) = v.of(px, py)
+    let spot = spot_at(all, slots, y, m, can_pin(ui, app))
+    let taken = match spot {
+        .None => false,
+        .Gap { g, i } => { over_gap(mut ui, mut app, all[g], i); true },
+        .Row { g, i } => over_row(mut ui, mut app, all[g].rows[i]),
+    }
+    app.win.shell.side.over.spot = spot
+    app.win.shell.side.over.taken = taken
+    if spot != was { ui.again() }
+}
+
+priv fn over_gap(mut ui: strata.ui.Ui, mut app: strata.view.App, g: Group, i: u64) needs { strata.sys.Sys, std.sys.Threads } {
+    app.win.shell.side.over.key = ""
+    ui.accept(strata.ui.file_kinds(), .Copy)
+    let .Some((clip, _)) = ui.dropped(drops_id()) else { return }
+    let p = Pinning { pins: [], head: g.head, after: if i > 0 && i <= g.rows.len() { g.rows[i - 1].at.clone() } else { .None }, before: if i < g.rows.len() { g.rows[i].at.clone() } else { .None } }
+    if dragged_files(app) is .Some(d) {
+        for (at, _) in d { p.pins.push(strata.fs.Pin { location: at.clone(), name: at.display_name() }) }
+        put_pins(mut ui, mut app, p)
+        return
+    }
+    let .Some((uris, _)) = clip.files() else { return }
+    let paths: Vec<Vec<u8>> = []
+    for u in uris {
+        let at = strata.fs.Location.from_text(u)
+        let .Some(path) = at.path() else { return }
+        paths.push(path.to_vec())
+        p.pins.push(strata.fs.Pin { name: at.display_name(), location: at })
+    }
+    if paths.is_empty() { return }
+    app.win.shell.side.over.asked = app.files.check(paths)
+    app.win.shell.side.over.foreign = .Some(p)
+}
+
+/// The answer to whether what another program gave are folders.
+fn hear_drops(mut ui: strata.ui.Ui, mut app: strata.view.App, looks: [strata.fs.Look]) needs { strata.sys.Sys, std.sys.Threads } {
+    app.win.shell.side.over.asked = 0
+    let .Some(p) = std.mem.replace(mut app.win.shell.side.over.foreign, .None) else { return }
+    if looks.len() == p.pins.len() && looks.all(|l| l is .Ok(_)) { put_pins(mut ui, mut app, p) }
+}
+
+/// Lists folders under a heading, and pins those that aren't yet. One that is keeps its place among all.
+fn put_pins(mut ui: strata.ui.Ui, mut app: strata.view.App, move p: Pinning) needs { strata.sys.Sys, std.sys.Threads } {
+    let Pinning { pins, head, after, before } = move p
+    let uris: Vec<str> = []
+    let new: Vec<strata.fs.Pin> = []
+    for x in move pins {
+        let known = app.shell.pinned(x.location)
+        if known == .Never { continue }
+        uris.push(x.location.to_uri())
+        if known == .No { new.push(x) }
+    }
+    if uris.is_empty() { return }
+    if strata.desktop.assign_pins(mut app.saved.now.sidebar_sections, uris, if head is .Section(n) { .Some(n) } else { .None }) { app.save(mut ui) }
+    if !new.is_empty() { change_pins(mut app, .Add { pins: new, after, before }) }
+    ui.again()
+}
+
+/// Files over a row go into its folder; resting there opens it.
+priv fn over_row(mut ui: strata.ui.Ui, mut app: strata.view.App, r: Row) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let id = drops_id()
+    if r.of == .Place(TRASH) { app.win.shell.side.over.key = ""; return over_trash(mut ui, mut app, id) }
+    let .Some(to) = r.at else { return false }
+    if to.remote { return false }
+    if app.win.shell.side.over.key != r.key { app.win.shell.side.over.key = r.key.clone(); app.win.shell.side.over.since = ui.now }
+    let taken = takes_files(mut ui, mut app, id, to)
+    if app.win.shell.side.over.since != 0 && prefs(app).drag_hover_navigation {
+        let left = app.win.shell.side.over.since + OPENS - ui.now
+        if left > 0 { ui.again_in(left.to_f64()) } else { app.win.shell.side.over.since = 0; open_row(mut ui, mut app, r); ui.again() }
+    }
+    taken
+}
+
+/// Whether a row of a sidebar is dragged, and has left it; it can be that of another window.
+priv fn row_out(app: strata.view.App) -> bool { app.win.shell.side.hold.is_some() || app.others.any(|w| w.shell.side.hold.is_some()) }
+priv fn Here.out(h: Here) -> Option<strata.fs.Location> { if h.side.hold is .Some(o) && o.out { o.at.clone() } else { .None } }
+
+/// Folders that would open as tabs: those dragged from a listing, or a row that left the sidebar.
+fn openable(ui: strata.ui.Ui, app: strata.view.App) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    if !ui.dragged_over() { return out }
+    if row_out(app) {
+        if app.win.shell.out() is .Some(at) { out.push(at) }
+        for w in app.others { if w.shell.out() is .Some(at) { out.push(at) } }
+        return out
+    }
+    if dragged_files(app) is .Some(d) {
+        if !d.all(|x| x.1) { return out }
+        for (at, _) in d { out.push(at.clone()) }
+    }
+    out
+}
+
+/// "New tab" takes folders, each into a tab of its own. It shows that while some are dragged.
+fn tab_drops(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) {
+    let id = strata.ui.id("bar").with("new-drop")
+    let all = openable(ui, app)
+    if all.is_empty() { return }
+    ui.fill(b, strata.ui.color.fade(ui.look.bg_accent, 0.15), ui.look.round(5.0))
+    let _ = ui.area(id, b, strata.ui.DROPS)
+    if !ui.drop_over(id) { return }
+    ui.accept(strata.ui.file_kinds(), .Copy)
+    if ui.dropped(id).is_some() { open_all(mut app, all, app.win.tabs.len()) }
+}
+
+/// Opens folders in tabs from the place `n` on, and shows the last one.
+priv fn open_all(mut app: strata.view.App, all: [strata.fs.Location], n: u64) {
+    for i in 0..all.len() {
+        app.open_tab(all[i].clone(), i + 1 < all.len())
+        move_tab(mut app, app.win.tabs.len() - 1, std.num.min(n + i, app.win.tabs.len() - 1))
+    }
+}
+
+/// Files dragged over a tab go into its folder, and the tab is shown then. A row of the sidebar opens
+/// beside it instead. Answers whether the tab lights up.
+fn over_tab(mut ui: strata.ui.Ui, mut app: strata.view.App, i: u64, id: strata.ui.Id, b: strata.ui.Box) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if row_out(app) {
+        let after = ui.pointer().0 > b.x + b.w / 2.0
+        let all = openable(ui, app)
+        if all.is_empty() { return false }
+        ui.accept(strata.ui.file_kinds(), .Copy)
+        ui.fill(strata.ui.box(if after { b.right() - 1.0 } else { b.x - 1.0 }, b.y + 4.0, 2.0, b.h - 8.0), ui.look.bg_accent, 1.0)
+        if ui.dropped(id).is_some() { open_all(mut app, all, if after { i + 1 } else { i }) }
+        return false
+    }
+    let to: strata.fs.Location = if app.win.tabs[i].b.place() is .Some(p) { p.to_owned() } else { return false }
+    let was = app.win.at
+    let falls = ui.drops_now()
+    if falls { app.win.at = i }
+    let taken = takes_files(mut ui, mut app, id, to)
+    if falls && !taken { app.win.at = was }
+    taken
+}
+
+/// Files dragged over a name in the way go into its folder; resting there opens it.
+fn over_way(mut ui: strata.ui.Ui, mut app: strata.view.App, me: strata.ui.Id, c: strata.ui.Box, to: strata.fs.Location) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if !ui.dragged_over() { app.win.shell.path.rests = .None; return false }
+    let id = me.with("drop")
+    let _ = ui.area(id, c, strata.ui.DROPS)
+    if !ui.drop_over(id) { if app.win.shell.path.rests is .Some((at, _)) && at == to { app.win.shell.path.rests = .None }; return false }
+    if app.win.shell.path.rests is .None || app.win.shell.path.rests is .Some((at, _)) && at != to { app.win.shell.path.rests = .Some((to.clone(), ui.now)) }
+    if app.win.shell.path.rests is .Some((_, since)) && since != 0 && prefs(app).drag_hover_navigation {
+        let left = since + OPENS - ui.now
+        if left > 0 { ui.again_in(left.to_f64()) } else { app.win.shell.path.rests = .Some((to.clone(), 0)); app.win.tabs[app.win.at].b.go_to(to.clone()); ui.again() }
+    }
+    if row_out(app) { return false }
+    takes_files(mut ui, mut app, id, to)
+}
+
+/// The trash takes what is on this computer and can be moved.
+priv fn over_trash(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let items: Vec<strata.fs.Location> = []
+    let own = false
+    if dragged_files(app) is .Some(d) {
+        own = true
+        for (at, _) in d { items.push(at.clone()) }
+        if !may_move_files(app) || !can_throw(items) { return false }
+    } else if ui.drag_is_own() || !ui.drag_has(strata.ui.URI_LIST) { return false }
+    ui.accept(strata.ui.file_kinds(), .Move)
+    let .Some((clip, _)) = ui.dropped(id) else { return true }
+    if !own { if clip.files() is .Some((uris, _)) { for u in uris { items.push(strata.fs.Location.from_text(u)) } } }
+    if can_throw(items) { strata.view.act.drop(mut ui, mut app, items, strata.fs.Location.uri(strata.fs.TRASH), .Move) }
+    true
+}
+priv fn can_throw(items: [strata.fs.Location]) -> bool { !items.is_empty() && items.all(|i| !i.remote && !i.is_trash()) }
