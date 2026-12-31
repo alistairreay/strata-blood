@@ -76,7 +76,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Connecting to servers: names, passwords, domains, anonymous, a password typed with the address, signing in again after a mistake, the warning about connections that aren't encrypted, disconnecting; keys of SSH servers, passphrases, certificates. With real SFTP, SMB, WebDAV and FTP servers, the last two also over TLS
 - [~] The same for AFP and NFS: the addresses and messages are tested, but no such server was tried
 - [x] Folders on servers: listed in parts, refreshed, watched where the server tells of changes, slow and silent servers. With real WebDAV and FTP servers
-- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out, an item moved onto itself under another address. More than 32 moves on a WebDAV server, where GVfs alone hangs. Tested with real SFTP, SMB, WebDAV and FTP servers, and called by src/view/act; not tried as a whole, from a window to a real server
+- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out, an item moved onto itself under another address. More than 32 moves on a WebDAV server, where GVfs alone hangs. Tested with real SFTP, SMB, WebDAV and FTP servers, and in the window with a real SSH server from a window to a real server
 - [~] Renaming, new files and folders, deleting and the trash on servers, undo and redo. The same
 - [x] The size of folders, the owner, type and free space of things on servers, for Properties
 - [~] Changing permissions on servers, of one item, not of a link. With real SFTP (GVfs sends only the nine bits for reading, writing and executing) and as administrator; SMB, WebDAV and FTP have none and say so. Properties doesn't ask yet
@@ -185,6 +185,29 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [~] A click on a button of the bars, or a drag of a pinned folder, leaves the keyboard with the files; in the original the button gets it, the files' selection pales, and an arrow goes from there
 - [~] Submenus lie beside their menu, not over its edge as the original's
 - [x] The notice of a new version at the foot of the sidebar; it opens the page Updates of the settings
+
+### What is done with files (src/view/act)
+
+"The original" is the program 1.5.1 beside which this was looked at; it is older than the source that is ported, and lacks "Paste as Symlink", the menu "Extract", cards for every operation and all operations on servers.
+
+- [x] The menus of files, of blank space and of the trash: rows, their order, keys, what is greyed out, the lines above them; by the pointer and by the menu key; templates, "Send to…" with devices that can be taken out, the user's own actions. Compared side by side
+- [x] Rows of file providers under their names or below "Send to…", with their pictures, and what comes of them. Compared with two made-up providers; none that exists was tried
+- [~] Opening files: with the program for their type, with another, several at once, folders in tabs and windows, programs and scripts after a question. The dialog of all programs was hardly tried
+- [x] New folders and files, naming, "New Folder with Selection", duplicating, links
+- [x] Copying and moving: by the clipboard, menus, "Move to…" and "Copy to…", dragging with each key held; taken names with each answer, for one or for all; what is replaced goes to the trash first. Compared side by side, with the files that both leave
+- [x] The clipboard: files of this program and of others, cut files are dimmed until they are pasted or something else is copied, paths and names as text
+- [ ] A picture on the clipboard isn't pasted as a file
+- [~] The trash: into it, back from it, emptied, deleted for good after a question; what has no trash is asked about. Emptying the trash of other disks was never tried
+- [x] Undo and redo, in the order things were done, also of a part that was left
+- [x] The dock: cards with how far it is, how fast and how long, cancelled, ended, with a countdown that stands still under the pointer; notes. With files of 1.4 GB
+- [x] A tab or window with something running isn't closed; a question before anything has begun goes with its tab
+- [~] The same on servers, and between them and this machine. In the window only with a real SSH server: new folder, naming, duplicating, grouping, undo, copying and moving both ways, a taken name, cancelling, deleting without a trash
+- [~] The shelf: files are put on it, dragged from it, copied or moved to where one is. Its looks weren't compared
+- [~] The user's own actions: rows, questions, how they run, what they answer. Tried with tests, not in the window
+- [x] A terminal in a folder, also on an SSH server
+- [ ] Archives
+- [ ] Items that an interrupted operation left behind: the sign is there, looking at them and putting them back isn't
+- [ ] What the 10xer mode says for a moment when there is nothing to cut, paste or open
 
 ## Packages
 

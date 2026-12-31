@@ -14,6 +14,12 @@ priv struct Opened {
     /// The programs for the files, from the errand with this number; an error is why there are none.
     errand: u64 = 0,
     offer: Option<Result<strata.desktop.apps.Offer, str>> = .None,
+    /// What file providers are asked about, what they offer, and the state of theirs that this is from.
+    about: Option<strata.desktop.providers.Key> = .None,
+    offers: Vec<(u64, str)> = [],
+    known: u64 = 0,
+    /// Until when it isn't drawn while they haven't answered, or 0.
+    hidden_until: i64 = 0,
 }
 
 /// Opens the menu of a row, or of the folder's blank space with `.None`, under a place of the window.
@@ -22,11 +28,12 @@ pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Opt
     let t = app.win.at
     if app.win.tabs[t].b.active != depth { let _ = app.win.tabs[t].b.focus(depth) }
     strata.view.files.focus(mut ui, app)
-    let m = Opened { s, devices: devices_of(app.shell.devices) }
-    let groups = groups_of(ui, app, mut m)
+    let m = Opened { s, devices: devices_of(app.shell.devices), about: asked_about(s) }
+    let groups = groups_of(mut ui, mut app, mut m)
+    if m.about.is_some() && app.providers.is_awaited(ui.now) { m.hidden_until = ui.now + strata.desktop.providers.MENU_WAIT }
     let s = m.s
     let header: Vec<str> = if s.items.is_empty() { [] } else { item_header(s.items, app.home) }
-    ui.open_menu(strata.ui.id(MENU), x, y, joined(groups), header: header, least: (LEAST * ui.look.ui_compact.size / 13.0).round(), across: true, first: by_key)
+    ui.open_menu(strata.ui.id(MENU), x, y, joined(groups), header: header, least: (LEAST * ui.look.ui_compact.size / 13.0).round(), across: true, first: by_key, hidden: m.hidden_until != 0)
     if !m.s.away {
         let _ = app.act.actions.ask(.Read)
         let files = places_of(m.s.items)
@@ -34,12 +41,25 @@ pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Opt
     }
     app.win.act.menu = .Some(m)
 }
-priv fn groups_of(ui: strata.ui.Ui, app: strata.view.App, mut m: Opened) -> Vec<Vec<strata.ui.MenuItem>> needs { strata.sys.Sys } {
+priv fn groups_of(mut ui: strata.ui.Ui, mut app: strata.view.App, mut m: Opened) -> Vec<Vec<strata.ui.MenuItem>> needs { strata.sys.Sys, std.sys.Threads } {
     let s = m.s.clone()
     if s.away { return unreachable_rows(app.keys, s.items.len(), app.saved.now.show_hidden) }
     let (own, custom) = custom_rows(app.act.actions.catalog, app.files.types, s)
     m.custom = custom
-    let groups = if s.items.is_empty() { ground_rows(app.keys, ground_of(ui, app, s), own) } else { item_rows(app.keys, facts_of(app, s), own, device_rows(m.devices, app.saved.now)) }
+    m.known = app.providers.version
+    let offers = Offers {}
+    if m.about is .Some(key) {
+        let all = app.providers.menu(key, ui.now)
+        offers = offers_of(all, !s.items.is_empty(), { p, name => strata.view.files.provider_picture(mut ui, mut app, p, name) })
+    }
+    m.offers = std.mem.take(mut offers.actions)
+    let send_to = if s.items.is_empty() { [] } else { device_rows(m.devices, app.saved.now) }
+    if !send_to.is_empty() { send_to.push(strata.ui.line()) }
+    send_to.append_move(std.mem.take(mut offers.send_to))
+    let groups = if s.items.is_empty() { ground_rows(app.keys, ground_of(ui, app, s), own) } else { item_rows(app.keys, facts_of(app, s), own, send_to) }
+    // Behind the user's own actions.
+    let at = if s.items.is_empty() { 3 } else { 4 }
+    for one in move offers.sections { groups.insert(at, one) ?? (); at += 1 }
     if m.offer is .Some(o) { with_programs(mut groups, o) }
     m.templates = []
     if app.saved.now.document_templates {
@@ -52,17 +72,19 @@ priv fn groups_of(ui: strata.ui.Ui, app: strata.view.App, mut m: Opened) -> Vec<
 /// Whether one is open that is about files.
 pub fn has_menu(app: strata.view.App) -> bool { app.win.act.menu is .Some(_) }
 /// The menu that is open shows what is known now.
-priv fn refill_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+priv fn refill_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
     let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
-    ui.set_menu(strata.ui.id(MENU), joined(groups_of(ui, app, mut m)))
+    let rows = joined(groups_of(mut ui, mut app, mut m))
+    if m.about.is_none() || m.hidden_until <= ui.now || !app.providers.is_awaited(ui.now) { m.hidden_until = 0 }
+    ui.set_menu(strata.ui.id(MENU), rows, m.hidden_until != 0)
     app.win.act.menu = .Some(m)
 }
 /// The templates or the user's actions have changed.
-fn refill_menus(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+fn refill_menus(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
     for w in app.windows() { app.turn_to(mut ui, w); refill_menu(mut ui, mut app) }
 }
 /// Which programs open the files that the menu is about.
-fn menu_has_programs(mut ui: strata.ui.Ui, mut app: strata.view.App, errand: u64, move found: Result<strata.desktop.apps.Offer, str>) needs { strata.sys.Sys } {
+fn menu_has_programs(mut ui: strata.ui.Ui, mut app: strata.view.App, errand: u64, move found: Result<strata.desktop.apps.Offer, str>) needs { strata.sys.Sys, std.sys.Threads } {
     if !(app.win.act.menu is .Some(m) && m.errand == errand) { return }
     let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
     m.offer = .Some(found)
@@ -92,11 +114,21 @@ priv fn has_preview(app: strata.view.App, i: Item) -> bool {
 
 /// Shows the open menu and does what was chosen in it.
 fn show_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
-    if app.win.act.menu is .None { return }
+    let (known, until) = match app.win.act.menu { .Some(m) => (m.known, m.hidden_until), .None => { return } }
+    if known != app.providers.version || until != 0 && until <= ui.now { refill_menu(mut ui, mut app) } else if until != 0 { ui.again_in((until - ui.now).to_f64()) }
     let id = strata.ui.id(MENU)
-    let .Some(action) = ui.menu(id) else { return }
-    let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
-    let Opened { s, devices, templates, custom, offer, .. } = move m
+    let chosen = ui.menu(id)
+    if chosen.is_none() && ui.is_open(id) { return }
+    let m = std.mem.replace(mut app.win.act.menu, .None) ?? return
+    let Opened { s, devices, templates, custom, offer, about, offers, .. } = move m
+    let .Some(action) = chosen else { app.providers.menu_closed(); return }
+    if action.starts_with("offer:") {
+        let n = std.text.parse_u64(action[6..action.len].clone()) ?? return
+        // The menu of another window may have been asked about last.
+        if about is .Some(key) && n < offers.len() { let _ = app.providers.menu(key, ui.now); let _ = app.providers.activate(app.win.number.to_u64(), offers[n].0, offers[n].1, ui.now) }
+        return
+    }
+    app.providers.menu_closed()
     if action.starts_with("send:") { let _ = send_to(mut app, s, devices, action); return }
     if action.starts_with("template:") {
         let n = std.text.parse_u64(action[9..action.len].clone()) ?? return
