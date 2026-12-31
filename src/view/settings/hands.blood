@@ -12,6 +12,12 @@ enum Job {
     SaveTheme { folder: Vec<u8>, id: str, theme: strata.ui.theme.Theme, taken: Vec<str> }
     DeleteTheme { folder: Vec<u8>, id: str, name: str }
     OpenLink { url: str }
+    /// Runs a command in a terminal, and waits for Return before that closes.
+    Install { row: u64, command: str, terminal: str }
+    /// What the system is, and who installs programs on it.
+    Facts
+    /// The checks of the page Diagnostics from one to another; see `diagnose`.
+    Check { from: u64, end: u64, terminal: str }
 }
 
 enum Done {
@@ -22,6 +28,11 @@ enum Done {
     /// `why` it could not be; empty when it is gone.
     ThemeDeleted { id: str, name: str, why: str }
     Started { pid: i32 }
+    Installs { row: u64, pid: i32, why: str }
+    Facts { kernel: str, manager: str }
+    Checked { row: u64, found: Finding }
+    /// No more of these come.
+    Over
 }
 
 priv struct Mail {
@@ -46,9 +57,20 @@ fn Hands.new() -> Hands needs { strata.sys.Sys } {
 
 /// Answers the number that the answer comes with; 0 when no thread could be had.
 fn Hands.ask(mut h: Hands, move job: Job) -> u32 needs { strata.sys.Sys, std.sys.Threads } {
+    let one = h.hand(job)
+    h.keep(std.sys.Thread.spawn(move one, std.sys.Thread.Options { name: .Some("settings"), stack_bytes: .Some(524288) }, { move o => work(move o) }))
+}
+/// Runs checks; `.Checked` comes for each, and `.Over` at the end.
+fn Hands.check(mut h: Hands, from: u64, end: u64, terminal: str) -> u32 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let one = h.hand(.Check { from, end, terminal: terminal.clone() })
+    h.keep(std.sys.Thread.spawn(move one, std.sys.Thread.Options { name: .Some("checks"), stack_bytes: .Some(1048576) }, { move o => check(move o) }))
+}
+priv fn Hands.hand(mut h: Hands, move job: Job) -> Hand needs { strata.sys.Sys } {
     h.last += 1
-    let one = Hand { mail: h.mail.share(), ready: h.ready, id: h.last, job }
-    match std.sys.Thread.spawn(move one, std.sys.Thread.Options { name: .Some("settings"), stack_bytes: .Some(524288) }, { move o => work(move o) }) {
+    Hand { mail: h.mail.share(), ready: h.ready, id: h.last, job }
+}
+priv fn Hands.keep(mut h: Hands, move got: Result<std.sys.Thread<()>, std.sys.Thread.SpawnError<Hand>>) -> u32 needs { strata.sys.Sys } {
+    match move got {
         .Ok(t) => { h.threads.push_linear(move t); h.last },
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
@@ -108,11 +130,33 @@ priv fn work(move h: Hand) needs { strata.sys.Sys } {
             strata.desktop.delete_theme(folder, id) catch { strata.desktop.Refused { why: w } => { why = w } }
             .ThemeDeleted { id, name, why }
         },
+        .Install { row, command, terminal } => {
+            let line: Vec<Vec<u8>> = []
+            for w in ["sh", "-c", "prompt=$$1; shift; \"$$@\"; printf '\\n%s ' \"$$prompt\"; read -r _", "sh"] { line.push(std.bytes.of_str(w)) }
+            line.push(std.bytes.of_str(strata.words.t("Press Enter to close.")))
+            for w in std.text.split_whitespace(command) { line.push(std.bytes.of_str(w)) }
+            let s = strata.view.act.run_in_terminal(line, strata.desktop.home_dir(), terminal)
+            .Installs { row, pid: s.pid, why: s.why.clone() }
+        },
+        .Facts => .Facts { kernel: std.text.trim("${std.text.trim(file_text("/proc/sys/kernel/ostype"))} ${std.text.trim(file_text("/proc/sys/kernel/osrelease"))}").clone(), manager: strata.view.ask.installer_here() },
+        .Check { .. } => .Over,
         .OpenLink { url } => .Started { pid: strata.sys.launch.detached([std.bytes.of_str("xdg-open"), std.bytes.of_str(url)]) },
     }
+    deliver(mail, ready, id, done)
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+priv fn deliver(mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, id: u32, move done: Done) needs { strata.sys.Sys } {
     std.sync.Shared.with_mutex(mail, { mut m => m.done.push((id, done)) })
     let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
     let _ = strata.sys.put(ready, one)
+}
+priv fn check(move h: Hand) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let Hand { mail, ready, id, job } = move h
+    if job is .Check { from, end, terminal } {
+        let d = if end > ASKS_DESKTOP { Desktop.look(terminal) } else { Desktop {} }
+        for n in from..end { deliver(mail, ready, id, .Checked { row: n, found: if n < ASKS_DESKTOP { sandbox_check(n) } else { d.check(n) } }) }
+    }
+    deliver(mail, ready, id, .Over)
     std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
 }
 
