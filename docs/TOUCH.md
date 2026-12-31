@@ -13,23 +13,34 @@ With `off`, and with a mouse, everything looks exactly as it does without this: 
 saves (tried with 1.5.1); this port writes it only when it isn't `auto`.
 
 **Measures.** `ui.look.target` is the least height and width of anything that is pressed: 44 with fingers, `ui.look.control` otherwise.
-What is drawn may be smaller than its area. 8 between two things that do different things. Text is 15, not 13, unless a
+What is drawn may be smaller than its area: `ui.press` and the buttons made of it take a finger that
+comes down beside something smaller than 44 for it, as long as nothing else lies there. 8 between two things that do different things. Text is 15, not 13, unless a
 larger size was chosen; targets grow with text that is larger than that. Take rows (`row_list`), bars (`bar`), icons (`icon_md`) and
 controls (`control`, and `button_high()` in dialogs) from `ui.look`, never from numbers of your own, and most of it comes by itself.
 
 **Nothing is hidden.** What shows up only under a pointer (sizes, close buttons, handles) is always there or somewhere else. Every
 command of a context menu that people need is reachable without a long press as well.
 
-**Taps.** One tap opens a folder; one tap on a file shows its preview, which has a button to open it. A long press selects and lifts:
-let go for the menu, move to drag. "Select" in the bar, or a second long press, starts selecting: then a tap selects, rows have ticks,
-and a bar at the bottom has what can be done with what is selected.
+**The bars.** One bar at the top: the sidebar, Back, the path, and at the right Search, Select, how the files are shown, and "more", which
+has everything else that the small buttons do with a mouse (forward, up, a new tab, the filter, the order, settings, and what the menu
+of the folder has). Tabs have a strip of their own above it once there are two. The window's own buttons are there only where the window
+floats; without that the compositor has them. The line at the bottom says what is there or selected, and becomes a bar of buttons while
+something is being selected, or can be pasted.
+
+**Taps.** One tap opens a folder; one tap on a file shows its preview, which has a button to open it; two open it. A long press selects
+and lifts: let go for the menu, move to drag. "Select" in the bar or at the top of that menu starts selecting: then a tap selects, rows
+have ticks, and the bar at the bottom has what can be done with what is selected. (A second long press was to start it, too. It can't: the
+menu of the first is open by then, and a finger that stays once more on the same file wants to drag it.) A finger that comes down to
+stop what moves opens nothing. Where files are chosen for another program, a tap selects.
 
 **Room.** The sidebar is a drawer that comes over the files when the window is narrower than 900 (from the button or the left edge);
-the preview is a sheet over them when it is narrower than 1000. Both go back by a swipe, a tap beside them, or Back. In a tall window
-dialogs and settings take the whole width.
+the preview is a sheet over them when it is narrower than 1000. Both go back by a swipe (the preview by its header, downwards; its
+contents scroll themselves), by a tap beside the drawer, or Back. Columns are all of one width, as many as fit with 300 each, and the
+strip of them rests only where one begins. Below 900 dialogs that show more than a question, and settings, take the whole width.
 
-**Moving.** Lists are thrown and stop under a finger. Two fingers change the size of icons and of what a preview shows. In a
-preview a swipe goes to the next and the one before.
+**Moving.** Lists are thrown and stop under a finger; long ones have a thumb at the edge that can be grabbed. Two fingers change the
+size of icons and of what a preview shows. In a preview a swipe goes to the next file and the one before, where nothing in it moves
+sideways itself.
 
 **Writing.** A field that gets the focus asks for the keyboard on the screen (`text-input-v3`), and what is written stays in sight when
 that takes half of the window. What Enter and Escape do has buttons.

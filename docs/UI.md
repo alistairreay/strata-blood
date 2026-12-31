@@ -67,6 +67,14 @@ Themes: `strata.ui.theme.bundled("tokyo-night")`, `read(id, toml)`, `omarchy(..)
 `dx`, `dy` (since the last pass), `x`, `y`, `from_x`, `from_y`, `mods`, `finger`. Flags: `SCROLLS`, `TRACKS` (every move of the pointer on it makes a
 pass), `DRAGS` (a finger drags it instead of scrolling: for handles, not for rows of a list, which the pointer drags anyway), `PASSIVE` (only tells `hovered`), `DROPS`.
 
+For fingers (see `TOUCH.md`): `LIFTS` (a finger that stays takes it up: `lifted`, then `dragging`; `right` comes only when it lets go
+without having moved), `SWIPES` (takes a finger that sets off sideways, and is not there for anything else: declare it before what lies in
+it). A finger that comes down while something moves stops that and presses nothing. `ui.press` with less than `ui.look.target` also takes
+fingers beside it. `ui.flick()` is how fast a finger was that has just let go, `ui.is_touched()` whether one is there.
+
+A `Slide` is something that comes in from an edge and goes back: `go(open)`, `pull(t, by, speed)` with the area that the finger moves,
+and `place(ui, id, ms)` tells from 0 to 1 how far it is in sight.
+
 The pointer moving within one area makes no pass. For a list with thousands of rows declare one area for the list with
 `TRACKS`, or one per visible row; `ui.over(b)` says whether the pointer is in a box. `ui.holds(id)`, `ui.pointer()`, `ui.mods()`,
 `ui.cursor(.Hand)`, `ui.pinch()`, `ui.wheel(id)`.
