@@ -121,8 +121,8 @@ what each cost, and what drew them.
 Left for a later build:
 
 - plugins in Luau
-- previews of PDF, office documents, sheets, 3D models, audio, video, camera RAW
-  and archives; Markdown and HTML are shown as text
+- previews of PDF, office documents, sheets, 3D models, audio, video and camera
+  RAW; Markdown and HTML are shown as text
 - being the file chooser of other programs
 
 [docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and

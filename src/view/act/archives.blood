@@ -45,10 +45,11 @@ fn pack_up(items: Vec<Vec<u8>>, to: Vec<u8>, name: str, format: strata.ops.Forma
     forget_secret(secret)
     r
 }
-/// Unpacks one, on the thread of its operation. A folder that isn't there was typed wrong, and isn't made.
-fn take_out(archive: Vec<u8>, to: Vec<u8>, move password: Option<Vec<u8>>) -> strata.ops.Report needs { strata.ops.Files, strata.ops.Job, std.tasks.Tasks, strata.sys.Sys } {
+/// Unpacks one, or `only` these members of it, on the thread of its operation. A folder that isn't there was
+/// typed wrong, and isn't made.
+fn take_out(archive: Vec<u8>, to: Vec<u8>, move password: Option<Vec<u8>>, only: Option<Vec<Vec<u8>>>) -> strata.ops.Report needs { strata.ops.Files, strata.ops.Job, std.tasks.Tasks, strata.sys.Sys } {
     let why = match (try strata.ops.Files.stat(strata.ops.CWD, to, true)) { .Ok(_) => "", .Err(.Io(e)) => strata.words.error(e), .Err(_) => strata.words.error(2) }
-    let r = if why.is_empty() { strata.ops.unpack(archive, to, password, .None) } else { strata.ops.Report { left: [archive.clone()], why } }
+    let r = if why.is_empty() { strata.ops.unpack(archive, to, password, only) } else { strata.ops.Report { left: [archive.clone()], why } }
     forget_secret(password)
     r
 }
@@ -67,6 +68,8 @@ struct Unpacking {
     chosen_in: Option<strata.fs.Location> = .None,
     /// Archives go to the trash once all that is in them is out.
     remove: bool = false,
+    /// Only this of the one archive.
+    part: Option<Part> = .None,
     rest: Vec<Item>,
     all: u64,
     /// The one that is unpacked, or waits for its password.
@@ -83,6 +86,9 @@ struct Unpacking {
     failed: Vec<(str, str)> = [],
     report: strata.ops.Report = strata.ops.Report {},
 }
+/// Members that were chosen in an archive's preview, all from one folder of it, and the password that it was
+/// opened with there.
+struct Part { names: Vec<Vec<u8>>, password: Option<Vec<u8>> }
 /// More failures are only counted.
 priv const FAILURES: u64 = 8
 
@@ -158,8 +164,18 @@ fn ask_unpack_to(mut app: strata.view.App, s: Scene, remove: bool) -> bool needs
     let one = all[0].clone()
     let start = one.at.parent() ?? app.home.clone()
     let n = app.ask.ask(s.tab, .Place(strata.view.ask.Place { title: strata.words.t("Extract to"), button: strata.words.t(if remove { "Extract here and delete" } else { "Extract here" }), start, summary: one.name.clone() }))
-    app.act.asked.push((n, .Place { tab: s.tab, purpose: .Unpack { archive: one, remove } }))
+    app.act.asked.push((n, .Place { tab: s.tab, purpose: .Unpack { archive: one, remove, part: .None } }))
     true
+}
+/// Unpacks what was chosen in the preview of the archive at `from`: beside it, or into a folder that is asked for.
+pub fn unpack_members(mut app: strata.view.App, from: strata.fs.Location, move names: Vec<Vec<u8>>, move password: Option<Vec<u8>>, ask: bool, now: i64) needs { strata.sys.Sys } {
+    if names.is_empty() { forget_secret(password); return }
+    let (tab, one) = (app.win.tabs[app.win.at].number, item_at(app, from))
+    let part = Part { names, password }
+    if !ask { unpack(mut app, tab, [one], .None, false, false, now, .Some(part)); return }
+    let start = from.parent() ?? app.home.clone()
+    let n = app.ask.ask(tab, .Place(strata.view.ask.Place { title: strata.words.t("Extract to"), button: strata.words.t("Extract here"), start, summary: one.name.clone() }))
+    app.act.asked.push((n, .Place { tab, purpose: .Unpack { archive: one, remove: false, part: .Some(part) } }))
 }
 /// The one archive that the 10xer mode asks a folder for; without one it is said why.
 pub fn archive_commanded(mut app: strata.view.App) -> Option<Item> needs { strata.sys.Sys } {
@@ -168,13 +184,13 @@ pub fn archive_commanded(mut app: strata.view.App) -> Option<Item> needs { strat
 }
 
 /// Unpacks them one after another. `goes`: the folder was chosen for this, and is shown afterwards.
-fn unpack(mut app: strata.view.App, tab: u64, move items: Vec<Item>, to: Option<strata.fs.Location>, remove: bool, goes: bool, now: i64) needs { strata.sys.Sys } {
+fn unpack(mut app: strata.view.App, tab: u64, move items: Vec<Item>, to: Option<strata.fs.Location>, remove: bool, goes: bool, now: i64, move part: Option<Part> = .None) needs { strata.sys.Sys } {
     if app.act.desk.in_front(tab) || app.act.unpackings.any(|u| u.tab == tab) { say_busy(mut app, tab); return }
     let .Some(t) = tab_at(app, tab) else { return }
     let here: Option<strata.fs.Location> = if goes { here_in(app, t) } else { .None }
     app.act.last_unpacking += 1
     let id = app.act.last_unpacking
-    app.act.unpackings.push(Unpacking { id, tab, to: to.clone(), chosen_in: here, remove, all: items.len(), rest: items })
+    app.act.unpackings.push(Unpacking { id, tab, to: to.clone(), chosen_in: here, remove, part, all: items.len(), rest: items })
     next_archive(mut app, id, now)
 }
 priv fn here_in(app: strata.view.App, t: u64) -> Option<strata.fs.Location> { if app.win.tabs[t].b.here() is .Some(l) { .Some(l.to_owned()) } else { .None } }
@@ -185,13 +201,21 @@ priv fn unpacking_at(app: strata.view.App, id: u64) -> Option<u64> {
 
 priv fn next_archive(mut app: strata.view.App, id: u64, now: i64) needs { strata.sys.Sys } {
     let .Some(at) = unpacking_at(app, id) else { return }
-    if app.act.unpackings[at].next() is .Some((one, to)) { begin_unpacking(mut app, at, one, to, .None, now) } else { end_unpacking(mut app, id, now) }
+    if app.act.unpackings[at].next() is .Some((one, to)) {
+        let password: Option<Vec<u8>> = .None
+        match move std.mem.replace(mut app.act.unpackings[at].part, .None) {
+            .Some(p) => { let Part { names, password: known } = p; password = known; app.act.unpackings[at].part = .Some(Part { names, password: .None }) },
+            .None => {},
+        }
+        begin_unpacking(mut app, at, one, to, password, now)
+    } else { end_unpacking(mut app, id, now) }
 }
 
 priv fn begin_unpacking(mut app: strata.view.App, at: u64, one: Item, to: strata.fs.Location, move password: Option<Vec<u8>>, now: i64) needs { strata.sys.Sys } {
     let (id, tab, card) = (app.act.unpackings[at].id, app.act.unpackings[at].tab, app.act.unpackings[at].card)
+    let only: Option<Vec<Vec<u8>>> = if app.act.unpackings[at].part is .Some(p) { .Some(p.names.clone()) } else { .None }
     let title = unpacking_title(app.act.unpackings[at].started, app.act.unpackings[at].all)
-    let o = Order { tab, kind: .Unpack, work: .Unpack { archive: one.at.text.clone(), to: to.text.clone(), password }, items: [one.at.clone()], to: .Some(to.clone()), place: place_text(to), batch: id }
+    let o = Order { tab, kind: .Unpack, work: .Unpack { archive: one.at.text.clone(), to: to.text.clone(), password, only }, items: [one.at.clone()], to: .Some(to.clone()), place: place_text(to), batch: id }
     if card != 0 && app.win.act.dock.at(card) is .Some(c) {
         let next = archive_card(o, card, now)
         next.title = title
@@ -255,6 +279,8 @@ priv fn end_unpacking(mut app: strata.view.App, id: u64, now: i64) needs { strat
     if tab_at(app, u.tab) is .Some(t) {
         let here = here_in(app, t)
         let (to, made): (Option<strata.fs.Location>, Vec<strata.fs.Location>) = match u.results() { .Some((to, made)) => (.Some(to), made), .None => (u.to.clone(), []) }
+        // Several members of one archive: its preview stays, and more can be chosen there.
+        let made = if u.part.is_some() && made.len() > 1 { Vec<strata.fs.Location>.new() } else { made }
         if to is .Some(to) && u.good > 0 {
             let there = if here is .Some(h) { h == to } else { false }
             let goes = if here is .Some(h) && u.chosen_in is .Some(c) { h == c } else { false }

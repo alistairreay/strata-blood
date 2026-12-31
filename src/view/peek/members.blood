@@ -1,0 +1,354 @@
+/// What is in an archive, one folder at a time, and the field for the password of a locked one. The helper has
+/// read the names; here nothing but them is known.
+namespace strata.view.peek
+
+/// How far the pointer may move between the press and the release of a click.
+priv const STILL: f64 = 4.0
+/// The side of the lock.
+priv const LOCK: f64 = 34.0
+
+struct Tree {
+    m: strata.preview.Members,
+    /// Folders by their numbers, from the archive down to the one that is shown.
+    way: Vec<u32> = [0],
+    /// What is in that one.
+    rows: Vec<u32> = [],
+    sel: strata.fs.browser.Selection,
+    keys: strata.fs.browser.Keys,
+    /// Keys were used last: the cursor has its outline, and the pointer lights up nothing until it moves from here.
+    ring: bool = false,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    had_keys: bool = false,
+    /// Which member the button went down on.
+    held: Option<u32> = .None,
+    /// Another folder is shown, and this row has to be seen.
+    fresh: bool = false,
+    look: Option<u64> = .None,
+}
+
+fn Tree.new(move m: strata.preview.Members) -> Tree {
+    let t = Tree { m, sel: strata.fs.browser.Selection.new(), keys: strata.fs.browser.Keys.new() }
+    t.fill()
+    t
+}
+priv fn Tree.fill(mut t: Tree) {
+    let f = t.m.all[t.way[t.way.len() - 1].to_u64()]
+    t.rows.clear()
+    for i in f.first..f.first + f.count { t.rows.push(i) }
+    t.sel = strata.fs.browser.Selection.new()
+    t.keys.reset()
+    t.held = .None
+    t.fresh = true
+    t.look = .None
+}
+priv fn Tree.pick(mut t: Tree, row: u64) { if row < t.rows.len() { t.sel.only(t.rows[row]); t.look = .Some(row) } }
+
+/// The keyboard comes in: something has to have the cursor.
+fn Tree.enter(mut t: Tree) { if t.sel.count() == 0 { t.pick(0) }; t.ring = true }
+/// Into this folder; nothing on a file.
+fn Tree.open(mut t: Tree, id: u32) {
+    if !t.m.all[id.to_u64()].folder { return }
+    t.way.push(id)
+    t.fill()
+    t.pick(0)
+}
+/// Back to the folder at this place of the way. The one that it was left through has the cursor.
+fn Tree.back_to(mut t: Tree, depth: u64) {
+    if depth + 1 >= t.way.len() { return }
+    let from = t.way[depth + 1]
+    t.way.truncate(depth + 1)
+    t.fill()
+    t.pick((from - t.rows[0]).to_u64())
+}
+
+/// The paths of what is selected, as they are in the archive.
+fn Tree.chosen(t: Tree) -> Vec<Vec<u8>> {
+    let folder: Vec<u8> = []
+    for i in 1..t.way.len() { folder.push_bytes(t.m.name(t.way[i].to_u64())); folder.push('/') }
+    let out: Vec<Vec<u8>> = []
+    for id in t.sel.listed(t.rows) {
+        let path = folder.clone()
+        path.push_bytes(t.m.name(id.to_u64()))
+        // Two files of one name can't be told apart by it.
+        if out.is_empty() || out[out.len() - 1] != path { out.push(path) }
+    }
+    out
+}
+
+/// What became of a key.
+@derive(Copy, Eq, Show)
+enum Took { No, Yes, Leave }
+
+fn Tree.key(mut t: Tree, keys: strata.desktop.keys.Keys, p: strata.desktop.keys.Press, page: f64, high: f64, repeat: bool) -> Took {
+    let letters: strata.fs.browser.Letters = if keys.typing() { .Pass } else { .Arrows }
+    let c = if keys.is(p, .FirstItem) { strata.fs.browser.Command.Select(.First) } else if keys.is(p, .LastItem) { strata.fs.browser.Command.Select(.Last) }
+        else { strata.fs.browser.command_of(strata.view.files.stroke_of(p), letters) ?? return .No }
+    match c {
+        .Clear | .Nudge(_) | .Extend(.Step(.Left)) | .Extend(.Step(.Right)) => return .No,
+        .Select(.Step(.Left)) => {
+            if t.way.len() < 2 { return .Leave }
+            t.back_to(t.way.len() - 2)
+        },
+        .Select(.Step(.Right)) | .Activate => if strata.fs.browser.row_of(t.rows, t.sel.cursor) is .Some(row) { t.open(t.rows[row]) },
+        _ => {
+            let out: Vec<strata.fs.browser.KeyEffect> = []
+            let l = strata.fs.browser.list_layout(t.rows.len(), high, 1.0, page)
+            let _ = t.keys.run(c, mut t.sel, t.rows, l, strata.fs.browser.LIST_RULES, repeat, mut out)
+            for e in out { if e is .Show(row) { t.look = .Some(row) } }
+        },
+    }
+    t.ring = true
+    .Yes
+}
+
+/// A click opens a folder; with Ctrl or Shift it only selects.
+fn Tree.click(mut t: Tree, row: u64, mods: u32) {
+    let id = t.rows[row]
+    if mods & strata.ui.CTRL != 0 { t.sel.toggle(id); return }
+    if mods & strata.ui.SHIFT != 0 { t.sel.extend_to(t.rows, row, .Replace); return }
+    t.sel.only(id)
+    t.open(id)
+}
+
+/// "5 files, 3 folders"
+priv fn counted(files: u64, folders: u64) -> str needs { strata.sys.Sys } {
+    if files == 0 && folders == 0 { return strata.words.t("Empty folder") }
+    let (f, d) = (strata.words.count("files", files), strata.words.count("folders", folders))
+    if folders == 0 { f } else if files == 0 { d } else { strata.words.t2("%{files}, %{folders}", "files", f, "folders", d) }
+}
+
+/// What the panel has to do after the tree was shown.
+@derive(Copy, Eq)
+priv enum Wish { Nothing, Leave, Menu(f64, f64) }
+
+/// `id` has the focus while keys move in it.
+fn show_tree(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, all: strata.ui.Box) needs { strata.ui.Kit } {
+    if app.win.peek.panel.trees.is_empty() { return }
+    let brand = app.saved.now.file_icon_colors == strata.desktop.IconColors.Brand
+    let wish = draw_tree(mut ui, mut app.win.peek.panel.trees[0], app.keys, id, all.inset(ui.look.sm), brand)
+    let menu = id.with("menu")
+    match wish {
+        .Nothing => {},
+        .Leave => strata.view.files.focus(mut ui, app),
+        .Menu(x, y) => {
+            // Nothing is unpacked in the trash.
+            let name = if app.win.peek.panel.shown is .Some(it) { if it.at.path() is .Some(_) { std.text.from_utf8_lossy(it.name) } else { "" } } else { "" }
+            if !name.is_empty() { ui.open_menu(menu, x, y, [
+                strata.ui.item("here", strata.words.t("Extract here"), icon: "package-open"),
+                strata.ui.item("to", strata.words.t("Extract to…"), icon: "folder-archive", keys: app.keys.hint(.ExtractPicked)),
+            ], header: [name]) }
+        },
+    }
+    if ui.menu(menu) is .Some(what) { let _ = take_chosen(mut app, what == "to", ui.now) }
+}
+
+/// Unpacks what is selected. False when nothing is.
+fn take_chosen(mut app: strata.view.App, ask: bool, now: i64) -> bool needs { strata.sys.Sys } {
+    if app.win.peek.panel.trees.is_empty() || app.win.peek.panel.body != .Members { return false }
+    // It is being read again, and may hold others now.
+    if app.win.peek.panel.job != 0 || app.win.peek.panel.wanted { return false }
+    let names = app.win.peek.panel.trees[0].chosen()
+    if names.is_empty() { return false }
+    let .Some(it) = app.win.peek.panel.shown else { return false }
+    if it.at.path() is .None { return false }
+    let at = it.at.clone()
+    let password = app.win.peek.panel.lock.used.clone()
+    strata.view.act.unpack_members(mut app, at, names, password, ask, now)
+    true
+}
+
+priv fn draw_tree(mut ui: strata.ui.Ui, mut t: Tree, keys: strata.desktop.keys.Keys, id: strata.ui.Id, all: strata.ui.Box, brand: bool) -> Wish needs { strata.ui.Kit } {
+    let b = all
+    let high = ui.look.row_list
+    let focused = ui.focusable(id)
+    // A press on the tree isn't asking for its first member.
+    if focused && !t.had_keys && ui.by_keys() { t.enter() }
+    t.had_keys = focused
+    let wish: Wish = .Nothing
+    if focused && !ui.any_open() {
+        if ui.stroke() is .Some(k) {
+            // What is above the rows is small, so a page is as good as this.
+            match t.key(keys, keys.read(strata.view.pressed(k), false), b.h - 2.0 * high, high, k.repeat) {
+                .No => {},
+                .Yes => { ui.take_key(); t.x = ui.pointer().0; t.y = ui.pointer().1; ui.again() },
+                .Leave => { ui.take_key(); wish = .Leave },
+            }
+        }
+    }
+    crumbs(mut ui, mut t, id, mut b)
+    let (files, folders) = t.m.counts(t.way[t.way.len() - 1].to_u64())
+    let small = ui.look.small.in_color(ui.look.text_muted)
+    let _ = ui.label(b.cut_top(small.line, ui.look.xs).trim(left: ui.look.md, right: ui.look.md), counted(files, folders), small)
+    if b.h < 1.0 || b.w < 1.0 { return wish }
+
+    let list = id.with("list")
+    let l = strata.fs.browser.list_layout(t.rows.len(), high, b.w, b.h)
+    if t.fresh { ui.scroll_to(list, 0.0, 0.0); t.fresh = false }
+    if std.mem.replace(mut t.look, .None) is .Some(row) { ui.reveal_row(list, row, high) }
+    let v = ui.scroll(list, b, b.w, l.height(), .Listing)
+    let touch = ui.area(list.with("rows"), b, strata.ui.TRACKS)
+    let (px, py) = v.of(touch.x, touch.y)
+    let under = if touch.hovered || touch.right || touch.clicked { l.row_at(px, py) } else { Option<u64>.None }
+    if touch.pressed || touch.right { ui.focus(id); t.ring = false; t.had_keys = true }
+    let lit = if touch.x != t.x || touch.y != t.y { under } else { Option<u64>.None }
+    if touch.pressed { t.held = if under is .Some(row) { .Some(t.rows[row]) } else { .None } }
+    if touch.right {
+        if under is .Some(row) {
+            if !t.sel.has(t.rows[row]) { t.sel.only(t.rows[row]) }
+            wish = .Menu(touch.x, touch.y)
+        }
+    }
+    if touch.clicked && touch.count == 1 && (touch.x - touch.from_x).abs() <= STILL && (touch.y - touch.from_y).abs() <= STILL {
+        if under is .Some(row) { if t.held == .Some(t.rows[row]) { t.click(row, touch.mods); ui.again() } }
+    }
+
+    let st = ui.look.ui_compact
+    let inset = ui.look.collection.row_inset
+    let (md, lg, icon, chevron, accent) = (ui.look.md, ui.look.lg, ui.look.icon_md, ui.look.icon_sm, ui.look.icon_accent)
+    let (from, to) = l.seen(v.y)
+    for row in from..std.num.min(to, t.rows.len()) {
+        let i = t.rows[row]
+        let x = t.m.all[i.to_u64()]
+        let bytes = t.m.name(i.to_u64())
+        let name = std.text.from_utf8_lossy(bytes)
+        let slot = v.at(inset, l.line_top(row), b.w - 2.0 * inset, high)
+        let chosen = t.sel.has(i)
+        strata.view.files.plain_ground(mut ui, slot, chosen, t.ring && focused && ui.active() && t.sel.cursor == i, lit == .Some(row), focused)
+        let inner = slot.trim(left: ui.look.xs + md, right: ui.look.xs + md)
+        let place = inner.cut_left(icon, lg).center(icon, icon)
+        strata.view.files.entry_icon(mut ui, place, icon, if x.folder { "folder" } else { strata.view.files.glyph_of(bytes) }, brand)
+        let size = if x.folder { "" } else { strata.words.size(x.size) }
+        if x.folder {
+            let was = ui.fade(0.55)
+            ui.icon(inner.cut_right(chevron, lg).center(chevron, chevron), "chevron-right", accent, chevron)
+            ui.unfade(was)
+            name.push_byte('/')
+        } else { let _ = ui.label(inner.cut_right(ui.text_width(size, small).ceil(), lg), size, small, .Right) }
+        let _ = ui.label(inner, name, st, .Start, true)
+        ui.say(list.at(i.to_u64()), .Row, name, slot, if chosen { strata.ui.SELECTED } else { 0 }, size)
+    }
+    ui.scroll_end(v)
+    if t.rows.is_empty() { let _ = ui.label(b, strata.words.t("This folder is empty"), ui.look.ui.in_color(ui.look.text_muted), .Center) }
+    ui.say(id, .List, strata.words.t("Archive contents"), b)
+    wish
+}
+
+/// The way from the archive to the folder that is shown: each on it can be gone back to.
+priv fn crumbs(mut ui: strata.ui.Ui, mut t: Tree, id: strata.ui.Id, mut b: strata.ui.Box) needs { strata.ui.Kit } {
+    let now = ui.look.ui_medium.in_color(ui.look.text_base)
+    let (xs, sm, side, accent) = (ui.look.xs, ui.look.sm, ui.look.control, ui.look.icon_accent)
+    let last = t.way.len() - 1
+    let names: Vec<str> = [strata.words.t("Contents")]
+    for i in 1..t.way.len() { names.push(std.text.from_utf8_lossy(t.m.name(t.way[i].to_u64()))) }
+    let row = b.cut_top(if last > 0 { side } else { now.line }, xs)
+    let wide = ui.text_width(names[last], now).ceil() + 2.0 * sm
+    if last > 0 {
+        wide += side + xs
+        for i in 0..last { wide += ui.button_width(names[i], "", 0.0) + xs }
+    }
+    let strip = id.with("crumbs")
+    let v = ui.scroll(strip, row, wide, row.h, .None)
+    let line = v.at(0.0, 0.0, wide, row.h)
+    let to: Option<u64> = .None
+    if last > 0 {
+        let up = strata.words.t("Go up one level")
+        if ui.icon_button(strip.with("up"), line.cut_left(side, xs), "arrow-left", up, color: accent) { to = .Some(last - 1) }
+        for i in 0..last { if ui.button(strip.at(i), line.cut_left(ui.button_width(names[i], "", 0.0), xs), names[i], kind: .Ghost) { to = .Some(i) } }
+    }
+    let _ = ui.label(line.trim(left: sm, right: sm), names[last], now)
+    ui.scroll_end(v)
+    if to is .Some(depth) {
+        let by_keys = ui.by_keys()
+        t.back_to(depth)
+        t.ring = by_keys
+        t.had_keys = true
+        ui.focus(id)
+        ui.again()
+    }
+}
+
+// ---- the password
+
+struct Lock {
+    words: str = "",
+    /// It is shown as it is.
+    bare: bool = false,
+    wrong: bool = false,
+    /// With this one it was asked for last.
+    used: Option<Vec<u8>> = .None,
+    /// The keyboard goes to what comes next: the tree, or the field again.
+    enter: bool = false,
+}
+fn lock_field() -> strata.ui.Id { strata.ui.id("peek").with("password") }
+
+/// Nothing of what was typed stays in memory.
+fn Lock.forget(mut l: Lock) {
+    l.words.zeroize()
+    l.wipe_used()
+    l = Lock {}
+}
+fn Lock.wipe_used(mut l: Lock) { if std.mem.replace(mut l.used, .None) is .Some(p) { let word = p; strata.view.ask.wipe(mut word) } }
+
+/// Asks for the password. What was typed stays until the helper has answered.
+fn show_lock(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, all: strata.ui.Box) needs { strata.ui.Kit } {
+    let field = lock_field()
+    // The keys that enter the panel go to the field.
+    if ui.has_focus(id) { ui.focus(field) }
+    let l: view strata.ui.Look = ui.look
+    let (gap, sm, xxl, accent) = (l.md, l.sm, l.xxl, l.icon_accent)
+    let (head, about, small) = (l.title.in_color(l.text_base), l.ui.in_color(l.text_muted), l.small.in_color(l.danger.fg))
+    let (high, side) = (l.control + sm, l.control)
+    let b = all.inset(l.xl)
+    if b.w < 4.0 * xxl { return }
+    let title = strata.words.t("Password-protected archive")
+    let detail = strata.words.t("Enter the password to preview the archive contents")
+    let wrong = if app.win.peek.panel.lock.wrong { strata.words.t("The password is incorrect.") } else { "" }
+    let (title_h, detail_h) = (ui.paragraph_height(b.w, title, head), ui.paragraph_height(b.w, detail, about))
+    let wrong_h = if wrong.is_empty() { 0.0 } else { ui.paragraph_height(b.w, wrong, small) + gap }
+    let total = LOCK + title_h + detail_h + high + 3.0 * gap + wrong_h
+    let c = strata.ui.box(b.x, std.num.max((b.y + (b.h - total) / 2.0).round(), b.y), b.w, total)
+    ui.icon(c.cut_top(LOCK, gap), "lock", accent, LOCK)
+    let _ = ui.paragraph(c.cut_top(title_h, gap), title, head, align: .Center)
+    let _ = ui.paragraph(c.cut_top(detail_h, gap), detail, about, align: .Center)
+    let unlock = strata.words.t("Unlock")
+    let button = ui.text_width(unlock, about).ceil() + 2.0 * ui.look.lg
+    let wide = std.num.max(std.num.min(9.0 * xxl + 2.0, std.num.min(b.w, 14.0 * xxl) - sm - button), 4.0 * xxl)
+    let row = c.cut_top(high, gap).center(wide + sm + button, high)
+
+    let place = row.cut_left(wide, sm)
+    let bare = app.win.peek.panel.lock.bare
+    let name = strata.words.t("Password")
+    if ui.has_focus(field) || !wrong.is_empty() {
+        let (ink, ground, r) = (if wrong.is_empty() { ui.look.bg_accent } else { ui.look.danger.fg }, strata.ui.color.fade(ui.look.bg_base, 0.72), ui.look.round(4.0))
+        ui.c.fill(place.inset(1.0), ground, r)
+        ui.c.frame(place.inset(1.0), ink, r)
+    } else { ui.field_frame(place, false, place.has(ui.pointer().0, ui.pointer().1)) }
+    let inner = place.trim(left: 9.0, right: 6.0)
+    let eye = inner.cut_right(20.0, 4.0).center(20.0, 20.0)
+    let e = ui.field(field, inner, mut app.win.peek.panel.lock.words, name, hint: name.clone(), secret: true, reveal: bare, bare: true, solid: true, wrong: !wrong.is_empty(), pad: 0.0, most: 4096)
+    if ui.icon_button(field.with("eye"), eye, if bare { "eye-off" } else { "eye" }, strata.words.t(if bare { "Hide password" } else { "Show password" }), color: accent, ring: .Edge) { app.win.peek.panel.lock.bare = !bare; ui.again() }
+    let sent = strata.view.act.send_button(mut ui, field.with("unlock"), row.center(button, side), unlock)
+    if !wrong.is_empty() { let _ = ui.paragraph(c, wrong, small, align: .Center); ui.say(field.with("wrong"), .Alert, wrong, c) }
+
+    if e.submitted || e.cancelled { ui.take_key() }
+    if e.cancelled { app.win.peek.panel.close(); strata.view.files.focus(mut ui, app); ui.again(); return }
+    if app.saved.now.tenxer_mode && ui.own_key(field, "Shift+Tab") { strata.view.files.focus(mut ui, app); return }
+    if !(e.submitted || sent) || app.win.peek.panel.job != 0 || app.win.peek.panel.wanted { return }
+    app.win.peek.panel.lock.wipe_used()
+    app.win.peek.panel.lock.used = .Some(strata.preview.bytes_of(app.win.peek.panel.lock.words).view_of().to_vec())
+    app.win.peek.panel.lock.enter = true
+    app.win.peek.panel.wanted = true
+    app.win.peek.panel.since = ui.now
+    ui.again()
+}
+
+/// Why an archive can't be shown.
+fn archive_reason(why: strata.preview.Reason, trouble: str) -> str needs { strata.sys.Sys } {
+    match why {
+        .TooLarge => strata.words.t("Archive too large to preview."),
+        .Damaged => strata.words.t("This file is not a valid archive or is damaged."),
+        .Unsupported => strata.words.t("This archive format is not supported for preview."),
+        _ => reason(why, trouble),
+    }
+}

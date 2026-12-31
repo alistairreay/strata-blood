@@ -7,7 +7,7 @@ written of them is on the branch named:
 
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
 - `[>]` Previews of Markdown as a page, PDF, office documents, sheets, 3D models and routes (`later-documents`)
-- `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW; archive listings (`later-media`)
+- `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW (`later-media`)
 - `[>]` The file chooser for other programs (XDG portal), with windows that belong to another program's
 
 <!-- Each owner keeps the section of their folder. One line per feature, as a user would name it. -->
@@ -147,10 +147,11 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] The preview beside the files, compared with the original step by step (`tools/pair`): follows the cursor, resizes, zoom, panning, turning, details for files without a preview; the card that looks into a folder; the same in several windows
 - [x] Files on servers: pictures up to 64 MiB and the first MiB of a text are fetched for the preview, as the original does, and removed afterwards
 - [x] Small pictures of files on servers in the lists, where `gvfsd-fuse` shows them among the folders here, as in the original. With a real WebDAV server
+- [x] What is in a zip, 7z or tar (gz, bz2, xz, zst), one folder at a time, with the keys and clicks of the original in both sets of keys; the question for the password; damaged, unsupported and too large ones say so. It is listed in the helper, where nothing can be opened. Compared step by step
 - [~] Photos on cameras (`gphoto2`), and on phones without `gvfsd-fuse`, have icons in the lists; the original asks GVfs for the device's own small pictures
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
-- [>] PDF, office documents, sheets, 3D models, routes, archives; Markdown and HTML as a page (they are shown as text)
+- [>] PDF, office documents, sheets, 3D models, routes; Markdown and HTML as a page (they are shown as text)
 - [>] Pictures of videos, documents, folders and AppImages in the lists; pictures of camera files from GVfs
 
 ## Plugins
@@ -253,7 +254,8 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The user's own actions: rows in the menu and in "Actions", the question before, how they run, the list of jobs with progress, details, failures, clearing. Compared side by side. The text of a job can't be marked and copied
 - [x] A terminal in a folder, also on an SSH server
 - [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, TAR.GZ and TAR, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
-- [ ] Single files out of an archive: they are picked in its preview, which doesn't list archives yet
+- [x] Files and folders out of an archive that were chosen in its preview: beside it, or to a folder that is asked for (Ctrl+E), with the password from the preview. The files that both leave were compared
+- [ ] Dragging them out of the preview onto a folder; telling two files of one name in an archive apart (both come out)
 - [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
 - [x] What the 10xer mode says for a moment when there is nothing to cut, yank, paste, delete, restore, rename or open. Compared side by side
 
