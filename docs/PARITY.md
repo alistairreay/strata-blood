@@ -70,7 +70,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 
 - [x] Devices: disks and volumes in GVfs's order, grouped by drive, disks of the system from fstab, shares last, how full they are, what is hidden. With GVfs's own monitor on a stand-in for UDisks2
 - [x] Mounting, unmounting, ejecting and switching off, with the programs that keep a device busy, and what is still being written. Same stand-in
-- [x] Encrypted volumes: unlocking with a passphrase, a wrong one, locking, forgetting the saved one. Same stand-in
+- [x] Encrypted volumes: unlocking with a passphrase, a wrong one, locking, forgetting the saved one, ejecting, and what is said while one is in use. The original says after locking that it could not identify the device when the kernel doesn't tell the UUID of the container (as with BitLocker); here it is looked up before. Same stand-in
 - [x] Formatting what can be taken out: file systems, labels, quick or whole. Same stand-in
 - [~] Phones and cameras: rows, one folder for all photos, addresses as KDE writes them. Only tested with made-up answers of GVfs, never with a device
 - [x] Connecting to servers: names, passwords, domains, anonymous, a password typed with the address, signing in again after a mistake, the warning about connections that aren't encrypted, disconnecting; keys of SSH servers, passphrases, certificates. With real SFTP, SMB, WebDAV and FTP servers, the last two also over TLS

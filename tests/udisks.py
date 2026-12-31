@@ -5,7 +5,7 @@ It has a fixed disk and an encrypted one (password "right"), and a USB stick fro
 made: GVfs only switches off what was plugged in while it ran. Each is a loop device, because GVfs
 hides what isn't mounted from a disk. Needs root. Usage: udisks.py DIR; its images and mount points are in DIR.
 DIR/sys has what /sys/class/block would say of the open encrypted disk.
-`touch DIR/busy` makes unmounting fail as busy; DIR/log has one line for each call.
+`touch DIR/busy` makes unmounting fail as busy, DIR/held locking; DIR/log has one line for each call.
 """
 import os, signal, subprocess, sys
 import dbus, dbus.service
@@ -112,13 +112,22 @@ class Thing(dbus.service.Object):
 
     @dbus.service.method(U + ".Encrypted", in_signature="a{sv}")
     def Lock(self, options):
+        clear = objects[BLOCK % "dm_0"]
+        if os.path.exists(HERE + "/held") or clear.props[U + ".Filesystem"]["MountPoints"]:
+            raise Error(U + ".Error.Failed", "Error locking %s (%s): Failed to deactivate device: Device or resource busy" % (self.node(), clear.node()))
         log("lock " + self.node())
         objects[BLOCK % "dm_0"].drop()
         self.change(U + ".Encrypted", CleartextDevice=dbus.ObjectPath("/"))
 
     @dbus.service.method(U + ".Drive", in_signature="a{sv}")
     def Eject(self, options):
+        mine = [o for o in objects.values() if o.props.get(U + ".Block", {}).get("Drive") == self.path]
+        if any(o.props.get(U + ".Filesystem", {}).get("MountPoints") or o.props.get(U + ".Encrypted", {}).get("CleartextDevice", "/") != "/" for o in mine):
+            raise Error(U + ".Error.DeviceBusy", "Error ejecting %s: Device or resource busy" % self.path)
         log("eject " + self.path)
+        for o in mine:
+            o.drop()
+        self.change(U + ".Drive", MediaAvailable=False, Size=dbus.UInt64(0))
 
     @dbus.service.method(U + ".Drive", in_signature="a{sv}")
     def PowerOff(self, options):

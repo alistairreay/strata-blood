@@ -46,7 +46,7 @@ priv fn rig(name: str) -> Option<Rig> needs { strata.sys.Sys } {
         let _ = strata.sys.wait(-1, 50, 0)
     }
     b.close()
-    if !up { s.stop(); return .None }
+    if !up { s.stop(); assert "tests/udisks.py" == "started" }
     .Some(Rig { stage: s, dir })
 }
 priv fn Rig.end(mut r: Rig) needs { strata.sys.Sys } {
@@ -170,6 +170,92 @@ test "an encrypted disk: a wrong password, the right one, and locked again" { pr
     assert failure(s.list) == ""
     assert r.has("unmount sda")
     assert r.has("format sda vfat erase=zero label=NEW mkfs-args=-F,32 update-partition-type=")
+    d.close()
+    r.end()
+} } }
+
+/// Lets a program that is asked whether it may be interrupted say which button is pressed, and answers its question.
+priv fn press(mut s: Seen, mut d: Devices, button: u32) -> str needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
+    if !s.until(mut d, { _, list => question(list) is .Some(_) || ended(list) }) { return "nothing" }
+    let what = match question(s.list) { .Some(.Processes { choices, .. }) => choices[0].label.clone(), .Some(_) => "something else", .None => "no question" }
+    let op: u32 = 0
+    for e in s.list { if e is .Ask { op: o, .. } { op = o } }
+    d.reply(op, .Choice(button), strata.sys.now_ms())
+    let _ = s.until(mut d, { _, list => ended(list) })
+    what
+}
+priv fn unlock(mut s: Seen, mut d: Devices, id: str) -> Option<Row> needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
+    let v = row(d, id) ?? return .None
+    s.list = []
+    let op = d.mount(v, "Vault", true, strata.sys.now_ms())
+    if !s.until(mut d, { _, list => question(list) is .Some(_) || ended(list) }) || ended(s.list) { return .None }
+    d.reply(op, .SignIn { user: "", domain: "", password: std.bytes.of_str("right"), remember: .Never }, strata.sys.now_ms())
+    if !s.until(mut d, { d, list => ended(list) && row(d, "SECRET") is .Some(_) }) || failure(s.list) != "" { return .None }
+    d.mounts_changed(strata.sys.now_ms())
+    s.list = []
+    row(d, "SECRET")
+}
+
+// As with BitLocker and VeraCrypt: the kernel doesn't tell the UUID of the container.
+test "an encrypted disk without a known UUID: locked, unlocked, busy, taken out" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(r) = rig("round") else { return }
+    let d = Devices.start(r.stage.address, Places { system_bus: r.stage.address.clone() })
+    let s = Seen {}
+    let vault = strata.sys.read_link(strata.sys.AT_FDCWD, "${r.dir}/dev/sdb")
+    assert s.until(mut d, { d, _ => row(d, vault) is .Some(_) })
+    let .Some(v) = unlock(mut s, mut d, vault) else { assert false; return }
+    assert v.lock is .Unlocked && v.release is .EjectVolume && d.facts.crypto(v.device).luks.is_empty()
+
+    assert d.lock(v, "Vault", strata.sys.now_ms()) != 0
+    // Not twice.
+    assert d.lock(v, "Vault", strata.sys.now_ms()) == 0
+    assert s.until(mut d, { d, list => ended(list) && row(d, "SECRET") is .None && row(d, vault) is .Some(w) && w.lock is .Locked })
+    assert failure(s.list) == ""
+    assert r.has("unmount dm_0\nlock sdb\n")
+
+    // Someone uses it: it is asked about, and stays as it is.
+    let .Some(again) = unlock(mut s, mut d, vault) else { assert false; return }
+    let place = again.place.clone()
+    r.touch("busy")
+    assert d.lock(again, "Vault", strata.sys.now_ms()) != 0
+    assert press(mut s, mut d, 1) == "Unmount Anyway"
+    assert failure(s.list) == ""
+    let back = false
+    for e in s.list { back = back || e is .Return { .. } }
+    assert back && row(d, "SECRET") is .Some(w) && w.lock is .Unlocked && w.place == place
+    s.list = []
+    assert d.lock(row(d, "SECRET") ?? again, "Vault", strata.sys.now_ms()) != 0
+    assert press(mut s, mut d, 0) == "Unmount Anyway"
+    assert failure(s.list) == ""
+    assert s.until(mut d, { d, _ => row(d, vault) is .Some(w) && w.lock is .Locked })
+    assert r.has("unmount dm_0 force\nlock sdb\n")
+    let _ = strata.sys.child.run(["rm", "${r.dir}/busy"])
+
+    // It could be unmounted, but something else holds it.
+    let .Some(held) = unlock(mut s, mut d, vault) else { assert false; return }
+    r.touch("held")
+    assert d.lock(held, "Vault", strata.sys.now_ms()) != 0
+    assert s.until(mut d, { _, list => ended(list) })
+    assert failure(s.list) == "Unable to lock device|The item is in use"
+    let _ = strata.sys.child.run(["rm", "${r.dir}/held"])
+    // Still unlocked, no longer mounted: locked without a mount.
+    assert s.until(mut d, { d, _ => row(d, "SECRET") is .Some(w) && w.root is .None })
+    s.list = []
+    assert d.lock(row(d, "SECRET") ?? held, "Vault", strata.sys.now_ms()) != 0
+    assert s.until(mut d, { d, list => ended(list) && row(d, vault) is .Some(w) && w.lock is .Locked })
+    assert failure(s.list) == ""
+
+    let .Some(last) = unlock(mut s, mut d, vault) else { assert false; return }
+    r.touch("busy")
+    assert d.release(last, "Vault", strata.sys.now_ms()) != 0
+    assert press(mut s, mut d, 1) == "Eject Anyway"
+    assert failure(s.list) == "" && !r.has("eject")
+    let _ = strata.sys.child.run(["rm", "${r.dir}/busy"])
+    s.list = []
+    assert d.release(row(d, "SECRET") ?? last, "Vault", strata.sys.now_ms()) != 0
+    assert s.until(mut d, { d, list => ended(list) && row(d, "SECRET") is .None && row(d, vault) is .None })
+    assert failure(s.list) == ""
+    assert r.has("lock sdb\neject /org/freedesktop/UDisks2/drives/vault\n")
     d.close()
     r.end()
 } } }
