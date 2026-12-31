@@ -1,0 +1,167 @@
+/// In a job: what the timeline shows of a whole file, and the one picture that stands for it.
+namespace strata.preview.media
+
+/// Where the levels and the small pictures begin in the memory.
+const ALONG_AT: u64 = 4096
+/// Moments in a second that are looked at for the levels.
+priv const PEAKS_HZ: i64 = 8000
+priv const PIECE: u64 = 65536
+/// The longest side of a small picture, how many there are, and for clips from which length on.
+const CELL_EDGE: u32 = 128
+const CELLS_LEAST: i64 = 8
+const CELLS_MOST: i64 = 48
+const BOARD_LEAST: i64 = 4_000_000
+/// Without anything new from a decoder.
+priv const PIECE_MS: i32 = 8000
+/// They have time: whatever else wants the processor goes first.
+priv const NICE: i32 = 10
+
+/// How many small pictures.
+fn cells(length: i64) -> u32 { std.num.clamp(length / 2_000_000, CELLS_LEAST, CELLS_MOST).to_u32() }
+/// The place of one.
+fn cell_time(i: u32, count: u32, length: i64) -> i64 { (i.to_i64() * 2 + 1) * length / (count.to_i64() * 2) }
+/// The middle first, then the middles of the halves, and so on.
+fn cell_order(count: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let ranges: Vec<(u32, u32)> = [(0, count)]
+    let at: u64 = 0
+    while at < ranges.len() {
+        let (low, high) = ranges[at]
+        at += 1
+        if low >= high { continue }
+        let middle = low + (high - low) / 2
+        out.push(middle)
+        ranges.push((low, middle))
+        ranges.push((middle + 1, high))
+    }
+    out
+}
+
+/// Fills `out` from a pipe. How much there was.
+priv fn whole(from: i32, mut out: [u8]) -> u64 needs { strata.sys.Sys } {
+    let done: u64 = 0
+    let most = out.len()
+    while done < most {
+        if !strata.sys.wait(from, PIECE_MS, strata.sys.POLLIN) { break }
+        let n = strata.sys.get(from, mut out[done..most])
+        if n == 0 || (n < 0 && n != -(strata.sys.EINTR.to_i64())) { break }
+        done += std.num.max(n, 0).to_u64()
+    }
+    done
+}
+
+/// Adds up squares until a part of the clip is complete.
+struct Meter {
+    /// How many moments there are in all, and how many have been.
+    all: u64,
+    at: u64 = 0,
+    sum: u64 = 0,
+    n: u64 = 0,
+    next: u64 = 0,
+    levels: Vec<u8> = [],
+}
+fn meter(length: i64) -> Meter { let m = Meter { all: std.num.max((length * PEAKS_HZ / 1_000_000).to_u64(), LEVELS) }; m.next = m.end(1); m }
+/// Where the part before the one numbered `i` ends.
+priv fn Meter.end(m: Meter, i: u64) -> u64 { if i >= LEVELS { std.u64.MAX } else { (m.all * i + LEVELS - 1) / LEVELS } }
+fn Meter.add(mut m: Meter, d: [u8]) {
+    for i in 0..d.len() / 2 {
+        if m.at == m.next { m.close() }
+        let v = side(d, i * 2).to_i64()
+        m.sum += (v * v).to_u64()
+        m.n += 1
+        m.at += 1
+    }
+}
+/// How loud it was: the root of the mean of the squares, and of that the root again, so that a quiet part keeps some detail.
+fn Meter.close(mut m: Meter) {
+    if m.levels.len() >= LEVELS { return }
+    let rms = if m.n == 0 { 0.0 } else { (m.sum.to_f64() / m.n.to_f64()).sqrt() / 32768.0 }
+    m.levels.push((rms.sqrt() * 255.0).round().to_u8())
+    m.sum = 0
+    m.n = 0
+    m.next = m.end(m.levels.len() + 1)
+}
+
+/// `q.at` is the length.
+fn peaks(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let (from, to) = pipe(0)
+    let c = begin(["-i", "/proc/self/fd/0", "-map", "0:a:0", "-vn", "-sn", "-dn", "-ac", "1", "-ar", "$PEAKS_HZ", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"], to, NICE)
+    if c.pid == 0 { return .Failed(.NoProgram) }
+    opened([])
+    let m = meter(q.at)
+    let told: u64 = 0
+    let buf: Vec<u8> = Vec.filled(PIECE, 0)
+    while true {
+        let n = whole(from, mut buf.view_of_mut())
+        m.add(buf.view_of()[0..n])
+        if n < PIECE && m.n > 0 { m.close() }
+        if m.levels.len() >= told + 8 || n < PIECE {
+            let _ = strata.preview.write_at(strata.preview.ANSWER, m.levels.view_of()[told..m.levels.len()], ALONG_AT + told)
+            told = m.levels.len()
+            say(message(SAYS_FRAME, 0, 0, told))
+        }
+        if n < PIECE { break }
+    }
+    say(message(SAYS_LAST_FRAME, 0, if c.end(true) == 0 { 1 } else { 0 }, told))
+    .Failed(.Cancelled)
+}
+
+/// `q.at` is the length, and `q.extra` what is known of the file.
+fn board(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let .Some(f) = unpack(q.extra.view_of()) else { return .Failed(.Crashed) }
+    let (w, h) = f.fit(q.width, q.height)
+    let count = cells(q.at)
+    let bytes = bytes_of(w, h, false)
+    if bytes == 0 || bytes > (CELL_EDGE * CELL_EDGE * 4).to_u64() { return .Failed(.TooLarge) }
+    opened([])
+    let pixels: Vec<u8> = Vec.filled(bytes, 0)
+    for i in cell_order(count) {
+        let (from, to) = pipe(0)
+        // Only pictures that need no other. Times before the first may be negative, and it would be left out.
+        let c = begin(["-noaccurate_seek", "-skip_frame", "nokey", "-ss", seconds(cell_time(i, count, q.at)), "-i", "/proc/self/fd/0", "-map", "0:${f.picture}", "-an", "-sn", "-dn",
+            "-vf", "setpts=PTS-STARTPTS,scale=$w:$h:flags=fast_bilinear,setsar=1,format=bgra", "-frames:v", "1", "-f", "rawvideo", "pipe:1"], to, NICE)
+        let n = whole(from, mut pixels.view_of_mut())
+        strata.preview.shut(from)
+        if c.end(n < bytes) == 0 && n == bytes {
+            let _ = strata.preview.write_at(strata.preview.ANSWER, pixels, ALONG_AT + i.to_u64() * bytes)
+            say(message(SAYS_FRAME, 0, i.to_u64(), 0))
+        }
+    }
+    say(message(SAYS_LAST_FRAME, 0, 1, 0))
+    .Failed(.Cancelled)
+}
+
+/// One picture out of ffmpeg, no larger than was asked for.
+priv fn one(q: strata.preview.Request, input: Vec<str>, how: str) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let a: Vec<str> = ["ffmpeg", "-nostdin", "-v", "quiet", "-max_pixels", "$PIXELS_MOST", "-threads", "1", "-i", "/proc/self/fd/0"]
+    a.append_move(input.clone())
+    // No larger than it is, but at least one pixel high.
+    a.append_move(["-an", "-sn", "-dn", "-frames:v", "1", "-threads", "1", "-filter_threads", "1", "-vf",
+        "${how}scale=w='min(iw,${q.width})':h='min(ih,${q.height})':force_original_aspect_ratio=decrease,scale=w='max(iw,1)':h='max(ih,1)',format=rgba", "-c:v", "pam", "-f", "image2pipe", "pipe:1"])
+    match strata.preview.run(a, q.room() + 4096) {
+        .Done(d) => match strata.preview.pam(d.view_of()) { .Some(i) => { let full = (i.w, i.h); strata.preview.fitted(move i, q, 1, full) }, .None => .Failed(.Nothing) },
+        .Absent => .Failed(.NoProgram),
+        .TooMuch => .Failed(.TooLarge),
+        .Failed => .Failed(.Unsupported),
+    }
+}
+
+/// The picture that the file brings along.
+fn cover(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    match look() { .Ok(f) => if f.cover { one(q, ["-map", "0:${f.art}"], "") } else { .Failed(.Nothing) }, .Err(r) => .Failed(r) }
+}
+
+/// Names of videos, and of sounds that can have a cover in them, for thumbnails.
+priv const FILMS: [str; 17] = ["mp4", "mkv", "webm", "mov", "avi", "m4v", "mpeg", "mpg", "ogv", "mp3", "flac", "m4a", "m4b", "mka", "aiff", "aif", "wma"]
+pub fn film_name(ext: str) -> bool { FILMS.any { f => f == ext } }
+
+/// The picture that stands for a video, or the cover of a sound.
+pub fn still(q: strata.preview.Request) -> strata.preview.Answer needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Env } {
+    let edge = std.num.max(q.width, q.height)
+    match strata.preview.run(["ffmpegthumbnailer", "-i", "/proc/self/fd/0", "-o", "-", "-c", "png", "-s", "$edge", "-q", "8"], q.room() + 65536) {
+        .Done(d) => { let a = strata.preview.still_picture(q, d.view_of()); if a is .Picture(_) { return a } },
+        _ => {},
+    }
+    // The one of the first ten that is most like the others.
+    one(q, [], "thumbnail=10,")
+}

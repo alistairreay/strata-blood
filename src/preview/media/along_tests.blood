@@ -1,0 +1,89 @@
+/// Levels, small pictures, covers and thumbnails, with clips that ffmpeg makes here. Like player_tests.blood these
+/// take a built program in STRATA_TEST_PROGRAM.
+namespace strata.preview.media
+
+test "the places of small pictures" {
+    assert cells(4_000_000) == 8 && cells(40_000_000) == 20 && cells(4_000_000_000) == 48
+    assert cell_time(0, 8, 16_000_000) == 1_000_000 && cell_time(7, 8, 16_000_000) == 15_000_000
+    let order = cell_order(8)
+    assert order[0] == 4 && order[1] == 2 && order[2] == 6
+    assert cell_order(1) == [0u32] && cell_order(0).is_empty()
+}
+test "each small picture comes once"(seed: u64) {
+    let n = (seed % 49).to_u32()
+    let order = cell_order(n)
+    order.sort()
+    assert order.len() == n.to_u64()
+    for i in 0..n { assert order[i.to_u64()] == i }
+}
+
+test "levels of a tone that stops" {
+    // Two seconds: one of a square wave at half the loudness, one of nothing.
+    let m = meter(2_000_000)
+    let d: Vec<u8> = []
+    for i in 0..16000u64 { let v: u8 = if i < 8000 { if i % 2 == 0 { 0x40 } else { 0xc0 } } else { 0 }; d.push(0); d.push(v) }
+    m.add(d.view_of()[0..10_000])
+    m.add(d.view_of()[10_000..32_000])
+    if m.n > 0 { m.close() }
+    assert m.levels.len() == LEVELS
+    // The root of a half.
+    assert m.levels[0] == 180 && m.levels[511] == 180 && m.levels[513] == 0 && m.levels[1023] == 0
+    // More than was announced changes nothing.
+    m.add(d)
+    m.close()
+    assert m.levels.len() == LEVELS
+}
+
+test "a whole file at a glance" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let .Some(helper) = helped() else { return }
+        let own = place_for_clips()
+        if !clip(own, "a.mp4", "-f lavfi -i testsrc2=s=320x180:r=25:d=20 -f lavfi -i sine=d=10 -c:v libx264 -preset ultrafast -g 25 -c:a aac") { helper.stop(); return }
+        assert clip(own, "red.jpg", "-f lavfi -i color=red:s=900x600 -frames:v 1")
+        assert clip(own, "b.mp3", "-f lavfi -i sine=d=3 -i $own/red.jpg -map 0 -map 1 -c:v copy -disposition:v attached_pic")
+        assert clip(own, "c.mp3", "-f lavfi -i sine=d=3")
+        // Levels: loud in the first half.
+        let p = Peaks.open(std.bytes.of_str("$own/a.mp4"), 20_000_000)
+        let until = strata.sys.now_ms() + 20000
+        while !p.over && strata.sys.now_ms() < until {
+            let polls: Vec<strata.sys.PollFd> = [watch(helper.fd)]
+            for fd in p.fds() { polls.push(watch(fd)) }
+            let _ = strata.sys.Sys.poll(mut polls.view_of_mut(), 100) catch { std.os.Errno { .. } => 0i32 }
+            let now = strata.sys.now_ms()
+            for e in move helper.take(now) { if p.asks(e.id) { p.land(mut helper, now, e) } }
+            let _ = p.take(mut helper, now)
+        }
+        let (done, loud, quiet) = (p.done, p.levels[100], p.levels[900])
+        assert done > 500 && loud > 0.02 && quiet == 0.0
+        // Small pictures.
+        let facts = asked(mut helper, "$own/a.mp4", .Facts)
+        let .Facts(f) = facts else { assert false; return }
+        let b = Board.open(std.bytes.of_str("$own/a.mp4"), f)
+        let got: Vec<u32> = []
+        while !b.over && strata.sys.now_ms() < until {
+            let polls: Vec<strata.sys.PollFd> = [watch(helper.fd)]
+            for fd in b.fds() { polls.push(watch(fd)) }
+            let _ = strata.sys.Sys.poll(mut polls.view_of_mut(), 100) catch { std.os.Errno { .. } => 0i32 }
+            let now = strata.sys.now_ms()
+            for e in move helper.take(now) { if b.asks(e.id) { b.land(mut helper, now, e) } }
+            let _ = b.take(mut helper, now)
+            while b.next() is .Some((n, words)) { got.push(n); assert words.len() == 128 * 72 && words[0] >> 24 == 255 }
+        }
+        assert b.count == 10 && got.len() == 10 && got[0] == 5
+        // Pictures of its own, or beside it, or none.
+        for (name, what) in [("b.mp3", "800x533"), ("c.mp3", "none")] { let a = seen(asked(mut helper, "$own/$name", .Cover)); assert "$name $a" == "$name $what" }
+        assert strata.sys.replace_file("$own/Cover.JPG", b"no picture")
+        assert clip(own, "folder.png", "-f lavfi -i color=red:s=30x30 -frames:v 1")
+        assert strata.sys.replace_file("$own/a.en.srt", b"1") && strata.sys.replace_file("$own/A.SUB", b"1") && strata.sys.replace_file("$own/ab.srt", b"1")
+        let n = captions(std.bytes.of_str("$own/a.mp4"))
+        assert n == 2
+        let art = folder_art(std.bytes.of_str("$own/c.mp3"))
+        assert art.view_of().ends_with("/Cover.JPG")
+        // Thumbnails.
+        for (name, what) in [("a.mp4", "256x144"), ("b.mp3", "256x171"), ("c.mp3", "none")] { let a = seen(asked(mut helper, "$own/$name", .Image)); assert "$name $a" == "$name $what" }
+        helper.stop()
+        clear(own)
+    } }
+}
+
+priv fn seen(a: strata.preview.Answer) -> str { match a { .Picture(p) => "${p.w}x${p.h}", .Failed(.Nothing) | .Failed(.Unsupported) => "none", .Failed(r) => "$r", _ => "something else" } }

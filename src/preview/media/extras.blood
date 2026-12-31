@@ -3,6 +3,53 @@
 namespace strata.preview.media
 
 pub const LEVELS: u64 = 1024
+/// Longer than this nobody waits for them.
+priv const ALONG_MS: i64 = 90_000
+
+/// A job that tells bit by bit what it has found.
+struct Errand {
+    path: Vec<u8>,
+    kind: strata.preview.Kind,
+    /// The length of the clip, and what is known of it.
+    length: i64,
+    facts: std.bytes.Bytes = std.bytes.Bytes.new(),
+    id: u64 = 0,
+    live: Option<strata.preview.Live> = .None,
+    until: i64 = std.i64.MAX,
+    over: bool = false,
+}
+priv fn Errand.fds(e: Errand) -> Vec<i32> { if e.live is .Some(l) { [l.line] } else { [] } }
+priv fn Errand.due(e: Errand) -> i64 { if e.over { std.i64.MAX } else if e.id == 0 { 0 } else { e.until } }
+priv fn Errand.close(mut e: Errand, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if e.id != 0 && !e.over { helper.cancel(e.id) }
+    e.over = true
+    if std.mem.replace(mut e.live, .None) is .Some(l) { let live = l; helper.hang_up(mut live) }
+}
+priv fn Errand.land(mut e: Errand, mut helper: strata.preview.Previews, move a: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    match move a.answer { .Live(l) => e.live = .Some(l), _ => e.close(mut helper) }
+}
+/// Begins, and takes what the job said: (slot, count) of each piece.
+priv fn Errand.take(mut e: Errand, mut helper: strata.preview.Previews, now: i64) -> Vec<(u32, u32)> needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let out: Vec<(u32, u32)> = []
+    if e.over { return out }
+    if e.id == 0 {
+        e.until = now + ALONG_MS
+        e.id = helper.ask(e.path, strata.preview.Request { kind: e.kind, ext: strata.preview.extension(e.path), at: e.length, width: CELL_EDGE, height: CELL_EDGE, extra: e.facts.clone() })
+        return out
+    }
+    if now >= e.until { e.close(mut helper); return out }
+    let .Some(l) = e.live else { return out }
+    let line = l.line
+    let b: [u8; 8] = [0; 8]
+    while strata.sys.wait(line, 0, strata.sys.POLLIN) {
+        if strata.sys.get(line, mut b) == 8 && b[0] == SAYS_READY { continue }
+        // The end, or the job is gone. What has come is good.
+        if b[0] != SAYS_FRAME { e.until = 0; break }
+        out.push((b[2].to_u32(), std.bytes.load_u32_le(b, 4)))
+        b[0] = 0
+    }
+    out
+}
 
 pub struct Peaks {
     /// From 0 to 1, `LEVELS` of them over the whole length; those after the first `done` aren't known yet.
@@ -10,25 +57,33 @@ pub struct Peaks {
     pub done: u64 = 0,
     /// No more will come.
     pub over: bool = false,
+    priv job: Errand,
 }
 /// `length` is the player's, in microseconds: without one there are no peaks.
 pub fn Peaks.open(path: [u8], length: i64) -> Peaks {
-    let p = Peaks { over: length <= 0 }
-    for i in 0..LEVELS { p.levels.push((0.5 + 0.4 * (i.to_f64() / 20.0).sin()).to_f32()) }
-    p
+    Peaks { levels: Vec.filled(LEVELS, 0.0), over: length <= 0, job: Errand { path: path.to_vec(), kind: .Peaks, length, over: length <= 0 } }
 }
-pub fn Peaks.fds(p: Peaks) -> Vec<i32> { [] }
-pub fn Peaks.due(p: Peaks) -> i64 { if p.over { std.i64.MAX } else { 0 } }
-pub fn Peaks.asks(p: Peaks, id: u64) -> bool { false }
-pub fn Peaks.land(mut p: Peaks, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {}
+pub fn Peaks.fds(p: Peaks) -> Vec<i32> { p.job.fds() }
+pub fn Peaks.due(p: Peaks) -> i64 { p.job.due() }
+pub fn Peaks.asks(p: Peaks, id: u64) -> bool { id != 0 && p.job.id == id }
+pub fn Peaks.land(mut p: Peaks, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.job.land(mut helper, e); p.over = p.job.over }
 /// Whether there are more.
 pub fn Peaks.take(mut p: Peaks, mut helper: strata.preview.Previews, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
-    if p.over { return false }
-    p.done = std.num.min(p.done + 64, LEVELS)
-    p.over = p.done == LEVELS
-    true
+    let from = p.done
+    for (_, count) in p.job.take(mut helper, now) {
+        let to = std.num.min(count.to_u64(), LEVELS)
+        if to <= p.done { continue }
+        let .Some(l) = p.job.live else { break }
+        let d: Vec<u8> = Vec.filled(to - p.done, 0)
+        let _ = strata.preview.read_at(l.memory, mut d.view_of_mut(), ALONG_AT + p.done)
+        for i in 0..d.len() { let v = d[i].to_f64() / 255.0; p.levels[p.done + i] = (v * v).to_f32() }
+        p.done = to
+    }
+    if p.job.until == 0 { p.job.close(mut helper) }
+    p.over = p.job.over
+    p.done > from
 }
-pub fn Peaks.close(mut p: Peaks, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.over = true }
+pub fn Peaks.close(mut p: Peaks, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { p.job.close(mut helper); p.over = true }
 
 /// Pictures at `(2i + 1) * length / (2 * count)`. The middle comes first, then the quarters, and so on.
 pub struct Board {
@@ -39,19 +94,32 @@ pub struct Board {
     pub length: i64 = 0,
     pub over: bool = false,
     priv fresh: Vec<(u32, Vec<u32>)> = [],
+    priv job: Errand,
 }
-pub fn Board.open(path: [u8], length: i64) -> Board { Board { w: 128, h: 72, count: 12, length } }
-pub fn Board.fds(b: Board) -> Vec<i32> { [] }
-pub fn Board.due(b: Board) -> i64 { if b.over { std.i64.MAX } else { 0 } }
-pub fn Board.asks(b: Board, id: u64) -> bool { false }
-pub fn Board.land(mut b: Board, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {}
+/// There is none of a short clip, or one that can't be sought.
+pub fn Board.open(path: [u8], facts: Facts) -> Board {
+    let length = facts.length
+    let none = !facts.moving || facts.raw || length < BOARD_LEAST
+    let (w, h) = facts.fit(CELL_EDGE, CELL_EDGE)
+    let job = Errand { path: path.to_vec(), kind: .Board, length, facts: facts.pack(), over: none }
+    Board { w, h, count: if none { 0 } else { cells(length) }, length, over: none, job }
+}
+pub fn Board.fds(b: Board) -> Vec<i32> { b.job.fds() }
+pub fn Board.due(b: Board) -> i64 { b.job.due() }
+pub fn Board.asks(b: Board, id: u64) -> bool { id != 0 && b.job.id == id }
+pub fn Board.land(mut b: Board, mut helper: strata.preview.Previews, now: i64, move e: strata.preview.Event) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { b.job.land(mut helper, e); b.over = b.job.over }
 /// Whether `next` has some.
 pub fn Board.take(mut b: Board, mut helper: strata.preview.Previews, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
-    if b.over { return false }
-    for i in 0..b.count { b.fresh.push((i, Vec.filled(b.w.to_u64() * b.h.to_u64(), 0xff000000 | i * 20 << 16 | (255 - i * 20)))) }
-    b.over = true
-    true
+    let bytes = bytes_of(b.w, b.h, false)
+    for (slot, _) in b.job.take(mut helper, now) {
+        let .Some(l) = b.job.live else { break }
+        if slot >= b.count { continue }
+        if strata.preview.words_at(l.memory, ALONG_AT + slot.to_u64() * bytes, bytes / 4) is .Some(words) { b.fresh.push((slot, words)) }
+    }
+    if b.job.until == 0 { b.job.close(mut helper) }
+    b.over = b.job.over
+    !b.fresh.is_empty()
 }
 /// One that wasn't given yet: which, and its pixels, 0xAARRGGBB.
 pub fn Board.next(mut b: Board) -> Option<(u32, Vec<u32>)> { b.fresh.try_pop() }
-pub fn Board.close(mut b: Board, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { b.over = true }
+pub fn Board.close(mut b: Board, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { b.job.close(mut helper); b.over = true }
