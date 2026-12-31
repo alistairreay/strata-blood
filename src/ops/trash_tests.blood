@@ -1,0 +1,250 @@
+namespace strata.ops
+
+priv fn bins_in(b: Bench) -> Bins { Bins { path: b.at("home/.local/share/Trash"), home: b.at("home"), uid: 0 } }
+priv fn plant_home(b: Bench) needs { Files } {
+    b.folder("home")
+    b.write("home/a b%.txt", "alpha")
+    b.folder("home/dir")
+    b.write("home/dir/one", "1")
+    b.folder("home/dir/sub")
+    b.link("home/link", "dir")
+}
+/// Throws `name` away and answers the word for how that went.
+priv fn threw(b: Bench, mut t: Trash, name: str) -> str needs { Files, Job, strata.sys.Sys } fails { Fault } {
+    let path = b.at(name)
+    let (up, last) = split_path(path)
+    let dir = open_folder(up)?
+    defer let_go(dir)
+    match try t.take(at(dir, last), path, .None) { .Ok(x) => shown(x.name), .Err(f) => "!${fault_word(f)}" }
+}
+priv fn lost_word(l: Lost) -> str {
+    match l {
+        .NoOrigin => "no origin", .Invalid => "invalid", .NoFolder => "no folder", .LinkedFolder => "linked", .Outside => "outside", .InTrash => "in trash"
+        .Moved => "moved", .Gone => "gone", .Taken => "taken", .Fault(f) => fault_word(f)
+    }
+}
+priv fn back(path: [u8]) -> str needs { Files, Job } {
+    match try bring_back(path, .None, .None) { .Ok(x) => if x.1 is .Some(f) { "left ${fault_word(f)}" } else { "ok" }, .Err(l) => lost_word(l) }
+}
+
+test "items go to the home trash with a note, and back" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        let t = Trash.new(bins_in(b))
+        assert threw(b, mut t, "home/a b%.txt")? == "a b%.txt"
+        assert threw(b, mut t, "home/dir")? == "dir"
+        assert threw(b, mut t, "home/link")? == "link"
+        b.write("home/a b%.txt", "beta")
+        assert threw(b, mut t, "home/a b%.txt")? == "a b%.2.txt"
+        // One without a note is not written over.
+        b.write("home/.local/share/Trash/files/orphan", "old")
+        b.write("home/orphan", "new")
+        assert threw(b, mut t, "home/orphan")? == "orphan.2"
+        t.close()
+        assert b.tree("home/.local/share/Trash/files") == "a b%.2.txt=beta a b%.txt=alpha dir/(one=1 sub/()) link-> dir orphan=old orphan.2=new"
+        let note = b.read("home/.local/share/Trash/info/a b%.txt.trashinfo").split("\n")
+        assert note.len() == 4 && note[0] == "[Trash Info]" && note[1] == "Path=${shown(b.path)}/home/a%20b%25.txt" && note[3] == ""
+        assert note[2].starts_with("DeletionDate=20") && note[2].len() == "DeletionDate=2024-05-01T12:34:56".len()
+        assert Files.stat(b.fd, "home/.local/share/Trash", false)?.mode & 0o777 == 0o700
+        // What this program reads, the listing reads the same.
+        let info = strata.fs.read_trash_info(strata.fs.TrashDir { path: b.at("home/.local/share/Trash"), home: true }, "a b%.txt")
+        assert info is .Some(_)
+        if info is .Some(i) { assert i.origin == b.at("home/a b%.txt") && i.deleted is .Some(_) }
+
+        assert back(b.at("home/.local/share/Trash/files/a b%.txt")) == "ok"
+        assert back(b.at("home/.local/share/Trash/files/a b%.2.txt")) == "taken"
+        assert back(b.at("home/.local/share/Trash/files/dir")) == "ok"
+        assert back(b.at("home/.local/share/Trash/files/link")) == "ok"
+        assert back(b.at("home/.local/share/Trash/files/link")) == "no origin"
+        assert back(b.at("home/.local/share/Trash/files/orphan")) == "no origin"
+        assert b.tree("home/.local/share/Trash") == "files/(a b%.2.txt=beta orphan=old orphan.2=new) info/(a b%.2.txt.trashinfo=${b.read("home/.local/share/Trash/info/a b%.2.txt.trashinfo")} orphan.2.trashinfo=${b.read("home/.local/share/Trash/info/orphan.2.trashinfo")})"
+        assert b.read("home/a b%.txt") == "alpha" && b.tree("home/dir") == "one=1 sub/()" && b.read("home/link") == "-> dir"
+    } }
+}
+
+test "names too long for a note are shortened, not in the middle of a character" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        b.folder("home")
+        let long = ""
+        for _ in 0..125 { long.push("é") }
+        b.write("home/$long.txt", "x")
+        let t = Trash.new(bins_in(b))
+        let name = threw(b, mut t, "home/$long.txt")?
+        t.close()
+        assert name.len() <= 245 && name.ends_with("é.txt")
+        assert back(b.at("home/.local/share/Trash/files/$name")) == "ok"
+        assert b.read("home/$long.txt") == "x"
+    } }
+}
+
+test "what a note says is not believed blindly" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        b.folder("bin")
+        b.folder("bin/files")
+        b.folder("bin/info")
+        b.link("linked", "home")
+        for c in [
+            ("home/new", "ok"), ("home/../new", "invalid"), ("home/a%2F..%2Fnew", "invalid"), ("home/new%00", "invalid"), ("home/%zz", "invalid"),
+            ("none/new", "no folder"), ("linked/new", "linked"), ("bin/files/new", "in trash"), ("bin/new", "in trash"), ("home/dir", "taken"),
+        ] {
+            b.write("bin/files/x", "x")
+            b.write("bin/info/x.trashinfo", "[Other]\nPath=/wrong\n[Trash Info]\nPath=${shown(b.path)}/${c.0}\n")
+            assert back(b.at("bin/files/x")) == c.1
+        }
+        b.write("bin/files/x", "x")
+        b.write("bin/info/x.trashinfo", "[Trash Info]\nPath=/dev/shm/ops-test-none\n")
+        assert back(b.at("bin/files/x")) == "outside"
+        // A relative path starts beside the trash folder.
+        b.write("bin/info/x.trashinfo", "[Trash Info]\nPath=home/other\n")
+        assert back(b.at("bin/files/x")) == "ok"
+        assert b.read("home/other") == "x" && b.tree("bin") == "files/() info/()"
+        // It must still be what the person saw, and go where they were told.
+        b.write("bin/files/x", "x")
+        b.write("bin/info/x.trashinfo", "[Trash Info]\nPath=home/third\n")
+        let seen = at(CWD, b.at("bin/files/x")).stat()?.mark()
+        assert lost_word(match try bring_back(b.at("bin/files/x"), .Some(seen), .Some(b.at("home/fourth").view_of())) { .Ok(_) => .Gone, .Err(l) => l }) == "moved"
+        b.write("bin/files/x", "changed")
+        assert lost_word(match try bring_back(b.at("bin/files/x"), .Some(seen), .None) { .Ok(_) => .Moved, .Err(l) => l }) == "gone"
+        assert b.read("bin/files/x") == "changed"
+    } }
+}
+
+test "other disks have their own trash, shared or not, if they may" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        b.folder("disk")
+        if !mounted("tmpfs", "none", b.at("disk"), "size=1m,x-gvfs-trash") { return }
+        defer unmounted(b.at("disk"))
+        b.folder("disk/in")
+        b.write("disk/in/a", "1")
+        let t = Trash.new(bins_in(b))
+        assert threw(b, mut t, "disk/in/a")? == "a"
+        t.close()
+        assert b.tree("disk/.Trash-0/files") == "a=1" && b.read("disk/.Trash-0/info/a.trashinfo").starts_with("[Trash Info]\nPath=in/a\nDeletionDate=")
+        assert back(b.at("disk/.Trash-0/files/a")) == "ok" && b.read("disk/in/a") == "1"
+        // Not one that others could change, or that leads elsewhere.
+        b.folder("disk/.Trash")
+        assert threw(b, mut t, "disk/in/a")? == "a"
+        t.close()
+        assert b.tree("disk/.Trash") == "" && b.tree("disk/.Trash-0/files") == "a=1"
+        let shared = Files.open(b.fd, "disk/.Trash", RDONLY, 0, 0)?
+        assert Files.chmod(shared, 0o1777) == 0
+        let_go(shared)
+        b.write("disk/in/b", "2")
+        assert threw(b, mut t, "disk/in/b")? == "b"
+        t.close()
+        assert b.tree("disk/.Trash/0/files") == "b=2" && b.read("disk/.Trash/0/info/b.trashinfo").starts_with("[Trash Info]\nPath=in/b\n")
+        assert back(b.at("disk/.Trash/0/files/b")) == "ok"
+    } }
+}
+
+test "a disk without a trash is left as it was" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        b.folder("disk")
+        for options in ["size=1m", "size=1m,x-gvfs-trash,x-gvfs-notrash"] {
+            if !mounted("tmpfs", "none", b.at("disk"), options) { return }
+            defer unmounted(b.at("disk"))
+            b.write("disk/a", "1")
+            let t = Trash.new(bins_in(b))
+            provide { Job.Live(w.board.share(), w.mounts.share()) } { assert threw(b, mut t, "disk/a")? == "!unsupported" }
+            assert b.tree("disk") == "a=1"
+        }
+        // It refuses the move: nothing of the trash that was made for it stays.
+        if !mounted("tmpfs", "none", b.at("disk"), "size=1m,x-gvfs-trash") { return }
+        defer unmounted(b.at("disk"))
+        b.write("disk/a", "1")
+        w.fails(Rule { op: "rename_noreplace", name: "a", code: PERM, times: 100 })
+        w.fails(Rule { op: "rename", name: "a", code: PERM, times: 100 })
+        provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let t = Trash.new(bins_in(b))
+            assert threw(b, mut t, "disk/a")? == "!unsupported"
+            t.close()
+        }
+        assert b.tree("disk") == "a=1"
+    }
+}
+
+test "whatever call fails, an item is where it was or in the trash with its note" {
+    for acted in [false, true] {
+        for code in [EIO, ACCES] {
+            if acted && code != EIO { continue }
+            let n: u32 = 0
+            loop {
+                let w = World.new(Trouble { })
+                defer World.drop(move w)
+                let hit = provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } {
+                    let b = Bench.new()
+                    plant_home(b)
+                    w.fails(Rule { op: "any", code, skip: n, acted })
+                    let bin = b.at("home/.local/share/Trash")
+                    let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                        let t = Trash.new(bins_in(b))
+                        let r = threw(b, mut t, "home/dir") catch { _ => "!open" }
+                        t.close()
+                        r
+                    }
+                    let here = b.tree("home/dir") == "one=1 sub/()"
+                    let name = if r == "dir.2" { "dir.2" } else { "dir" }
+                    let there = b.tree("home/.local/share/Trash/files/$name") == "one=1 sub/()"
+                    let noted = b.read("home/.local/share/Trash/info/$name.trashinfo").contains("home/dir\n")
+                    let ok = here != there && (!there || noted) && (r.starts_with("!") || there)
+                    if !ok { let _ = dbg("$acted $code $n: $r here $here there $there noted $noted") }
+                    assert ok
+                    b.drop()
+                    std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                }
+                if !hit { break }
+                n += 1
+            }
+            assert n > 10
+        }
+    }
+}
+
+test "emptying deletes what was there when asked, with its notes, and nothing that came since" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        let t = Trash.new(bins_in(b))
+        for n in ["home/a b%.txt", "home/dir", "home/link"] { let _ = threw(b, mut t, n)? }
+        let all = all_waste([b.at("home/.local/share/Trash"), b.at("none")])
+        assert all.len() == 3
+        assert back(b.at("home/.local/share/Trash/files/link")) == "ok"
+        b.write("home/new", "new")
+        assert threw(b, mut t, "home/new")? == "new"
+        // Another under the name of one that was brought back.
+        b.write("home/second", "2")
+        assert Files.rename(b.fd, "home/link", b.fd, "home/kept", 0) == 0 && Files.rename(b.fd, "home/second", b.fd, "home/link", 0) == 0
+        assert threw(b, mut t, "home/link")? == "link"
+        t.close()
+        assert delete_waste(all, 2).len() == 0
+        assert b.tree("home/.local/share/Trash/files") == "link=2 new=new"
+        let notes = at(b.fd, "home/.local/share/Trash/info").names()?
+        assert notes.len() == 2
+    } } }
+}

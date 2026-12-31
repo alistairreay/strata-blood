@@ -1,0 +1,446 @@
+/// Moving items to the trash, back from it, and emptying it, as freedesktop.org's specification and
+/// GLib have it, so that every program finds what another threw away.
+namespace strata.ops
+
+/// Whose trash it is.
+pub struct Bins {
+    /// The trash for what is on the same disk as the home folder.
+    pub path: Vec<u8>,
+    pub home: Vec<u8>,
+    pub uid: u32,
+}
+pub fn Bins.here() -> Bins needs { strata.sys.Sys } {
+    Bins { path: strata.fs.home_trash().path, home: strata.fs.home(), uid: strata.sys.Sys.getuid() }
+}
+
+/// An item in the trash. Enough to bring it back.
+pub struct Thrown {
+    /// The trash folder, with `files` and `info` in it.
+    pub bin: Vec<u8>,
+    pub name: Vec<u8>,
+    pub origin: Vec<u8>,
+    pub mark: Mark,
+}
+pub fn Thrown.path(t: Thrown) -> Vec<u8> { join_path(join_path(t.bin, b"files"), t.name) }
+
+/// A folder that this program just made, to remove again if nothing gets into it.
+priv struct JustMade { dir: i32, name: Vec<u8>, mark: Mark }
+priv struct Bin {
+    path: Vec<u8>,
+    /// The top of the disk, from where paths in the descriptions start. Empty for the home folder's.
+    top: Vec<u8>,
+    /// Of the mount that it serves, or 0 for the home folder's.
+    mount: u64,
+    files: i32,
+    info: i32,
+    made: Vec<JustMade>,
+    used: bool = false,
+}
+/// The trash folders in use by one operation. `close` ends that.
+pub struct Trash { pub bins: Bins, priv open: Vec<Bin> = Vec.new(), priv home_device: u64 = 0 }
+pub fn Trash.new(move b: Bins) -> Trash needs { Files } {
+    let device = (Files.stat(CWD, b.home, true) catch { _ => Files.stat(CWD, b.home, false) catch { _ => Stat { } } }).device
+    Trash { bins: b, home_device: device }
+}
+pub fn Trash.close(mut t: Trash) needs { Files, Job } {
+    for b in t.open {
+        let_go(b.files)
+        let_go(b.info)
+        let i = b.made.len()
+        while i > 0 {
+            i -= 1
+            if !b.used { let _ = remove_if(at(b.made[i].dir, b.made[i].name), b.made[i].mark, true) }
+            let_go(b.made[i].dir)
+        }
+    }
+    t.open.clear()
+}
+
+/// Opens the folder `name` of the user's own in `dir`, made if it isn't there.
+priv fn own_folder(dir: i32, name: [u8], uid: u32, mut made: Vec<JustMade>) -> i32 needs { Files, Job } fails { Fault } {
+    let a = at(dir, name)
+    let e = Files.mkdir(dir, name, 0o700)
+    if e != 0 && e != EXIST {
+        if lost_reply(e) && !a.gone() { } else { fail Fault.Io(e) }
+    }
+    let s = a.stat()?
+    if e == 0 { made.push(JustMade { dir: Files.open(dir, b".", PATHONLY | folder_flag(), 0, 0)?, name: name.to_vec(), mark: s.bare() }) }
+    if !s.folder() || s.uid != uid { fail Fault.Unsupported }
+    let fd = Files.open(dir, name, PATHONLY | folder_flag() | nofollow(), 0, 0)?
+    if !(match try Files.stat_fd(fd) { .Ok(now) => s.bare().is(now), .Err(_) => false }) { let_go(fd); fail Fault.Changed }
+    fd
+}
+priv fn Trash.opened(mut t: Trash, path: [u8], top: [u8], mount: u64, dir: i32, move made: Vec<JustMade>) -> u64 needs { Files, Job } fails { Fault } {
+    let b = Bin { path: path.to_vec(), top: top.to_vec(), mount, files: -1, info: -1, made }
+    let r = try {
+        b.info = own_folder(dir, b"info", t.bins.uid, mut b.made)?
+        b.files = own_folder(dir, b"files", t.bins.uid, mut b.made)?
+    }
+    t.open.push(b)
+    if r is .Err(f) {
+        // Not to be found again.
+        t.open[t.open.len() - 1].mount = std.u64.MAX
+        fail f
+    }
+    t.open.len() - 1
+}
+priv fn Trash.home_bin(mut t: Trash) -> u64 needs { Files, Job } fails { Fault } {
+    for i in 0..t.open.len() { if t.open[i].mount == 0 { return i } }
+    let made: Vec<JustMade> = []
+    let fd = open_folder(t.bins.path) catch { _ => make_way(t.bins.path)? }
+    defer let_go(fd)
+    let path = t.bins.path.clone()
+    t.opened(path, b"", 0, fd, made)?
+}
+/// Makes a folder with all above it that is missing.
+priv fn make_way(path: [u8]) -> i32 needs { Files } fails { Fault } {
+    let (above, name) = split_path(path)
+    if name.len() == 0 { fail Fault.InvalidName }
+    let up = open_folder(above) catch { Fault.Io(NOENT) => make_way(above)?, f => fail f }
+    defer let_go(up)
+    let e = Files.mkdir(up, name, 0o700)
+    if e != 0 && e != EXIST { fail Fault.Io(e) }
+    Files.open(up, name, PATHONLY | folder_flag(), 0, 0)?
+}
+
+/// The trash at the top of the disk that `dir` is on: the user's folder in a `.Trash` that the
+/// administrator made for all, or `.Trash-1000`.
+priv fn Trash.top_bin(mut t: Trash, dir: i32) -> u64 needs { Files, Job } fails { Fault } {
+    let id = Files.stat_fd(dir)?.mount
+    for i in 0..t.open.len() { if t.open[i].mount == id && id != 0 { return i } }
+    let mounts = strata.fs.Mounts.parse(Files.text(b"/proc/self/mountinfo"))
+    let (top, allowed) = match mounts.by_id(id) {
+        .Some(m) => (m.point.clone(), !has_mount_option(m, "x-gvfs-notrash") && (has_mount_option(m, "x-gvfs-trash") || !strata.fs.is_internal(m)))
+        .None => fail Fault.Unsupported
+    }
+    if !allowed { fail Fault.Unsupported }
+    let up = open_folder(top)?
+    defer let_go(up)
+    // Something else may have been mounted over it.
+    if Files.stat_fd(up)?.mount != id { fail Fault.Unsupported }
+    let own = raw("${t.bins.uid}")
+    if (try at(up, b".Trash").stat()) is .Ok(s) {
+        // Without the sticky bit, or as a link, others could take what is in it.
+        if s.folder() && s.mode & 0o1000 != 0 {
+            let shared = Files.open(up, b".Trash", PATHONLY | folder_flag() | nofollow(), 0, 0) catch { _ => -1 }
+            defer let_go(shared)
+            if shared >= 0 {
+                if (try t.usable(shared, own, join_path(join_path(top, b".Trash"), own), top, id)) is .Ok(i) { return i }
+            }
+        }
+    }
+    let name = raw(".Trash-${t.bins.uid}")
+    t.usable(up, name, join_path(top, name), top, id)?
+}
+priv fn Trash.usable(mut t: Trash, up: i32, name: [u8], path: [u8], top: [u8], id: u64) -> u64 needs { Files, Job } fails { Fault } {
+    let made: Vec<JustMade> = []
+    let r = try own_folder(up, name, t.bins.uid, mut made)
+    let fd = match r {
+        .Ok(fd) => fd
+        .Err(f) => {
+            for m in made { let _ = remove_if(at(m.dir, m.name), m.mark, true); let_go(m.dir) }
+            fail f
+        }
+    }
+    defer let_go(fd)
+    t.opened(path, top, id, fd, made)?
+}
+/// Options that only programs look at are not in the kernel's list.
+priv fn has_mount_option(m: strata.fs.Mount, name: str) -> bool needs { Files } {
+    if m.has_option(name) { return true }
+    for line in shown(Files.text(b"/run/mount/utab")).split("\n") {
+        if !line.contains("TARGET=${shown(m.point)} ") { continue }
+        for w in line.split(" ") {
+            if w.starts_with("OPTS=") && ",${w["OPTS=".len()..]},".contains(",$name,") { return true }
+        }
+    }
+    false
+}
+
+/// `notes.txt`, `notes.2.txt` and so on, never longer than fits with `.trashinfo`.
+priv fn bin_name(name: [u8], n: u64, most: u64) -> Vec<u8> {
+    let dot = std.bytes.find_byte(name, 0, name.len(), '.')
+    let between = raw(if n == 1 { "" } else { ".$n" })
+    let rest = name[dot..]
+    // A name that is all ending is cut there as well.
+    if rest.len() + between.len() > most / 2 { rest = rest[..0]; dot = name.len() }
+    let keep = std.num.min(dot, most - rest.len() - between.len())
+    // Not in the middle of a character.
+    if keep < dot { while keep > 0 && name[keep] & 0xc0 == 0x80 { keep -= 1 } }
+    let out = name[..keep].to_vec()
+    add(mut out, between)
+    add(mut out, rest)
+    out
+}
+priv fn longest_name(dir: i32) -> u64 needs { Files, Job } {
+    let n = mount_of(dir).rules.limit.bytes
+    if n == 0 { 255 } else { std.num.max(n, 60) }
+}
+priv fn escaped(path: [u8]) -> Vec<u8> {
+    let hex = b"0123456789ABCDEF"
+    let out: Vec<u8> = Vec.with_capacity(path.len() + 16)
+    for b in path {
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' || b == '/' { out.push(b) } else {
+            out.push('%')
+            out.push(hex[(b >> 4).to_u64()])
+            out.push(hex[(b & 15).to_u64()])
+        }
+    }
+    out
+}
+priv fn two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
+/// The time in the user's time zone, as the specification wants it.
+pub fn trash_date(seconds: i64) -> str needs { strata.sys.Sys } {
+    let l = strata.sys.local_time(seconds)
+    "${l.year}-${two(l.month + 1)}-${two(l.day)}T${two(l.hour)}:${two(l.minute)}:${two(l.second)}"
+}
+priv fn info_name(name: [u8]) -> Vec<u8> {
+    let out = name.to_vec()
+    add(mut out, b".trashinfo")
+    out
+}
+
+/// Moves an item to the trash if it still is `m`. `path` is where it is. `Unsupported` means that
+/// there is no trash for it, so that it could only be deleted for good.
+pub fn Trash.take(mut t: Trash, a: At, path: [u8], m: Option<Mark>) -> Thrown needs { Files, Job, strata.sys.Sys } fails { Fault } {
+    let s = a.stat()?
+    if m is .Some(m) { if !m.checked(s).unchanged(traits_of(a.dir), s) { fail Fault.Changed } }
+    if s.device == t.home_device {
+        let i = t.home_bin() catch { f => fail t.refused(a, f) }
+        let r = try t.put(i, a, path, s)
+        match r {
+            .Ok(_) => return (move r)?
+            // The same disk, but mounted twice.
+            .Err(.CrossDevice) => ()
+            .Err(f) => fail t.refused(a, f)
+        }
+    }
+    let i = t.top_bin(a.dir) catch { f => fail t.refused(a, f) }
+    t.put(i, a, path, s) catch { f => fail t.refused(a, f) }
+}
+/// Whether an error says that there can't be a trash here, and nothing else is wrong.
+priv fn Trash.refused(t: Trash, a: At, f: Fault) -> Fault needs { Files, Job } {
+    match f {
+        .CrossDevice | .Unsupported => return .Unsupported
+        .Io(e) => if e != ACCES && e != PERM && e != INVAL && !unsupported(e) { return f }
+        _ => return f
+    }
+    let s = a.stat() catch { _ => return f }
+    // SMB refuses to move folders with open files, which has nothing to do with the trash.
+    if mount_of(a.dir).deferred_close >= 0 && s.folder() { return f }
+    if !Files.may(a.dir, b".", 3) { return f }
+    let up = Files.stat_fd(a.dir) catch { _ => return f }
+    if up.mode & 0o1000 != 0 && t.bins.uid != 0 && up.uid != t.bins.uid && s.uid != t.bins.uid { return f }
+    .Unsupported
+}
+priv fn Trash.put(mut t: Trash, i: u64, a: At, path: [u8], s: Stat) -> Thrown needs { Files, Job, strata.sys.Sys } fails { Fault } {
+    let home = t.open[i].mount == 0
+    let most: u64 = longest_name(t.open[i].info) - 10
+    let text = raw("[Trash Info]\nPath=")
+    add(mut text, escaped(if home { path.to_vec() } else { below_top(a, path, t.open[i].top) }))
+    add(mut text, raw("\nDeletionDate=${trash_date(Files.now().sec)}\n"))
+    let n: u64 = 0
+    loop {
+        n += 1
+        go_on()?
+        let name = bin_name(a.name, n, most)
+        let note = info_name(name)
+        let fd = Files.open(t.open[i].info, note, WRONLY | CREAT | EXCL | nofollow(), 0o600, 0) catch {
+            Fault.Io(EXIST) => continue
+            // A file system that takes shorter names than it says.
+            Fault.Io(NAMETOOLONG) => { if most <= 40 { fail Fault.Io(NAMETOOLONG) }; most = most / 2; n -= 1; continue }
+            f => fail f
+        }
+        let written = try write_all(fd, text, 0)
+        let e = Files.close(fd)
+        let to = at(t.open[i].files, name)
+        let r = if written is .Err(f) { Result<Mark, Fault>.Err(f) } else if e != 0 && e != INTR { Result<Mark, Fault>.Err(.Io(e)) } else if !to.gone() { Result<Mark, Fault>.Err(.Exists) } else { patiently(a, { => try into_bin(a, to, s) }) }
+        match r {
+            .Ok(mark) => {
+                t.open[i].used = true
+                return Thrown { bin: t.open[i].path.clone(), name, origin: path.to_vec(), mark }
+            }
+            .Err(f) => {
+                // The note stays if the item may be there after all.
+                if f is .Exists || to.gone() { let _ = Files.unlink(t.open[i].info, note) } else { t.open[i].used = true }
+                if !(f is .Exists) { fail f }
+            }
+        }
+    }
+}
+priv fn into_bin(a: At, to: At, s: Stat) -> Mark needs { Files, Job } fails { Fault } {
+    let m = s.mark()
+    match try place_back(a, to, m) {
+        .Ok(_) => (to.stat() catch { _ => s }).mark()
+        // Nothing else takes a name in there whose note is ours.
+        .Err(.Unsupported) => move_aside(a, to, m)?
+        .Err(f) => fail f
+    }
+}
+/// The path from the top of the disk, whatever links the way there led through.
+priv fn below_top(a: At, path: [u8], top: [u8]) -> Vec<u8> needs { Files } {
+    let real = join_path(Files.readlink(CWD, raw("/proc/self/fd/${a.dir}")) catch { _ => split_path(path).0.to_vec() }, a.name)
+    if top.eq(b"/") { return real[1..].to_vec() }
+    if path_within(real, top) && real.len() > top.len() + 1 { real[top.len() + 1..].to_vec() } else { path.to_vec() }
+}
+
+/// Why something can't be brought back.
+pub enum Lost {
+    /// Where it was can't be found out.
+    NoOrigin,
+    /// The recorded path makes no sense.
+    Invalid,
+    NoFolder,
+    LinkedFolder,
+    /// It was on another disk than its trash is.
+    Outside,
+    InTrash,
+    /// Not where the person was told it would go.
+    Moved,
+    /// It isn't in the trash any more, or something else is under its name.
+    Gone,
+    Taken,
+    Fault(Fault),
+}
+/// An item in the trash with what its note says.
+pub struct Found { pub bin: Vec<u8>, pub name: Vec<u8>, pub origin: Vec<u8> }
+
+/// `path` is `BIN/files/NAME`.
+pub fn found_in_trash(path: [u8]) -> Found needs { Files } fails { Lost } {
+    let (files, name) = split_path(path)
+    let (bin, last) = split_path(files)
+    if name.len() == 0 || !last.eq(b"files") { fail Lost.NoOrigin }
+    let origin = noted_origin(bin, name)?
+    Found { bin: bin.to_vec(), name: name.to_vec(), origin }
+}
+priv fn noted_origin(bin: [u8], name: [u8]) -> Vec<u8> needs { Files } fails { Lost } {
+    let text = read_note(bin, name)
+    let inside = false
+    let start: u64 = 0
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '\n')
+        let line = strata.sys.parse.trim(text[start..end])
+        start = end + 1
+        if line.len() > 0 && line[0] == '[' { inside = line.eq(b"[Trash Info]"); continue }
+        if !inside || !line.starts_with(b"Path=") { continue }
+        let said = strata.sys.parse.trim(line[5..])
+        if said.starts_with(b"file://") { said = said[7..] }
+        let p = strata.fs.unescape(said) ?? Vec.new()
+        if p.len() == 0 || p.len() > 4096 || std.bytes.find_byte(p, 0, p.len(), 0) < p.len() { fail Lost.Invalid }
+        let whole = if p[0] == '/' { p } else { join_path(top_of(bin), p) }
+        if "${shown(whole)}/".contains("/../") { fail Lost.Invalid }
+        let out = strata.fs.normal_path(whole)
+        if split_path(out).1.len() == 0 { fail Lost.Invalid }
+        return out
+    }
+    fail Lost.NoOrigin
+}
+priv fn read_note(bin: [u8], name: [u8]) -> Vec<u8> needs { Files } {
+    let fd = Files.open(CWD, join_path(join_path(bin, b"info"), info_name(name)), RDONLY | NONBLOCK | nofollow(), 0, 0) catch { _ => return Vec.new() }
+    defer let_go(fd)
+    let s = Files.stat_fd(fd) catch { _ => return Vec.new() }
+    if s.kind != .File || s.size > 65536 { return Vec.new() }
+    let out: Vec<u8> = Vec.zeroed_u8(s.size)
+    let n: u64 = 0
+    while n < s.size {
+        let k = Files.read_at(fd, mut out[n..], n) catch { _ => return Vec.new() }
+        if k == 0 { break }
+        n += k
+    }
+    out.truncate(n)
+    out
+}
+/// The folder with the `.Trash` that all share, or the one of the user, and the one above it.
+priv fn trash_tree(bin: [u8]) -> [u8] {
+    let (up, _) = split_path(bin)
+    if split_path(up).1.eq(b".Trash") { up } else { bin }
+}
+priv fn top_of(bin: [u8]) -> [u8] { split_path(trash_tree(bin)).0 }
+
+/// Brings an item back to where it was. `to` is where the person was told that would be, and `m` what
+/// it was when they were. Answers the new path, and why its copy in the trash stayed if it did.
+pub fn bring_back(path: [u8], m: Option<Mark>, to: Option<[u8]>) -> (Vec<u8>, Option<Fault>) needs { Files, Job } fails { Lost } {
+    let f = found_in_trash(path)?
+    if to is .Some(p) { if !f.origin.view_of().eq(p) { fail Lost.Moved } }
+    let (up, name) = split_path(f.origin)
+    if up.len() > 1 && (at(CWD, up).stat() catch { _ => fail Lost.NoFolder }).kind == .Link { fail Lost.LinkedFolder }
+    let folder = open_folder(up) catch { _ => fail Lost.NoFolder }
+    defer let_go(folder)
+    let files = open_folder(join_path(f.bin, b"files")) catch { _ => fail Lost.Gone }
+    defer let_go(files)
+    let here = Files.stat_fd(files) catch { e => fail Lost.Fault(e) }
+    let there = Files.stat_fd(folder) catch { e => fail Lost.Fault(e) }
+    if here.device != there.device || here.mount != there.mount { fail Lost.Outside }
+    let tree = open_folder(trash_tree(f.bin)) catch { e => fail Lost.Fault(e) }
+    defer let_go(tree)
+    let real = Files.readlink(CWD, raw("/proc/self/fd/$folder")) catch { _ => fail Lost.NoFolder }
+    if path_within(real, Files.readlink(CWD, raw("/proc/self/fd/$tree")) catch { _ => trash_tree(f.bin).to_vec() }) { fail Lost.InTrash }
+    let from = at(files, f.name)
+    let s = from.stat() catch { _ => fail Lost.Gone }
+    if m is .Some(m) { if !m.holds(traits_of(files), s) { fail Lost.Gone } }
+    let target = at(folder, name)
+    let left = Option<Fault>.None
+    match patiently(from, { => try place_back(from, target, s.mark()) }) {
+        .Ok(_) => ()
+        .Err(Fault.Exists) => fail Lost.Taken
+        .Err(Fault.Unsupported) => left = move_by_copy(split_path(path).0, f.name, up, name) catch { Fault.Exists => fail Lost.Taken, e => fail Lost.Fault(e) }
+        .Err(e) => fail Lost.Fault(e)
+    }
+    // The note goes only with what it is about.
+    if from.gone() { let _ = Files.unlink(CWD, join_path(join_path(f.bin, b"info"), info_name(f.name))) }
+    (f.origin, left)
+}
+
+/// An item to delete from the trash, as it was when the person was asked.
+pub struct Waste { pub bin: Vec<u8>, pub name: Vec<u8>, pub mark: Mark, pub note: u64 }
+
+/// Everything in these trash folders.
+pub fn all_waste(bins: Vec<Vec<u8>>) -> Vec<Waste> needs { Files, Job } {
+    let out: Vec<Waste> = []
+    for bin in bins {
+        let files = open_folder(join_path(bin, b"files")) catch { _ => continue }
+        defer let_go(files)
+        let names = at(files, b".").names() catch { _ => continue }
+        for i in 0..names.len() {
+            let s = Files.stat(files, names.name(i), false) catch { _ => continue }
+            out.push(Waste { bin: bin.clone(), name: names.name(i).to_vec(), mark: s.bare(), note: digest(read_note(bin, names.name(i))) })
+        }
+    }
+    out
+}
+/// Deletes it with the notes, a few at a time. What was replaced meanwhile is left, and of the rest
+/// it answers what could not be deleted, by path.
+pub fn delete_waste(all: Vec<Waste>, workers: u64) -> Vec<Doomed> needs { Files, Job, std.tasks.Tasks } {
+    let out: Vec<Doomed> = []
+    let i: u64 = 0
+    while i < all.len() && !Job.cancelled() {
+        let bin = all[i].bin.clone()
+        let from = i
+        while i < all.len() && i - from < 64 && all[i].bin == bin { i += 1 }
+        let files = open_folder(join_path(bin, b"files")) catch { _ => continue }
+        defer let_go(files)
+        let doomed: Vec<Doomed> = []
+        for k in from..i {
+            if digest(read_note(bin, all[k].name)) != all[k].note { continue }
+            doomed.push(Doomed { dir: files, name: all[k].name.clone(), mark: .Some(all[k].mark) })
+        }
+        let d = Deletion.new(doomed, workers)
+        d.run()
+        for x in move d.finish() {
+            let path = join_path(join_path(bin, b"files"), x.name)
+            if x.gone { forget_note(path) }
+            // Someone else deleted or replaced it.
+            let another = match x.stopped { .Some(s) => s.child.len() == 0 && s.why is .Fault(Fault.Changed | Fault.Io(NOENT)), .None => true }
+            if !another { out.push(Doomed { dir: -1, name: path, stopped: x.stopped.take() }) }
+        }
+    }
+    out
+}
+/// Removes the note of an item that was deleted from the trash. For any other path nothing happens.
+pub fn forget_note(path: [u8]) needs { Files } {
+    let (files, name) = split_path(path)
+    let (bin, last) = split_path(files)
+    if name.len() == 0 || !last.eq(b"files") { return }
+    let _ = noted_origin(bin, name) catch { _ => return }
+    if at(CWD, path).gone() { let _ = Files.unlink(CWD, join_path(join_path(bin, b"info"), info_name(name))) }
+}
