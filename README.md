@@ -75,9 +75,28 @@ And for "show in folder" of browsers and others:
 
     install -Dm644 -t ~/.local/share/dbus-1/services /usr/share/strata/io.github.lgse.Strata.FileManager1.service
 
-Omarchy's own shortcut is changed in `~/.config/hypr/bindings.lua`, as the
-[original's README](https://github.com/lgse/strata#make-strata-the-omarchy-file-manager)
-describes.
+"Complete setup" in Settings > General > Desktop integration does both and sets
+Omarchy's shortcuts for the file manager, and makes this the file chooser as
+below. "Restore default" takes all of it back.
+
+### As the file chooser of other programs
+
+Browsers and other programs that ask the desktop for files, by way of
+`xdg-desktop-portal`, can get this program's windows for opening and saving.
+Installing the package doesn't change which ones they get. To turn it on, and
+off again:
+
+    strata --install-portal
+    strata --uninstall-portal
+
+That changes one line of your `portals.conf`, the one about the file chooser;
+the chooser you had stays behind it as the one to fall back on. Close open file
+dialogs first. If a program still shows the old one, start it again; some never
+ask the portal, or only when told to (`GTK_USE_PORTAL=1`, and
+`widget.use-xdg-desktop-portal.file-picker` set to `1` in Firefox).
+
+An address of a picture or another file (`https://…`) can be typed where the
+name goes: it is fetched with `curl` and handed over.
 
 ### Releases
 
@@ -129,7 +148,6 @@ Left for a later build:
 - plugins in Luau
 - previews of office documents, sheets, 3D models, audio, video and camera
   RAW; Markdown and HTML are shown as text
-- being the file chooser of other programs
 - installing new versions from within the program, which only tells of them
 
 [docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and

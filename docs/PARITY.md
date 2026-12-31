@@ -8,7 +8,6 @@ written of them is on the branch named:
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
 - `[>]` Previews of Markdown as a page, office documents, sheets, 3D models and routes (`later-documents`)
 - `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW (`later-media`)
-- `[>]` The file chooser for other programs (XDG portal), with windows that belong to another program's
 
 <!-- Each owner keeps the section of their folder. One line per feature, as a user would name it. -->
 
@@ -60,7 +59,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] `--unlock-volume`: a window that waits for the volume and asks for its passphrase. Finding the volume is tested with a stand-in for UDisks2, the whole start not yet
 - [x] `--install-udiskie-unlock`, `--uninstall-udiskie-unlock` and `--udiskie-hook`. Not with a real udiskie
 - [~] Phones that KDE names `mtp:udi=…`: looked up in /sys (tested with made-up devices; no phone here)
-- [>] `--portal`
+- [x] `--portal`, `--install-portal`, `--uninstall-portal`, `--dismiss-portal-prompt`: see "The file chooser of other programs"
 
 ## File operations (src/ops)
 
@@ -122,8 +121,25 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] File providers: registrations and who may change them, the conversation with a provider, marks on files, rows in menus and below "Send to…", outcomes of actions, reloading. Reading what providers say was compared with the original on 200,000 made-up answers (14 differ: bytes that aren't UTF-8 in fields nobody reads are refused here). Differences: one that keeps failing rests longer each time, up to 64 s, unless the user waits for it. Tested with providers in shell, and by hand with the KDE Connect provider of lgse/strata-extras up to a stand-in for KDE Connect, which got the files. Never tried with a real KDE Connect or LocalSend
 - [x] Integrations: a catalog in a folder (`STRATA_INTEGRATION_CATALOG`), installing, updating, turning off, removing, requirements, translations, the check for authors (`--check-integration`)
 - [>] The community's integrations, which are downloaded
-- [>] The folder that the file chooser for other programs opened last (`portal/last_folder`)
-- [>] The settings of plugins and `--install-portal`; what the settings file has about plugins is kept as it is
+- [>] The settings of plugins; what the settings file has about plugins is kept as it is
+
+## The file chooser of other programs (src/desktop/portal)
+
+Tried with xdg-desktop-portal 1.18.4 in a D-Bus session of its own under sway without a screen (`tools/portal`), asked by gdbus-like
+calls, a GTK 3 program and Chromium with its sandbox; and under Xvfb with Openbox. Never tried: a real Hyprland, KDE or GNOME, Firefox,
+Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
+
+- [x] OpenFile, SaveFile and SaveFiles with every option of the specification, `Close`, several requests at once, names that aren't UTF-8; Chromium opened one file and several and saved a page. What programs send is limited in size, number and length, as in the original; a whole request may be 8 MiB
+- [x] The process: D-Bus starts it, it stays while a dialog is open, ends after two minutes without one, and ends when its program file was replaced; the next request starts the new one. A dialog that is open then stays until it is answered; the original closes it
+- [x] The window belongs to the one that asks (xdg-foreign on Wayland, `WM_TRANSIENT_FOR` on X11), is modal and floats; when that window goes, or the program, the request ends. Tried with GTK 3 on both
+- [~] Hyprland: the rule that keeps the dialog in the middle, and the size of the screen, with 100 ms for each question. Only with a stand-in for its socket
+- [x] The size that the user gave the last dialog. Only by tests
+- [x] The last folders, one for each program and one for all, "Share the last folder across apps". Programs outside of a Flatpak often have no name for the portal; those share one
+- [x] Addresses (`https://…`) in place of a name: fetched by `curl`, with progress and cancelling, no redirects, old ones swept after a day; a picture that the filter doesn't take becomes a PNG in the sandbox. Tried with a server on this machine. Differences: the limit is the free space and 30 s without a byte, not 60 s in all; grey pictures with a profile become 16-bit grey
+- [x] Setting it up and undoing it, from the command line and in Settings: one line of `portals.conf` changes, everything else in it stays byte for byte, and so does `mimeapps.list` once it is undone. Differences: with the package's own files nothing is copied to the home folder; the default program for folders is set without `xdg-mime`; the rows in Settings are read when the dialog opens, not every two seconds
+- [~] Restarting the desktop's portal through systemd and D-Bus: without systemd here, only the message for that was seen
+- [~] The shortcuts of Omarchy 3 and 4: only by tests, with made-up files and answers of Hyprland
+- [-] The offer at the first start: the original's documentation has it, its program doesn't show it either. `--dismiss-portal-prompt` leaves the same mark
 
 ## Languages (src/words)
 
@@ -288,7 +304,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] Diagnostics: only what this program relies on is checked. Running and copying the report compared. The text can't be selected
 - [~] About: no row for the commit and no mark for previews; the links lead to this port
 - [~] Thumbnails of encrypted volumes are removed from the system disk; never tried with a real volume
-- [>] Rows for plugins, the file chooser, documents, sound and video, units: hidden, their values stay
+- [>] Rows for plugins, documents, sound and video, units: hidden, their values stay
 
 ### Dialogs (src/view/ask)
 
