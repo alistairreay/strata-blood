@@ -1,0 +1,92 @@
+/// For tests: a folder of its own to work in, and shorthands to fill and to read it.
+namespace strata.ops
+
+pub struct Bench { pub path: Vec<u8>, pub fd: i32 }
+
+pub fn Bench.new() -> Bench needs { Files } { Bench.within("/tmp") }
+pub fn Bench.within(base: str) -> Bench needs { Files } {
+    let path = raw("$base/ops-test-${shown(hidden("")[..8])}")
+    let _ = Files.mkdir(CWD, path, 0o755)
+    let fd = Files.open(CWD, path, RDONLY | folder_flag(), 0, 0) catch { _ => -1 }
+    assert fd >= 0
+    Bench { path, fd }
+}
+pub fn Bench.at(b: Bench, name: str) -> Vec<u8> { join_path(b.path, name) }
+pub fn Bench.write(b: Bench, name: str, text: str) needs { Files } {
+    let fd = Files.open(b.fd, name, WRONLY | CREAT | TRUNC, 0o644, 0) catch { _ => -1 }
+    assert fd >= 0
+    let at: u64 = 0
+    let d = raw(text)
+    while at < d.len() { at += Files.write_at(fd, d[at..], at) catch { _ => { assert false; 1 } } }
+    let _ = Files.close(fd)
+}
+pub fn Bench.folder(b: Bench, name: str) needs { Files } { assert Files.mkdir(b.fd, name, 0o755) == 0 }
+pub fn Bench.link(b: Bench, name: str, to: str) needs { Files } { assert Files.symlink(to, b.fd, name) == 0 }
+/// The text of a file, or what is there instead: `(none)`, `(folder)`, `-> target`.
+pub fn Bench.read(b: Bench, name: str) -> str needs { Files } { read_text(b.fd, name) }
+priv fn read_text(dir: i32, name: [u8]) -> str needs { Files } {
+    let s = Files.stat(dir, name, false) catch { _ => return "(none)" }
+    if s.folder() { return "(folder)" }
+    if s.kind == .Link {
+        let to = Files.readlink(dir, name) catch { _ => return "(unreadable)" }
+        return "-> ${shown(to)}"
+    }
+    if s.kind != .File { return "(special)" }
+    let fd = Files.open(dir, name, RDONLY, 0, 0) catch { _ => return "(refused)" }
+    defer let_go(fd)
+    let buf: Vec<u8> = Vec.zeroed_u8(s.size)
+    let at: u64 = 0
+    while at < s.size {
+        let n = Files.read_at(fd, mut buf[at..], at) catch { _ => return "(unreadable)" }
+        if n == 0 { break }
+        at += n
+    }
+    shown(buf)
+}
+/// Everything below a folder in one line, in order: `a=text b/(c=text d->target)`.
+pub fn Bench.tree(b: Bench, name: str) -> str needs { Files } { tree_text(b.fd, if name == "" { "." } else { name }) }
+priv fn tree_text(dir: i32, name: [u8]) -> str needs { Files } {
+    let fd = Files.open(dir, name, RDONLY | folder_flag(), 0, 0) catch { _ => return "(none)" }
+    defer let_go(fd)
+    let names = Files.list(fd) catch { _ => return "(unreadable)" }
+    let sorted: Vec<Vec<u8>> = []
+    for i in 0..names.len() { sorted.push(names.name(i).to_vec()) }
+    sorted.sort_by { a, b => a.view_of().cmp(b) }
+    let out = ""
+    for n in sorted {
+        if out != "" { out.push(" ") }
+        let s = Files.stat(fd, n, false) catch { _ => continue }
+        if s.folder() { out.push("${shown(n)}/(${tree_text(fd, n)})") } else if s.kind == .Link { out.push("${shown(n)}${read_text(fd, n)}") } else { out.push("${shown(n)}=${read_text(fd, n)}") }
+    }
+    out
+}
+pub fn Bench.drop(move b: Bench) needs { Files } {
+    wipe(CWD, b.path)
+    let_go(b.fd)
+}
+priv fn wipe(dir: i32, name: [u8]) needs { Files } {
+    let fd = Files.open(dir, name, RDONLY | folder_flag() | nofollow(), 0, 0) catch { _ => return }
+    let _ = Files.chmod(fd, 0o700)
+    let names = Files.list(fd) catch { _ => Names { } }
+    for i in 0..names.len() { if names.kind(i) == .Folder { wipe(fd, names.name(i)) } else { let _ = Files.unlink(fd, names.name(i)) } }
+    let_go(fd)
+    let _ = Files.rmdir(dir, name)
+}
+
+/// The state behind the layers of a test, to look at and to change while it runs:
+/// `provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { .. } }`
+pub struct World {
+    pub trouble: std.sync.Shared<std.sync.Mutex<Trouble>>,
+    pub board: std.sync.Shared<std.sync.Mutex<Board>>,
+    pub mounts: std.sync.Shared<std.sync.Mutex<Mounts>>,
+}
+pub fn World.new(move t: Trouble) -> World {
+    World { trouble: std.sync.Shared.new_mutex(move t), board: std.sync.Shared.new_mutex(Board { }), mounts: std.sync.Shared.new_mutex(Mounts { }) }
+}
+pub fn World.drop(move w: World) {
+    std.sync.Shared.release_mutex(move w.trouble)
+    std.sync.Shared.release_mutex(move w.board)
+    std.sync.Shared.release_mutex(move w.mounts)
+}
+pub fn World.fails(w: World, move r: Rule) { std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules.push(r.clone()) }) }
+pub fn World.calls(w: World) -> Vec<str> { std.sync.Shared.with_mutex(w.trouble, { mut t => t.log.clone() }) }

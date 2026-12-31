@@ -1,0 +1,561 @@
+/// Giving an item its name without ever writing over another: every file system can do it some way,
+/// and few can do it the same way.
+namespace strata.ops
+
+/// A name in an open folder.
+@derive(Copy)
+pub struct At { pub dir: i32, pub name: [u8] }
+pub fn at(dir: i32, name: [u8]) -> At { At { dir, name } }
+
+pub fn At.stat(a: At) -> Stat needs { Files } fails { Fault } { Files.stat(a.dir, a.name, false)? }
+/// As the server has it now, where there is one.
+pub fn At.fresh(a: At) -> Stat needs { Files } fails { Fault } { Files.stat(a.dir, a.name, true)? }
+pub fn At.gone(a: At) -> bool needs { Files } {
+    let _ = a.fresh() catch { Fault.Io(NOENT) => return true, _ => return false }
+    false
+}
+pub fn At.there(a: At) -> bool needs { Files } fails { Fault } {
+    let _ = a.stat() catch { Fault.Io(NOENT) => return false, e => fail e }
+    true
+}
+pub fn At.is(a: At, m: Mark) -> bool needs { Files } { m.is(a.fresh() catch { _ => return false }) }
+pub fn At.listed(a: At) -> bool needs { Files } {
+    let fd = Files.open(a.dir, b".", RDONLY | folder_flag(), 0, 0) catch { _ => return false }
+    defer let_go(fd)
+    (Files.list(fd) catch { _ => return false }).has(a.name)
+}
+/// The names in a folder that is not a link.
+pub fn At.names(a: At) -> Names needs { Files } fails { Fault } {
+    let fd = Files.open(a.dir, a.name, RDONLY | folder_flag() | nofollow(), 0, 0)?
+    defer let_go(fd)
+    Files.list(fd)?
+}
+
+@derive(Copy, Eq)
+pub enum Placed { Renamed, Linked, OverFolder, RemadeLink, OverFile, AfterCheck }
+
+pub fn unsupported(e: i32) -> bool { e == NOSYS || e == OPNOTSUPP || e == NOTSUPP }
+/// A network file system may have done what it reports with these.
+pub fn lost_reply(e: i32) -> bool { e == NOENT || e == EIO || e == INTR || e == TIMEDOUT || e == STALE }
+pub fn Fault.lost(f: Fault) -> bool { if f is .Io(e) { lost_reply(e) } else { false } }
+/// Whether the name is to blame, so that another may do.
+pub fn Fault.refuses_name(f: Fault) -> bool {
+    match f { .InvalidName => true, .Io(e) => e == NAMETOOLONG || e == ILSEQ || e == BADMSG, _ => false }
+}
+pub fn creation_fault(e: i32) -> Fault { if e == EXIST { .Exists } else if e == INVAL { .InvalidName } else { .Io(e) } }
+pub fn file_creation_fault(e: i32) -> Fault { if e == ISDIR { .Exists } else { creation_fault(e) } }
+
+/// What should be under the new name afterwards.
+pub struct Wanted { pub mark: Mark, pub link: Option<Vec<u8>>, pub pin: i32 }
+
+/// A link's target proves more than its number where numbers change.
+pub fn link_target(from: At, to_dir: i32, s: Stat) -> Option<Vec<u8>> needs { Files, Job } {
+    if s.kind != .Link || traits_of(to_dir).numbers != .Renewed { return .None }
+    .Some(Files.readlink(from.dir, from.name) catch { _ => return .None })
+}
+
+/// Moves `from` to a free name. With `expected`, only if it is still that item, and afterwards it is
+/// checked that this is what arrived.
+pub fn place(from: At, to: At, expected: Option<Mark>) -> Placed needs { Files, Job } fails { Fault } {
+    let m = match expected { .Some(m) => m, .None => return ladder(from, to, .None)? }
+    let w = Wanted { mark: m.bare(), link: .None, pin: -1 }
+    if (try from.stat()) is .Ok(now) {
+        if !m.is(now) { fail Fault.Changed }
+        w.mark = Mark { facts: now.mark().facts, size: now.size, mtime: now.mtime, ..m }
+        w.link = link_target(from, to.dir, now)
+        w.pin = pin(from.dir, from.name, traits_of(to.dir), now)?
+    }
+    defer let_go(w.pin)
+    let placed = ladder(from, to, .Some(m))?
+    let _ = verified(to, w, placed)?
+    placed
+}
+/// For what this program has just written under a hidden name: checked before, not after.
+pub fn place_staged(from: At, to: At, m: Mark) -> Placed needs { Files, Job } fails { Fault } { ladder(from, to, .Some(m))? }
+/// Also makes sure that the hidden name still holds what was written before any detour.
+pub fn publish(from: At, to: At, m: Mark) -> Placed needs { Files, Job } fails { Fault } {
+    let e = first_try(from, to)?
+    if e == 0 { return .Renamed }
+    let now = from.stat() catch { Fault.Io(NOENT) => fail Fault.Unconfirmed, f => fail f }
+    if !m.is(now) { fail Fault.Changed }
+    detour(from, to, .Some(m), e)?
+}
+
+pub fn verified(to: At, w: Wanted, placed: Placed) -> Mark needs { Files, Job } fails { Fault } {
+    if placed == .RemadeLink { return w.mark }
+    let now = to.stat() catch { _ => fail Fault.Unconfirmed }
+    if w.pin >= 0 {
+        let held = Files.stat_fd(w.pin) catch { _ => fail Fault.Unconfirmed }
+        if !held.bare().is(now) { fail Fault.Unconfirmed }
+        if now.folder() { return now.bare() }
+    }
+    let t = traits_of(to.dir)
+    let m = if w.pin >= 0 { w.mark } else { w.mark.checked(now) }
+    let ok = if m.kind == .Link && t.numbers == .Renewed {
+        match w.link {
+            .Some(target) => m.unchanged(t, now) && (Files.readlink(to.dir, to.name) catch { _ => fail Fault.Unconfirmed }) == target
+            .None => m.is(now)
+        }
+    } else { m.unchanged(t, now) }
+    if !ok { fail Fault.Unconfirmed }
+    Mark { facts: w.mark.facts, size: w.mark.size, mtime: w.mark.mtime, ..now.bare() }
+}
+
+/// 0, or why the kernel would not rename without replacing.
+priv fn first_try(from: At, to: At) -> i32 needs { Files } fails { Fault } {
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, NOREPLACE)
+    if e == EXIST || e == NOTEMPTY { fail Fault.Exists }
+    if e == XDEV { fail Fault.CrossDevice }
+    e
+}
+pub fn ladder(from: At, to: At, expected: Option<Mark>) -> Placed needs { Files, Job } fails { Fault } {
+    let e = first_try(from, to)?
+    if e == 0 { return .Renamed }
+    detour(from, to, expected, e)?
+}
+
+/// Where an item is after a rename whose answer was lost.
+pub fn resolve(from: At, to: At, m: Option<Mark>, e: i32) needs { Files } fails { Fault } {
+    let m = match m { .Some(m) => m, .None => fail Fault.Io(e) }
+    let source = try from.fresh()
+    let target = try to.fresh()
+    match source {
+        .Err(Fault.Io(NOENT)) => if target is .Ok(t) { if m.is(t) { return } }
+        .Err(_) => ()
+        .Ok(s) => if m.is(s) {
+            match target {
+                .Err(Fault.Io(NOENT)) => fail Fault.Io(e)
+                .Ok(t) => if !m.is(t) { fail Fault.Io(e) }
+                .Err(_) => ()
+            }
+        }
+    }
+    fail Fault.Unconfirmed
+}
+
+/// Whether the folder `dir` is `m` or lies in it; nothing when that can't be found out.
+pub fn contains(m: Mark, dir: i32) -> Option<bool> needs { Files } {
+    let now = Files.stat_fd(dir) catch { _ => return .None }
+    if m.is(now) { return .Some(true) }
+    let fd = Files.open(dir, b"..", PATHONLY | folder_flag(), 0, 0) catch { _ => return .None }
+    for _ in 0..4096 {
+        let up = Files.stat_fd(fd) catch {
+            _ => {
+                let_go(fd)
+                return .None
+            }
+        }
+        if m.is(up) || now.bare().is(up) {
+            let_go(fd)
+            return .Some(m.is(up))
+        }
+        now = up
+        let next = Files.open(fd, b"..", PATHONLY | folder_flag(), 0, 0) catch { _ => -1 }
+        let_go(fd)
+        if next < 0 { return .None }
+        fd = next
+    }
+    let_go(fd)
+    .None
+}
+
+pub fn learn(dir: i32, change: fn(mut Mount)) needs { Files, Job } {
+    let m = mount_of(dir)
+    change(mut m)
+    Job.learn(m)
+}
+
+priv fn detour(from: At, to: At, expected: Option<Mark>, e: i32) -> Placed needs { Files, Job } fails { Fault } {
+    if e == INVAL {
+        let s = from.fresh()?
+        let known = mount_of(to.dir).no_replace
+        if s.folder() && known != .No && !(contains(s.bare(), to.dir) is .Some(false)) { fail Fault.IntoItself }
+        if known == .Unknown { let _ = try probe(to.dir, !s.folder(), false) }
+        if mount_of(to.dir).no_replace == .Yes { fail Fault.InvalidName }
+    } else if unsupported(e) {
+        learn(to.dir, { mut m => m.no_replace = .No })
+    } else if lost_reply(e) {
+        resolve(from, to, expected, e)?
+        return .Renamed
+    } else { fail Fault.Io(e) }
+    let s = from.fresh()?
+    if expected is .Some(m) { if !m.is(s) { fail Fault.Changed } }
+    let placed = if s.folder() { try place_folder(from, to, s) } else { try place_file(from, to, s) }
+    match placed {
+        .Ok(p) => p
+        .Err(Fault.Unsupported) => {
+            if !allows_reserving(to.dir, s.folder()) { fail Fault.Unsupported }
+            let m = mount_of(to.dir)
+            if s.folder() || m.in_steps { return after_check(from, to, s)? }
+            if m.renames_over(to.name) { return over_reserved(from, to, s)? }
+            fail Fault.Unsupported
+        }
+        .Err(f) => fail f
+    }
+}
+
+/// ntfs-3g gives a file another, hidden name first when one is renamed over it, and cuts long names
+/// off for that.
+priv fn Mount.renames_over(m: Mount, name: [u8]) -> bool { !m.cuts_long_names || units(name) <= 236 }
+
+/// Only a mount that can neither rename without replacing nor link gets by with a check beforehand.
+priv fn allows_reserving(dir: i32, folder: bool) -> bool needs { Files, Job } {
+    let m = mount_of(dir)
+    if m.no_replace == .Unknown || m.hard_links == .Unknown {
+        let _ = try probe(dir, true, false)
+        m = mount_of(dir)
+    }
+    if !folder && !m.in_steps && m.rename_over_file == .No { return false }
+    m.no_replace == .No && (m.hard_links == .No || (m.hard_links == .Yes && !folder))
+}
+
+priv fn place_file(from: At, to: At, s: Stat) -> Placed needs { Files, Job } fails { Fault } {
+    if mount_of(to.dir).hard_links != .No && link_over(from, to, s)? { return .Linked }
+    if s.kind != .Link { fail Fault.Unsupported }
+    let target = Files.readlink(from.dir, from.name)?
+    let e = Files.symlink(target, to.dir, to.name)
+    if e != 0 {
+        if e == EXIST { fail Fault.Exists }
+        if e == PERM || e == ACCES { fail (if to.there()? { Fault.Exists } else { Fault.Unsupported }) }
+        if e == INVAL { fail Fault.InvalidName }
+        fail Fault.Io(e)
+    }
+    let made = to.stat() catch { _ => fail Fault.Unconfirmed }
+    let still = from.fresh() catch { Fault.Io(NOENT) => return .RemadeLink, _ => fail Fault.Unconfirmed }
+    if !s.bare().is(still) {
+        let _ = remove_if(to, made.mark(), false)
+        fail Fault.Changed
+    }
+    let u = Files.unlink(from.dir, from.name)
+    if u == 0 || u == NOENT { return .RemadeLink }
+    match try from.fresh() {
+        .Err(Fault.Io(NOENT)) => if lost_reply(u) { return if to.is(made.bare()) { .RemadeLink } else { fail Fault.Unconfirmed } }
+        .Ok(now) => if s.bare().is(now) {
+            let _ = remove_if(to, made.mark(), false)
+            fail Fault.Io(u)
+        }
+        .Err(_) => ()
+    }
+    if lost_reply(u) { fail Fault.Unconfirmed }
+    fail Fault.Io(u)
+}
+
+/// A second name for a file, and then the first is taken away. False where links don't work.
+priv fn link_over(from: At, to: At, s: Stat) -> bool needs { Files, Job } fails { Fault } {
+    let e = Files.link(from.dir, from.name, to.dir, to.name)
+    if e == 0 {
+        if !link_holds(from, to, s)? { return false }
+    } else if e == EXIST {
+        let t = to.fresh() catch { _ => fail Fault.Exists }
+        if !(s.bare().is(t) && t.links == s.links + 1 && to.listed()) { fail Fault.Exists }
+    } else if e == PERM || e == ACCES {
+        if to.there()? { fail Fault.Exists }
+        if mount_of(to.dir).hard_links == .Unknown {
+            if (try probe(to.dir, true, false)) is .Err(Fault.Io(ACCES)) { fail Fault.Io(e) }
+        }
+        return false
+    } else if e == MLINK { return false } else if e == XDEV { fail Fault.CrossDevice } else if e == INVAL { fail Fault.InvalidName } else if unsupported(e) {
+        learn(to.dir, { mut m => m.hard_links = .No })
+        return false
+    } else if lost_reply(e) {
+        match try to.fresh() {
+            .Ok(t) => if !s.bare().is(t) { fail Fault.Io(e) }
+            .Err(Fault.Io(NOENT)) => fail Fault.Io(e)
+            .Err(_) => fail Fault.Unconfirmed
+        }
+    } else { fail Fault.Io(e) }
+    // Both names lead to it now.
+    let still = from.fresh() catch { Fault.Io(NOENT) => return true, _ => fail Fault.Unconfirmed }
+    if !s.bare().is(still) { fail Fault.Changed }
+    let u = Files.unlink(from.dir, from.name)
+    if u == 0 { return true }
+    if u == NOENT {
+        resolve(from, to, .Some(s.bare()), NOENT)?
+        return true
+    }
+    match try from.fresh() {
+        .Err(Fault.Io(NOENT)) => if lost_reply(u) {
+            resolve(from, to, .Some(s.bare()), u)?
+            return true
+        }
+        .Ok(now) => if s.bare().is(now) {
+            if (try to.fresh()) is .Ok(t) { if s.bare().is(t) && t.links >= 2 { let _ = Files.unlink(to.dir, to.name) } }
+            fail Fault.Io(u)
+        }
+        .Err(_) => ()
+    }
+    if lost_reply(u) { fail Fault.Unconfirmed }
+    fail Fault.Io(u)
+}
+/// Some file systems answer a link with a copy, which would lose the source's later changes.
+priv fn link_holds(from: At, to: At, s: Stat) -> bool needs { Files, Job } fails { Fault } {
+    let linked = to.fresh() catch { _ => fail Fault.Unconfirmed }
+    if s.bare().is(linked) { return true }
+    let now = from.fresh() catch { _ => fail Fault.Unconfirmed }
+    if !s.bare().is(now) { fail Fault.Changed }
+    let alike = linked.kind == now.kind && linked.mode == now.mode && linked.size == now.size && linked.mtime == now.mtime
+    let _ = try probe(to.dir, true, false)
+    if mount_of(to.dir).hard_links != .No || !alike || !remove_if(to, linked.mark(), false) { fail Fault.Unconfirmed }
+    false
+}
+
+priv fn place_folder(from: At, to: At, s: Stat) -> Placed needs { Files, Job } fails { Fault } {
+    let m = mount_of(to.dir)
+    if m.in_steps || !m.renames_over(to.name) { return if m.no_replace == .No { after_check(from, to, s)? } else { fail Fault.Unsupported } }
+    if m.rename_over_folder == .No { fail Fault.Unsupported }
+    let made = Files.mkdir(to.dir, to.name, 0o700)
+    if made != 0 {
+        if made == PERM && to.there()? { fail Fault.Exists }
+        if lost_reply(made) { fail (if to.there()? { Fault.Exists } else { Fault.Io(made) }) }
+        fail creation_fault(made)
+    }
+    let empty = to.stat()?.bare()
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, 0)
+    if e == 0 { return .OverFolder }
+    if e == NOTEMPTY || e == EXIST || e == PERM {
+        let now = to.fresh() catch { Fault.Io(NOENT) => fail Fault.Exists, f => fail f }
+        if !empty.is(now) || to.names()?.len() > 0 { fail Fault.Exists }
+        let _ = Files.rmdir(to.dir, to.name)
+        if e != PERM { learn(to.dir, { mut m => m.rename_over_folder = .No }) }
+        fail Fault.Unsupported
+    }
+    if e == NOTDIR || e == ISDIR { fail Fault.Exists }
+    if lost_reply(e) {
+        if traits_of(to.dir).numbers == .Kept && remove_empty(to, empty) { fail Fault.Io(e) }
+        return moved_anyway(from, to, s, .OverFolder)?
+    }
+    let _ = remove_empty(to, empty)
+    if e == INVAL { fail invalid_or_into_itself(s, to.dir) }
+    if e == XDEV { fail Fault.CrossDevice }
+    fail Fault.Io(e)
+}
+priv fn invalid_or_into_itself(s: Stat, dir: i32) -> Fault needs { Files } { if contains(s.bare(), dir) is .Some(false) { .InvalidName } else { .IntoItself } }
+priv fn remove_empty(a: At, m: Mark) -> bool needs { Files } {
+    a.is(m) && (a.names() catch { _ => return false }).len() == 0 && Files.rmdir(a.dir, a.name) == 0
+}
+priv fn moved_anyway(from: At, to: At, s: Stat, p: Placed) -> Placed needs { Files } fails { Fault } {
+    if from.gone() && to.is(s.bare()) { return p }
+    fail Fault.Unconfirmed
+}
+
+/// Takes the name with an empty file that no one else can have made, and renames over that.
+priv fn over_reserved(from: At, to: At, s: Stat) -> Placed needs { Files, Job } fails { Fault } {
+    let fd = Files.open(to.dir, to.name, RDWR | CREAT | EXCL | nofollow(), 0o600, 0) catch {
+        Fault.Io(e) => {
+            if e == PERM && to.there()? { fail Fault.Exists }
+            fail file_creation_fault(e)
+        }
+        f => fail f
+    }
+    let made = try Files.stat_fd(fd)
+    let _ = Files.close(fd)
+    let mine = made?.bare()
+    if !still_reserved(to, mine)? { fail Fault.Exists }
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, 0)
+    if e == 0 { return .OverFile }
+    if lost_reply(e) {
+        if traits_of(to.dir).numbers == .Kept && remove_reserved(to, mine) { fail Fault.Io(e) }
+        return moved_anyway(from, to, s, .OverFile)?
+    }
+    let removed = remove_reserved(to, mine)
+    if e == INVAL { fail Fault.InvalidName }
+    if e == XDEV { fail Fault.CrossDevice }
+    if e == PERM && removed { fail Fault.Unsupported }
+    fail Fault.Io(e)
+}
+priv fn still_reserved(a: At, m: Mark) -> bool needs { Files } fails { Fault } {
+    let now = a.fresh() catch { Fault.Io(NOENT) => return false, f => fail f }
+    m.is(now) && now.kind == .File && now.size == 0
+}
+priv fn remove_reserved(a: At, m: Mark) -> bool needs { Files } { (still_reserved(a, m) catch { _ => false }) && Files.unlink(a.dir, a.name) == 0 }
+
+priv fn after_check(from: At, to: At, s: Stat) -> Placed needs { Files } fails { Fault } {
+    if to.there()? { fail Fault.Exists }
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, 0)
+    if e == 0 { return .AfterCheck }
+    if e == EXIST || e == NOTEMPTY || e == NOTDIR || e == ISDIR { fail Fault.Exists }
+    if e == PERM && to.there()? { fail Fault.Exists }
+    if e == INVAL { fail invalid_or_into_itself(s, to.dir) }
+    if e == XDEV { fail Fault.CrossDevice }
+    if lost_reply(e) { return moved_anyway(from, to, s, .AfterCheck)? }
+    fail Fault.Io(e)
+}
+
+/// Removes what this program made, unless it is something else by now. Says whether it is gone.
+pub fn try_remove_if(a: At, m: Mark, folder: bool) -> bool needs { Files, Job } fails { Fault } {
+    let now = a.fresh() catch { Fault.Io(NOENT) => return false, f => fail f }
+    if !m.is(now) || m.facts != .None {
+        let t = traits_of(a.dir)
+        let ok = if folder { m.removable(t, now) } else { m.is(now) && (m.facts == .None || !t.made_up_births) || m.checked(now).unchanged(t, now) }
+        if !ok { return false }
+    }
+    let e = if folder { Files.rmdir(a.dir, a.name) } else { Files.unlink(a.dir, a.name) }
+    if e != 0 && e != NOENT { fail Fault.Io(e) }
+    true
+}
+pub fn remove_if(a: At, m: Mark, folder: bool) -> bool needs { Files, Job } { try_remove_if(a, m, folder) catch { _ => false } }
+
+// What a mount can do, found out with empty hidden files.
+
+priv fn probe(dir: i32, links: bool, folders: bool) needs { Files, Job } fails { Fault } {
+    let m = mount_of(dir)
+    let a = probe_file(dir) catch {
+        Fault.Io(e) => fail Fault.Io(e)
+        _ => return
+    }
+    let no_replace = m.no_replace
+    if no_replace == .Unknown {
+        for _ in 0..8 {
+            let to = hidden(HIDDEN_PROBE)
+            let e = Files.rename(dir, a.name, dir, to, NOREPLACE)
+            if e == EXIST { continue }
+            if e == 0 {
+                no_replace = .Yes
+                a = Probe { mark: renewed(at(dir, to), a.mark), name: to }
+            } else if e == INVAL || unsupported(e) { no_replace = .No }
+            break
+        }
+    }
+    let hard_links = Tri.Unknown
+    let over_file = Tri.Unknown
+    let keep_numbers = false
+    if links {
+        for _ in 0..8 {
+            let to = hidden(HIDDEN_PROBE)
+            let e = Files.link(dir, a.name, dir, to)
+            if e == EXIST { continue }
+            if e == PERM || e == ACCES || unsupported(e) { hard_links = .No }
+            if e == 0 {
+                let linked = at(dir, to)
+                match try linked.fresh() {
+                    .Ok(s) => {
+                        let _ = remove_probe(linked, s.bare())
+                        hard_links = if a.mark.is(s) { .Yes } else { .No }
+                        keep_numbers = a.mark.is(s) && s.links == 2
+                    }
+                    .Err(_) => remove_stray(linked)
+                }
+            }
+            break
+        }
+        if hard_links == .No && no_replace == .No && mine(at(dir, a.name), a.mark) {
+            if (try probe_file(dir)) is .Ok(target) {
+                let e = Files.rename(dir, a.name, dir, target.name, 0)
+                if e == 0 {
+                    over_file = .Yes
+                    a = Probe { mark: renewed(at(dir, target.name), a.mark), name: target.name.clone() }
+                } else if remove_probe(at(dir, target.name), target.mark) && e == PERM { over_file = .No }
+            }
+        }
+    }
+    let _ = remove_probe(at(dir, a.name), a.mark)
+    let over_folder = if folders { probe_folders(dir) } else { Tri.Unknown }
+    let now = mount_of(dir)
+    if keep_numbers && now.family == .Fuse { now.traits.numbers = .Kept }
+    if no_replace != .Unknown { now.no_replace = no_replace }
+    if hard_links != .Unknown { now.hard_links = hard_links }
+    if over_file != .Unknown { now.rename_over_file = over_file }
+    if over_folder != .Unknown { now.rename_over_folder = over_folder }
+    Job.learn(now)
+}
+
+priv struct Probe { name: Vec<u8>, mark: Mark }
+
+priv fn probe_file(dir: i32) -> Probe needs { Files, Job } fails { Fault } {
+    for _ in 0..8 {
+        let name = hidden(HIDDEN_PROBE)
+        let fd = Files.open(dir, name, RDWR | CREAT | EXCL | nofollow(), 0o600, 0) catch {
+            Fault.Io(e) => {
+                if e == EXIST || e == ISDIR { continue }
+                fail creation_fault(e)
+            }
+            f => fail f
+        }
+        let s = try Files.stat_fd(fd)
+        let _ = Files.close(fd)
+        match s {
+            .Ok(s) => return Probe { name, mark: s.bare() }
+            .Err(f) => {
+                remove_stray(at(dir, name))
+                fail f
+            }
+        }
+    }
+    fail Fault.Exists
+}
+/// FUSE may number a file anew when it gets another name.
+priv fn renewed(a: At, m: Mark) -> Mark needs { Files, Job } {
+    if traits_of(a.dir).numbers == .Kept { return m }
+    let s = a.fresh() catch { _ => return m }
+    if s.kind == m.kind && (s.folder() || s.size == 0) { s.bare() } else { m }
+}
+priv fn mine(a: At, m: Mark) -> bool needs { Files } {
+    let s = a.fresh() catch { _ => return false }
+    m.is(s) && s.kind == .File && s.size == 0
+}
+priv fn remove_probe(a: At, m: Mark) -> bool needs { Files } { mine(a, m) && Files.unlink(a.dir, a.name) == 0 }
+priv fn remove_stray(a: At) needs { Files } {
+    let s = a.fresh() catch { _ => return }
+    if s.kind == .File && s.size == 0 { let _ = remove_probe(a, s.bare()) }
+}
+
+priv fn probe_folder(dir: i32) -> Probe needs { Files } fails { Fault } {
+    for _ in 0..8 {
+        let name = hidden(HIDDEN_PROBE)
+        let e = Files.mkdir(dir, name, 0o700)
+        if e == EXIST { continue }
+        if e != 0 { fail creation_fault(e) }
+        match try at(dir, name).stat() {
+            .Ok(s) => return Probe { name, mark: s.bare() }
+            .Err(f) => {
+                let _ = Files.rmdir(dir, name)
+                fail f
+            }
+        }
+    }
+    fail Fault.Exists
+}
+priv fn probe_folders(dir: i32) -> Tri needs { Files, Job } {
+    let a = probe_folder(dir) catch { _ => return .Unknown }
+    let b = probe_folder(dir) catch {
+        _ => {
+            let _ = remove_empty(at(dir, a.name), a.mark)
+            return .Unknown
+        }
+    }
+    let e = Files.rename(dir, a.name, dir, b.name, 0)
+    if e == 0 {
+        let _ = remove_empty(at(dir, b.name), renewed(at(dir, b.name), a.mark))
+        return .Yes
+    }
+    let refused = (e == NOTEMPTY || e == EXIST) && at(dir, b.name).is(b.mark)
+    let _ = remove_empty(at(dir, a.name), a.mark)
+    let _ = remove_empty(at(dir, b.name), b.mark)
+    if refused { .No } else { .Unknown }
+}
+
+/// Whether an item can be moved to a free name in this kind of folder and back.
+priv fn Mount.placeable(m: Mount, folder: bool) -> Tri {
+    let detour = if folder { m.rename_over_folder } else { m.hard_links }
+    if m.no_replace == .Yes || detour == .Yes { return .Yes }
+    if m.no_replace != .No { return .Unknown }
+    if m.hard_links == .No { return if folder || m.in_steps { .Yes } else { m.rename_over_file } }
+    if detour == .No && m.hard_links == .Yes { return .No }
+    .Unknown
+}
+pub fn can_set_aside(dir: i32, folder: bool) -> bool needs { Files, Job } fails { Fault } {
+    let known = mount_of(dir).placeable(folder)
+    if known != .Unknown { return known == .Yes }
+    probe(dir, true, folder)?
+    mount_of(dir).placeable(folder) == .Yes
+}
+/// Whether hard links here lead to the same file.
+pub fn links_hold(dir: i32) -> bool needs { Files, Job } {
+    if mount_of(dir).hard_links == .Unknown { let _ = try probe(dir, true, false) }
+    mount_of(dir).hard_links == .Yes
+}
+/// Whether a folder can be filled under a hidden name and then get its own.
+pub fn stages_folders(dir: i32) -> bool needs { Files, Job } {
+    let m = mount_of(dir)
+    !m.in_steps && m.placeable(true) != .No
+}

@@ -1,0 +1,367 @@
+/// Making room for a replacement without losing what is there: it is set aside into a hidden folder
+/// beside it, or swapped with its replacement, and can be put back until all is done.
+namespace strata.ops
+
+/// The hidden folder for what was set aside. It is held open, and `Folder.drop` closes it.
+pub struct Originals { pub name: Vec<u8>, pub fd: i32 }
+
+pub fn Originals.new(dir: i32) -> Originals needs { Files, Job } fails { Fault } {
+    for _ in 0..8 {
+        let name = hidden(HIDDEN_ORIGINALS)
+        let e = Files.mkdir(dir, name, 0o700)
+        if e == EXIST { continue }
+        if e != 0 {
+            if lost_reply(e) { let _ = Files.rmdir(dir, name) }
+            fail (if e == INVAL { Fault.Unsupported } else { Fault.Io(e) })
+        }
+        let made = at(dir, name).stat() catch {
+            f => {
+                let _ = Files.rmdir(dir, name)
+                fail f
+            }
+        }
+        match try open_held(dir, name, made.bare()) {
+            .Ok(fd) => return Originals { name, fd }
+            .Err(f) => {
+                let _ = remove_if(at(dir, name), made.bare(), true)
+                fail f
+            }
+        }
+    }
+    fail Fault.Exists
+}
+/// Opens a folder below `dir` on the same mount, to work in and not to list.
+pub fn open_beneath(dir: i32, path: [u8]) -> i32 needs { Files } fails { Fault } {
+    Files.open(dir, path, PATHONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV) catch {
+        Fault.Io(e) => fail (if e == XDEV { Fault.CrossDevice } else { Fault.Io(e) })
+        f => fail f
+    }
+}
+priv fn open_held(dir: i32, name: [u8], m: Mark) -> i32 needs { Files } fails { Fault } {
+    let fd = open_beneath(dir, name)?
+    match try Files.stat_fd(fd) {
+        .Ok(s) => if m.is(s) { return fd }
+        .Err(f) => {
+            let_go(fd)
+            fail f
+        }
+    }
+    let_go(fd)
+    fail Fault.Changed
+}
+/// Where an item set aside is, from the folder that it was in.
+pub fn Originals.kept(o: Originals, name: [u8]) -> Vec<u8> { join_path(o.name, name) }
+/// Removes the folder if nothing is left in it. It stays open.
+pub fn Originals.remove(o: Originals, dir: i32) needs { Files, Job } fails { Refused } {
+    let held = Files.stat_fd(o.fd) catch { _ => fail Refused.Changed }
+    if !at(dir, o.name).is(held.bare()) { fail Refused.Changed }
+    remove_folder(at(dir, o.name), held.bare())?
+}
+pub fn Originals.drop(move o: Originals, dir: i32) needs { Files, Job } {
+    let _ = try o.remove(dir)
+    let_go(o.fd)
+}
+
+/// An item set aside.
+pub struct Aside { pub folder: Originals, pub name: Vec<u8>, pub mark: Mark }
+pub fn Aside.at(a: Aside) -> At { At { dir: a.folder.fd, name: a.name } }
+pub fn Aside.kept(a: Aside) -> Vec<u8> { a.folder.kept(a.name) }
+
+/// Why an item could not be moved out of the way. `Stranded` says where it may be.
+pub enum Stuck { Place(Fault), Stranded(Vec<u8>, Fault) }
+pub fn Stuck.fault(s: Stuck) -> Fault { match s { .Place(f) => f, .Stranded(_, f) => f } }
+
+/// Moves an item that must still be `m` to a name in a folder of our own.
+pub fn move_aside(from: At, to: At, m: Mark) -> Mark needs { Files, Job } fails { Fault } {
+    let now = from.stat() catch { Fault.Io(NOENT) => fail Fault.Changed, f => fail f }
+    if !m.checked(now).unchanged(traits_of(from.dir), now) { fail Fault.Changed }
+    let w = Wanted { mark: if m.facts == .None { now.mark() } else { Mark { facts: m.facts, size: m.size, mtime: m.mtime, ctime: m.ctime, ..now.bare() } }, link: link_target(from, to.dir, now), pin: -1 }
+    w.pin = pin(from.dir, from.name, traits_of(to.dir), now)?
+    defer let_go(w.pin)
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, 0)
+    if e == XDEV { fail Fault.CrossDevice }
+    if e != 0 {
+        if !lost_reply(e) { fail Fault.Io(e) }
+        resolve(from, to, .Some(now.bare()), e)?
+    }
+    Mark { facts: m.facts, ..verified(to, w, .Renamed)? }
+}
+
+pub fn set_aside(a: At, m: Mark) -> Aside needs { Files, Job } fails { Stuck } {
+    let folder = Originals.new(a.dir) catch { f => fail Stuck.Place(f) }
+    let moved = try move_aside(a, at(folder.fd, a.name), m)
+    if moved is .Err(Fault.Io(ACCES)) { moved = unlocked(a, m, { => try move_aside(a, at(folder.fd, a.name), m) }) }
+    match moved {
+        .Ok(mark) => Aside { folder, name: a.name.to_vec(), mark }
+        .Err(Fault.Unconfirmed) => {
+            let kept = folder.kept(a.name)
+            let_go(folder.fd)
+            fail Stuck.Stranded(kept, .Unconfirmed)
+        }
+        .Err(f) => {
+            folder.drop(a.dir)
+            fail Stuck.Place(f)
+        }
+    }
+}
+
+/// A folder without write permission can't be moved to another folder, because its `..` changes. Its
+/// owner may give it the permission for that moment.
+priv fn unlocked<T>(a: At, m: Mark, moved: () -> Result<T, Fault>) -> Result<T, Fault> needs { Files, Job } {
+    let refused = Result<T, Fault>.Err(Fault.Io(ACCES))
+    let fd = Files.open(a.dir, a.name, RDONLY | folder_flag() | nofollow(), 0, 0) catch { _ => return refused }
+    defer let_go(fd)
+    let s = Files.stat_fd(fd) catch { _ => return refused }
+    if s.mode & 0o200 != 0 || !m.bare().unchanged(traits_of(a.dir), s) || Files.chmod(fd, s.mode | 0o200) != 0 { return refused }
+    let out = moved()
+    let _ = Files.chmod(fd, s.mode)
+    out
+}
+
+/// Gives an item that was set aside, or that is on its way, a free name. It must still be `m`.
+pub fn place_back(from: At, to: At, m: Mark) -> Placed needs { Files, Job } fails { Fault } {
+    let w = Wanted { mark: m, link: .None, pin: -1 }
+    if (try from.stat()) is .Ok(now) {
+        if !m.checked(now).unchanged(traits_of(from.dir), now) { fail Fault.Changed }
+        w.mark = if m.facts == .None { now.mark() } else { Mark { facts: m.facts, size: m.size, mtime: m.mtime, ctime: m.ctime, ..now.bare() } }
+        w.link = link_target(from, to.dir, now)
+        w.pin = pin(from.dir, from.name, traits_of(to.dir), now)?
+    }
+    defer let_go(w.pin)
+    let expected = w.mark.bare()
+    let placed = try ladder(from, to, .Some(expected))
+    if placed is .Err(Fault.Io(ACCES)) { placed = unlocked(from, expected, { => try ladder(from, to, .Some(expected)) }) }
+    let p = placed?
+    let _ = verified(to, w, p)?
+    p
+}
+pub fn put_back(a: Aside, dir: i32, name: [u8]) needs { Files, Job } fails { Fault } {
+    let _ = place_back(a.at(), at(dir, name), a.mark)?
+    let _ = try a.folder.remove(dir)
+}
+
+// Swapping a finished replacement with what it replaces, in one step.
+
+/// These swap two names in one step that survives a crash.
+pub fn exchange_allowed(dir: i32) -> bool needs { Files, Job } {
+    let kind = (Files.room(dir) catch { _ => return false }).kind
+    let known = kind == KIND_EXT || kind == KIND_XFS || kind == KIND_BTRFS || kind == KIND_F2FS || kind == KIND_TMPFS || kind == KIND_BCACHEFS || kind == KIND_ZFS || kind == KIND_FAT
+    known && mount_of(dir).exchange != .No
+}
+@derive(Copy, Eq)
+pub enum Displace { Exchange, SetAside }
+/// How an original can make room and still be there if anything fails; nothing where it can't.
+pub fn displacement(dir: i32, folder: bool) -> Option<Displace> needs { Files, Job } fails { Fault } {
+    if exchange_allowed(dir) { return .Some(.Exchange) }
+    if can_set_aside(dir, folder)? { .Some(.SetAside) } else { .None }
+}
+
+/// Swaps the finished `stage` with `target`, by way of a hidden folder in which the original then is.
+/// Answers nothing where this is refused, and then all is as before.
+pub fn exchange_through(stage: At, target: At, copy: Mark) -> Option<Originals> needs { Files, Job } fails { Fault } {
+    let o = Originals.new(target.dir)?
+    let parked = at(o.fd, target.name)
+    let back = Option<Mark>.None
+    let out = Result<(), Fault>.Ok(())
+    match try move_aside(stage, parked, copy) {
+        .Ok(m) => {
+            let there = try target.stat()
+            match try exchange(parked, target, m, if there is .Ok(t) { .Some(t.bare()) } else { .None }) {
+                .Ok(swapped) => if swapped { return .Some(o) }
+                .Err(Fault.Unconfirmed) => {
+                    let_go(o.fd)
+                    fail Fault.Unconfirmed
+                }
+                .Err(f) => if !denied(f) { out = .Err(f) }
+            }
+            back = .Some(m)
+        }
+        .Err(Fault.Unconfirmed) => out = .Err(Fault.Unconfirmed)
+        .Err(f) => {
+            o.drop(target.dir)
+            if denied(f) { return .None }
+            fail f
+        }
+    }
+    if (try place(parked, stage, back)) is .Err(f) {
+        evacuate(o, target.dir, parked, back)
+        o.drop(target.dir)
+        fail (if out is .Err(Fault.Unconfirmed) { Fault.Unconfirmed } else { f })
+    }
+    o.drop(target.dir)
+    out?
+    .None
+}
+priv fn denied(f: Fault) -> bool { f is .Io(ACCES) || f is .Io(PERM) }
+
+priv fn exchange(from: At, to: At, copy: Mark, target: Option<Mark>) -> bool needs { Files, Job } fails { Fault } {
+    let e = Files.rename(from.dir, from.name, to.dir, to.name, EXCHANGE)
+    if e == 0 { return true }
+    if e == INVAL || unsupported(e) {
+        learn(to.dir, { mut m => m.exchange = .No })
+        return false
+    }
+    if e == XDEV { fail Fault.CrossDevice }
+    if !lost_reply(e) { fail Fault.Io(e) }
+    let parked = try from.fresh()
+    let there = try to.fresh()
+    let is: fn(Result<Stat, Fault>, Mark) -> bool = { s, m => if s is .Ok(s) { m.is(s) } else { false } }
+    if is(there, copy) && parked is .Ok(p) && !copy.is(p) { return true }
+    if target is .Some(t) {
+        if is(parked, t) && !is(there, t) { return true }
+        if is(there, t) && !is(parked, t) { fail Fault.Io(e) }
+    }
+    if is(parked, copy) && !is(there, copy) { fail Fault.Io(e) }
+    fail Fault.Unconfirmed
+}
+/// The copy could not go back to its hidden name: it gets another one, so that the folder can go.
+priv fn evacuate(o: Originals, dir: i32, parked: At, m: Option<Mark>) needs { Files, Job } {
+    let now = parked.fresh() catch { _ => return }
+    if m is .Some(m) {
+        if !m.is(now) { return }
+        if (if now.folder() { Files.rmdir(parked.dir, parked.name) } else { Files.unlink(parked.dir, parked.name) }) == 0 { return }
+    }
+    for _ in 0..8 {
+        if (try place(parked, at(dir, hidden(HIDDEN_COPY)), .None)) is .Err(Fault.Exists) { continue }
+        return
+    }
+}
+
+// Renaming, also where only the case changes on a file system that ignores it.
+
+@derive(Copy, Eq)
+pub enum RenameKind { Direct, CaseOnly, Unchanged }
+
+pub fn rename_in_place(from: At, to: At) -> RenameKind needs { Files, Job } fails { Stuck } {
+    if from.name.eq(to.name) && same_folder(from.dir, to.dir) { return .Unchanged }
+    let first = try from.stat()
+    match try place(from, to, .None) {
+        .Ok(_) => return .Direct
+        .Err(Fault.Exists) => ()
+        .Err(f) => {
+            if f is .Io(e) && lost_reply(e) && first is .Ok(s) {
+                resolve_direct(from, to, s.bare(), e) catch { g => fail Stuck.Place(g) }
+                return .Direct
+            }
+            fail Stuck.Place(f)
+        }
+    }
+    let source = match alias_stat(from, to) { .Some(s) => s, .None => fail Stuck.Place(.Exists) }
+    let link = if source.kind == .Link { Files.readlink(from.dir, from.name) catch { _ => Vec.new() } } else { Vec.new() }
+    let a = set_aside(from, source.mark())?
+    let _ = try to.fresh()
+    match try place_back(a.at(), to, a.mark) {
+        .Ok(_) => {
+            a.folder.drop(from.dir)
+            return .CaseOnly
+        }
+        .Err(f) => {
+            let out = recover_case(a, from, to, link, f)
+            if out is .Err(Stuck.Stranded(_, _)) { let_go(a.folder.fd) } else { a.folder.drop(from.dir) }
+            return (move out)?
+        }
+    }
+}
+priv fn resolve_direct(from: At, to: At, m: Mark, e: i32) needs { Files, Job } fails { Fault } {
+    let s = try from.fresh()
+    let t = try to.fresh()
+    match s {
+        .Err(Fault.Io(NOENT)) => if t is .Ok(t) { if !traits_of(to.dir).made_up_births && m.is(t) && to.listed() { return } }
+        .Err(_) => ()
+        .Ok(s) => if m.is(s) {
+            match t {
+                .Err(Fault.Io(NOENT)) => fail Fault.Io(e)
+                .Ok(t) => if !m.is(t) || !to.listed() { fail Fault.Io(e) }
+                .Err(_) => ()
+            }
+        }
+    }
+    fail Fault.Unconfirmed
+}
+priv fn recover_case(a: Aside, from: At, to: At, link: Vec<u8>, f: Fault) -> Result<RenameKind, Stuck> needs { Files, Job } {
+    let may_have_moved: fn(Fault) -> bool = { f => f == .Unconfirmed || f.lost() }
+    if a.at().gone() { return if may_have_moved(f) && landed(to, a.mark, link) { .Ok(.CaseOnly) } else { .Err(Stuck.Place(.Unconfirmed)) } }
+    let g = match try place_back(a.at(), from, a.mark) { .Ok(_) => return .Err(Stuck.Place(f)), .Err(g) => g }
+    if !a.at().gone() { return .Err(Stuck.Stranded(a.kept(), f)) }
+    if may_have_moved(g) && landed(from, a.mark, link) { return .Err(Stuck.Place(f)) }
+    if may_have_moved(f) && landed(to, a.mark, link) { return .Ok(.CaseOnly) }
+    .Err(Stuck.Place(.Unconfirmed))
+}
+priv fn landed(a: At, m: Mark, link: Vec<u8>) -> bool needs { Files, Job } {
+    let now = a.fresh() catch { _ => return false }
+    if now.kind != m.kind || now.device != m.device || !a.listed() { return false }
+    if m.kind == .Link && (link.len() == 0 || (Files.readlink(a.dir, a.name) catch { _ => return false }) != link) { return false }
+    let t = traits_of(a.dir)
+    if t.made_up_births { return m.facts != .None && m.size == now.size && m.mtime == now.mtime && (t.numbers == .Renewed || m.is(now)) }
+    m.beside_birth().unchanged(t, now)
+}
+
+pub fn same_folder(a: i32, b: i32) -> bool needs { Files } {
+    if a == b { return true }
+    let x = Files.stat_fd(a) catch { _ => return false }
+    let y = Files.stat_fd(b) catch { _ => return false }
+    x.bare().is(y)
+}
+
+/// As the original's `to_lowercase` compares, or ASCII alone where a name is no UTF-8.
+pub fn same_ignoring_case(a: [u8], b: [u8]) -> bool {
+    if a.eq(b) { return true }
+    if a.is_valid_utf8() && b.is_valid_utf8() { return lowered(a) == lowered(b) }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if small(a[i]) != small(b[i]) { return false } }
+    true
+}
+priv fn small(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+priv fn lowered(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        let p = piece_at(d, i)
+        if p.c < 0x80 { out.push(small(p.c.to_u8())) } else { out.push_scalar(std.text.lower_char(std.text.Char(p.c))) }
+        i += p.len
+    }
+    out
+}
+
+/// The item behind `from` when `to` is another spelling of the same name and not another item.
+pub fn alias_stat(from: At, to: At) -> Option<Stat> needs { Files } {
+    if !same_folder(from.dir, to.dir) { return .None }
+    let s = from.fresh() catch { _ => return .None }
+    let t = to.fresh() catch { _ => return .None }
+    let case_equal = same_ignoring_case(from.name, to.name)
+    let alias = if !s.bare().is(t) {
+        s.kind == t.kind && s.size == t.size && s.mtime == t.mtime && case_equal && only_spelling(to.dir, from.name, to.name)
+    } else { (!s.folder() && s.links == 1) || ((s.folder() || case_equal) && only_spelling(to.dir, from.name, to.name)) }
+    if alias { .Some(s) } else { .None }
+}
+/// Whether two names lead to one item under one name.
+pub fn same_alias(a: At, b: At) -> bool needs { Files } {
+    if !same_folder(a.dir, b.dir) { return false }
+    let s = a.fresh() catch { _ => return false }
+    let t = b.fresh() catch { _ => return false }
+    let case_equal = same_ignoring_case(a.name, b.name)
+    if !s.bare().is(t) { return s.kind == t.kind && s.size == t.size && s.mtime == t.mtime && case_equal && one_spelling(b.dir, a.name, a.name) }
+    if !s.folder() && s.links == 1 { return true }
+    if case_equal { return one_spelling(b.dir, a.name, a.name) }
+    s.folder() && one_spelling(b.dir, a.name, b.name)
+}
+priv fn listing(dir: i32) -> Names needs { Files } fails { Fault } { at(dir, b".").names()? }
+/// `from` is listed, and nothing else that differs from `to` only in case.
+priv fn only_spelling(dir: i32, from: [u8], to: [u8]) -> bool needs { Files } {
+    let names = listing(dir) catch { _ => return false }
+    let seen = false
+    for i in 0..names.len() {
+        let n = names.name(i)
+        if !seen && n.eq(from) { seen = true } else if same_ignoring_case(n, to) { return false }
+    }
+    seen
+}
+priv fn one_spelling(dir: i32, a: [u8], b: [u8]) -> bool needs { Files } {
+    let names = listing(dir) catch { _ => return false }
+    let seen: u64 = 0
+    for i in 0..names.len() {
+        let n = names.name(i)
+        if same_ignoring_case(n, a) || same_ignoring_case(n, b) { seen += 1 }
+    }
+    seen == 1
+}

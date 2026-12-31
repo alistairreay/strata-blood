@@ -1,0 +1,144 @@
+/// What an operation shares between its workers and with whoever started it.
+namespace strata.ops
+
+/// What to do with an item whose name is taken.
+@derive(Copy, Eq)
+pub enum Choice { Ask, Replace, KeepBoth, Skip, Merge }
+
+/// One side of a conflict.
+pub struct Side { pub path: Vec<u8>, pub kind: Kind, pub size: u64, pub mtime: Time }
+
+/// A name is taken: `there` is what has it, `coming` what wants it.
+pub struct Question {
+    pub coming: Side,
+    pub there: Side,
+    /// Both are folders.
+    pub mergeable: bool,
+    pub replaceable: bool,
+    /// How many more there may be, so that asking about all of them makes sense.
+    pub more: u64,
+}
+@derive(Copy, Eq)
+pub struct Answer { pub what: Choice, pub all: bool = false }
+
+@derive(Copy, Eq)
+pub enum Phase {
+    /// Counting, planning, asking.
+    Preparing,
+    Working,
+    /// Waiting until the device has it all.
+    Flushing,
+    /// Cancelled or failed: taking back what was half done.
+    Undoing,
+}
+
+@derive(Copy)
+pub struct Count { pub items: u64 = 0, pub total_items: u64 = 0, pub bytes: u64 = 0, pub total_bytes: u64 = 0 }
+
+pub shareable service Job {
+    /// Asked between any two steps; a step is never longer than one block of a file.
+    fn cancelled() -> bool;
+    fn phase(p: Phase);
+    /// More that is to be done.
+    fn expect(items: u64, bytes: u64);
+    /// Bytes that reached their place, and items that are done, since the last call.
+    fn moved(bytes: u64);
+    fn finished(items: u64);
+    /// The name of a file that is worked on, for the person who waits.
+    fn at_file(name: [u8]);
+    /// Waits for the answer. When the operation is cancelled meanwhile, the answer is `Skip`.
+    fn ask(move q: Question) -> Answer;
+    /// What is known of a mount, by its key.
+    fn mount(key: u64) -> Option<Mount>;
+    fn learn(m: Mount);
+    /// How many of `budget` milliseconds are left since the operation first waited for someone else.
+    fn patience(budget: i64) -> i64;
+}
+
+/// Fails when someone cancelled the operation.
+pub fn go_on() needs { Job } fails { Fault } { if Job.cancelled() { fail Fault.Cancelled } }
+
+/// What the layers below share: the window's side reads it, the workers write it.
+pub struct Board {
+    pub cancelled: bool = false,
+    pub phase: Phase = Phase.Preparing,
+    pub count: Count = Count {},
+    pub name: Vec<u8> = Vec.new(),
+    pub question: Option<Question> = Option.None,
+    pub answer: Option<Answer> = Option.None,
+    pub asked: u64 = 0,
+    /// Told when there is a question, and when there is an answer.
+    pub to_window: i32 = -1,
+    pub to_worker: i32 = -1,
+    pub waits_since: i64 = 0,
+    /// For tests: cancelled at the call of `cancelled` with this number, and what is answered.
+    pub stop_at: i64 = -1,
+    pub always: Option<Answer> = Option.None,
+}
+/// What is known of the mounts, kept from one operation to the next.
+pub struct Mounts { pub list: Vec<Mount> = Vec.new() }
+
+pub fn Time.ms(t: Time) -> i64 { t.sec * 1000 + (t.nsec / 1_000_000).to_i64() }
+
+pub layer Job.Live(move board: std.sync.Shared<std.sync.Mutex<Board>>, move mounts: std.sync.Shared<std.sync.Mutex<Mounts>>): Job needs { Files } {
+    fn cancelled() -> bool {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if b.stop_at > 0 {
+                b.stop_at -= 1
+                if b.stop_at == 0 { b.cancelled = true }
+            }
+            b.cancelled
+        })
+    }
+    fn phase(p: Phase) { std.sync.Shared.with_mutex(board, { mut b => b.phase = p }) }
+    fn expect(items: u64, bytes: u64) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            b.count.total_items += items
+            b.count.total_bytes += bytes
+        })
+    }
+    fn moved(bytes: u64) { std.sync.Shared.with_mutex(board, { mut b => b.count.bytes += bytes }) }
+    fn finished(items: u64) { std.sync.Shared.with_mutex(board, { mut b => b.count.items += items }) }
+    fn at_file(name: [u8]) {
+        std.sync.Shared.with_mutex(board, { mut b =>
+            b.name.clear()
+            add(mut b.name, name)
+        })
+    }
+    fn ask(move q: Question) -> Answer {
+        let question = Option<Question>.Some(q)
+        let (to_window, to_worker, always) = std.sync.Shared.with_mutex(board, { mut b =>
+            b.asked += 1
+            if b.always is .None { b.question = question.take() }
+            (b.to_window, b.to_worker, b.always)
+        })
+        if always is .Some(a) { return a }
+        Files.signal(to_window)
+        loop {
+            let answer = std.sync.Shared.with_mutex(board, { mut b => if b.cancelled { Option<Answer>.Some(Answer { what: .Skip }) } else { b.answer.take() } })
+            if answer is .Some(a) { return a }
+            Files.wait(to_worker)
+        }
+    }
+    fn mount(key: u64) -> Option<Mount> {
+        std.sync.Shared.with_mutex(mounts, { mut m =>
+            let out = Option<Mount>.None
+            for x in m.list { if x.key == key { out = .Some(x) } }
+            out
+        })
+    }
+    fn learn(m: Mount) {
+        std.sync.Shared.with_mutex(mounts, { mut all =>
+            let at = all.list.len()
+            for i in 0..all.list.len() { if all.list[i].key == m.key { at = i } }
+            if at < all.list.len() { all.list[at] = m } else { all.list.push(m) }
+        })
+    }
+    fn patience(budget: i64) -> i64 {
+        let now = Files.now().ms()
+        std.sync.Shared.with_mutex(board, { mut b =>
+            if b.waits_since == 0 || b.waits_since > now { b.waits_since = now }
+            budget - (now - b.waits_since)
+        })
+    }
+}

@@ -1,0 +1,151 @@
+/// Whether an item is still the one that was looked at. Nothing is ever deleted, replaced or put
+/// back on the strength of its name.
+namespace strata.ops
+
+/// How much of a `Mark` beside its identity was written down.
+@derive(Copy, Eq)
+pub enum Facts {
+    None,
+    /// Size and modification time.
+    Kept,
+    /// These, and the time of the last change to the item itself, which any rename moves on.
+    Full,
+}
+
+/// What an item was. Kept for as long as an undo is possible.
+@derive(Copy)
+pub struct Mark {
+    pub kind: Kind,
+    pub facts: Facts,
+    pub device: u64,
+    pub inode: u64,
+    /// Zero where none was reported.
+    pub birth: Time,
+    pub handle: u64,
+    pub size: u64,
+    pub mtime: Time,
+    pub ctime: Time,
+}
+/// The identity alone.
+pub fn Stat.bare(s: Stat) -> Mark {
+    Mark { kind: s.kind, facts: .None, device: s.device, inode: s.inode, birth: s.birth, handle: s.handle, size: s.size, mtime: s.mtime, ctime: s.ctime }
+}
+/// With size and time, where they mean something: files and links.
+pub fn Stat.mark(s: Stat) -> Mark { Mark { facts: if s.kind == .File || s.kind == .Link { .Kept } else { .None }, ..s.bare() } }
+pub fn Stat.full(s: Stat) -> Mark { Mark { facts: if s.kind == .File || s.kind == .Link { .Full } else { .None }, ..s.bare() } }
+pub fn Mark.bare(m: Mark) -> Mark { Mark { facts: .None, ..m } }
+priv fn Mark.born(m: Mark) -> bool { m.birth.sec != 0 || m.birth.nsec != 0 }
+
+/// The same number, kind and, as far as both sides know them, the same birth and handle.
+pub fn Mark.same(m: Mark, now: Mark) -> bool {
+    m.device == now.device && m.inode == now.inode && m.kind == now.kind && (!m.born() || !now.born() || m.birth == now.birth)
+        && (m.handle == 0 || now.handle == 0 || m.handle == now.handle)
+}
+pub fn Mark.is(m: Mark, now: Stat) -> bool { m.same(now.bare()) }
+
+@derive(Copy, Eq)
+pub enum Proof { Same, Different, Unproven }
+
+pub fn Mark.compare(m: Mark, t: Traits, now: Mark) -> Proof {
+    if m.device != now.device || m.kind != now.kind || (m.handle != 0 && now.handle != 0 && m.handle != now.handle) { return .Different }
+    let folder = m.kind == .Folder
+    let births = m.born() && now.born() && (!folder || t.folder_births)
+    if births && m.birth != now.birth { return .Different }
+    if t.numbers != .Renewed { return if m.inode == now.inode { .Same } else { .Different } }
+    if !folder && m.facts != .None && now.facts != .None {
+        let changed = t.made_up_births && m.facts == .Full && now.facts == .Full && m.ctime != now.ctime
+        return if m.size == now.size && m.mtime == now.mtime && !changed { .Same } else { .Different }
+    }
+    if folder && births { .Same } else { .Unproven }
+}
+
+/// Whether the item is what `m` describes, as well as this mount lets anyone tell.
+pub fn Mark.unchanged(m: Mark, t: Traits, now: Stat) -> bool {
+    match m.compare(t, now.full()) { .Same => true, .Different => false, .Unproven => m.is(now) }
+}
+
+/// Size and time prove nothing beside a number that may belong to a new item, unless a birth does.
+pub fn Mark.beside_birth(m: Mark) -> Mark { if m.born() { m } else { m.bare() } }
+pub fn Mark.checked(m: Mark, now: Stat) -> Mark { if m.is(now) { m } else { m.beside_birth() } }
+
+/// Whether something that this program made may be removed again.
+pub fn Mark.removable(m: Mark, t: Traits, now: Stat) -> bool {
+    let exact = m.is(now)
+    if exact && (m.facts == .None || !t.made_up_births) { return true }
+    m.checked(now).unchanged(t, now) || m.reset_folder(t, now)
+}
+/// An exFAT folder whose birth the driver made up anew.
+priv fn Mark.reset_folder(m: Mark, t: Traits, now: Stat) -> bool {
+    !t.folder_births && m.kind == .Folder && now.kind == .Folder && m.device == now.device && m.inode == now.inode
+        && (m.handle == 0 || now.handle == 0 || m.handle == now.handle) && m.born() && now.born()
+}
+
+/// Two mounts' traits, for an item that went from one to the other or was looked at through both.
+pub fn Traits.both(a: Traits, b: Traits) -> Traits {
+    Traits {
+        numbers: if a.numbers == .Renewed || b.numbers == .Renewed { .Renewed } else if a.numbers == .Kept && b.numbers == .Kept { .Kept } else { .Unknown },
+        folder_births: a.folder_births && b.folder_births,
+        made_up_births: a.made_up_births || b.made_up_births,
+    }
+}
+
+/// The traits as they are now: an SMB client stops believing the server's numbers when they repeat.
+pub fn traits_of(fd: i32) -> Traits needs { Files, Job } {
+    let m = mount_of(fd)
+    if m.family == .Smb {
+        if site_of(fd) is .Some(s) { return Mount.of_site(m.key, s, "", 0).traits }
+    }
+    m.traits
+}
+
+/// Holds an item open by its name alone, where nothing but that proves it to be the same later.
+/// Answers -1 where it isn't needed or can't be done; fails with `Changed` if it is another by now.
+pub fn pin(dir: i32, name: [u8], t: Traits, s: Stat) -> i32 needs { Files } fails { Fault } {
+    let unproven = !s.born() || (s.folder() && !t.folder_births)
+    if t.numbers != .Renewed || !unproven { return -1 }
+    let fd = Files.open(dir, name, PATHONLY | nofollow(), 0, 0) catch { _ => return -1 }
+    let held = Files.stat_fd(fd) catch {
+        _ => {
+            let _ = Files.close(fd)
+            return -1
+        }
+    }
+    if held.bare().is(s) { return fd }
+    let _ = Files.close(fd)
+    fail Fault.Changed
+}
+pub fn let_go(fd: i32) needs { Files } { if fd >= 0 { let _ = Files.close(fd) } }
+
+/// The folder at an absolute path, which may lead through links above it, to work below.
+pub fn open_folder(path: [u8]) -> i32 needs { Files } fails { Fault } {
+    if path.len() == 0 || path[0] != '/' { fail Fault.InvalidName }
+    let rest = path
+    while rest.len() > 0 && rest[0] == '/' { rest = rest[1..] }
+    if rest.len() == 0 { return Files.open(CWD, b"/", PATHONLY | folder_flag(), 0, 0)? }
+    let root = Files.open(CWD, b"/", PATHONLY | folder_flag(), 0, 0)?
+    defer let_go(root)
+    Files.open(root, rest, PATHONLY | folder_flag(), 0, IN_ROOT | NO_MAGICLINKS)?
+}
+/// A folder in an open one, to list. A link in its place is refused.
+pub fn open_child(dir: i32, name: [u8]) -> i32 needs { Files } fails { Fault } {
+    Files.open(dir, name, RDONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS)?
+}
+
+/// `/a/b` of `/a/b/c`, and `c`. The last is empty for `/`.
+pub fn split_path(path: [u8]) -> ([u8], [u8]) {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let at = std.bytes.rfind_byte(path[..end], '/') ?? 0
+    if at + 1 >= end { return (path[..end], b"") }
+    (if at == 0 { path[..1] } else { path[..at] }, path[at + 1..end])
+}
+pub fn join_path(folder: [u8], name: [u8]) -> Vec<u8> {
+    let out = folder.to_vec()
+    if out.len() == 0 || out[out.len() - 1] != '/' { out.push('/') }
+    add(mut out, name)
+    out
+}
+/// Whether `path` is `folder` or lies below it, by their text.
+pub fn path_within(path: [u8], folder: [u8]) -> bool {
+    path.eq(folder) || folder.eq(b"/") || (path.len() > folder.len() && path.starts_with(folder) && path[folder.len()] == '/')
+}

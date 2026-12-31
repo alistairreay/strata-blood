@@ -119,8 +119,9 @@ pub struct Stat {
     /// A digest of the file handle where there is no birth, on file systems whose handles say which
     /// file had the inode number; otherwise 0.
     pub handle: u64 = 0,
+    /// The mount's number in `/proc/self/mountinfo`.
     pub mount: u64 = 0,
-    pub flags: u64 = 0,
+    pub rdev: u64 = 0,
 }
 pub fn Stat.folder(s: Stat) -> bool { s.kind == .Folder }
 /// Whether the file system reports when the item was made.
@@ -208,7 +209,16 @@ pub shareable service Files default Files.Live {
     fn may(dir: i32, name: [u8], how: i32) -> bool;
     /// A number for the mount that `fd` is on, not given again while the system runs (Linux 6.8).
     fn mount_key(fd: i32) -> u64;
-    fn mountinfo() -> Vec<u8>;
+    /// A small file of the kernel's or of udev's, or nothing.
+    fn text(path: [u8]) -> Vec<u8>;
+    /// The time of day, and a rest.
+    fn now() -> Time;
+    fn rest(ms: i64);
+    /// Fills `buf` with random bytes.
+    fn random(mut buf: [u8]);
+    /// Raises an `eventfd`, and waits until one is raised.
+    fn signal(fd: i32);
+    fn wait(fd: i32);
 }
 pub const NO_ID: u32 = 0xffff_ffff
 pub const CWD: i32 = -100
@@ -248,6 +258,7 @@ pub shareable extern service Calls {
     priv fn getdents(fd: i32, mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "getdents64"
     priv fn pread(fd: i32, mut buf: [u8], at: i64) -> std.ffi.CSsize fails { std.os.Errno } = "pread64"
     priv fn pwrite(fd: i32, buf: [u8], at: i64) -> std.ffi.CSsize fails { std.os.Errno } = "pwrite64"
+    priv fn write(fd: i32, buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "write"
     priv fn read(fd: i32, mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "read"
     priv fn ioctl_int(fd: i32, request: std.ffi.CULong, ...arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
     priv fn ioctl_flags(fd: i32, request: std.ffi.CULong, mut out: Long) -> i32 fails { std.os.Errno } = "ioctl"
@@ -270,6 +281,9 @@ pub shareable extern service Calls {
     priv fn name_to_handle(dir: i32, @ptr path: [u8], mut handle: Handle, mut mount: Int, flags: i32) -> i32 fails { std.os.Errno } = "name_to_handle_at"
     priv fn faccessat(dir: i32, @ptr path: [u8], how: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat"
     priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    priv fn clock_gettime(clock: i32, mut ts: std.os.Timespec) -> i32 = "clock_gettime"
+    priv fn poll(@ptr fds: [u8], n: std.ffi.CULong, ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    priv fn getrandom(mut buf: [u8], flags: u32) -> std.ffi.CSsize fails { std.os.Errno } = "getrandom"
 }
 
 /// Puts `more` at the end of `v`.
@@ -316,7 +330,7 @@ priv fn statx_at(dir: i32, path: [u8], flags: i32) -> Stat needs { Calls } fails
     let s = Stat {
         kind: Kind.of_mode(mode), mode: mode & 0o7777, links: (w[2] & 0xffff_ffff).to_u32(), uid: (w[2] >> 32).to_u32(),
         gid: (w[3] & 0xffff_ffff).to_u32(), inode: w[4], size: w[5], blocks: w[6], atime: time_at(w, 8), ctime: time_at(w, 12),
-        mtime: time_at(w, 14), device: device_number(w[17]), mount: w[18], flags: w[1],
+        mtime: time_at(w, 14), device: device_number(w[17]), mount: w[18], rdev: device_number(w[16]),
     }
     if w[0] & 0x800 != 0 { s.birth = time_at(w, 10) }
     if !s.born() { s.handle = handle_of(dir, path, flags & EMPTY_PATH) }
@@ -356,6 +370,9 @@ priv fn times(a: Time, m: Time) -> Words4 {
 }
 
 priv fn natural(n: std.ffi.CSsize) -> u64 { n.to_i64().to_u64() }
+
+/// The number one, as an `eventfd` takes it.
+priv const ONE: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
 
 pub layer Files.Live: Files needs { Calls } {
     fn open(dir: i32, name: [u8], flags: i32, mode: u32, within: u64) -> i32 fails { Fault } {
@@ -590,12 +607,24 @@ pub layer Files.Live: Files needs { Calls } {
         // Older kernels number mounts from low numbers that they give again.
         if b.w[0] & 0x4000 != 0 { b.w[18] } else { digest_two(b.w[18], b.w[17]) }
     }
-    fn mountinfo() -> Vec<u8> {
+    fn now() -> Time {
+        let ts = std.os.Timespec { sec: 0, nsec: 0 }
+        let _ = Calls.clock_gettime(0, mut ts)
+        Time { sec: ts.sec, nsec: ts.nsec.to_u32() }
+    }
+    fn rest(ms: i64) { let _ = Calls.poll(b"", std.ffi.CULong.from_u64(0), ms.to_i32()) catch { std.os.Errno { .. } => 0 } }
+    fn signal(fd: i32) { if fd >= 0 { let _ = Calls.write(fd, ONE) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } } }
+    fn wait(fd: i32) {
+        let b: Vec<u8> = Vec.zeroed_u8(8)
+        if fd >= 0 { let _ = Calls.read(fd, mut b.view_of_mut()) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } } else { let _ = Calls.poll(b"", std.ffi.CULong.from_u64(0), 20) catch { std.os.Errno { .. } => 0 } }
+    }
+    fn random(mut buf: [u8]) { let _ = Calls.getrandom(mut buf, 0) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) } }
+    fn text(path: [u8]) -> Vec<u8> {
         let out: Vec<u8> = Vec.new()
-        let fd = Calls.openat(CWD, b"/proc/self/mountinfo\0", RDONLY | CLOEXEC, 0) catch { std.os.Errno { .. } => return out }
+        let fd = Calls.openat(CWD, c_path(path), RDONLY | CLOEXEC | NONBLOCK, 0) catch { std.os.Errno { .. } => return out }
         while true {
             let at = out.len()
-            out.resize_u8(at + 16384, 0)
+            out.resize_u8(at + 4096, 0)
             let n = natural(Calls.read(fd, mut out[at..]) catch { std.os.Errno { .. } => std.ffi.CSsize.from_i64(0) })
             out.truncate(at + n)
             if n == 0 { break }

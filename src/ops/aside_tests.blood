@@ -1,0 +1,175 @@
+namespace strata.ops
+
+priv fn say(r: Result<RenameKind, Stuck>) -> str {
+    match r { .Ok(.Direct) => "direct", .Ok(.CaseOnly) => "case", .Ok(.Unchanged) => "same", .Err(Stuck.Place(f)) => fault_word(f), .Err(Stuck.Stranded(_, _)) => "stranded" }
+}
+fn fault_word(f: Fault) -> str {
+    match f { .Exists => "exists", .CrossDevice => "device", .Unsupported => "unsupported", .InvalidName => "name", .IntoItself => "itself", .Changed => "changed", .Unconfirmed => "unconfirmed", .Cancelled => "cancelled", .Io(e) => "error $e" }
+}
+
+test "a name changes its case where case is ignored, also a locked folder's" {
+    for t in [Trouble { folds: true }, Trouble { folds: true, kind: "fuseblk", no_birth: true, links: NOSYS, symlinks: NOSYS }, Trouble { folds: true, renumbers: true, kind: "vfat", links: PERM }] {
+        for what in ["file", "folder", "locked"] {
+            let w = World.new(t.clone())
+            defer World.drop(move w)
+            provide { Calls, Files.Live } {
+                let b = Bench.new()
+                b.write("file", "data")
+                b.folder("folder")
+                b.write("folder/x", "1")
+                b.folder("locked")
+                let fd = Files.open(b.fd, "locked", RDONLY, 0, 0)?
+                let _ = Files.chmod(fd, 0o555)
+                let upper = match what { "file" => "File", "folder" => "FOLDER", _ => "Locked" }
+                provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                    assert say(try rename_in_place(at(b.fd, what), at(b.fd, what))) == "same"
+                    assert say(try rename_in_place(at(b.fd, what), at(b.fd, upper))) == "case"
+                    assert say(try rename_in_place(at(b.fd, upper), at(b.fd, "file"))) == (if what == "file" { "case" } else { "exists" })
+                }
+                assert Files.stat_fd(fd)?.mode == 0o555
+                assert b.tree("") == (match what { "file" => "file=data folder/(x=1) locked/()", "folder" => "FOLDER/(x=1) file=data locked/()", _ => "Locked/() file=data folder/(x=1)" })
+                let_go(fd)
+                b.drop()
+            }
+        }
+    }
+}
+
+test "hard links and twins whose names differ in case stay two items" {
+    for linked in [true, false] {
+        let w = World.new(Trouble { folds: linked })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } {
+            let b = Bench.new()
+            b.write("report", "data")
+            if linked { assert Files.link(b.fd, "report", b.fd, "Report") == 0 } else { b.write("Report", "data") }
+            let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { try rename_in_place(at(b.fd, "report"), at(b.fd, "Report")) }
+            assert say(r) == "exists"
+            assert b.tree("") == "Report=data report=data"
+            b.drop()
+        }
+    }
+}
+
+test "what someone else puts in the way is never replaced" {
+    // Between the check and the rename: into the reserved folder, instead of it, and instead of the source.
+    let at_rename = Rule { op: "rename", name: "target" }
+    for c in [("theirs", "mkdir @/target; write @/target/theirs 1", "exists", "source/(in=x) target/(theirs=1)"), ("swap", "rm @/target; write @/target 1", "exists", "source/(in=x) target=1")] {
+        let w = World.new(Trouble { no_replace: NOSYS })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } {
+            let b = Bench.new()
+            b.folder("source")
+            b.write("source/in", "x")
+            w.fails(Rule { before: c.1.replace("@", shown(b.path)), ..at_rename.clone() })
+            let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { try place(at(b.fd, "source"), at(b.fd, "target"), .None) }
+            assert r is .Err(Fault.Exists)
+            assert b.tree("") == c.3
+            b.drop()
+        }
+    }
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } {
+        let b = Bench.new()
+        b.write("source", "data")
+        b.write("new", "theirs")
+        let m = at(b.fd, "source").stat()?.bare()
+        w.fails(Rule { op: "rename_noreplace", name: "target", before: "mv @/new @/source".replace("@", shown(b.path)) })
+        let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { try place(at(b.fd, "source"), at(b.fd, "target"), .Some(m)) }
+        assert r is .Err(Fault.Unconfirmed)
+        assert b.tree("") == "target=theirs"
+        b.drop()
+    }
+}
+
+test "whatever call fails while an item is set aside and put back, it is there once" {
+    let failed: u64 = 0
+    for t in [Trouble { }, Trouble { no_replace: INVAL }, Trouble { no_replace: INVAL, links: PERM }, Trouble { kind: "vfat", renumbers: true, no_birth: true }] {
+        for what in ["file", "folder"] {
+            for code in [EIO, ACCES, NOENT] {
+                for acted in [false, true] {
+                    let n: u32 = 0
+                    loop {
+                        let w = World.new(t.clone())
+                        defer World.drop(move w)
+                        w.fails(Rule { op: "*", code, skip: n, acted })
+                        let hit = provide { Calls, Files.Live } {
+                            let b = Bench.new()
+                            b.write("file", "data")
+                            b.folder("folder")
+                            b.write("folder/inside", "x")
+                            let m = at(b.fd, what).stat()?.mark()
+                            let out = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                                match try set_aside(at(b.fd, what), m) {
+                                    .Ok(a) => {
+                                        let r = try put_back(a, b.fd, what)
+                                        let_go(a.folder.fd)
+                                        if r is .Ok(_) { "back" } else { "aside" }
+                                    }
+                                    .Err(Stuck.Place(_)) => "stayed"
+                                    .Err(Stuck.Stranded(_, _)) => "stranded"
+                                }
+                            }
+                            let there = b.tree("")
+                            let text = if what == "file" { "file=data" } else { "folder/(inside=x)" }
+                            let ok = there.contains(text) && (out != "stayed" || there.starts_with(text) || there.contains(" $text") || acted)
+                            if !ok { let _ = dbg("$what code $code acted $acted call $n $out: $there") }
+                            assert ok
+                            b.drop()
+                            std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                        }
+                        if !hit { break }
+                        failed += 1
+                        n += 1
+                    }
+                }
+            }
+        }
+    }
+    assert failed > 100
+}
+
+test "swapping a replacement in: whatever call fails, both are there" {
+    let failed: u64 = 0
+    for t in [Trouble { }, Trouble { exchange: INVAL }, Trouble { kind: "vfat", renumbers: true, no_birth: true }] {
+        for code in [EIO, ACCES, NOENT] {
+            for acted in [false, true] {
+                let n: u32 = 0
+                loop {
+                    let w = World.new(t.clone())
+                    defer World.drop(move w)
+                    w.fails(Rule { op: "*", code, skip: n, acted })
+                    let hit = provide { Calls, Files.Live } {
+                        let b = Bench.new()
+                        b.write("stage", "new")
+                        b.write("target", "old")
+                        let m = at(b.fd, "stage").stat()?.mark()
+                        let out = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                            match try exchange_through(at(b.fd, "stage"), at(b.fd, "target"), m) {
+                                .Ok(.Some(o)) => {
+                                    let_go(o.fd)
+                                    "swapped"
+                                }
+                                .Ok(.None) => "refused"
+                                .Err(Fault.Unconfirmed) => "unconfirmed"
+                                .Err(_) => "failed"
+                            }
+                        }
+                        let there = b.tree("")
+                        let ok = (there.contains("=new") || out == "failed") && there.contains("=old") && (out != "swapped" || (there.contains(" target=new") && there.contains("/(target=old)")))
+                            && (out != "refused" || (there.contains("stage=new") && there.contains("target=old")) || acted)
+                        if !ok { let _ = dbg("code $code acted $acted call $n $out: $there") }
+                        assert ok
+                        b.drop()
+                        std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                    }
+                    if !hit { break }
+                    failed += 1
+                    n += 1
+                }
+            }
+        }
+    }
+    assert failed > 50
+}

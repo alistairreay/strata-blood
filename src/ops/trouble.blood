@@ -1,0 +1,350 @@
+/// For tests: a file system that fails, or lacks something, at a chosen moment, over the real one.
+namespace strata.ops
+
+/// The next `times` calls of `op`, after `skip` of them, whose name ends with `name`, answer `code`.
+/// With `acted`, the call is done and only its answer is lost. `*` stands for every call that changes
+/// something. `before` and `after` say what someone else does at that moment, in absolute paths:
+/// `write PATH TEXT`, `mv FROM TO`, `rm PATH`, `mkdir PATH`, `ln FROM TO`, separated by `;`.
+pub struct Rule {
+    pub op: str,
+    pub code: i32 = 0,
+    pub name: str = "",
+    pub skip: u32 = 0,
+    pub times: u32 = 1,
+    pub acted: bool = false,
+    pub before: str = "",
+    pub after: str = "",
+    pub hits: u32 = 0,
+}
+/// What a rule does to a call.
+pub struct Hit { pub code: i32 = 0, pub acted: bool = false, pub before: str = "", pub after: str = "" }
+
+pub struct Trouble {
+    pub rules: Vec<Rule> = Vec.new(),
+    /// What `/proc/self/mountinfo` says for every mount, if anything.
+    pub kind: str = "",
+    pub options: str = "rw",
+    /// The type's magic number, 0 for the real one.
+    pub magic: u32 = 0,
+    pub name_max: u32 = 0,
+    /// What these answer every time, 0 where they work.
+    pub no_replace: i32 = 0,
+    pub exchange: i32 = 0,
+    pub links: i32 = 0,
+    pub symlinks: i32 = 0,
+    pub unnamed: i32 = 0,
+    pub copies: i32 = 0,
+    pub xattrs: i32 = 0,
+    pub owners: i32 = 0,
+    pub over_folder: i32 = 0,
+    pub over_file: i32 = 0,
+    pub no_birth: bool = false,
+    /// Every rename gives the item another number.
+    pub renumbers: bool = false,
+    pub numbers: Map<u64, u64> = Map.new(),
+    /// Names that differ only in case are one.
+    pub folds: bool = false,
+    /// Characters that names can't have.
+    pub refused: str = "",
+    /// Bytes until the disk is full, or -1.
+    pub room: i64 = -1,
+    pub largest: u64 = std.u64.MAX,
+    /// Every call, as `op name`.
+    pub log: Vec<str> = Vec.new(),
+    pub logs: bool = false,
+}
+
+priv fn Trouble.hit(mut t: Trouble, op: str, name: [u8]) -> Hit {
+    if t.logs { t.log.push("$op ${shown(name)}") }
+    let changes = match op { "open" | "stat" | "stat_fd" | "list" | "read" | "seek" => false, _ => true }
+    let out = Hit { }
+    for r in mut t.rules {
+        if !(r.op == op || (r.op == "*" && changes)) || !name.ends_with(raw(r.name)) { continue }
+        r.hits += 1
+        if r.hits > r.skip && r.hits <= r.skip + r.times {
+            if r.code != 0 {
+                out.code = r.code
+                out.acted = r.acted
+            }
+            if r.before != "" { out.before = r.before.clone() }
+            if r.after != "" { out.after = r.after.clone() }
+        }
+    }
+    out
+}
+/// What someone else does.
+priv fn act(script: str) needs { Files } {
+    if script == "" { return }
+    for step in script.split(";") {
+        let w = step.trim().split(" ")
+        if w.len() < 2 { continue }
+        let a = raw(w[1])
+        let b = if w.len() > 2 { raw(w[2]) } else { raw("") }
+        match w[0] {
+            "mv" => { let _ = Files.rename(CWD, a, CWD, b, 0) }
+            "ln" => { let _ = Files.link(CWD, a, CWD, b) }
+            "rm" => { if Files.unlink(CWD, a) != 0 { let _ = Files.rmdir(CWD, a) } }
+            "mkdir" => { let _ = Files.mkdir(CWD, a, 0o755) }
+            "write" => {
+                let fd = Files.open(CWD, a, WRONLY | CREAT | TRUNC, 0o644, 0) catch { _ => continue }
+                let _ = Files.write_at(fd, b, 0) catch { _ => 0 }
+                let _ = Files.close(fd)
+            }
+            _ => ()
+        }
+    }
+}
+/// How the folder spells the name.
+priv fn spelled(folds: bool, dir: i32, name: [u8]) -> Vec<u8> needs { Files } {
+    if folds && !name.eq(b".") && std.bytes.find_byte(name, 0, name.len(), '/') == name.len() {
+        let all = at(dir, b".").names() catch { _ => return name.to_vec() }
+        if all.has(name) { return name.to_vec() }
+        for i in 0..all.len() { if same_ignoring_case(all.name(i), name) { return all.name(i).to_vec() } }
+    }
+    name.to_vec()
+}
+priv fn Trouble.named(t: Trouble, name: [u8]) -> i32 {
+    for c in name { for r in raw(t.refused) { if c == r { return INVAL } } }
+    0
+}
+priv fn Trouble.changed(t: Trouble, s: Stat) -> Stat {
+    let s = s
+    s.inode = t.numbers.get(s.inode) ?? s.inode
+    if t.no_birth {
+        s.birth = Time {}
+        s.handle = 0
+    }
+    s
+}
+
+priv fn failing(t: std.sync.Shared<std.sync.Mutex<Trouble>>, op: str, name: [u8]) -> (i32, bool) needs { Files } {
+    let h = std.sync.Shared.with_mutex(t, { mut t => t.hit(op, name) })
+    act(h.before)
+    (h.code, h.acted)
+}
+priv fn folding(t: std.sync.Shared<std.sync.Mutex<Trouble>>) -> bool { std.sync.Shared.with_mutex(t, { mut t => t.folds }) }
+
+pub layer Files.Troubled(move t: std.sync.Shared<std.sync.Mutex<Trouble>>): Files needs { Files } {
+    fn open(dir: i32, name: [u8], flags: i32, mode: u32, within: u64) -> i32 fails { Fault } {
+        let (e, _) = failing(t, if flags & CREAT != 0 { "create" } else { "open" }, name)
+        if e != 0 { fail Fault.Io(e) }
+        if flags & CREAT != 0 {
+            let n = std.sync.Shared.with_mutex(t, { mut t => t.named(name) })
+            if n != 0 { fail Fault.Io(n) }
+        }
+        Files.open(dir, spelled(folding(t), dir, name), flags, mode, within)?
+    }
+    fn close(fd: i32) -> i32 {
+        let (e, _) = failing(t, "close", b"")
+        let r = Files.close(fd)
+        if e != 0 { e } else { r }
+    }
+    fn stat(dir: i32, name: [u8], sync: bool) -> Stat fails { Fault } {
+        let (e, _) = failing(t, "stat", name)
+        if e != 0 { fail Fault.Io(e) }
+        let s = Files.stat(dir, spelled(folding(t), dir, name), sync)?
+        std.sync.Shared.with_mutex(t, { mut t => t.changed(s) })
+    }
+    fn stat_fd(fd: i32) -> Stat fails { Fault } {
+        let (e, _) = failing(t, "stat_fd", b"")
+        if e != 0 { fail Fault.Io(e) }
+        let s = Files.stat_fd(fd)?
+        std.sync.Shared.with_mutex(t, { mut t => t.changed(s) })
+    }
+    fn rename(from_dir: i32, from: [u8], to_dir: i32, to: [u8], flags: u32) -> i32 {
+        let h = std.sync.Shared.with_mutex(t, { mut t => t.hit(if flags == NOREPLACE { "rename_noreplace" } else if flags == EXCHANGE { "exchange" } else { "rename" }, to) })
+        act(h.before)
+        if h.code != 0 && !h.acted { return h.code }
+        let refused = std.sync.Shared.with_mutex(t, { mut t => if t.named(to) != 0 { t.named(to) } else if flags == NOREPLACE { t.no_replace } else if flags == EXCHANGE { t.exchange } else { 0 } })
+        if refused != 0 { return refused }
+        let folds = folding(t)
+        let to = spelled(folds, to_dir, to)
+        if flags == 0 {
+            if (try Files.stat(to_dir, to, false)) is .Ok(there) {
+                let over = std.sync.Shared.with_mutex(t, { mut t => if there.folder() { t.over_folder } else { t.over_file } })
+                if over != 0 { return over }
+            }
+        }
+        let r = Files.rename(from_dir, spelled(folds, from_dir, from), to_dir, to, flags)
+        if r == 0 {
+            if (try Files.stat(to_dir, to, false)) is .Ok(s) {
+                std.sync.Shared.with_mutex(t, { mut t => if t.renumbers { t.numbers.insert(s.inode, (t.numbers.get(s.inode) ?? s.inode) + 1_000_000_007) } })
+            }
+        }
+        act(h.after)
+        if h.code != 0 { h.code } else { r }
+    }
+    fn link(from_dir: i32, from: [u8], to_dir: i32, to: [u8]) -> i32 {
+        let (e, acted) = failing(t, "link", to)
+        if e != 0 && !acted { return e }
+        let refused = std.sync.Shared.with_mutex(t, { mut t => if t.links != 0 { t.links } else { t.named(to) } })
+        if refused != 0 { return refused }
+        let r = Files.link(from_dir, from, to_dir, spelled(folding(t), to_dir, to))
+        if e != 0 { e } else { r }
+    }
+    fn link_fd(fd: i32, to_dir: i32, to: [u8], through_proc: bool) -> i32 {
+        let (e, acted) = failing(t, "link_fd", to)
+        if e != 0 && !acted { return e }
+        let refused = std.sync.Shared.with_mutex(t, { mut t => if t.links != 0 { t.links } else { t.named(to) } })
+        if refused != 0 { return refused }
+        let r = Files.link_fd(fd, to_dir, to, through_proc)
+        if e != 0 { e } else { r }
+    }
+    fn unlink(dir: i32, name: [u8]) -> i32 {
+        let (e, acted) = failing(t, "unlink", name)
+        if e != 0 && !acted { return e }
+        let r = Files.unlink(dir, spelled(folding(t), dir, name))
+        if e != 0 { e } else { r }
+    }
+    fn rmdir(dir: i32, name: [u8]) -> i32 {
+        let (e, acted) = failing(t, "rmdir", name)
+        if e != 0 && !acted { return e }
+        let r = Files.rmdir(dir, spelled(folding(t), dir, name))
+        if e != 0 { e } else { r }
+    }
+    fn mkdir(dir: i32, name: [u8], mode: u32) -> i32 {
+        let (e, acted) = failing(t, "mkdir", name)
+        if e != 0 && !acted { return e }
+        let n = std.sync.Shared.with_mutex(t, { mut t => t.named(name) })
+        if n != 0 { return n }
+        let r = Files.mkdir(dir, spelled(folding(t), dir, name), mode)
+        if e != 0 { e } else { r }
+    }
+    fn symlink(target: [u8], dir: i32, name: [u8]) -> i32 {
+        let (e, acted) = failing(t, "symlink", name)
+        if e != 0 && !acted { return e }
+        let refused = std.sync.Shared.with_mutex(t, { mut t => if t.symlinks != 0 { t.symlinks } else { t.named(name) } })
+        if refused != 0 { return refused }
+        let r = Files.symlink(target, dir, name)
+        if e != 0 { e } else { r }
+    }
+    fn readlink(dir: i32, name: [u8]) -> Vec<u8> fails { Fault } { Files.readlink(dir, spelled(folding(t), dir, name))? }
+    fn make_node(dir: i32, name: [u8], kind: Kind, mode: u32) -> i32 {
+        let (e, _) = failing(t, "node", name)
+        if e != 0 { return e }
+        Files.make_node(dir, name, kind, mode)
+    }
+    fn open_unnamed(dir: i32, mode: u32) -> i32 fails { Fault } {
+        let (e, _) = failing(t, "unnamed", b"")
+        if e != 0 { fail Fault.Io(e) }
+        let u = std.sync.Shared.with_mutex(t, { mut t => t.unnamed })
+        if u != 0 { fail Fault.Io(u) }
+        Files.open_unnamed(dir, mode)?
+    }
+    fn list(fd: i32) -> Names fails { Fault } {
+        let (e, _) = failing(t, "list", b"")
+        if e != 0 { fail Fault.Io(e) }
+        Files.list(fd)?
+    }
+    fn read_at(fd: i32, mut buf: [u8], at: u64) -> u64 fails { Fault } {
+        let (e, _) = failing(t, "read", b"")
+        if e != 0 { fail Fault.Io(e) }
+        Files.read_at(fd, mut buf, at)?
+    }
+    fn write_at(fd: i32, buf: [u8], at: u64) -> u64 fails { Fault } {
+        let (e, _) = failing(t, "write", b"")
+        if e != 0 { fail Fault.Io(e) }
+        let (room, largest) = std.sync.Shared.with_mutex(t, { mut t =>
+            let r = t.room
+            if t.room > 0 { t.room = std.num.max(0, t.room - buf.len().to_i64()) }
+            (r, t.largest)
+        })
+        if room == 0 { fail Fault.Io(NOSPC) }
+        if at >= largest { fail Fault.Io(FBIG) }
+        Files.write_at(fd, if room > 0 && room.to_u64() < buf.len() { buf[..room.to_u64()] } else { buf }, at)?
+    }
+    fn reflink(to: i32, from: i32) -> i32 {
+        let (e, _) = failing(t, "reflink", b"")
+        let c = std.sync.Shared.with_mutex(t, { mut t => t.copies })
+        if e != 0 { e } else if c != 0 { c } else { Files.reflink(to, from) }
+    }
+    fn copy_range(from: i32, from_at: u64, to: i32, to_at: u64, bytes: u64) -> u64 fails { Fault } {
+        let (e, _) = failing(t, "copy_range", b"")
+        if e != 0 { fail Fault.Io(e) }
+        let c = std.sync.Shared.with_mutex(t, { mut t => t.copies })
+        if c != 0 { fail Fault.Io(c) }
+        Files.copy_range(from, from_at, to, to_at, bytes)?
+    }
+    fn set_size(fd: i32, size: u64) -> i32 {
+        let (e, _) = failing(t, "set_size", b"")
+        let largest = std.sync.Shared.with_mutex(t, { mut t => t.largest })
+        if e != 0 { e } else if size > largest { FBIG } else { Files.set_size(fd, size) }
+    }
+    fn seek(fd: i32, at: u64, hole: bool) -> u64 fails { Fault } {
+        let (e, _) = failing(t, "seek", b"")
+        if e != 0 { fail Fault.Io(e) }
+        Files.seek(fd, at, hole)?
+    }
+    fn write_back(fd: i32, at: u64, bytes: u64, wait: bool) -> i32 {
+        let (e, _) = failing(t, "write_back", b"")
+        if e != 0 { e } else { Files.write_back(fd, at, bytes, wait) }
+    }
+    fn sync_data(fd: i32) -> i32 {
+        let (e, _) = failing(t, "sync_data", b"")
+        if e != 0 { e } else { Files.sync_data(fd) }
+    }
+    fn sync(fd: i32) -> i32 {
+        let (e, _) = failing(t, "sync", b"")
+        if e != 0 { e } else { Files.sync(fd) }
+    }
+    fn sync_all(fd: i32) -> i32 {
+        let (e, _) = failing(t, "sync_all", b"")
+        if e != 0 { e } else { Files.sync_all(fd) }
+    }
+    fn chown(fd: i32, uid: u32, gid: u32) -> i32 {
+        let (e, _) = failing(t, "chown", b"")
+        let o = std.sync.Shared.with_mutex(t, { mut t => t.owners })
+        if e != 0 { e } else if o != 0 { o } else { Files.chown(fd, uid, gid) }
+    }
+    fn chmod(fd: i32, mode: u32) -> i32 {
+        let (e, _) = failing(t, "chmod", b"")
+        if e != 0 { e } else { Files.chmod(fd, mode) }
+    }
+    fn set_times(fd: i32, atime: Time, mtime: Time) -> i32 {
+        let (e, _) = failing(t, "set_times", b"")
+        if e != 0 { e } else { Files.set_times(fd, atime, mtime) }
+    }
+    fn set_times_at(dir: i32, name: [u8], atime: Time, mtime: Time) -> i32 {
+        let (e, _) = failing(t, "set_times", name)
+        if e != 0 { e } else { Files.set_times_at(dir, name, atime, mtime) }
+    }
+    fn xattrs(fd: i32) -> Names fails { Fault } {
+        let x = std.sync.Shared.with_mutex(t, { mut t => t.xattrs })
+        if x != 0 { fail Fault.Io(x) }
+        Files.xattrs(fd)?
+    }
+    fn xattr(fd: i32, name: [u8]) -> Vec<u8> fails { Fault } { Files.xattr(fd, name)? }
+    fn set_xattr(fd: i32, name: [u8], value: [u8]) -> i32 {
+        let (e, _) = failing(t, "set_xattr", name)
+        let x = std.sync.Shared.with_mutex(t, { mut t => t.xattrs })
+        if e != 0 { e } else if x != 0 { x } else { Files.set_xattr(fd, name, value) }
+    }
+    fn attributes(fd: i32) -> u32 fails { Fault } { Files.attributes(fd)? }
+    fn room(fd: i32) -> Room fails { Fault } {
+        let r = Files.room(fd)?
+        std.sync.Shared.with_mutex(t, { mut t =>
+            if t.magic != 0 { r.kind = t.magic }
+            if t.name_max != 0 { r.name_max = t.name_max }
+        })
+        r
+    }
+    fn may(dir: i32, name: [u8], how: i32) -> bool { Files.may(dir, name, how) }
+    fn mount_key(fd: i32) -> u64 { Files.mount_key(fd) }
+    fn text(path: [u8]) -> Vec<u8> {
+        let real = Files.text(path)
+        if !path.eq(b"/proc/self/mountinfo") { return real }
+        let (kind, options) = std.sync.Shared.with_mutex(t, { mut t => (t.kind.clone(), t.options.clone()) })
+        if kind == "" { return real }
+        let out: Vec<u8> = Vec.new()
+        for line in shown(real).split("\n") {
+            let at = line.find(" - ") catch { _ => continue }
+            add(mut out, raw("${line[..at]} - $kind none $options\n"))
+        }
+        out
+    }
+    fn now() -> Time { Files.now() }
+    fn rest(ms: i64) { Files.rest(ms) }
+    fn random(mut buf: [u8]) { Files.random(mut buf) }
+    fn signal(fd: i32) { Files.signal(fd) }
+    fn wait(fd: i32) { Files.wait(fd) }
+}

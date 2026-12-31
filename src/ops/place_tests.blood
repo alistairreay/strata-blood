@@ -1,0 +1,93 @@
+namespace strata.ops
+
+priv fn mark_of(b: Bench, name: str) -> Mark needs { Files } fails { Fault } { at(b.fd, name).stat()?.bare() }
+
+/// Every file system that a name may be given on, by what it lacks.
+priv fn lacking() -> Vec<Trouble> {
+    [
+        Trouble { },
+        Trouble { no_replace: INVAL },
+        Trouble { no_replace: NOSYS },
+        // Without links either: a reserved name.
+        Trouble { no_replace: INVAL, links: PERM },
+        // vboxsf, and one that renames folders step by step.
+        Trouble { no_replace: INVAL, links: PERM, over_folder: NOTEMPTY, kind: "vboxsf", no_birth: true },
+        Trouble { no_replace: INVAL, links: PERM, kind: "fuse.rclone", no_birth: true },
+        Trouble { no_replace: INVAL, links: PERM, kind: "fuse.x", no_birth: true, renumbers: true },
+    ]
+}
+
+test "an item gets a free name on every kind of file system, and a taken one is refused" {
+    for trouble in move lacking() {
+        let w = World.new(move trouble)
+        defer World.drop(move w)
+        provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            b.write("file", "data")
+            b.write("taken", "mine")
+            b.folder("folder")
+            b.write("folder/inside", "x")
+            b.folder("full")
+            b.write("full/other", "y")
+            b.folder("empty")
+            b.link("link", "nowhere")
+            for from in ["file", "folder", "link"] {
+                for to in ["taken", "full", "empty"] { assert (try place(at(b.fd, from), at(b.fd, to), .Some(mark_of(b, from)?))) is .Err(Fault.Exists) }
+            }
+            assert b.tree("") == "empty/() file=data folder/(inside=x) full/(other=y) link-> nowhere taken=mine"
+            let _ = place(at(b.fd, "file"), at(b.fd, "file2"), .Some(mark_of(b, "file")?))?
+            let _ = place(at(b.fd, "folder"), at(b.fd, "folder2"), .Some(mark_of(b, "folder")?))?
+            let _ = place(at(b.fd, "link"), at(b.fd, "link2"), .Some(mark_of(b, "link")?))?
+            assert b.tree("") == "empty/() file2=data folder2/(inside=x) full/(other=y) link2-> nowhere taken=mine"
+            b.drop()
+        } }
+    }
+}
+
+/// The codes that calls are made to fail with: an error that may hide success, and a plain one.
+const CODES: [i32; 3] = [EIO, ACCES, NOENT]
+
+test "whatever call fails while an item moves, the item is there once and nothing else is touched" {
+    let kinds = lacking().len()
+    let failed: u64 = 0
+    for kind in 0..kinds {
+        for what in ["file", "folder", "link"] {
+            for code in CODES {
+                for acted in [false, true] {
+                    let n: u32 = 0
+                    loop {
+                        let all = lacking()
+                        let w = World.new(all.swap_remove(kind)?)
+                        defer World.drop(move w)
+                        w.fails(Rule { op: "*", code, skip: n, acted })
+                        let hit = provide { Calls, Files.Live } {
+                            let b = Bench.new()
+                            b.write("file", "data")
+                            b.folder("folder")
+                            b.write("folder/inside", "x")
+                            b.link("link", "nowhere")
+                            b.write("other", "mine")
+                            let m = mark_of(b, what)?
+                            let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { try place(at(b.fd, what), at(b.fd, "target"), .Some(m)) }
+                            let there = b.tree("")
+                            let text = match what { "file" => "=data", "folder" => "/(inside=x)", _ => "-> nowhere" }
+                            let rest = there.replace("${what}${text}", "<from>").replace("target${text}", "<to>")
+                            let here = rest.contains("<from>")
+                            let moved = rest.contains("<to>")
+                            let ok = (here || moved) && there.contains("other=mine") && (!(r is .Ok(_)) || (moved && (!here || (code == NOENT && !acted))))
+                                && (!(r is .Err(_)) || r is .Err(Fault.Unconfirmed) || acted || here)
+                            if !ok { let _ = dbg("here $here moved $moved ok ${r is .Ok(_)} kind $kind $what code $code acted $acted call $n: $there") }
+                            assert ok
+                            b.drop()
+                            std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                        }
+                        if !hit { break }
+                        failed += 1
+                        n += 1
+                    }
+                }
+            }
+        }
+    }
+    assert failed > 200
+}

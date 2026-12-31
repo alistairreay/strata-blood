@@ -1,0 +1,403 @@
+/// What a mount does and doesn't do: from its type and options, and from what it has refused so far.
+namespace strata.ops
+
+@derive(Copy, Eq)
+pub enum Tri { Unknown, Yes, No }
+
+/// Whether an item keeps its inode number as long as it is there.
+@derive(Copy, Eq)
+pub enum Numbers {
+    Kept,
+    /// FAT and FUSE number items anew when the kernel forgets them, and may give a number again.
+    Renewed,
+    Unknown,
+}
+
+@derive(Copy, Eq)
+pub struct Traits {
+    pub numbers: Numbers = Numbers.Unknown,
+    /// exFAT's folders report a birth that changes.
+    pub folder_births: bool = true,
+    /// SMB servers without birth times report another time as one.
+    pub made_up_births: bool = false,
+}
+
+@derive(Copy, Eq)
+pub enum Family { Ext, Xfs, Btrfs, F2fs, Tmpfs, Bcachefs, Zfs, Overlay, Fat, Ntfs3, Nfs, Nfs4, Smb, Fuse, Other }
+
+/// What becomes of a file that is deleted while someone has it open.
+@derive(Copy, Eq)
+pub enum Silly {
+    None,
+    Nfs,
+    Fuse,
+    Smb,
+    /// It stays in its folder without being listed.
+    Unlisted,
+}
+
+pub const FAT_MAX: u64 = 0xffff_ffff
+
+@derive(Copy)
+pub struct Mount {
+    pub key: u64 = 0,
+    pub known: bool = false,
+    pub family: Family = Family.Other,
+    pub traits: Traits = Traits {},
+    pub no_replace: Tri = Tri.Unknown,
+    pub exchange: Tri = Tri.Unknown,
+    pub hard_links: Tri = Tri.Unknown,
+    pub rename_over_file: Tri = Tri.Unknown,
+    pub rename_over_folder: Tri = Tri.Unknown,
+    pub unnamed: Tri = Tri.Unknown,
+    pub unnamed_through_proc: Tri = Tri.Unknown,
+    pub reflink: Tri = Tri.Unknown,
+    pub copy_range: Tri = Tri.Unknown,
+    /// Bits of `xattr_kind`: extended attributes that it refused.
+    pub refused_xattrs: u8 = 0,
+    pub symlinks: Tri = Tri.Unknown,
+    pub rules: Rules = Rules { learns: true },
+    pub strict: u8 = 0,
+    pub max_file: u64 = std.u64.MAX,
+    /// Milliseconds in which a file can change without its time saying so, or -1.
+    pub coarse: i64 = -1,
+    /// The machine's own clock stamps the files, not a server's.
+    pub stamped_here: bool = true,
+    /// The SMB client closes a file this many milliseconds after the program did, or -1.
+    pub deferred_close: i64 = -1,
+    pub silly: Silly = Silly.None,
+    /// Milliseconds for which an SMB client believes what it was told, or 0.
+    pub attribute_cache: i64 = 0,
+    /// ntfs-3g cuts a name of more than 236 UTF-16 units off when a file is renamed over it.
+    pub cuts_long_names: bool = false,
+    /// The FUSE daemon of a remote storage may move a folder file by file, and upload late.
+    pub in_steps: bool = false,
+    /// Writes should reach the device while copying, not all at the end.
+    pub slow: bool = false,
+    /// On a disk that Windows formats.
+    pub windows_disk: bool = false,
+    pub bridge: bool = false,
+}
+pub fn Mount.names(m: Mount) -> Rules { m.rules.taught(m.strict) }
+
+/// One line of `/proc/self/mountinfo`.
+pub struct Site { pub id: u64, pub device: u64, pub point: Vec<u8>, pub root: Vec<u8>, pub kind: str, pub options: str, pub source: Vec<u8> }
+
+priv fn number(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d { if c >= '0' && c <= '9' && n < 1u64 << 58 { n = n * 10 + (c - '0').to_u64() } }
+    n
+}
+/// The next field of a line, up to a space.
+priv fn field(line: [u8], mut at: u64) -> [u8] {
+    let from = std.num.min(at, line.len())
+    let end = from
+    while end < line.len() && line[end] != ' ' { end += 1 }
+    at = end + 1
+    line[from..end]
+}
+/// The kernel writes spaces, tabs, line ends and backslashes as `\040`.
+priv fn unescape(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    let digit: fn(u8) -> bool = { c => c >= '0' && c <= '7' }
+    while i < d.len() {
+        if d[i] == '\\' && i + 3 < d.len() && digit(d[i + 1]) && digit(d[i + 2]) && digit(d[i + 3]) {
+            let v = (d[i + 1] - '0').to_u64() * 64 + (d[i + 2] - '0').to_u64() * 8 + (d[i + 3] - '0').to_u64()
+            if v < 256 { out.push(v.to_u8()); i += 4; continue }
+        }
+        out.push(d[i])
+        i += 1
+    }
+    out
+}
+
+pub fn parse_mounts(d: [u8]) -> Vec<Site> {
+    let out: Vec<Site> = []
+    let from: u64 = 0
+    while from < d.len() {
+        let end = std.bytes.find_byte(d, from, d.len(), '\n')
+        if parse_mount(d[from..end]) is .Some(s) { out.push(s) }
+        from = end + 1
+    }
+    out
+}
+priv fn parse_mount(line: [u8]) -> Option<Site> {
+    let at: u64 = 0
+    let id = field(line, mut at)
+    let _ = field(line, mut at)
+    let device = field(line, mut at)
+    let root = field(line, mut at)
+    let point = field(line, mut at)
+    // Optional fields, then a dash.
+    while at < line.len() && !field(line, mut at).eq(b"-") { }
+    if at >= line.len() || id.len() == 0 { return .None }
+    let kind = field(line, mut at)
+    let source = field(line, mut at)
+    let options = field(line, mut at)
+    let colon = std.bytes.find_byte(device, 0, device.len(), ':')
+    let major = number(device[..colon])
+    let minor = number(device[colon..])
+    .Some(Site {
+        id: number(id), device: make_device(major, minor), point: unescape(point), root: unescape(root),
+        kind: shown(kind), options: shown(options), source: unescape(source),
+    })
+}
+pub fn make_device(major: u64, minor: u64) -> u64 { ((major & 0xfff) << 8) | ((major & ~0xfffu64) << 32) | (minor & 0xff) | ((minor & ~0xffu64) << 12) }
+pub fn major_of(device: u64) -> u64 { ((device >> 8) & 0xfff) | ((device >> 32) & ~0xfffu64) }
+pub fn minor_of(device: u64) -> u64 { (device & 0xff) | ((device >> 12) & 0xffff_ff00) }
+
+pub fn Site.has(s: Site, option: str) -> bool {
+    for o in s.options.split(",") { if o == option { return true } }
+    false
+}
+/// What follows `name=`.
+priv fn Site.value(s: Site, name: str) -> Option<str> {
+    for o in s.options.split(",") {
+        if o.starts_with(name) && o.len() > name.len() && o[name.len()..name.len() + 1] == "=" { return .Some(o[name.len() + 1..].clone()) }
+    }
+    .None
+}
+priv fn Site.seconds(s: Site, name: str) -> Option<i64> {
+    let v = match s.value(name) { .Some(v) => v, .None => return .None }
+    let b: [u8] = v
+    if b.len() == 0 { return .None }
+    for c in b { if c < '0' || c > '9' { return .None } }
+    .Some(std.num.min(number(b), 86400).to_i64())
+}
+
+pub fn family_of(kind: str) -> Family {
+    match kind {
+        "ext2" | "ext3" | "ext4" => .Ext
+        "xfs" => .Xfs
+        "btrfs" => .Btrfs
+        "f2fs" => .F2fs
+        "tmpfs" => .Tmpfs
+        "bcachefs" => .Bcachefs
+        "zfs" => .Zfs
+        "overlay" => .Overlay
+        "vfat" | "msdos" | "exfat" => .Fat
+        "ntfs3" => .Ntfs3
+        "nfs" => .Nfs
+        "nfs4" => .Nfs4
+        "cifs" | "smb3" => .Smb
+        "fuse" | "fuseblk" => .Fuse
+        _ => if kind.starts_with("fuse.") { .Fuse } else { .Other }
+    }
+}
+
+/// Includes FUSE, whose program may not answer.
+pub fn is_remote_kind(kind: str) -> bool {
+    match kind {
+        "nfs" | "nfs4" | "cifs" | "smb" | "smb2" | "smb3" | "smbfs" | "ncpfs" | "afs" | "afp" | "9p" | "ceph" | "coda" | "davfs" | "glusterfs" | "gfs" | "gfs2"
+            | "lustre" | "ocfs2" | "webdav" | "vboxsf" | "virtiofs" => true
+        _ => kind.starts_with("fuse")
+    }
+}
+priv fn is_local_overlay(kind: str) -> bool {
+    match kind {
+        "fuse.mergerfs" | "fuse.gocryptfs" | "fuse.encfs" | "fuse.cryfs" | "fuse.securefs" | "fuse.bindfs" | "fuse.fuse-overlayfs" | "fuse.unionfs" | "fuse.unionfs-fuse"
+            | "fuse.mhddfs" | "fuse.squashfuse" | "fuse.archivemount" | "fuse.fuse-zip" | "fuse.ciopfs" => true
+        _ => false
+    }
+}
+/// File systems that show the kernel's data and store nothing.
+pub fn is_pseudo_kind(kind: str) -> bool {
+    match kind {
+        "proc" | "sysfs" | "devtmpfs" | "cgroup" | "cgroup2" | "securityfs" | "debugfs" | "tracefs" | "hugetlbfs" | "mqueue" | "bpf" | "pstore" | "configfs" | "fusectl"
+            | "rpc_pipefs" | "nsfs" | "binfmt_misc" | "devpts" | "efivarfs" | "selinuxfs" => true
+        _ => false
+    }
+}
+pub fn is_virtual_kind(kind: str) -> bool { is_pseudo_kind(kind) || kind == "tmpfs" || kind == "ramfs" || kind == "overlay" || kind == "autofs" }
+
+priv fn Site.posix_smb(s: Site) -> bool { s.has("posix") || (s.has("unix") && s.has("posixpaths")) }
+
+priv fn name_rules(s: Site, format: str, name_max: u32) -> Rules {
+    let bytes = name_bytes(name_max)
+    let kind = s.kind
+    if kind == "vfat" || kind == "msdos" || kind == "exfat" || (kind == "fuseblk" && (format == "vfat" || format == "exfat")) {
+        let charset = s.value("iocharset") ?? ""
+        let encoding: Encoding = if kind == "vfat" && charset == "utf8" && !s.has("utf8") { .Bmp } else if (kind == "vfat" || kind == "exfat") && charset == "ascii" && !s.has("utf8") { .Ascii } else { .Utf8 }
+        return Rules { folds: true, ..Rules.of_windows(.Bare, encoding) }
+    }
+    match kind {
+        "ntfs3" | "ntfs" => return Rules.of_windows(if s.has("windows_names") { .Full } else { .Bare }, .Utf8)
+        "fuseblk" => return if format == "ntfs" { Rules.of_windows(.Full, .Utf8) } else { Rules { learns: true, ..Rules.of_windows(.Bare, .Utf8) } }
+        "hfsplus" => return Rules { encoding: .Utf8, limit: Limit { units: 255 } }
+        "cifs" | "smb3" => {
+            if s.posix_smb() { return Rules.smb_posix(bytes) }
+            return Rules {
+                encoding: if s.has("nocase") { .Bmp } else { .Utf8 },
+                mapped: if s.has("mapposix") { .Sfm } else if s.has("mapchars") { .Sfu } else { .None },
+                ..Rules.smb(bytes)
+            }
+        }
+        _ => ()
+    }
+    match family_of(kind) { .Other | .Fuse => Rules.unknown(bytes), _ => Rules.posix(bytes) }
+}
+
+/// What the type and the options of a mount say. `format` is what udev found on the device of a
+/// `fuseblk` mount, or empty.
+pub fn Mount.of_site(key: u64, s: Site, format: str, name_max: u32) -> Mount {
+    let family = family_of(s.kind)
+    let kind = s.kind
+    let m = Mount { key, known: true, family }
+    m.traits = Traits {
+        numbers: match family {
+            .Fat | .Fuse | .Smb => .Renewed
+            .Other => match kind {
+                "vboxsf" => .Renewed
+                "9p" | "virtiofs" | "ecryptfs" | "ceph" | "hfs" | "hfsplus" | "ntfs" | "ramfs" => .Kept
+                _ => .Unknown
+            }
+            _ => .Kept
+        },
+        folder_births: kind != "exfat" && !(kind == "fuseblk" && format == "exfat"),
+        made_up_births: family == .Smb,
+    }
+    if family == .Smb && s.has("serverino") { m.traits.numbers = .Kept }
+    let fat = kind == "vfat" || kind == "msdos" || (kind == "fuseblk" && format == "vfat")
+    if fat || kind == "exfat" || (kind == "fuseblk" && format == "exfat") { m.symlinks = .No }
+    if fat { m.max_file = FAT_MAX }
+    if family == .Fat || (kind == "fuseblk" && (format == "exfat" || format == "")) { m.coarse = 2000 } else if kind == "hfs" || kind == "hfsplus" { m.coarse = 1000 } else if kind == "fuse.sshfs" {
+        m.coarse = 3000
+        m.stamped_here = false
+    }
+    if family == .Smb {
+        m.deferred_close = (s.seconds("closetimeo") ?? 1) * 1000
+        m.attribute_cache = (s.seconds("acregmax") ?? s.seconds("actimeo") ?? 1) * 1000
+    }
+    m.silly = match family {
+        .Nfs | .Nfs4 => .Nfs
+        .Fuse => .Fuse
+        .Smb => if s.posix_smb() { .Unlisted } else { .Smb }
+        _ => .None
+    }
+    m.cuts_long_names = kind == "fuseblk" && (format == "ntfs" || format == "")
+    m.in_steps = family == .Fuse && kind != "fuseblk" && kind != "fuse.sshfs" && !is_local_overlay(kind)
+    m.slow = kind != "fuseblk" && is_remote_kind(kind)
+    m.windows_disk = family == .Fat || family == .Ntfs3 || (kind == "fuseblk" && (format == "ntfs" || format == "exfat"))
+    m.rules = name_rules(s, format, name_max)
+    m.bridge = kind == "fuse.gvfsd-fuse"
+    m
+}
+
+/// The mount that the open item is on, as far as anything has shown.
+pub fn mount_of(fd: i32) -> Mount needs { Files, Job } {
+    let key = Files.mount_key(fd)
+    match Job.mount(key) {
+        .Some(m) => if m.bridge { bridge_part(fd, m) } else { m }
+        .None => {
+            let m = learn_mount(fd, key)
+            Job.learn(m)
+            if m.bridge { bridge_part(fd, m) } else { m }
+        }
+    }
+}
+
+pub fn site_of(fd: i32) -> Option<Site> needs { Files } {
+    let id = (Files.stat_fd(fd) catch { _ => return .None }).mount
+    let all = parse_mounts(Files.text("/proc/self/mountinfo"))
+    for s in move all { if s.id == id { return .Some(s) } }
+    .None
+}
+
+priv fn learn_mount(fd: i32, key: u64) -> Mount needs { Files } {
+    let name_max = (Files.room(fd) catch { _ => Room { } }).name_max
+    let s = match site_of(fd) { .Some(s) => s, .None => return Mount { key, known: true, rules: Rules.unknown(name_bytes(name_max)) } }
+    let m = Mount.of_site(key, s, if s.kind == "fuseblk" { disk_format(s.device) } else { "" }, name_max)
+    m.slow = m.slow || is_external(s)
+    m
+}
+
+/// GVfs shows every place through one mount; what is learned belongs to the place, which is the folder
+/// just below it.
+priv fn bridge_part(fd: i32, m: Mount) -> Mount needs { Files, Job } {
+    let part: Vec<u8> = []
+    match site_of(fd) {
+        .Some(s) => {
+            let path = Files.readlink(CWD, "/proc/self/fd/$fd") catch { _ => Vec.new() }
+            if path.len() > s.point.len() + 1 {
+                let rest = path[s.point.len() + 1..]
+                part = rest[..std.bytes.find_byte(rest, 0, rest.len(), '/')].to_vec()
+            }
+        }
+        .None => ()
+    }
+    let key = m.key ^ digest(part)
+    if part.len() > 0 { if Job.mount(key) is .Some(known) { return known } }
+    let out = Mount { key, bridge: false, rules: Rules.gvfs_bridge(part), ..m }
+    if part.len() > 0 { Job.learn(out) }
+    out
+}
+
+/// What udev found on a device, such as `ntfs`.
+priv fn disk_format(device: u64) -> str needs { Files } {
+    let d = Files.text("/run/udev/data/b${major_of(device)}:${minor_of(device)}")
+    let key = "E:ID_FS_TYPE="
+    for line in shown(d).split("\n") { if line.starts_with(key) { return line[key.len()..].clone() } }
+    ""
+}
+
+/// Whether the disk below can be pulled out: SD cards, and what hangs on USB.
+priv fn is_external(s: Site) -> bool needs { Files } {
+    let device = s.device
+    if major_of(device) == 0 {
+        // btrfs has a device number of its own.
+        if !s.source.view_of().starts_with(b"/dev/") { return false }
+        device = (Files.stat(CWD, s.source, false) catch { _ => return false }).rdev
+        if device == 0 { return false }
+    }
+    let to = Files.readlink(CWD, "/sys/dev/block/${major_of(device)}:${minor_of(device)}") catch { _ => return false }
+    let at = "/sys/"
+    let link = shown(to)
+    while link.starts_with("../") { link = link[3..].clone() }
+    external_node("$at$link", 8)
+}
+/// `depth` is more than any real stack of partitions, RAID, LVM and encryption has.
+priv fn external_node(node: str, depth: u64) -> bool needs { Files } {
+    let slaves = Files.open(CWD, "$node/slaves", RDONLY | folder_flag(), 0, 0) catch { _ => -1i32 }
+    if slaves >= 0 {
+        let below = Files.list(slaves) catch { _ => Names { } }
+        let _ = Files.close(slaves)
+        if below.len() > 0 {
+            if depth == 0 { return false }
+            for i in 0..below.len() {
+                let to = shown(Files.readlink(CWD, "$node/slaves/${shown(below.name(i))}") catch { _ => continue })
+                while to.starts_with("../") { to = to[3..].clone() }
+                // The links start from a depth that differs; "devices/" begins the real path.
+                if external_node("/sys/${if to.starts_with("devices/") { "" } else { "devices/" }}$to", depth - 1) { return true }
+            }
+            return false
+        }
+    }
+    for part in node.split("/") {
+        let b: [u8] = part
+        if b.len() > 3 && b.starts_with(b"usb") && b[3] >= '0' && b[3] <= '9' { return true }
+    }
+    let disk = node[..node.rfind("/") ?? 0]
+    for d in [node.clone(), disk.clone()] {
+        if shown(Files.text("$d/removable")).trim() == "1" || shown(Files.text("$d/device/type")).trim() == "SD" { return true }
+    }
+    false
+}
+
+/// Whether a disk has heads that move, which many workers only slow down.
+pub fn is_rotational(fd: i32) -> bool needs { Files } {
+    let device = (Files.stat_fd(fd) catch { _ => return false }).device
+    if major_of(device) == 0 {
+        let s = match site_of(fd) { .Some(s) => s, .None => return false }
+        if !s.source.view_of().starts_with(b"/dev/") { return false }
+        device = (Files.stat(CWD, s.source, false) catch { _ => return false }).rdev
+    }
+    let at = "/sys/dev/block/${major_of(device)}:${minor_of(device)}"
+    let own = shown(Files.text("$at/queue/rotational"))
+    (if own == "" { shown(Files.text("$at/../queue/rotational")) } else { own }).trim() == "1"
+}
+
+/// The bit of `Mount.refused_xattrs` for an extended attribute's name.
+pub fn xattr_kind(name: [u8]) -> u8 {
+    if name.starts_with(b"user.") { 1 } else if name.starts_with(b"system.posix_acl_") { 2 } else if name.starts_with(b"security.") { 4 } else if name.starts_with(b"trusted.") { 8 } else { 16 }
+}

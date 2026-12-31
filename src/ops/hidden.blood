@@ -1,0 +1,137 @@
+/// The hidden names under which work is in progress, and what may be left of it after a crash.
+namespace strata.ops
+
+pub const HIDDEN_PROBE: str = ".strata-probe-"
+pub const HIDDEN_COPY: str = ".strata-copy-"
+pub const HIDDEN_EXTRACTION: str = ".strata-extraction-"
+pub const HIDDEN_REPLACEMENT: str = ".strata-replacement-"
+pub const HIDDEN_COMPRESSION: str = ".strata-compression-"
+pub const HIDDEN_RENAME: str = ".strata-rename-"
+pub const HIDDEN_MERGE: str = ".strata-merge-"
+pub const HIDDEN_ORIGINALS: str = ".strata-originals-"
+
+/// `prefix` and a random UUID.
+pub fn hidden(prefix: str) -> Vec<u8> needs { Files } {
+    let r: Vec<u8> = Vec.zeroed_u8(16)
+    Files.random(mut r.view_of_mut())
+    r[6] = (r[6] & 0x0f) | 0x40
+    r[8] = (r[8] & 0x3f) | 0x80
+    let out = raw(prefix)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push('-') }
+        out.push(hex(r[i] >> 4))
+        out.push(hex(r[i] & 15))
+    }
+    out
+}
+priv fn hex(n: u8) -> u8 { if n < 10 { '0' + n } else { 'a' - 10 + n } }
+
+@derive(Copy, Eq)
+pub enum Leftover {
+    /// An empty item, which goes away by itself.
+    Probe,
+    IncompleteCopy,
+    /// A finished copy or an original; it can't be told which.
+    MaybeOriginal,
+    Original,
+    /// A folder with originals that were set aside.
+    Originals,
+    /// The same, with the folders they were in.
+    MergeOriginals,
+}
+
+/// What a hidden name of ours stands for.
+pub fn leftover_of(name: [u8]) -> Option<Leftover> {
+    if !name.starts_with(b".strata-") { return .None }
+    for c in [
+        (HIDDEN_PROBE, Leftover.Probe), (HIDDEN_COPY, .IncompleteCopy), (HIDDEN_EXTRACTION, .IncompleteCopy), (".strata-symlink-", .IncompleteCopy),
+        (HIDDEN_COMPRESSION, .MaybeOriginal), (HIDDEN_REPLACEMENT, .MaybeOriginal), (".strata-replaced-", .Original), (HIDDEN_RENAME, .Original),
+        (HIDDEN_ORIGINALS, .Originals), (HIDDEN_MERGE, .MergeOriginals),
+    ] {
+        let p = raw(c.0)
+        if !name.starts_with(p) { continue }
+        let rest = name[p.len()..]
+        if is_uuid(rest) { return .Some(c.1) }
+        // Names that older versions made.
+        if rest.len() == 6 && all_of(rest, { b => is_digit(b) || is_letter(b) }) {
+            if c.0 == HIDDEN_COMPRESSION { return .Some(.IncompleteCopy) }
+            if c.0 == HIDDEN_REPLACEMENT { return .Some(.MaybeOriginal) }
+        }
+    }
+    .None
+}
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') }
+priv fn all_of(d: [u8], ok: fn(u8) -> bool) -> bool {
+    for b in d { if !ok(b) { return false } }
+    true
+}
+priv fn is_uuid(d: [u8]) -> bool {
+    if d.len() != 36 { return false }
+    for i in 0..36 {
+        if i == 8 || i == 13 || i == 18 || i == 23 { if d[i] != '-' { return false } } else if !(is_hex(d[i]) || (d[i] >= 'A' && d[i] <= 'F')) { return false }
+    }
+    true
+}
+
+/// The names that file systems give to a file that was deleted while a program had it open.
+pub fn foreign_leftover(name: [u8]) -> Silly {
+    if name.starts_with(b".nfs") && name.len() == 28 && all_of(name[4..], is_hex) { return .Nfs }
+    if name.starts_with(b".fuse_hidden") && name.len() == 28 && all_of(name[12..], is_hex) { return .Fuse }
+    if name.starts_with(b".__smbfile_silly") && name.len() > 16 && all_of(name[16..], is_hex) { return .Smb }
+    .None
+}
+/// ntfs-3g's name for a file that another was renamed over.
+pub fn is_ntfs_leftover(name: [u8]) -> bool {
+    name.len() > 19 && name[name.len() - 19..name.len() - 10].eq(b".ntfs-3g-") && all_of(name[name.len() - 10..], is_digit)
+}
+/// Whether `name` in this folder is such a file, which goes away when the program closes it.
+pub fn is_leftover(dir: i32, name: [u8]) -> bool needs { Files, Job } {
+    let of = foreign_leftover(name)
+    of != .None && mount_of(dir).silly == of
+}
+
+/// Why a folder could not be removed.
+pub enum Refused {
+    Os(i32),
+    /// Nothing is left in it but files that programs have open.
+    StillOpen(i32),
+    Stopped,
+    Changed,
+}
+pub fn Refused.code(r: Refused) -> i32 { match r { .Os(e) => e, .StillOpen(e) => e, .Stopped => 125, .Changed => NOENT } }
+
+/// Removes an empty folder that is still `m`. Where the file system closes files late, or keeps them
+/// under other names while they are open, it waits for that a little.
+pub fn remove_folder(a: At, m: Mark) needs { Files, Job } fails { Refused } {
+    if Job.cancelled() { fail Refused.Stopped }
+    let at_once = false
+    let pause: i64 = 10
+    while true {
+        let e = Files.rmdir(a.dir, a.name)
+        if e == 0 { return }
+        let (emptied, budget) = match held_only(a, e) { .Some(h) => h, .None => fail Refused.Os(e) }
+        at_once = emptied && !at_once
+        if Job.cancelled() { fail Refused.Stopped }
+        if !at_once {
+            let left = Job.patience(budget)
+            if left <= 0 { fail Refused.StillOpen(e) }
+            Files.rest(std.num.min(pause, left))
+            pause = std.num.min(pause * 2, 50)
+            if Job.cancelled() { fail Refused.Stopped }
+        }
+        if !a.is(m) { fail Refused.Changed }
+    }
+}
+
+/// Whether only such files keep the folder, whether there are none left, and how long to wait.
+priv fn held_only(a: At, e: i32) -> Option<(bool, i64)> needs { Files, Job } {
+    if e != NOTEMPTY && e != EXIST && e != ACCES { return .None }
+    let names = a.names() catch { _ => return .None }
+    let m = mount_of(a.dir)
+    if m.silly == .None { return .None }
+    for i in 0..names.len() { if foreign_leftover(names.name(i)) != m.silly { return .None } }
+    if e == ACCES && (m.silly != .Unlisted || names.len() > 0) { return .None }
+    .Some((names.len() == 0 && e != ACCES, if m.deferred_close >= 0 { std.num.min(m.deferred_close + 500, 10_000) } else { 2000 }))
+}
