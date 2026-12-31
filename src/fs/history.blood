@@ -22,12 +22,17 @@ priv struct Diary {
     due: i64 = std.i64.MAX,
 }
 
-priv linear struct DiaryJob { root: Vec<u8>, file: Vec<u8>, save: Option<Vec<Visited>>, mail: std.sync.Shared<std.sync.Mutex<Vec<(Vec<u8>, Vec<Visited>)>>>, ready: i32 }
+priv struct DiaryMail {
+    read: Vec<(Vec<u8>, Vec<Visited>)> = [],
+    /// The thread, when a disk still held it at the end.
+    left: Vec<std.sys.Thread<()>>,
+}
+priv linear struct DiaryJob { root: Vec<u8>, file: Vec<u8>, save: Option<Vec<Visited>>, mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>, ready: i32 }
 
 pub linear struct History {
     priv file: Vec<u8>,
     priv diaries: Vec<Diary>,
-    priv mail: std.sync.Shared<std.sync.Mutex<Vec<(Vec<u8>, Vec<Visited>)>>>,
+    priv mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>,
     priv ready: i32,
     /// They come one after the other, so that an older state never replaces a newer one.
     priv thread: Vec<std.sys.Thread<()>>,
@@ -38,7 +43,7 @@ pub fn history_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(join_path(
 /// Starts to read the file. Visits count from now on.
 pub fn History.open(file: [u8]) -> History needs { strata.sys.Sys, std.sys.Threads } {
     let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
-    let h = History { file: file.to_vec(), diaries: [Diary {}], mail: std.sync.Shared.new_mutex([]), ready, thread: Vec.new_linear() }
+    let h = History { file: file.to_vec(), diaries: [Diary {}], mail: std.sync.Shared.new_mutex(DiaryMail { left: Vec.new_linear() }), ready, thread: Vec.new_linear() }
     h.work([], .None)
     h
 }
@@ -68,11 +73,14 @@ priv fn do_diary(move j: DiaryJob) needs { strata.sys.Sys } {
         .Some(list) => save_diary(root, file, list),
         .None => {
             let list = read_diary(root, file)
-            std.sync.Shared.with_mutex(mail, { mut m => m.push((root, list)) })
+            std.sync.Shared.with_mutex(mail, { mut m => m.read.push((root, list)) })
             ring(ready)
         },
     }
-    std.sync.Shared.release_mutex(move mail)
+    release_diaries(move mail)
+}
+priv fn release_diaries(move mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m => let DiaryMail { left, .. } = move m; strata.sys.join_left(move left) })
 }
 priv fn read_diary(root: [u8], file: [u8]) -> Vec<Visited> needs { strata.sys.Sys } {
     let d: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -209,7 +217,7 @@ pub fn History.volumes(mut h: History, roots: Vec<Vec<u8>>) needs { strata.sys.S
 /// Takes what was read, and saves what is due.
 pub fn History.take(mut h: History, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
     hush(h.ready)
-    let come = std.sync.Shared.with_mutex(h.mail, { mut m => std.mem.take(mut m) })
+    let come = std.sync.Shared.with_mutex(h.mail, { mut m => std.mem.take(mut m.read) })
     for (root, list) in move come {
         for d in mut h.diaries {
             if d.root != root || d.loaded { continue }
@@ -238,17 +246,24 @@ priv fn History.save(mut h: History, i: u64) needs { strata.sys.Sys, std.sys.Thr
     h.work(h.diaries[i].root.clone(), .Some(h.diaries[i].visits.clone()))
 }
 
-/// Saves what isn't saved yet.
+/// Whether the thread that reads or saves has ended by then.
+priv fn History.ended(mut h: History, by: i64) -> bool needs { strata.sys.Sys } {
+    while h.thread.view_linear().any(|t| !t.is_finished()) { if strata.sys.now_ms() >= by { return false }; nap(2) }
+    h.wait()
+    true
+}
+/// Saves what isn't saved yet, unless a disk takes too long for it.
 pub fn History.close(move h: History) needs { strata.sys.Sys, std.sys.Threads } {
     let all = h
-    all.wait()
-    all.take(std.i64.MIN)
-    for i in 0..all.diaries.len() { if all.diaries[i].loaded && all.diaries[i].due != std.i64.MAX { all.save(i) } }
-    all.wait()
+    let by = strata.sys.now_ms() + 2000
+    if all.ended(by) { all.take(std.i64.MIN) }
+    for i in 0..all.diaries.len() { if all.diaries[i].loaded && all.diaries[i].due != std.i64.MAX && all.ended(by) { all.save(i) } }
+    let ended = all.ended(by)
     let History { mail, ready, thread, .. } = move all
+    while true { let t = thread.pop_linear() catch { _ => break }; std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
     thread.drain_with({ move t => t.join() })
-    std.sync.Shared.release_mutex(move mail)
-    let _ = strata.sys.Sys.close(ready)
+    release_diaries(move mail)
+    if ended { let _ = strata.sys.Sys.close(ready) }
 }
 
 /// The visited folders for a text, the most and latest visited first. `skip` is the one that is open.

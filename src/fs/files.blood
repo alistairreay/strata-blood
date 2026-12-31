@@ -469,22 +469,27 @@ priv fn Job.finish(move j: Job) {
     std.sync.Shared.release_atomic(move stop)
 }
 
-/// Ends all work. A thread that waits for a disk is left behind, except for a change to the pinned
-/// folders.
-pub fn Files.close(move f: Files) needs { strata.sys.Sys } {
-    let Files { mail, ready, jobs, watcher, mount_file, mount_poll, activity, edits, editing, .. } = move f
+/// How long the end waits for changes to the pinned folders.
+priv const PINS_WAIT: i64 = 10_000
+
+/// Ends all work, but first makes the changes to the pinned folders that were asked for. A thread that
+/// waits for a disk is left behind.
+pub fn Files.close(move f: Files) needs { strata.sys.Sys, std.sys.Threads } {
+    let all = f
+    let late = strata.sys.now_ms() + PINS_WAIT
+    while all.editing != 0 && strata.sys.now_ms() < late { let _ = strata.sys.wait(all.ready, 20, strata.sys.POLLIN); let _ = all.take(strata.sys.now_ms()) }
+    let Files { mail, ready, jobs, watcher, mount_file, mount_poll, activity, .. } = move all
     for i in 0..jobs.len_linear() { std.sync.Shared.with(jobs[i].stop, { a => a.store(1, .Relaxed) }) }
     let end = strata.sys.now_ms() + 300
     while true {
         let j = jobs.pop_linear() catch { _ => break }
-        while j.id != editing && !j.thread.is_finished() && strata.sys.now_ms() < end { let _ = strata.sys.wait(ready, 5, strata.sys.POLLIN); hush(ready) }
-        if j.id == editing || j.thread.is_finished() { j.finish(); continue }
+        while !j.thread.is_finished() && strata.sys.now_ms() < end { let _ = strata.sys.wait(ready, 5, strata.sys.POLLIN); hush(ready) }
+        if j.thread.is_finished() { j.finish(); continue }
         let Job { thread, stop, .. } = move j
         std.sync.Shared.release_atomic(move stop)
         std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move thread) })
     }
     jobs.drain_with({ move j => j.finish() })
-    for e in edits { let _ = update_pins(pins_file(), e.1) }
     for fd in [mount_file, mount_poll] { if fd >= 0 { let _ = strata.sys.Sys.close(fd) } }
     watcher.close()
     activity.release()
