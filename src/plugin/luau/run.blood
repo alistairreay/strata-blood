@@ -1,0 +1,1290 @@
+/// The interpreter's loop, calls, errors and metamethods.
+///
+/// A function of ours gets the place `s` of itself on the stack and the number `n` of arguments
+/// behind it; it writes its results from `s` on and returns how many. `pcall` and `xpcall` are
+/// frames of their own and coroutines have stacks of their own, so a script can yield from
+/// anywhere but a metamethod or a callback.
+namespace strata.plugin.luau
+
+priv const MAX_FRAMES: u64 = 20_000
+priv const MAX_STACK: u64 = 1_000_000
+priv const MAX_NEST: u32 = 200
+/// Free places behind the arguments of a function of ours.
+priv const ROOM: u64 = 64
+/// Loops and calls between two looks at the clock.
+priv const FUEL: i64 = 4096
+
+/// Numbers of the words in `Vm.words`.
+priv const W_MODE: u64 = 0
+priv const W_INDEX: u64 = 1
+priv const W_NEWINDEX: u64 = 2
+priv const W_CALL: u64 = 3
+priv const W_ITER: u64 = 4
+priv const W_LEN: u64 = 5
+priv const W_EQ: u64 = 6
+priv const W_LT: u64 = 7
+priv const W_LE: u64 = 8
+priv const W_CONCAT: u64 = 9
+/// The operations of numbers follow in the order of `B_ADD` and so on.
+priv const W_ADD: u64 = 10
+priv const W_UNM: u64 = 17
+priv const W_TOSTRING: u64 = 18
+priv const W_METATABLE: u64 = 19
+priv const WORDS: [str; 20] = [
+    "__mode", "__index", "__newindex", "__call", "__iter", "__len", "__eq", "__lt", "__le", "__concat",
+    "__add", "__sub", "__mul", "__div", "__idiv", "__mod", "__pow", "__unm", "__tostring", "__metatable",
+]
+
+// Functions of ours that the loop itself knows.
+priv const N_NEXT: u64 = 0
+priv const N_IPAIRS_STEP: u64 = 1
+priv const N_PCALL: u64 = 2
+priv const N_XPCALL: u64 = 3
+
+fn Vm.word(vm: Vm, w: u64) -> u64 { of_str(vm.words[w]) }
+
+/// The name of the kind of a value.
+pub fn kind_name(v: u64) -> str {
+    if is_num(v) { return "number" }
+    match v >> 48 {
+        0xfff9 => if v == NIL { "nil" } else { "boolean" },
+        0xfffa => "string",
+        0xfffb => "table",
+        0xfffc | 0xfffd => "function",
+        _ => {
+            match v & TAG2 {
+                BUFFER => "buffer",
+                THREAD => "thread",
+                VECTOR => "vector",
+                _ => "userdata",
+            }
+        },
+    }
+}
+
+/// `file:line: ` of the script function `level` calls up, or nothing.
+fn Vm.place(vm: Vm, level: u64) -> str {
+    if level == 0 || level > vm.frames.len() { return "" }
+    let f = vm.frames[vm.frames.len() - level]
+    if f.kind != PLAIN { return "" }
+    let p = vm.prog.protos[vm.funcs[f.cl.to_u64()].proto.to_u64()]
+    let line = vm.prog.line_at(if f.pc > 0 { f.pc.to_u64() - 1 } else { 0 })
+    "${std.bytes.to_str_lossy(vm.strs.get(p.source))}:$line: "
+}
+
+/// An error of the script, with where it is.
+pub fn Vm.error(mut vm: Vm, move text: str) -> Throw {
+    let full = "${vm.place(1)}$text"
+    vm.thrown = vm.string(full)
+    .Lua
+}
+
+/// Notes the calls that led to an error nobody catches.
+fn Vm.note_trace(mut vm: Vm) {
+    if vm.trace.len() > 0 { return }
+    let out = ""
+    let i = vm.frames.len()
+    let count = 0
+    while i > 0 && count < 24 {
+        i -= 1
+        let f = vm.frames[i]
+        if f.kind != PLAIN { continue }
+        let p = vm.prog.protos[vm.funcs[f.cl.to_u64()].proto.to_u64()]
+        let line = vm.prog.line_at(if f.pc > 0 { f.pc.to_u64() - 1 } else { 0 })
+        out = "$out${std.bytes.to_str_lossy(vm.strs.get(p.source))}:$line"
+        if p.name != NAMELESS { out = "$out function ${std.bytes.to_str_lossy(vm.strs.get(p.name))}" }
+        out = "$out\n"
+        count += 1
+    }
+    vm.trace = out
+}
+
+/// Looks at the clock and at whether the work is still wanted.
+@cold
+pub fn Vm.tick(mut vm: Vm) needs { strata.sys.Sys } fails { Throw } {
+    vm.fuel = FUEL
+    let now = std.perf.now_ns()
+    if vm.budget.until != 0 && now >= vm.budget.until {
+        vm.stopped = .TimedOut { ms: vm.budget.ms }
+        fail .Abort
+    }
+    if vm.budget.wall != 0 && now >= vm.budget.wall {
+        vm.stopped = .TimedOut { ms: vm.budget.wall_ms }
+        fail .Abort
+    }
+    if vm.budget.cancel >= 0 && strata.sys.is_readable(vm.budget.cancel) {
+        vm.stopped = .Cancelled
+        fail .Abort
+    }
+}
+
+/// Collects garbage; an error when what is left is too much.
+@cold
+fn Vm.clean(mut vm: Vm) fails { Throw } {
+    vm.collect()
+    if vm.used() > vm.limit { fail vm.no_memory() }
+}
+fn Vm.no_memory(mut vm: Vm) -> Throw {
+    vm.starved = true
+    vm.thrown = vm.string("not enough memory")
+    .Lua
+}
+
+/// Makes sure that `n` more bytes are allowed. May collect garbage, so whoever calls this holds
+/// nothing that is not on the stack.
+pub fn Vm.room(mut vm: Vm, n: u64) fails { Throw } {
+    if n < (1 << 16) && vm.used() + n < vm.collect_at { return }
+    if n > vm.limit { fail vm.no_memory() }
+    if vm.used() + n > vm.limit {
+        vm.collect()
+        if vm.used() + n > vm.limit { fail vm.no_memory() }
+    }
+}
+
+/// Makes the stack at least `need` places long.
+@cold
+pub fn Vm.grow(mut vm: Vm, need: u64) fails { Throw } {
+    if need <= vm.stack.len() { return }
+    if need > MAX_STACK { fail vm.error("stack overflow") }
+    let size = std.num.min(std.num.max(need, vm.stack.len() * 2), MAX_STACK)
+    vm.bytes += (size - vm.stack.len()) * 8
+    vm.stack.resize(size, NIL)
+}
+
+/// Results lie from `s` on, `n` of them; the caller wants `want`.
+@inline
+fn Vm.deliver(mut vm: Vm, s: u64, n: u64, want: u32) {
+    if want == MANY {
+        vm.top = s + n
+        return
+    }
+    let w = want.to_u64()
+    let k = n
+    while k < w {
+        vm.stack[s + k] = NIL
+        k += 1
+    }
+    vm.top = s + w
+}
+
+/// The function called by `pcall` frames has returned: ends those above `depth`. True when nothing
+/// is left to run above it.
+fn Vm.finish(mut vm: Vm, depth: u64) -> bool {
+    while vm.frames.len() > depth {
+        let f = vm.frames[vm.frames.len() - 1]
+        if f.kind == PLAIN { return false }
+        let _ = vm.frames.try_pop()
+        let s = f.ret.to_u64()
+        vm.stack[s] = TRUE
+        vm.deliver(s, vm.top - s, f.want)
+    }
+    true
+}
+
+/// Starts function `cl` of a script, which lies at `s` with `n` arguments.
+fn Vm.push_frame(mut vm: Vm, cl: u64, s: u64, n: u64, want: u32) fails { Throw } {
+    let p = vm.prog.protos[vm.funcs[cl].proto.to_u64()]
+    let params = p.params.to_u64()
+    let base = s + 1
+    let extra: u64 = 0
+    if p.vararg { base += n }
+    if base + p.stack.to_u64() + ROOM > vm.stack.len() { vm.grow(base + p.stack.to_u64() + ROOM)? }
+    if vm.frames.len() >= MAX_FRAMES && (vm.frames.len() >= MAX_FRAMES + 2000 || vm.nest < 0x1_0000) { fail vm.error("stack overflow") }
+    if p.vararg {
+        let k: u64 = 0
+        while k < n && k < params {
+            vm.stack[base + k] = vm.stack[s + 1 + k]
+            k += 1
+        }
+        if n > params { extra = n - params }
+    }
+    let k = n
+    while k < params {
+        vm.stack[base + k] = NIL
+        k += 1
+    }
+    vm.frames.push(Frame { pc: p.code, cl: cl.to_u32(), base: base.to_u32(), ret: s.to_u32(), want, extra: extra.to_u32(), kind: PLAIN })
+}
+
+/// Calls what lies at `s` with `n` arguments. True when a function of a script is now to run;
+/// otherwise the results are there.
+fn Vm.enter(mut vm: Vm, s: u64, n: u64, want: u32) -> bool needs { strata.sys.Sys } fails { Throw } {
+    let depth = vm.frames.len()
+    let at = s
+    let count = n
+    let w = want
+    while true {
+        let f = vm.stack[at]
+        if (f & TAG) == FUNC && vm.funcs[ix(f)].proto < OURS {
+            vm.push_frame(ix(f), at, count, w)?
+            return true
+        }
+        if at + count + ROOM > vm.stack.len() { vm.grow(at + count + ROOM)? }
+        vm.top = at + 1 + count
+        if f == NATIVE | N_PCALL {
+            if count == 0 { fail vm.bad_arg(1, 0, N_PCALL.to_u32(), "") }
+            if vm.frames.len() >= MAX_FRAMES { fail vm.error("stack overflow") }
+            vm.frames.push(Frame { pc: 0, cl: 0, base: at.to_u32(), ret: at.to_u32(), want: w, extra: 0, kind: PCALL })
+            at += 1
+            count -= 1
+            w = MANY
+            continue
+        }
+        if f == NATIVE | N_XPCALL {
+            if count < 2 || !is_func(vm.stack[at + 2]) { fail vm.bad_arg(2, if count < 2 { 0 } else { vm.stack[at + 2] }, N_XPCALL.to_u32(), "function") }
+            if vm.frames.len() >= MAX_FRAMES { fail vm.error("stack overflow") }
+            // The handler takes our place, and the arguments move next to their function.
+            vm.stack[at] = vm.stack[at + 2]
+            for k in 2..count { vm.stack[at + k] = vm.stack[at + k + 1] }
+            vm.frames.push(Frame { pc: 0, cl: 0, base: at.to_u32(), ret: at.to_u32(), want: w, extra: 0, kind: XPCALL })
+            at += 1
+            count -= 2
+            w = MANY
+            continue
+        }
+        if (f & TAG) == NATIVE || (f & TAG) == FUNC {
+            let which = if (f & TAG) == NATIVE { id(f) } else { vm.funcs[ix(f)].proto - OURS }
+            let r = vm.native(which, at, count, w)?
+            vm.deliver(at, r, w)
+            let _ = vm.finish(depth)
+            return false
+        }
+        let h = vm.event(f, W_CALL)
+        if h == NIL { fail vm.error("attempt to call a ${kind_name(f)} value") }
+        let k = at + count + 1
+        while k > at {
+            vm.stack[k] = vm.stack[k - 1]
+            k -= 1
+        }
+        vm.stack[at] = h
+        count += 1
+    }
+    false
+}
+
+/// Runs the frames above `depth` to their end. With `begin`, first calls what lies at `s`.
+fn Vm.execute(mut vm: Vm, depth: u64, s: u64, n: u64, want: u32, begin: bool) needs { strata.sys.Sys } fails { Throw } {
+    let fresh = begin
+    while true {
+        let how = vm.attempt(depth, s, n, want, fresh)
+        fresh = false
+        let .Some(t) = how else { return }
+        if t == .Yield { fail .Yield }
+        let i = vm.frames.len()
+        if t == .Lua {
+            while i > depth && vm.frames[i - 1].kind == PLAIN { i -= 1 }
+        }
+        if t == .Abort || i == depth {
+            if t == .Lua && !vm.is_guarded() { vm.note_trace() }
+            vm.frames.truncate(depth)
+            fail t
+        }
+        let f = vm.frames[i - 1]
+        let r = f.ret.to_u64()
+        vm.starved = false
+        if f.kind == XPCALL {
+            // The handler runs while the calls are still there, with a little more room.
+            let at = vm.extent()
+            let old = vm.nest
+            vm.nest += 0x1_0000
+            let v = vm.thrown
+            let answer = vm.handle(vm.stack[r], v, at) catch {
+                .Lua => vm.string("error in error handling"),
+                .Yield => vm.string("attempt to yield across metamethod/C-call boundary"),
+                .Abort => {
+                    vm.nest = old
+                    vm.frames.truncate(depth)
+                    fail .Abort
+                },
+            }
+            vm.nest = old
+            vm.thrown = answer
+        }
+        vm.frames.truncate(i - 1)
+        vm.stack[r] = FALSE
+        vm.stack[r + 1] = vm.thrown
+        vm.thrown = NIL
+        vm.deliver(r, 2, f.want)
+        if vm.finish(depth) { return }
+    }
+}
+
+fn Vm.handle(mut vm: Vm, h: u64, v: u64, at: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    if at + ROOM > vm.stack.len() { vm.stack.resize(at + ROOM, NIL) }
+    if vm.nest > 0x4_0000 { fail .Lua }
+    vm.stack[at] = h
+    vm.stack[at + 1] = v
+    vm.call_at(at, 1, 1)?
+    vm.stack[at]
+}
+
+fn Vm.is_guarded(vm: Vm) -> bool {
+    for i in 0..vm.frames.len() { if vm.frames[i].kind != PLAIN { return true } }
+    vm.current != 0
+}
+
+fn Vm.attempt(mut vm: Vm, depth: u64, s: u64, n: u64, want: u32, begin: bool) -> Option<Throw> needs { strata.sys.Sys } {
+    if begin {
+        let more = vm.enter(s, n, want) catch { t => return .Some(t) }
+        if !more { return .None }
+    }
+    vm.interpret(depth) catch { t => return .Some(t) }
+    .None
+}
+
+/// Calls what lies at `s` of the stack from a function of ours, and returns when it is done.
+pub fn Vm.call_at(mut vm: Vm, s: u64, n: u64, want: u32) needs { strata.sys.Sys } fails { Throw } {
+    if (vm.nest & 0xffff) >= MAX_NEST { fail vm.error("C stack overflow") }
+    vm.nest += 1
+    let depth = vm.frames.len()
+    let how: Option<Throw> = .None
+    vm.execute(depth, s, n, want, true) catch { t => { how = .Some(t) } }
+    vm.nest -= 1
+    if how is .Some(t) { fail t }
+}
+
+/// Calls `f` and returns its first result. Everything on the stack stays as it is.
+pub fn Vm.call(mut vm: Vm, f: u64, args: [u64]) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    let top = vm.top
+    let s = vm.extent()
+    if s + args.len() + ROOM > vm.stack.len() { vm.grow(s + args.len() + ROOM)? }
+    vm.stack[s] = f
+    for i in 0..args.len() { vm.stack[s + 1 + i] = args[i] }
+    vm.call_at(s, args.len(), 1)?
+    vm.top = top
+    vm.stack[s]
+}
+
+/// The number of the metatable + 1.
+@inline
+fn Vm.meta_of(vm: Vm, v: u64) -> u32 {
+    if is_table(v) { return vm.tabs[ix(v)].meta }
+    if is_str(v) { return vm.string_meta }
+    if (v & TAG2) == PROXY { return vm.proxies[ix(v)].meta }
+    if (v & TAG2) == VECTOR { return vm.vector_meta }
+    0
+}
+
+/// The metamethod `w` of a value, or nil.
+fn Vm.event(vm: Vm, v: u64, w: u64) -> u64 {
+    let m = vm.meta_of(v)
+    if m == 0 { return NIL }
+    vm.tabs[m.to_u64() - 1].at(vm.word(w))
+}
+
+fn Vm.index_error(mut vm: Vm, o: u64, key: u64) -> Throw {
+    if is_str(key) { return vm.error("attempt to index ${kind_name(o)} with '${std.bytes.to_str_lossy(vm.strs.get(id(key)))}'") }
+    vm.error("attempt to index ${kind_name(o)} with ${kind_name(key)}")
+}
+
+/// `o[key]` with everything that a metatable can do.
+pub fn Vm.index(mut vm: Vm, o: u64, key: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    let at = o
+    for _ in 0..100 {
+        if is_table(at) {
+            let v = vm.tabs[ix(at)].get(key)
+            if v != NIL || vm.tabs[ix(at)].meta == 0 { return v }
+        } else if (at & TAG2) == VECTOR && is_str(key) {
+            let v = vm.vectors[ix(at)]
+            match vm.strs.get(id(key)) {
+                "x" | "X" => { return of_any_num(v.x.to_f64()) },
+                "y" | "Y" => { return of_any_num(v.y.to_f64()) },
+                "z" | "Z" => { return of_any_num(v.z.to_f64()) },
+                _ => {},
+            }
+        }
+        let h = vm.event(at, W_INDEX)
+        if h == NIL {
+            if is_table(at) { return NIL }
+            fail vm.index_error(at, key)
+        }
+        if is_func(h) { return vm.call(h, [at, key])? }
+        at = h
+    }
+    fail vm.error("'__index' chain too long; possible loop")
+}
+
+/// `o[key] = val`
+pub fn Vm.set_index(mut vm: Vm, o: u64, key: u64, val: u64) needs { strata.sys.Sys } fails { Throw } {
+    let at = o
+    for _ in 0..100 {
+        let h = NIL
+        if is_table(at) {
+            let t = ix(at)
+            if vm.tabs[t].meta != 0 && vm.tabs[t].get(key) == NIL { h = vm.event(at, W_NEWINDEX) }
+            if h == NIL {
+                if vm.tabs[t].readonly { fail vm.error("attempt to modify a readonly table") }
+                if key == NIL { fail vm.error("table index is nil") }
+                if is_num(key) && num(key) != num(key) { fail vm.error("table index is NaN") }
+                vm.set_raw(id(at), key, val)
+                return
+            }
+        } else {
+            h = vm.event(at, W_NEWINDEX)
+            if h == NIL { fail vm.index_error(at, key) }
+        }
+        if is_func(h) {
+            let _ = vm.call(h, [at, key, val])?
+            return
+        }
+        at = h
+    }
+    fail vm.error("'__newindex' chain too long; possible loop")
+}
+
+/// A number, or a string that reads as one.
+pub fn Vm.to_number(vm: Vm, v: u64) -> Option<f64> {
+    if is_num(v) { return .Some(num(v)) }
+    if is_str(v) { return read_number(vm.strs.get(id(v)), 10) }
+    .None
+}
+
+/// What metamethod `w` of either value makes of them.
+fn Vm.binary_event(mut vm: Vm, w: u64, a: u64, b: u64) -> Option<u64> needs { strata.sys.Sys } fails { Throw } {
+    let h = vm.event(a, w)
+    if h == NIL { h = vm.event(b, w) }
+    if h == NIL { return .None }
+    .Some(vm.call(h, [a, b])?)
+}
+
+/// Arithmetic on anything but two numbers.
+@cold
+fn Vm.arith(mut vm: Vm, op: u32, a: u64, b: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    let w = W_ADD + op.to_u64()
+    if (a & TAG2) == VECTOR || (b & TAG2) == VECTOR {
+        if vm.vector_arith(op, a, b) is .Some(v) { return v }
+    }
+    if vm.to_number(a) is .Some(x) {
+        if vm.to_number(b) is .Some(y) { return of_any_num(arith(op, x, y)) }
+    }
+    if vm.binary_event(w, a, b)? is .Some(v) { return v }
+    let name = WORDS[w][2..]
+    let ka = kind_name(a)
+    let kb = kind_name(b)
+    if ka == kb { fail vm.error("attempt to perform arithmetic ($name) on $ka") }
+    fail vm.error("attempt to perform arithmetic ($name) on $ka and $kb")
+}
+
+fn Vm.vector_arith(mut vm: Vm, op: u32, a: u64, b: u64) -> Option<u64> {
+    if op > 4 { return .None }
+    let whole = Vector { x: 0.0, y: 0.0, z: 0.0, state: 0 }
+    let x = whole
+    let y = whole
+    if (a & TAG2) == VECTOR { x = vm.vectors[ix(a)] } else {
+        if !is_num(a) || op == 0 || op == 1 { return .None }
+        let n = num(a).to_f32()
+        x = Vector { x: n, y: n, z: n, state: 0 }
+    }
+    if (b & TAG2) == VECTOR { y = vm.vectors[ix(b)] } else {
+        if !is_num(b) || op == 0 || op == 1 { return .None }
+        let n = num(b).to_f32()
+        y = Vector { x: n, y: n, z: n, state: 0 }
+    }
+    .Some(vm.new_vector(single(op, x.x, y.x), single(op, x.y, y.y), single(op, x.z, y.z)))
+}
+priv fn single(op: u32, a: f32, b: f32) -> f32 {
+    match op { 0 => a + b, 1 => a - b, 2 => a * b, 3 => a / b, _ => std.f64.floor((a / b).to_f64()).to_f32() }
+}
+
+@cold
+fn Vm.negate(mut vm: Vm, v: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    if vm.to_number(v) is .Some(x) { return of_any_num(-x) }
+    if (v & TAG2) == VECTOR {
+        let a = vm.vectors[ix(v)]
+        return vm.new_vector(-a.x, -a.y, -a.z)
+    }
+    if vm.binary_event(W_UNM, v, v)? is .Some(r) { return r }
+    fail vm.error("attempt to perform arithmetic (unm) on ${kind_name(v)}")
+}
+
+pub fn Vm.length(mut vm: Vm, v: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    if is_str(v) { return of_int(vm.strs.len(id(v))) }
+    let h = vm.event(v, W_LEN)
+    if h == NIL {
+        if is_table(v) { return of_int(vm.tabs[ix(v)].list.len()) }
+        fail vm.error("attempt to get length of a ${kind_name(v)} value")
+    }
+    let n = vm.call(h, [v])?
+    if !is_num(n) { fail vm.error("'__len' must return a number") }
+    n
+}
+
+/// Equal without metamethods.
+@inline
+pub fn same(a: u64, b: u64) -> bool {
+    if is_num(a) { return is_num(b) && num(a) == num(b) }
+    a == b
+}
+
+pub fn Vm.equal(mut vm: Vm, a: u64, b: u64) -> bool needs { strata.sys.Sys } fails { Throw } {
+    if same(a, b) { return true }
+    if a < TABLE || b < TABLE { return false }
+    if is_table(a) != is_table(b) || (a & TAG2) == VECTOR { return false }
+    let h = vm.event(a, W_EQ)
+    if h == NIL || vm.event(b, W_EQ) != h { return false }
+    !falsy(vm.call(h, [a, b])?)
+}
+
+/// `a < b`, or `a <= b` with `or_equal`.
+pub fn Vm.less(mut vm: Vm, a: u64, b: u64, or_equal: bool) -> bool needs { strata.sys.Sys } fails { Throw } {
+    if is_num(a) && is_num(b) { return if or_equal { num(a) <= num(b) } else { num(a) < num(b) } }
+    if is_str(a) && is_str(b) {
+        let c = std.bytes.cmp(vm.strs.get(id(a)), vm.strs.get(id(b)))
+        return c == .Less || (or_equal && c == .Equal)
+    }
+    if kind_name(a) == kind_name(b) {
+        let w = if or_equal { W_LE } else { W_LT }
+        let h = vm.event(a, w)
+        if h != NIL && vm.event(b, w) == h { return !falsy(vm.call(h, [a, b])?) }
+        if or_equal {
+            h = vm.event(b, W_LT)
+            if h != NIL && vm.event(a, W_LT) == h { return falsy(vm.call(h, [b, a])?) }
+        }
+    }
+    fail vm.error("attempt to compare ${kind_name(a)} ${if or_equal { "<=" } else { "<" }} ${kind_name(b)}")
+}
+
+/// Appends a string or number to the bytes of the strings; false when it is neither.
+fn Vm.append(mut vm: Vm, v: u64) -> bool {
+    if is_str(v) {
+        let e = vm.strs.all[ix(v)]
+        vm.strs.copy_up(e.at.to_u64(), e.len.to_u64())
+        return true
+    }
+    if is_num(v) {
+        push_num(mut vm.strs.bytes, num(v))
+        return true
+    }
+    false
+}
+
+/// `..` over `n` values from `s` on.
+fn Vm.concat(mut vm: Vm, s: u64, n: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    let count = n
+    let last = vm.stack[s + n - 1]
+    count -= 1
+    while count > 0 {
+        // As many as possible in one go, from the right.
+        let run: u64 = 0
+        let total: u64 = 0
+        if is_str(last) || is_num(last) {
+            if is_str(last) { total = vm.strs.len(id(last)) }
+            while run < count {
+                let v = vm.stack[s + count - 1 - run]
+                if is_str(v) { total += vm.strs.len(id(v)) } else if !is_num(v) { break }
+                run += 1
+            }
+        }
+        if run > 0 {
+            if total > (1 << 14) {
+                vm.stack[s + count] = last
+                vm.room(total)?
+            }
+            let at = vm.strs.bytes.len()
+            for k in 0..run { let _ = vm.append(vm.stack[s + count - run + k]) }
+            let _ = vm.append(last)
+            last = of_str(vm.strs.close(at))
+            count -= run
+            continue
+        }
+        let v = vm.stack[s + count - 1]
+        if vm.binary_event(W_CONCAT, v, last)? is .Some(r) { last = r } else { fail vm.error("attempt to concatenate ${kind_name(v)} with ${kind_name(last)}") }
+        count -= 1
+    }
+    if is_num(last) && n == 1 { return vm.to_text(last)? }
+    last
+}
+
+/// What `tostring` makes of a value, as a string value.
+pub fn Vm.to_text(mut vm: Vm, v: u64) -> u64 needs { strata.sys.Sys } fails { Throw } {
+    if is_str(v) { return v }
+    let h = vm.event(v, W_TOSTRING)
+    if h != NIL {
+        let r = vm.call(h, [v])?
+        if !is_str(r) { fail vm.error("'__tostring' must return a string") }
+        return r
+    }
+    let at = vm.strs.bytes.len()
+    if is_num(v) { push_num(mut vm.strs.bytes, num(v)) }
+    else if (v & TAG2) == VECTOR {
+        let a = vm.vectors[ix(v)]
+        push_single(mut vm.strs.bytes, a.x)
+        vm.strs.bytes.push_bytes(", ")
+        push_single(mut vm.strs.bytes, a.y)
+        vm.strs.bytes.push_bytes(", ")
+        push_single(mut vm.strs.bytes, a.z)
+    } else if v == NIL { vm.strs.bytes.push_bytes("nil") }
+    else if v == TRUE { vm.strs.bytes.push_bytes("true") }
+    else if v == FALSE { vm.strs.bytes.push_bytes("false") }
+    else {
+        // No address of anything, but different for everything.
+        vm.strs.bytes.push_bytes(kind_name(v))
+        vm.strs.bytes.push_bytes(": 0x")
+        let shown = mix(v) & 0xffff_ffff_ffff
+        for k in 0..12u64 { vm.strs.bytes.push("0123456789abcdef"[(shown >> (44 - k * 4)) & 15]) }
+        let _ = k_unused()
+    }
+    of_str(vm.strs.close(at))
+}
+priv fn k_unused() -> bool { true }
+
+/// Prepares `for ... in` at `s`: what to call or walk, its state, and where it is.
+fn Vm.begin_walk(mut vm: Vm, s: u64) needs { strata.sys.Sys } fails { Throw } {
+    let f = vm.stack[s]
+    if is_func(f) {
+        // `pairs` and `ipairs` without calls.
+        if is_table(vm.stack[s + 1]) {
+            if f == NATIVE | N_NEXT && vm.stack[s + 2] == NIL {
+                vm.stack[s] = WALK
+                vm.stack[s + 2] = 0
+            } else if f == NATIVE | N_IPAIRS_STEP && vm.stack[s + 2] == 0 {
+                vm.stack[s] = COUNT
+            }
+        }
+        return
+    }
+    let h = vm.event(f, W_ITER)
+    if h != NIL {
+        let at = vm.extent()
+        if at + ROOM > vm.stack.len() { vm.grow(at + ROOM)? }
+        vm.stack[at] = h
+        vm.stack[at + 1] = f
+        vm.call_at(at, 1, 3)?
+        for k in 0..3u64 { vm.stack[s + k] = vm.stack[at + k] }
+        if vm.stack[s] == NIL { fail vm.error("attempt to call a nil value") }
+        return
+    }
+    if vm.event(f, W_CALL) != NIL { return }
+    if !is_table(f) { fail vm.error("attempt to iterate over a ${kind_name(f)} value") }
+    vm.stack[s] = WALK
+    vm.stack[s + 1] = f
+    vm.stack[s + 2] = 0
+}
+
+fn Vm.for_number(mut vm: Vm, s: u64, what: str) needs { strata.sys.Sys } fails { Throw } {
+    let v = vm.stack[s]
+    let .Some(x) = vm.to_number(v) else { fail vm.error("invalid 'for' $what (number expected, got ${kind_name(v)})") }
+    vm.stack[s] = of_any_num(x)
+}
+
+/// Runs the frame on top until those above `depth` have returned.
+@overflow(wrap)
+fn Vm.interpret(mut vm: Vm, depth: u64) needs { strata.sys.Sys } fails { Throw } {
+    while true {
+        let level = vm.frames.len() - 1
+        let frame = vm.frames[level]
+        let pc = frame.pc.to_u64()
+        let base = frame.base.to_u64()
+        let cl = frame.cl.to_u64()
+        while true {
+            let i = vm.prog.code[pc]
+            pc += 1
+            let a = base + ((i >> 8) & 255)
+            match i & 255 {
+                O_MOVE => { vm.stack[a] = vm.stack[base + ((i >> 16) & 255)] },
+                O_LOADK => { vm.stack[a] = vm.prog.consts[i >> 32] },
+                O_LOADNIL => { for k in 0..((i >> 16) & 255) { vm.stack[a + k] = NIL } },
+                O_GETUP => { vm.stack[a] = vm.funcs[cl].ups[(i >> 16) & 255] },
+                O_GETUPCELL => { vm.stack[a] = vm.cells[ix(vm.funcs[cl].ups[(i >> 16) & 255])].val },
+                O_SETUPCELL => { vm.cells[ix(vm.funcs[cl].ups[(i >> 16) & 255])].val = vm.stack[a] },
+                O_NEWCELL => {
+                    vm.stack[a] = vm.new_cell(vm.stack[base + ((i >> 16) & 255)])
+                    if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                },
+                O_GETCELL => { vm.stack[a] = vm.cells[ix(vm.stack[base + ((i >> 16) & 255)])].val },
+                O_SETCELL => { vm.cells[ix(vm.stack[base + ((i >> 16) & 255)])].val = vm.stack[a] },
+                O_GETGLOBAL => {
+                    let key = vm.prog.consts[i >> 32]
+                    let g = vm.globals.to_u64()
+                    let p = if vm.tabs[g].nodes.len() == 0 { NONE } else { vm.tabs[g].find(key) }
+                    if p != NONE && vm.tabs[g].nodes[p].val != NIL {
+                        vm.stack[a] = vm.tabs[g].nodes[p].val
+                    } else {
+                        let l = vm.library.to_u64()
+                        let h = (i >> 24) & 255
+                        if h < vm.tabs[l].nodes.len() && vm.tabs[l].nodes[h].key == key {
+                            vm.stack[a] = vm.tabs[l].nodes[h].val
+                        } else {
+                            p = vm.tabs[l].find(key)
+                            if p == NONE { vm.stack[a] = NIL } else {
+                                vm.stack[a] = vm.tabs[l].nodes[p].val
+                                if p < 256 { vm.prog.code[pc - 1] = (i & 0xffff_ffff_00ff_ffff) | (p << 24) }
+                            }
+                        }
+                    }
+                },
+                O_SETGLOBAL => { vm.set_raw(vm.globals, vm.prog.consts[i >> 32], vm.stack[a]) },
+                O_GETFIELD => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let key = vm.prog.consts[i >> 32]
+                    if is_table(o) {
+                        let t = ix(o)
+                        let h = (i >> 24) & 255
+                        let v = NIL
+                        if h < vm.tabs[t].nodes.len() && vm.tabs[t].nodes[h].key == key { v = vm.tabs[t].nodes[h].val } else {
+                            let p = vm.tabs[t].find(key)
+                            if p != NONE {
+                                v = vm.tabs[t].nodes[p].val
+                                if p < 256 { vm.prog.code[pc - 1] = (i & 0xffff_ffff_00ff_ffff) | (p << 24) }
+                            }
+                        }
+                        if v != NIL || vm.tabs[t].meta == 0 {
+                            vm.stack[a] = v
+                            continue
+                        }
+                    }
+                    vm.frames[level].pc = pc.to_u32()
+                    let v = vm.index(o, key)?
+                    vm.stack[a] = v
+                },
+                O_SETFIELD => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let key = vm.prog.consts[i >> 32]
+                    let v = vm.stack[a]
+                    if is_table(o) {
+                        let t = ix(o)
+                        if !vm.tabs[t].readonly {
+                            let h = (i >> 24) & 255
+                            if h < vm.tabs[t].nodes.len() && vm.tabs[t].nodes[h].key == key && vm.tabs[t].nodes[h].val != NIL {
+                                vm.tabs[t].nodes[h].val = v
+                                continue
+                            }
+                            let p = vm.tabs[t].find(key)
+                            if p != NONE && vm.tabs[t].nodes[p].val != NIL {
+                                vm.tabs[t].nodes[p].val = v
+                                if p < 256 { vm.prog.code[pc - 1] = (i & 0xffff_ffff_00ff_ffff) | (p << 24) }
+                                continue
+                            }
+                            if vm.tabs[t].meta == 0 {
+                                vm.bytes += vm.tabs[t].put_node(key, v)
+                                if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                                continue
+                            }
+                        }
+                    }
+                    vm.frames[level].pc = pc.to_u32()
+                    vm.set_index(o, key, v)?
+                },
+                O_GETINDEX => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let key = vm.stack[base + ((i >> 24) & 255)]
+                    if is_table(o) {
+                        let t = ix(o)
+                        let v = NIL
+                        if is_num(key) {
+                            let n = num(key)
+                            let q = n.to_i32()
+                            let p = (q.to_u32() - 1).to_u64()
+                            if p < vm.tabs[t].list.len() && q.to_f64() == n { v = vm.tabs[t].list[p] } else { v = vm.tabs[t].get(key) }
+                        } else { v = vm.tabs[t].at(key) }
+                        if v != NIL || vm.tabs[t].meta == 0 {
+                            vm.stack[a] = v
+                            continue
+                        }
+                    }
+                    vm.frames[level].pc = pc.to_u32()
+                    let v = vm.index(o, key)?
+                    vm.stack[a] = v
+                },
+                O_SETINDEX => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let key = vm.stack[base + ((i >> 24) & 255)]
+                    let v = vm.stack[a]
+                    if is_table(o) && is_num(key) && v != NIL {
+                        let t = ix(o)
+                        let n = num(key)
+                        let q = n.to_i32()
+                        let p = (q.to_u32() - 1).to_u64()
+                        if p <= vm.tabs[t].list.len() && q.to_f64() == n && !vm.tabs[t].readonly {
+                            if p < vm.tabs[t].list.len() {
+                                if vm.tabs[t].meta == 0 || vm.tabs[t].list[p] != NIL {
+                                    vm.tabs[t].list[p] = v
+                                    continue
+                                }
+                            } else if vm.tabs[t].meta == 0 {
+                                vm.bytes += vm.tabs[t].push(v)
+                                if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                                continue
+                            }
+                        }
+                    }
+                    vm.frames[level].pc = pc.to_u32()
+                    vm.set_index(o, key, v)?
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_GETN => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let p = (i >> 32) - 1
+                    if is_table(o) && p < vm.tabs[ix(o)].list.len() && vm.tabs[ix(o)].list[p] != NIL {
+                        vm.stack[a] = vm.tabs[ix(o)].list[p]
+                        continue
+                    }
+                    vm.frames[level].pc = pc.to_u32()
+                    let v = vm.index(o, of_int(i >> 32))?
+                    vm.stack[a] = v
+                },
+                O_SETN => {
+                    vm.frames[level].pc = pc.to_u32()
+                    vm.set_index(vm.stack[base + ((i >> 16) & 255)], of_int(i >> 32), vm.stack[a])?
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_SELF => {
+                    let o = vm.stack[base + ((i >> 16) & 255)]
+                    let key = vm.prog.consts[i >> 32]
+                    vm.stack[a + 1] = o
+                    // Most often the method lies in the table itself, or in the `__index` of its
+                    // metatable.
+                    let t = NIL
+                    if is_table(o) { t = o } else if is_str(o) && vm.string_meta != 0 { t = vm.tabs[vm.string_meta.to_u64() - 1].at(vm.word(W_INDEX)) }
+                    let v = NIL
+                    for _ in 0..2 {
+                        if !is_table(t) { break }
+                        let h = (i >> 24) & 255
+                        let k = ix(t)
+                        if h < vm.tabs[k].nodes.len() && vm.tabs[k].nodes[h].key == key { v = vm.tabs[k].nodes[h].val } else {
+                            let p = vm.tabs[k].find(key)
+                            if p != NONE {
+                                v = vm.tabs[k].nodes[p].val
+                                if p < 256 { vm.prog.code[pc - 1] = (i & 0xffff_ffff_00ff_ffff) | (p << 24) }
+                            }
+                        }
+                        if v != NIL || vm.tabs[k].meta == 0 { break }
+                        t = vm.tabs[vm.tabs[k].meta.to_u64() - 1].at(vm.word(W_INDEX))
+                    }
+                    if v == NIL {
+                        vm.frames[level].pc = pc.to_u32()
+                        v = vm.index(o, key)?
+                        if v == NIL { fail vm.error("attempt to call missing method '${std.bytes.to_str_lossy(vm.strs.get(id(key)))}' of ${kind_name(o)}") }
+                    }
+                    vm.stack[a] = v
+                },
+                O_ADD => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(num(x) + num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(0, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_SUB => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(num(x) - num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(1, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_MUL => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(num(x) * num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(2, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_DIV => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(num(x) / num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(3, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_IDIV => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(std.f64.floor(num(x) / num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(4, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_MOD => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_num(modulo(num(x), num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(5, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_POW => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.stack[base + ((i >> 24) & 255)]
+                    if is_num(x) && is_num(y) { vm.stack[a] = of_any_num(power(num(x), num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(6, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_ADDK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(num(x) + num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(0, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_SUBK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(num(x) - num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(1, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_MULK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(num(x) * num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(2, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_DIVK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(num(x) / num(y)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(3, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_IDIVK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(std.f64.floor(num(x) / num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(4, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_MODK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_num(modulo(num(x), num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(5, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_POWK => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    let y = vm.prog.consts[i >> 32]
+                    if is_num(x) { vm.stack[a] = of_any_num(power(num(x), num(y))) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(6, x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_KSUB | O_KMUL | O_KDIV => {
+                    let x = vm.prog.consts[i >> 32]
+                    let y = vm.stack[base + ((i >> 16) & 255)]
+                    let op = (i & 255) - O_KSUB + 1
+                    if is_num(y) {
+                        vm.stack[a] = of_num(if op == 1 { num(x) - num(y) } else if op == 2 { num(x) * num(y) } else { num(x) / num(y) })
+                    } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.arith(op.to_u32(), x, y)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_CONCAT => {
+                    vm.frames[level].pc = pc.to_u32()
+                    let v = vm.concat(base + ((i >> 16) & 255), (i >> 24) & 255)?
+                    vm.stack[a] = v
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_INTERP => {
+                    vm.frames[level].pc = pc.to_u32()
+                    let s = base + ((i >> 16) & 255)
+                    let n = (i >> 24) & 255
+                    let k: u64 = 0
+                    while k < n {
+                        let v = vm.stack[s + k]
+                        if !is_str(v) && !is_num(v) {
+                            let t = vm.to_text(v)?
+                            vm.stack[s + k] = t
+                        }
+                        k += 1
+                    }
+                    let v = if n == 0 { of_str(EMPTY) } else { vm.concat(s, n)? }
+                    vm.stack[a] = v
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_NOT => { vm.stack[a] = of_bool(falsy(vm.stack[base + ((i >> 16) & 255)])) },
+                O_NEG => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    if is_num(x) { vm.stack[a] = of_num(-num(x)) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.negate(x)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_LEN => {
+                    let x = vm.stack[base + ((i >> 16) & 255)]
+                    if is_table(x) && vm.tabs[ix(x)].meta == 0 { vm.stack[a] = of_int(vm.tabs[ix(x)].list.len()) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        let v = vm.length(x)?
+                        vm.stack[a] = v
+                    }
+                },
+                O_JUMP => { pc += far(i) },
+                O_JUMPBACK => {
+                    pc += far(i)
+                    vm.fuel -= 1
+                    if vm.fuel < 0 { vm.frames[level].pc = pc.to_u32(); vm.tick()? }
+                },
+                O_JUMPIF => { if !falsy(vm.stack[a]) { pc += far(i) } },
+                O_JUMPIFNOT => { if falsy(vm.stack[a]) { pc += far(i) } },
+                O_JEQ | O_JNE => {
+                    let x = vm.stack[a]
+                    let y = vm.stack[base + ((i >> 16) & 255)]
+                    let yes = same(x, y)
+                    if !yes && x >= TABLE && y >= TABLE {
+                        vm.frames[level].pc = pc.to_u32()
+                        yes = vm.equal(x, y)?
+                    }
+                    if yes == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JEQK | O_JNEK => {
+                    if same(vm.stack[a], vm.prog.consts[(i >> 16) & 0xffff]) == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JLT | O_JNLT => {
+                    let x = vm.stack[a]
+                    let y = vm.stack[base + ((i >> 16) & 255)]
+                    let yes = false
+                    if is_num(x) && is_num(y) { yes = num(x) < num(y) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        yes = vm.less(x, y, false)?
+                    }
+                    if yes == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JLE | O_JNLE => {
+                    let x = vm.stack[a]
+                    let y = vm.stack[base + ((i >> 16) & 255)]
+                    let yes = false
+                    if is_num(x) && is_num(y) { yes = num(x) <= num(y) } else {
+                        vm.frames[level].pc = pc.to_u32()
+                        yes = vm.less(x, y, true)?
+                    }
+                    if yes == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JLTK | O_JNLTK => {
+                    let x = vm.stack[a]
+                    let y = vm.prog.consts[(i >> 16) & 0xffff]
+                    if !is_num(x) { vm.frames[level].pc = pc.to_u32(); let _ = vm.less(x, y, false)? }
+                    if (num(x) < num(y)) == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JLEK | O_JNLEK => {
+                    let x = vm.stack[a]
+                    let y = vm.prog.consts[(i >> 16) & 0xffff]
+                    if !is_num(x) { vm.frames[level].pc = pc.to_u32(); let _ = vm.less(x, y, true)? }
+                    if (num(x) <= num(y)) == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JGTK | O_JNGTK => {
+                    let x = vm.stack[a]
+                    let y = vm.prog.consts[(i >> 16) & 0xffff]
+                    if !is_num(x) { vm.frames[level].pc = pc.to_u32(); let _ = vm.less(y, x, false)? }
+                    if (num(x) > num(y)) == (i & 1 == 0) { pc += far(i) }
+                },
+                O_JGEK | O_JNGEK => {
+                    let x = vm.stack[a]
+                    let y = vm.prog.consts[(i >> 16) & 0xffff]
+                    if !is_num(x) { vm.frames[level].pc = pc.to_u32(); let _ = vm.less(y, x, true)? }
+                    if (num(x) >= num(y)) == (i & 1 == 0) { pc += far(i) }
+                },
+                O_FALSESKIP => {
+                    vm.stack[a] = FALSE
+                    pc += 1
+                },
+                O_NEWTABLE => {
+                    let t = vm.new_table()
+                    vm.stack[a] = of_table(t)
+                    let fields = (i >> 16) & 255
+                    let items = i >> 32
+                    if fields > 0 { vm.tabs[t.to_u64()].nodes.reserve_exact(fields) }
+                    if items > 0 { vm.tabs[t.to_u64()].list.reserve_exact(items) }
+                    vm.bytes += fields * 16 + items * 8
+                    if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                },
+                O_SETLIST => {
+                    let t = ix(vm.stack[a])
+                    let s = base + ((i >> 16) & 255)
+                    let n = (i >> 24) & 255
+                    if n == OPEN { n = vm.top - s }
+                    vm.put_list(t, s, n, i >> 32)
+                    if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                },
+                O_CLOSURE => {
+                    let p = vm.prog.protos[i >> 32]
+                    let f = vm.new_func((i >> 32).to_u32(), [])
+                    // It may take itself along.
+                    vm.stack[a] = f
+                    if p.ncaps > 0 {
+                        let ups: Vec<u64> = Vec.with_capacity(p.ncaps.to_u64())
+                        for k in 0..p.ncaps {
+                            let c = vm.prog.caps[(p.caps + k).to_u64()].to_u64()
+                            ups.push(if c >= 0x10000 { vm.funcs[cl].ups[c & 0xffff] } else { vm.stack[base + c] })
+                        }
+                        vm.bytes += ups.len() * 8
+                        vm.funcs[ix(f)].ups = ups
+                    }
+                    if vm.used() > vm.collect_at { vm.frames[level].pc = pc.to_u32(); vm.clean()? }
+                },
+                O_CALL => {
+                    let n = (i >> 16) & 255
+                    if n == OPEN { n = vm.top - a - 1 }
+                    let w = (i >> 24) & 255
+                    let want = if w == OPEN { MANY } else { w.to_u32() }
+                    vm.frames[level].pc = pc.to_u32()
+                    vm.fuel -= 1
+                    if vm.fuel < 0 { vm.tick()? }
+                    let f = vm.stack[a]
+                    if (f & TAG) == FUNC && vm.funcs[ix(f)].proto < OURS {
+                        vm.push_frame(ix(f), a, n, want)?
+                        break
+                    }
+                    if vm.enter(a, n, want)? { break }
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_RETURN => {
+                    let n = (i >> 16) & 255
+                    if n == OPEN { n = vm.top - a }
+                    let ret = frame.ret.to_u64()
+                    let _ = vm.frames.try_pop()
+                    if frame.want != MANY && n > frame.want.to_u64() { n = frame.want.to_u64() }
+                    let k: u64 = 0
+                    while k < n {
+                        vm.stack[ret + k] = vm.stack[a + k]
+                        k += 1
+                    }
+                    vm.deliver(ret, n, frame.want)
+                    if vm.frames.len() == depth { return }
+                    if vm.frames[vm.frames.len() - 1].kind != PLAIN && vm.finish(depth) { return }
+                    break
+                },
+                O_VARARG => {
+                    let n = (i >> 16) & 255
+                    let extra = frame.extra.to_u64()
+                    let from = base - extra
+                    let w = n
+                    if n == OPEN {
+                        w = extra
+                        if a + w + ROOM > vm.stack.len() { vm.frames[level].pc = pc.to_u32(); vm.grow(a + w + ROOM)? }
+                        vm.top = a + w
+                    }
+                    let k: u64 = 0
+                    while k < w {
+                        vm.stack[a + k] = if k < extra { vm.stack[from + k] } else { NIL }
+                        k += 1
+                    }
+                },
+                O_FORPREP => {
+                    if !is_num(vm.stack[a]) || !is_num(vm.stack[a + 1]) || !is_num(vm.stack[a + 2]) {
+                        vm.frames[level].pc = pc.to_u32()
+                        vm.for_number(a + 2, "initial value")?
+                        vm.for_number(a, "limit")?
+                        vm.for_number(a + 1, "step")?
+                    }
+                    let limit = num(vm.stack[a])
+                    let at = num(vm.stack[a + 2])
+                    if !(if num(vm.stack[a + 1]) > 0.0 { at <= limit } else { limit <= at }) { pc += far(i) }
+                },
+                O_FORLOOP => {
+                    let limit = num(vm.stack[a])
+                    let step = num(vm.stack[a + 1])
+                    let at = num(vm.stack[a + 2]) + step
+                    vm.stack[a + 2] = of_num(at)
+                    if if step > 0.0 { at <= limit } else { limit <= at } {
+                        pc += far(i)
+                        vm.fuel -= 1
+                        if vm.fuel < 0 { vm.frames[level].pc = pc.to_u32(); vm.tick()? }
+                    }
+                },
+                O_FORGPREP => {
+                    vm.frames[level].pc = pc.to_u32()
+                    vm.begin_walk(a)?
+                    pc += far(i)
+                },
+                O_FORGLOOP => {
+                    let f = vm.stack[a]
+                    let vars = (i >> 16) & 255
+                    vm.fuel -= 1
+                    if vm.fuel < 0 { vm.frames[level].pc = pc.to_u32() - 1; vm.tick()? }
+                    if f == WALK || f == COUNT {
+                        let t = ix(vm.stack[a + 1])
+                        let p = vm.stack[a + 2]
+                        let v = NIL
+                        if p < vm.tabs[t].list.len() { v = vm.tabs[t].list[p] }
+                        if v != NIL {
+                            vm.stack[a + 2] = p + 1
+                            vm.stack[a + 3] = of_int(p + 1)
+                            vm.stack[a + 4] = v
+                        } else {
+                            if f == COUNT {
+                                v = vm.tabs[t].get(of_int(p + 1))
+                                if v == NIL { pc += 1; continue }
+                                vm.stack[a + 2] = p + 1
+                                vm.stack[a + 3] = of_int(p + 1)
+                                vm.stack[a + 4] = v
+                            } else {
+                                let .Some((q, key, val)) = vm.tabs[t].walk(p) else { pc += 1; continue }
+                                vm.stack[a + 2] = q
+                                vm.stack[a + 3] = key
+                                vm.stack[a + 4] = val
+                            }
+                        }
+                        let k: u64 = 2
+                        while k < vars {
+                            vm.stack[a + 3 + k] = NIL
+                            k += 1
+                        }
+                        pc += far(i)
+                        continue
+                    }
+                    vm.stack[a + 3] = f
+                    vm.stack[a + 4] = vm.stack[a + 1]
+                    vm.stack[a + 5] = vm.stack[a + 2]
+                    vm.frames[level].pc = pc.to_u32()
+                    if vm.enter(a + 3, 2, vars.to_u32())? { break }
+                    if vm.used() > vm.collect_at { vm.clean()? }
+                },
+                O_FORGTEST => {
+                    let v = vm.stack[a + 3]
+                    if v != NIL {
+                        vm.stack[a + 2] = v
+                        pc += far(i)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+/// The distance of a jump.
+@inline
+priv fn far(i: u64) -> u64 { (i.to_i64() >> 32).to_u64() }
+
+/// Places `n` values from the stack at `from` and on in a table that is being made.
+fn Vm.put_list(mut vm: Vm, t: u64, s: u64, n: u64, from: u64) {
+    if vm.tabs[t].list.len() + 1 == from && !vm.tabs[t].numbers {
+        let before = vm.tabs[t].list.cap()
+        for k in 0..n { vm.tabs[t].list.push(vm.stack[s + k]) }
+        vm.bytes += (vm.tabs[t].list.cap() - before) * 8
+        if n > 0 && vm.stack[s + n - 1] == NIL { vm.tabs[t].trim() }
+        return
+    }
+    for k in 0..n {
+        let v = vm.stack[s + k]
+        if v != NIL { vm.bytes += vm.tabs[t].set(of_int(from + k), v) }
+    }
+}
