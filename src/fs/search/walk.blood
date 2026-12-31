@@ -1,0 +1,432 @@
+/// Reading the folders for the index. Folders take turns: a branch of the tree that is full of files
+/// doesn't use up what the others may have, and what is near the root comes first.
+namespace strata.fs.search
+
+/// A folder to read.
+pub struct Dir {
+    path: Vec<u8>,
+    root: u16,
+    depth: u8,
+    /// The rules that count in it; see `Rules`.
+    rules: u32,
+    /// Work that was done in its branch before it was found; less comes first.
+    work: u64,
+    turn: u64,
+    /// How many items at a time.
+    batch: u64,
+    /// What the kernel said that wasn't looked at yet.
+    rest: Vec<u8> = [],
+}
+impl Eq for Dir { fn eq(a: Dir, b: Dir) -> bool { a.turn == b.turn } }
+impl Ord for Dir {
+    /// The greatest is read first.
+    fn cmp(a: Dir, b: Dir) -> Ordering {
+        if a.work != b.work { return b.work.cmp(a.work) }
+        if a.depth != b.depth { return b.depth.cmp(a.depth) }
+        b.turn.cmp(a.turn)
+    }
+    fn unordered(_v: Dir) -> bool { false }
+}
+pub struct Branch { dirs: std.BinaryHeap<Dir> = std.BinaryHeap.new() }
+
+/// Folders another thread gives away.
+pub struct Seed { branches: Vec<Branch>, rules: Vec<Rules> }
+
+/// What the threads that read folders for one index share.
+pub struct Crew {
+    seeds: Vec<Seed> = [],
+    /// Threads with work, and those that wait for some.
+    busy: u32 = 0,
+    idle: u32 = 0,
+    /// Folders on servers, each for a thread of its own.
+    far: Vec<Dir> = [],
+    cover: Cover = Cover {},
+    /// Items that were passed on.
+    items: u64 = 0,
+}
+
+/// The way from a thread that reads folders to the board.
+pub linear struct Line {
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    index: u64,
+    /// Wakes the thread that answers.
+    bell: i32,
+    stop: std.sync.Shared<std.sync.Atomic<u32>>,
+    activity: strata.fs.Activity,
+    crew: std.sync.Shared<std.sync.Mutex<Crew>>,
+    /// When something was read last, for whoever waits for a server.
+    heard: std.sync.Shared<std.sync.Atomic<u32>>,
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+}
+pub fn Line.stopped(l: Line) -> bool { std.sync.Shared.with(l.stop, { s => s.load(.Relaxed) }) != 0 }
+pub fn Line.share(l: Line) -> Line {
+    Line { board: l.board.share(), index: l.index, bell: l.bell, stop: l.stop.share(), activity: l.activity.share(), crew: l.crew.share(), heard: std.sync.Shared.new_atomic(0u32), mail: l.mail.share() }
+}
+pub fn Line.release(move l: Line) needs { strata.sys.Sys } {
+    let Line { board, stop, activity, crew, heard, mail, .. } = move l
+    std.sync.Shared.release_atomic(move stop)
+    std.sync.Shared.release_atomic(move heard)
+    std.sync.Shared.release_mutex(move crew)
+    activity.release()
+    release_board(move board)
+    release_mail(move mail)
+}
+
+/// Results come at least so often while folders are read, in milliseconds.
+priv const TELL: i64 = 50
+
+pub struct Walk {
+    scope: Scope,
+    /// The roots without symbolic links.
+    real: Vec<Vec<u8>>,
+    /// Mounts of servers.
+    servers: Vec<Vec<u8>>,
+    /// This thread reads from a server itself.
+    far: bool = false,
+    /// Nothing is passed on before all is read; it is in `done` until then.
+    quiet: bool = false,
+    done: Vec<Block> = [],
+    rules: Vec<Rules> = [],
+    branches: std.VecDeque<Branch> = std.VecDeque.new(),
+    turn: u64 = 0,
+    waiting: u64 = 0,
+    block: Block = Block {},
+    cover: Cover = Cover {},
+    /// Items of this thread, and of all when it last asked.
+    mine: u64 = 0,
+    others: u64 = 0,
+    told: i64,
+    end: i64,
+    batch: u64,
+    buf: Vec<u8>,
+    path: Vec<u8> = [],
+    /// Folders that needn't be read, by their paths: what is in them is known.
+    known: std.Set<Vec<u8>> = std.Set.new(),
+}
+
+pub enum Halt { Go, Limit, Cancel }
+
+pub fn Walk.new(scope: Scope, mounts: strata.fs.Mounts) -> Walk needs { strata.sys.Sys } {
+    let now = strata.sys.now_ms()
+    let w = Walk {
+        scope: scope.clone(), real: [], servers: [], told: now, end: std.i64.saturating_add(now, scope.limits.budget),
+        batch: std.num.clamp(scope.limits.entries / 100, 1, 64), buf: Vec.filled(65536, 0),
+    }
+    for m in mounts.all { if m.is_share() || m.is_gvfs() { w.servers.push(m.point.clone()) } }
+    w
+}
+
+/// A thread for the same with nothing to do yet.
+pub fn Walk.twin(w: Walk) -> Walk {
+    Walk {
+        scope: w.scope.clone(), real: w.real.clone(), servers: w.servers.clone(), told: w.told, end: w.end, batch: w.batch, buf: Vec.filled(65536, 0),
+    }
+}
+
+/// Adds the roots.
+pub fn Walk.start(mut w: Walk, l: Line) needs { strata.sys.Sys } {
+    for i in 0..w.scope.roots.len() {
+        let root = w.scope.roots[i].clone()
+        let server = w.servers.any(|s| strata.fs.path_within(root, s))
+        // Asking a server may take forever; the thread for it does that.
+        w.real.push(if server { root.clone() } else { strata.fs.real_path(root) })
+        if w.scope.exclusions.covers(root, true) { continue }
+        if w.waiting >= w.scope.limits.waiting { w.cover.folders = true; continue }
+        let d = Dir { rules: if w.scope.deep && !server { rules_above(mut w.rules, root) } else { 0 }, path: root, root: i.to_u16(), depth: 0, work: 0, turn: w.next(), batch: 1 }
+        if server { std.sync.Shared.with_mutex(l.crew, { mut c => c.far.push(d) }); continue }
+        w.plant(d)
+    }
+}
+pub fn Walk.next(mut w: Walk) -> u64 { w.turn += 1; w.turn }
+/// A branch of its own for a folder.
+pub fn Walk.plant(mut w: Walk, move d: Dir) {
+    let b = Branch {}
+    b.dirs.push(d)
+    w.branches.push_back(b)
+    w.waiting += 1
+}
+
+/// Reads until there is nothing left, or the limits are reached. After a while it asks others to
+/// help, whose threads are added to `team`.
+pub fn Walk.run(mut w: Walk, l: Line, mut team: Vec<std.sys.Thread<()>>, helpers: u64) -> Halt needs { strata.sys.Sys, std.sys.Threads } {
+    let n: u64 = 0
+    while w.branches.pop_front() is .Some(b) {
+        let branch = b
+        let .Some(d) = branch.dirs.pop() else { continue }
+        w.waiting -= 1
+        match w.visit(l, d, move branch) {
+            .Go => {},
+            .Limit => { w.hand_in(l); return .Limit },
+            .Cancel => return .Cancel,
+        }
+        n += 1
+        if w.quiet { continue }
+        if n == 64 && w.waiting >= 16 { for _ in 0..helpers { hire(l, w, mut team) } }
+        if n & 15 == 0 && w.waiting >= 16 { w.give(l) }
+    }
+    w.hand_in(l)
+    .Go
+}
+
+/// Gives half of the folders to a thread that has none.
+pub fn Walk.give(mut w: Walk, l: Line) {
+    if !std.sync.Shared.with_mutex(l.crew, { mut c => c.idle > c.seeds.len().to_u32() }) { return }
+    let s = Seed { branches: [], rules: w.rules.clone() }
+    if w.branches.len() >= 4 {
+        for _ in 0..w.branches.len() / 2 {
+            if w.branches.pop_back() is .Some(b) { w.waiting -= b.dirs.len(); s.branches.push(b) }
+        }
+    } else {
+        let .Some(b) = w.branches.pop_front() else { return }
+        // Every other folder of the branch.
+        let (mine, other) = (Branch {}, Branch {})
+        let k: u64 = 0
+        for d in move b.dirs.into_vec() {
+            if k & 1 == 0 { mine.dirs.push(d) } else { other.dirs.push(d); w.waiting -= 1 }
+            k += 1
+        }
+        w.branches.push_back(mine)
+        s.branches.push(other)
+    }
+    std.sync.Shared.with_mutex(l.crew, { mut c => c.seeds.push(s) })
+}
+
+/// Passes on what was read.
+pub fn Walk.hand_in(mut w: Walk, l: Line) needs { strata.sys.Sys } {
+    w.told = strata.sys.now_ms()
+    if w.block.items() == 0 { return }
+    let b = w.block.pack()
+    if w.quiet { w.done.push(b); return }
+    let n = b.items()
+    w.mine -= n
+    w.others = std.sync.Shared.with_mutex(l.crew, { mut c => c.items += n; c.items })
+    publish(l, b)
+}
+priv fn publish(l: Line, move b: Block) needs { strata.sys.Sys } {
+    let ring = std.sync.Shared.with_mutex(l.board, { mut x =>
+        let i = x.at(l.index)
+        if i == std.u64.MAX || x.indexes[i].stop_is_set() { return false }
+        x.indexes[i].blocks.push(b)
+        true
+    })
+    if ring { strata.fs.ring(l.bell) }
+}
+pub fn Index.stop_is_set(x: Index) -> bool { std.sync.Shared.with(x.stop, { s => s.load(.Relaxed) }) != 0 }
+
+/// Reads on until the kernel has no more or `buf` is full. Answers its length, and -1 for an error
+/// or 1 when there is more.
+priv fn fill_up(fd: i32, mut buf: Vec<u8>) -> (u64, i32) needs { strata.sys.Sys } {
+    let used: u64 = 0
+    while buf.len() - used >= 4096 {
+        let n = strata.sys.Sys.getdents64(fd, mut buf.slice_mut(used, buf.len())) catch { std.os.Errno { code } => 0i64 - code.to_i64() }
+        if n == 0 { return (used, 0) }
+        if n < 0 { if n == 0 - strata.sys.EINTR.to_i64() { continue }; return (used, -1) }
+        used += n.to_u64()
+    }
+    (used, 1)
+}
+
+/// The next entry of what the kernel said: its name, its kind, and where the one after it is.
+@inline
+priv fn entry_at(d: [u8], at: u64) -> (u64, u64, u8, u64) {
+    let size = std.bytes.load_u16_le(d, at + 16).to_u64()
+    let from = at + 19
+    // The zero is in the last 8 bytes; what follows it is rubbish.
+    let to = std.num.max(from, at + size - 8)
+    while d[to] != 0 { to += 1 }
+    (from, to, d[at + 18], at + size)
+}
+
+/// Reads a folder, or a part of it when it is big and others wait.
+pub fn Walk.visit(mut w: Walk, l: Line, move d: Dir, move branch: Branch) -> Halt needs { strata.sys.Sys } {
+    if l.stopped() { return .Cancel }
+    let root = w.scope.roots[d.root.to_u64()].len()
+    let real = strata.fs.join_path(w.real[d.root.to_u64()], d.path[std.num.min(d.path.len(), root + if root > 1 { 1 } else { 0 })..d.path.len()])
+    let .Some(hold) = l.activity.enter(d.path, real) else {
+        w.cover.unreadable = true
+        w.keep(move branch)
+        return .Go
+    }
+    let dir = d
+    let out = w.read(l, mut dir, mut branch, hold)
+    l.activity.let_go(hold)
+    w.keep(move branch)
+    out
+}
+pub fn Walk.keep(mut w: Walk, move b: Branch) { if !b.dirs.is_empty() { w.branches.push_back(b) } }
+
+pub fn Walk.read(mut w: Walk, l: Line, mut d: Dir, mut branch: Branch, hold: u64) -> Halt needs { strata.sys.Sys } {
+    let again = !d.rest.is_empty()
+    let data = if again { std.mem.take(mut d.rest) } else { std.mem.take(mut w.buf) }
+    let fd: i32 = -1
+    let used = data.len()
+    let more: i32 = 0
+    if !again {
+        fd = strata.sys.open_read(strata.sys.AT_FDCWD, d.path, strata.sys.o_directory() | if d.depth > 0 { strata.sys.o_nofollow() } else { 0 })
+        if fd < 0 {
+            // One that was deleted meanwhile isn't missed.
+            if d.depth == 0 || fd != -strata.sys.ENOENT { w.cover.unreadable = true }
+            w.buf = data
+            return .Go
+        }
+        let got = fill_up(fd, mut data)
+        used = got.0
+        more = got.1
+        if w.far { std.sync.Shared.with(l.heard, { h => let _ = h.fetch_add(1, .Relaxed) }) }
+        let (rules, fine) = w.rules_in(d, fd, data[0..used], more == 1)
+        d.rules = rules
+        if more < 0 || !fine { w.cover.unreadable = true }
+    }
+    let out = w.items(l, mut d, mut branch, hold, fd, mut data, used, more)
+    if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+    if !again { w.buf = data }
+    out
+}
+
+/// Reads the ignore files in a folder, if there are any.
+pub fn Walk.rules_in(mut w: Walk, d: Dir, fd: i32, data: [u8], more: bool) -> (u32, bool) needs { strata.sys.Sys } {
+    if !w.scope.deep { return (0, true) }
+    let has: u8 = 0
+    if more {
+        for (name, bit) in [(".gitignore", 1u8), (".ignore", 2u8), (".git", 4u8)] {
+            let s = strata.sys.Stat.empty()
+            if strata.sys.stat(fd, name, 0, mut s) == 0 { has |= bit }
+        }
+    } else {
+        let at: u64 = 0
+        while at < data.len() {
+            let (from, to, _, next) = entry_at(data, at)
+            at = next
+            if data[from] != '.' || to - from < 4 { continue }
+            let name = data[from..to]
+            if name.eq(".gitignore") { has |= 1 } else if name.eq(".ignore") { has |= 2 } else if name.eq(".git") { has |= 4 }
+        }
+    }
+    read_rules(mut w.rules, d.rules, fd, if d.path.len() == 1 { 0 } else { d.path.len() }, has)
+}
+
+/// Goes through the entries in `data`, and reads more of them.
+pub fn Walk.items(mut w: Walk, l: Line, mut d: Dir, mut branch: Branch, hold: u64, fd: i32, mut data: Vec<u8>, used: u64, more: i32) -> Halt needs { strata.sys.Sys } {
+    let used = used
+    let more = more
+    let root = w.scope.roots[d.root.to_u64()].len()
+    let below = root + if root > 1 { 1 } else { 0 }
+    let folder = d.path[std.num.min(below, d.path.len())..d.path.len()].to_vec()
+    let probe = d.depth.to_u64() >= w.scope.limits.depth
+    let extra = if w.scope.deep || w.scope.hidden { std.Map.new() } else { strata.fs.hidden_names(fd) }
+    let limit = std.num.max(d.batch, w.batch)
+    let count: u64 = 0
+    let work: u64 = 0
+    let ticks: u32 = 0
+    let begun = false
+    let found: Vec<Dir> = []
+    let halt: Halt = .Go
+    let at: u64 = 0
+    w.path.clear()
+    w.path.push_bytes(d.path)
+    if w.path[w.path.len() - 1] != '/' { w.path.push('/') }
+    let head = w.path.len()
+    while true {
+        if at >= used {
+            if more != 1 { break }
+            let got = fill_up(fd, mut data)
+            used = got.0
+            more = got.1
+            if more < 0 { w.cover.unreadable = true }
+            if w.far { std.sync.Shared.with(l.heard, { h => let _ = h.fetch_add(1, .Relaxed) }) }
+            at = 0
+            if used == 0 { break }
+        }
+        if ticks & 63 == 0 {
+            if l.stopped() { halt = .Cancel; break }
+            if l.activity.wanted(hold) { w.cover.unreadable = true; break }
+            let now = strata.sys.now_ms()
+            if now >= w.end { w.cover.time = true; halt = .Limit; break }
+            if w.block.items() >= BLOCK_ITEMS || now - w.told >= TELL && w.block.items() > 0 { w.hand_in(l); begun = false }
+        }
+        ticks += 1
+        if count >= limit && !(w.branches.is_empty() && branch.dirs.is_empty() && found.is_empty()) {
+            // The others first. The kernel isn't asked again for what it said, and nothing stays open.
+            d.rest.push_bytes(data[at..used])
+            while more == 1 {
+                let got = fill_up(fd, mut data)
+                used = got.0
+                more = got.1
+                d.rest.push_bytes(data[0..used])
+            }
+            if more < 0 { w.cover.unreadable = true }
+            break
+        }
+        let (from, to, what, next) = entry_at(data, at)
+        at = next
+        let name = data[from..to]
+        if name[0] == '.' && (name.len() == 1 || name.len() == 2 && name[1] == '.') { continue }
+        let kind: strata.fs.Kind = match what { 4 => .Folder, 8 => .File, 10 => .FileLink, _ => .Other }
+        w.path.truncate(head)
+        w.path.push_bytes(name)
+        if what == 0 || what == 10 && !w.scope.deep { kind = kind_at(w.path) }
+        let is_dir = kind is .Folder
+        if w.scope.deep {
+            if is_dir && (is_generated(w.path[below..w.path.len()], name) || is_kernel(w.path) || w.scope.roots.len() > 1 && w.scope.roots.any(|r| r == w.path)) { continue }
+            let rule = if d.rules == 0 { 0u8 } else { ruling(w.rules, d.rules, w.path, name, is_dir) }
+            if rule == 1 || rule == 0 && name[0] == '.' && !w.scope.hidden { continue }
+        } else if !w.scope.hidden && strata.fs.is_hidden(name, extra) { continue }
+        count += 1
+        if kind.is_folder() && w.scope.exclusions.skips(w.path, name) { continue }
+        work += if is_dir { 1 } else { 8 }
+        if probe { w.cover.depth = true; continue }
+        if w.mine + w.others >= w.scope.limits.entries { w.cover.entries = true; halt = .Limit; break }
+        w.mine += 1
+        if !begun { w.block.begin(d.root, d.depth, folder); begun = true }
+        w.block.add(name, kind)
+        if !is_dir || !w.scope.deep || !w.known.is_empty() && w.known.contains(w.path) { continue }
+        // One place is for the rest of this folder.
+        if w.waiting + found.len() + 1 >= w.scope.limits.waiting { w.cover.folders = true; continue }
+        found.push(Dir { path: w.path.clone(), root: d.root, depth: d.depth + 1, rules: d.rules, work: 0, turn: 0, batch: 1 })
+    }
+    if halt is .Cancel { return halt }
+    // Within a branch, what is left of this folder comes before its folders for its smaller depth,
+    // but after those that were found earlier.
+    let work = d.work + work
+    for c in mut found { c.work = work; c.turn = w.next() }
+    w.waiting += found.len()
+    let far = if w.far { [] } else { w.servers.clone() }
+    for c in move found {
+        if !far.is_empty() && far.any(|s| s == c.path) { w.waiting -= 1; std.sync.Shared.with_mutex(l.crew, { mut x => x.far.push(c) }); continue }
+        if d.depth == 0 { let b = Branch {}; b.dirs.push(c); w.branches.push_back(b) } else { branch.dirs.push(c) }
+    }
+    if !d.rest.is_empty() {
+        let c = Dir { path: std.mem.take(mut d.path), root: d.root, depth: d.depth, rules: d.rules, work, turn: w.next(), batch: d.batch * 2, rest: std.mem.take(mut d.rest) }
+        branch.dirs.push(c)
+        w.waiting += 1
+    }
+    halt
+}
+
+/// What an entry is that the kernel didn't name, and what a link leads to.
+priv fn kind_at(path: [u8]) -> strata.fs.Kind needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { return .Other }
+    let link = s.mode & 0o170000 == 0o120000
+    if link { s = strata.sys.Stat.empty(); if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) != 0 { return .BrokenLink } }
+    match s.mode & 0o170000 { 0o040000 => if link { .FolderLink } else { .Folder }, 0o100000 => if link { .FileLink } else { .File }, _ => .Other }
+}
+
+/// What tools fill with what they made or fetched. Their settings beside it are searched.
+priv fn is_generated(path: [u8], name: [u8]) -> bool {
+    let whole = match name[0] {
+        '.' => if name.eq(".cache") || name.eq(".venv") { return true } else { return false },
+        'n' => if name.eq("node_modules") { return true } else { return false },
+        't' => if name.eq("target") { return true } else { return false },
+        '_' => if name.eq("__pycache__") { return true } else if name.eq("_cacache") { ".npm/_cacache" } else { return false },
+        'r' => if name.eq("registry") { ".cargo/registry" } else if name.eq("repository") { ".m2/repository" } else { return false },
+        'g' => if name.eq("git") { ".cargo/git" } else { return false },
+        'd' => if name.eq("downloads") { ".rustup/downloads" } else if name.eq("dists") { ".gradle/wrapper/dists" } else { return false },
+        'c' => if name.eq("caches") { ".gradle/caches" } else if name.eq("cache") { ".bun/install/cache" } else { return false },
+        'm' => if name.eq("mod") { "go/pkg/mod" } else { return false },
+        _ => return false,
+    }
+    std.bytes.ends_with(path, whole) && (path.len() == whole.len() || path[path.len() - whole.len() - 1] == '/')
+}
+/// Only when it is a root itself is this searched.
+priv fn is_kernel(path: [u8]) -> bool { path.len() <= 5 && (path.eq("/proc") || path.eq("/sys") || path.eq("/dev")) }

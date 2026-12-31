@@ -1,0 +1,245 @@
+/// Finding files by name in folders and everything below them. The names are read into memory by
+/// threads, for as long as someone searches, and can be searched while they are being read.
+///
+/// Nothing here waits: `ask` and look at what `take` brings.
+namespace strata.fs.search
+
+/// Answers to a question, the best first.
+pub struct Found {
+    /// The search it is for, and the question that is answered.
+    pub id: u64,
+    pub query: str,
+    /// Entries with a `place` of their own, complete with size and time.
+    pub list: strata.fs.Listing,
+    /// Folders are still being read; more answers follow.
+    pub building: bool,
+    pub cover: Cover,
+    /// There are more results than were asked for.
+    pub more: bool,
+    /// How many there were before those left out that don't exist any more.
+    pub count: u64,
+}
+
+/// What threads leave for the main loop.
+pub struct Mail {
+    found: Vec<Found> = [],
+    /// Indexes whose threads have ended.
+    over: Vec<u64> = [],
+    left: Vec<std.sys.Thread<()>>,
+}
+
+pub linear struct Reader { index: u64, thread: std.sys.Thread<()> }
+
+/// How many results a question gets when it doesn't say.
+pub const PAGE: u64 = 100
+
+pub linear struct Search {
+    priv board: std.sync.Shared<std.sync.Mutex<Board>>,
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv ready: i32,
+    /// Wakes the thread that answers.
+    priv bell: i32,
+    /// Goes up when that thread should look what is wanted before it goes on.
+    priv news: std.sync.Shared<std.sync.Atomic<u32>>,
+    priv answers: Vec<std.sys.Thread<()>>,
+    priv readers: Vec<Reader>,
+    priv last: u64 = 0,
+    priv activity: strata.fs.Activity,
+}
+
+priv fn event_fd() -> i32 needs { strata.sys.Sys } { strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+pub fn Search.tell(s: Search) needs { strata.sys.Sys } {
+    std.sync.Shared.with(s.news, { n => let _ = n.fetch_add(1, .AcqRel) })
+    strata.fs.ring(s.bell)
+}
+
+/// No thread runs before the first `open`.
+pub fn Search.new(activity: strata.fs.Activity) -> Search needs { strata.sys.Sys } {
+    Search {
+        board: std.sync.Shared.new_mutex(Board { indexes: Vec.new_linear() }), mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }),
+        ready: event_fd(), bell: event_fd(), news: std.sync.Shared.new_atomic(0u32), answers: Vec.new_linear(), readers: Vec.new_linear(), activity: activity.share(),
+    }
+}
+
+/// What to poll for input.
+pub fn Search.fds(s: Search) -> Vec<i32> { [s.ready] }
+
+/// Starts to read the names in a scope, unless another search did already, and answers the number for
+/// `ask`. End with `drop`.
+pub fn Search.open(mut s: Search, move scope: Scope, move ranking: Ranking) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    let roots: Vec<Vec<u8>> = []
+    for r in scope.roots { if !roots.any(|x| x == r) { roots.push(r.clone()) } }
+    scope.roots = roots
+    s.last += 1
+    let id = s.last
+    let index = std.sync.Shared.with_mutex(s.board, { mut b =>
+        for i in 0..b.indexes.len_linear() {
+            if b.indexes[i].users == 0 || !b.indexes[i].scope.is(scope) { continue }
+            b.indexes[i].users += 1
+            return b.indexes[i].id
+        }
+        0
+    })
+    if index == 0 {
+        index = id
+        let bell = event_fd()
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic(0u32)
+        std.sync.Shared.with_mutex(s.board, { mut b => b.indexes.push_linear(Index { id, scope: scope.clone(), blocks: Blocks.new(), stop: stop.share(), bell }) })
+        let line = Line { board: s.board.share(), index: id, bell: s.bell, stop, activity: s.activity.share(), crew: std.sync.Shared.new_mutex(Crew {}), heard: std.sync.Shared.new_atomic(0u32), mail: s.mail.share() }
+        let k = Keeper { line, scope, bell, mounts: strata.fs.Mounts.read(), ready: s.ready }
+        match std.sys.Thread.spawn(move k, std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move k => keep(move k) }) {
+            .Ok(thread) => s.readers.push_linear(Reader { index: id, thread }),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.give_up() },
+        }
+    }
+    std.sync.Shared.with_mutex(s.board, { mut b => b.sessions.push(Session { id, index, ranking }) })
+    if s.answers.len_linear() == 0 {
+        let a = Answerer { board: s.board.share(), mail: s.mail.share(), news: s.news.share(), ready: s.ready, bell: s.bell }
+        match std.sys.Thread.spawn(move a, std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move a => answer(move a) }) {
+            .Ok(thread) => s.answers.push_linear(thread),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.release() },
+        }
+    }
+    strata.fs.ring(s.bell)
+    id
+}
+
+/// No thread could be started: say that nothing was read.
+pub fn Keeper.give_up(move k: Keeper) needs { strata.sys.Sys } {
+    let Keeper { line, .. } = move k
+    std.sync.Shared.with_mutex(line.board, { mut b => let i = b.at(line.index); b.indexes[i].building = false; b.indexes[i].cover.unreadable = true })
+    strata.fs.ring(line.bell)
+    line.release()
+}
+
+/// Looks for something else; answers to older questions don't come any more. An empty text finds
+/// nothing, except with `Ranking.Folders`.
+pub fn Search.ask(mut s: Search, id: u64, query: str, limit: u64 = PAGE) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(s.board, { mut b =>
+        for i in 0..b.sessions.len() {
+            if b.sessions[i].id != id { continue }
+            b.sessions[i].query = std.text.trim(query).clone()
+            b.sessions[i].limit = std.num.clamp(limit, 1, 200_000)
+            b.sessions[i].turn += 1
+        }
+    })
+    s.tell()
+}
+
+/// Ends a search. The last one of an index takes the index with it.
+pub fn Search.drop(mut s: Search, id: u64) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(s.board, { mut b =>
+        let index: u64 = 0
+        for x in b.sessions { if x.id == id { index = x.index } }
+        b.sessions.retain(|x| x.id != id)
+        let i = b.at(index)
+        if i == std.u64.MAX { return }
+        b.indexes[i].users -= 1
+        if b.indexes[i].users == 0 { b.indexes[i].end() }
+    })
+    s.tell()
+    std.sync.Shared.with_mutex(s.mail, { mut m => m.found.retain(|f| f.id != id) })
+}
+pub fn Index.end(x: Index) needs { strata.sys.Sys } {
+    std.sync.Shared.with(x.stop, { a => a.store(1, .Relaxed) })
+    strata.fs.ring(x.bell)
+}
+
+/// If two searches look at the same index.
+pub fn Search.shares(s: Search, a: u64, b: u64) -> bool {
+    std.sync.Shared.with_mutex(s.board, { mut x =>
+        let (i, j) = (0u64, 0u64)
+        for e in x.sessions { if e.id == a { i = e.index }; if e.id == b { j = e.index } }
+        i != 0 && i == j
+    })
+}
+
+/// Names came or went in this folder. All searches that look there hear of it.
+pub fn Search.changed(mut s: Search, folder: [u8]) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(s.board, { mut b =>
+        for i in 0..b.indexes.len_linear() {
+            if b.indexes[i].users == 0 || !b.indexes[i].scope.roots.any(|r| strata.fs.path_within(folder, r)) || b.indexes[i].todo.any(|f| f.view_of().eq(folder)) { continue }
+            b.indexes[i].todo.push(folder.to_vec())
+            strata.fs.ring(b.indexes[i].bell)
+        }
+    })
+}
+/// Something was renamed or moved. Searches in it, or in something in it, go on where it is now.
+pub fn Search.moved(mut s: Search, from: [u8], to: [u8]) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(s.board, { mut b =>
+        for i in 0..b.indexes.len_linear() {
+            if b.indexes[i].users == 0 || !b.indexes[i].scope.roots.any(|r| strata.fs.path_within(r, from)) { continue }
+            let roots: Vec<Vec<u8>> = []
+            for r in b.indexes[i].scope.roots { roots.push(if strata.fs.path_within(r, from) { let x = to.to_vec(); x.push_bytes(r[from.len()..r.len()]); x } else { r.clone() }) }
+            b.indexes[i].scope.roots = roots
+            // Places in the blocks are below the roots, so they are right already.
+            b.indexes[i].edition += 1
+            if !b.indexes[i].building { continue }
+            b.indexes[i].again = true
+            std.sync.Shared.with(b.indexes[i].stop, { a => let _ = a.compare_exchange(0, 2, .AcqRel, .Relaxed) })
+            strata.fs.ring(b.indexes[i].bell)
+        }
+    })
+    strata.fs.ring(s.bell)
+    for p in [from, to] { if strata.fs.parent_path(p) is .Some(up) { s.changed(up) } }
+}
+
+/// What was found since the last time. Never waits.
+pub fn Search.take(mut s: Search) -> Vec<Found> needs { strata.sys.Sys } {
+    strata.fs.hush(s.ready)
+    let (found, over) = std.sync.Shared.with_mutex(s.mail, { mut m => (std.mem.take(mut m.found), std.mem.take(mut m.over)) })
+    for index in over {
+        for i in 0..s.readers.len_linear() {
+            if s.readers[i].index != index { continue }
+            s.readers.swap(i, s.readers.len_linear() - 1)
+            let r = s.readers.pop_linear() catch { _ => break }
+            let Reader { thread, .. } = move r
+            thread.join()
+            break
+        }
+    }
+    found
+}
+
+/// Ends all searches. A thread that waits for a server is left behind.
+pub fn Search.close(move s: Search) needs { strata.sys.Sys } {
+    s.tell()
+    let Search { board, mail, news, ready, bell, answers, readers, activity, .. } = move s
+    std.sync.Shared.with_mutex(board, { mut b =>
+        b.closed = true
+        for i in 0..b.indexes.len_linear() { b.indexes[i].users = 0; b.indexes[i].end() }
+    })
+    strata.fs.ring(bell)
+    let end = strata.sys.now_ms() + 300
+    let all: Vec<std.sys.Thread<()>> = move answers
+    readers.drain_with({ move r => let Reader { thread, .. } = move r; all.push_linear(move thread) })
+    while true {
+        let t = all.pop_linear() catch { _ => break }
+        while !t.is_finished() && strata.sys.now_ms() < end { nap(1) }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    all.drain_with({ move t => t.join() })
+    activity.release()
+    std.sync.Shared.release_atomic(move news)
+    release_board(move board)
+    // These stay open when a thread may still write to them.
+    if std.sync.Shared.strong_count(mail) == 1 { for fd in [ready, bell] { let _ = strata.sys.Sys.close(fd) } }
+    release_mail(move mail)
+}
+
+priv fn release_board(move b: std.sync.Shared<std.sync.Mutex<Board>>) {
+    std.sync.Shared.release_mutex_with(move b, { move b =>
+        let Board { indexes, .. } = move b
+        indexes.drain_with({ move x => x.release() })
+    })
+}
+/// See `strata.fs.release_mail`.
+priv fn release_mail(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m =>
+        let Mail { left, .. } = move m
+        // This may be one of them itself, then it sleeps until the program ends.
+        let n: u32 = 0
+        while left.len_linear() > 0 && !left.view_linear().all(|t| t.is_finished()) { nap(if n < 200 { 1 } else { -1 }); n += 1 }
+        left.drain_with({ move t => t.join() })
+    })
+}

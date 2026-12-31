@@ -1,0 +1,108 @@
+namespace strata.fs.search
+
+/// A block with these paths below one root; folders end with a slash.
+priv fn t_block(paths: [str]) -> Block {
+    let b = Block {}
+    for p in paths {
+        let folder = std.text.ends_with(p, "/")
+        let d: Vec<u8> = std.bytes.of_str(p)
+        if folder { d.truncate(d.len() - 1) }
+        let name = strata.fs.base_name(d).to_vec()
+        let up = if d.len() > name.len() { d[0..d.len() - name.len() - 1].to_vec() } else { [] }
+        b.begin(0, if up.is_empty() { 0 } else { 1 + std.bytes.count_byte(up, '/').to_u8() }, up)
+        b.add(name, if folder { .Folder } else { .File })
+    }
+    b.pack()
+}
+/// The results for a question, the best first, with their points.
+priv fn t_rank(paths: [str], query: str, move ranking: Ranking, root: str = "/fixture", limit: u64 = 100) -> Vec<(str, i64)> {
+    let blocks = Blocks.new()
+    blocks.push(t_block(paths))
+    let best = Best { limit }
+    let news: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic(0u32)
+    let ask = Ask.new(query, ranking, [std.bytes.of_str(root)])
+    if !ask.empty { assert scan_all(ask, blocks, 0, mut best, news, 0) }
+    std.sync.Shared.release_atomic(move news)
+    let hits = best.hits.clone()
+    sort_hits(blocks, mut hits)
+    let out: Vec<(str, i64)> = []
+    for h in hits { out.push((blocks.with(0, { b =>
+        let r = b.runs[h.run.to_u64()]
+        let path = b.real_folder(r).to_vec()
+        if !path.is_empty() { path.push('/') }
+        path.push_bytes(b.name(r, h.item))
+        std.text.from_utf8_lossy(path)
+    }), h.points)) }
+    blocks.release()
+    out
+}
+priv fn t_list(r: Vec<(str, i64)>) -> str {
+    let out = ""
+    for x in r { out.push("${x.0} ") }
+    out
+}
+priv fn t_best(query: str, paths: [str], move ranking: Ranking = .Fuzzy) -> str { t_list(t_rank(paths, query, ranking)) }
+
+test "names come before paths, words and letters" {
+    assert t_best("notes", ["nested-object-types.rs", "my-notes.txt", "notes", "a"]) == "notes my-notes.txt nested-object-types.rs "
+    assert t_best("themes/azure", ["themes/azure/c.toml", "azure/themes.toml"]) == "themes/azure/c.toml "
+    assert t_best("missing", ["a"]) == ""
+    let deep = std.text.repeat("a/", 63)
+    let (x, y) = (std.text.repeat("x", 200), std.text.repeat("x", 92))
+    assert t_best("duck txt", ["duck txt archive/notes.md", "$deep${x}duck txt.md"]) == "$deep${x}duck txt.md duck txt archive/notes.md "
+    assert t_best("duck txt", ["duck/notes.txt", "${deep}duck$y.txt"]) == "${deep}duck$y.txt duck/notes.txt "
+    assert t_best("cat-01", ["bucket-cat/file-01-noise.jpg", "Cats/cat-01-photo.jpg", "Cats/cat-02-photo.jpg"]) == "Cats/cat-01-photo.jpg bucket-cat/file-01-noise.jpg "
+    assert t_best("recording.mp4", ["Videos/old-recording.mp4", "Videos/archive/recording.mp4"]) == "Videos/archive/recording.mp4 Videos/old-recording.mp4 "
+    assert t_best("éa", ["é_a", "éa"]) == "éa é_a "
+    assert t_best("配置", ["配/置", "x配置"]) == "x配置 配/置 "
+}
+
+test "the two ways to write an accent are the same" {
+    let composed = t_rank(["r\u{e9}sum\u{e9}.txt"], "r\u{e9}sum\u{e9}", .Fuzzy)
+    let apart = t_rank(["re\u{301}sume\u{301}.txt"], "re\u{301}sume\u{301}", .Fuzzy)
+    assert composed.len() == 1 && apart.len() == 1 && composed[0].1 == apart[0].1
+    assert composed[0].1 > t_rank(["r\u{e9}sum\u{e9}.txt"], "sum", .Fuzzy)[0].1
+    // Names stay as they are on the disk.
+    assert apart[0].0 == "re\u{301}sume\u{301}.txt"
+}
+
+test "equal results are in the order of their names, and only the best stay" {
+    assert t_list(t_rank(["x-gamma", "x-alpha", "x-delta", "x-betaa"], "x-", .Fuzzy, "/fixture", 3)) == "x-alpha x-betaa x-delta "
+    let names: Vec<str> = []
+    for i in 0..120 { let n = "needle-"; n.push_u64_pad_start(119 - i, 3, std.text.Char('0')); names.push(n) }
+    names.push("needle")
+    let r = t_rank(names, "needle", .Fuzzy)
+    assert r.len() == 100 && r[0].0 == "needle" && r[1].0 == "needle-000" && r[99].0 == "needle-098"
+}
+
+priv fn t_paths() -> Ranking { .Paths { visits: Visits {} } }
+priv fn t_bias(v: Visits, path: str, root: str) -> i64 { let (often, far) = v.near(path, root.len()); bias(often, far) }
+priv fn t_visits(list: [(str, f64)]) -> Visits {
+    let v: Vec<(Vec<u8>, f64)> = []
+    for x in list { v.push((std.bytes.of_str(x.0), x.1)) }
+    Visits.new(v)
+}
+
+test "paths with several words" {
+    let paths = ["git/trading/README.md", "git/notes/README.md", "archive/trading/README.md", "git/trading/src/main.rs"]
+    assert t_best("readme trading git", paths, t_paths()) == "git/trading/README.md "
+    assert t_best("GIT Trad READ", paths, t_paths()) == "git/trading/README.md git/notes/README.md "
+    let docs = ["readme-drafts/notes.txt", "docs/a/b/c/rdme.txt", "docs/README.md"]
+    assert t_best("readme", docs, t_paths()) == "docs/README.md readme-drafts/notes.txt "
+    assert t_best("docs rdme", docs, t_paths()) == "docs/a/b/c/rdme.txt docs/README.md "
+    assert t_best("report", ["r/e/p/o/r/t.txt", "a/report.txt"], t_paths()) == "a/report.txt r/e/p/o/r/t.txt "
+}
+
+test "visits count less with distance, and only below the root" {
+    let visits = t_visits([("/home/me/git/trading", 40.0)])
+    assert t_bias(visits, "/home/me/git/trading", "/home/me") == 44
+    assert t_bias(visits, "/home/me/git/notes", "/home/me") == 0
+    let two = t_visits([("/home/me/git", 40.0), ("/home/me/git/a/b", 1.0)])
+    let (near, next, far) = (t_bias(two, "/home/me/git", "/home/me"), t_bias(two, "/home/me/git/a", "/home/me"), t_bias(two, "/home/me/git/a/c", "/home/me"))
+    assert near > next && next > far && far > 0 && t_bias(two, "/home/me/git/a/b", "/home/me") < next
+    let scoped = t_visits([("/home/me", 1000.0), ("/home/me/git", 1000.0), ("/srv/git/x", 1000.0)])
+    assert t_bias(scoped, "/home/me/git/x", "/home/me/git") == 0
+    let tiers = t_rank(["git/trading/README.md", "old/trading/README.md", "git/trading/readme-notes/plan.txt"], "trading readme",
+        .Paths { visits: t_visits([("/home/me/old/trading", 0.25), ("/home/me/git/trading", 10000.0)]) }, "/home/me")
+    assert t_list(tiers) == "git/trading/README.md old/trading/README.md git/trading/readme-notes/plan.txt "
+}

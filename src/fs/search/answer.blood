@@ -1,0 +1,217 @@
+/// The thread that answers questions, also while folders are being read.
+namespace strata.fs.search
+
+pub linear struct Answerer {
+    board: std.sync.Shared<std.sync.Mutex<Board>>,
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Another number when what is being worked on may be out of date.
+    news: std.sync.Shared<std.sync.Atomic<u32>>,
+    ready: i32,
+    bell: i32,
+}
+pub fn Answerer.release(move a: Answerer) needs { strata.sys.Sys } {
+    let Answerer { board, mail, news, .. } = move a
+    release_board(move board)
+    std.sync.Shared.release_atomic(move news)
+    release_mail(move mail)
+}
+
+/// What was answered last for one search.
+pub struct Work {
+    id: u64,
+    turn: u32,
+    edition: u32,
+    /// So many blocks are in `best`.
+    seen: u64 = 0,
+    ask: Ask,
+    best: Best,
+    building: bool = true,
+    cover: Cover = Cover {},
+    /// The results that were sent.
+    sent: Vec<Hit> = [],
+    query: str,
+}
+
+/// A question, or an index that has more now.
+pub linear struct Job {
+    id: u64,
+    turn: u32,
+    query: str,
+    limit: u64,
+    /// Only for a new question.
+    ask: Option<Ask>,
+    roots: Vec<Vec<u8>>,
+    blocks: Blocks,
+    edition: u32,
+    building: bool,
+    cover: Cover,
+    news: u32,
+}
+
+priv fn answer(move a: Answerer) needs { strata.sys.Sys, std.sys.Threads } {
+    let known: Vec<Work> = []
+    let servers: Vec<Vec<u8>> = []
+    for m in strata.fs.Mounts.read().all { if m.is_share() || m.is_gvfs() { servers.push(m.point.clone()) } }
+    let over = false
+    while !over {
+        let _ = strata.sys.wait(a.bell, -1, strata.sys.POLLIN)
+        strata.fs.hush(a.bell)
+        while true {
+            let (job, closed) = a.next(mut known)
+            over = closed
+            match move job { .Some(j) => a.work(j, mut known, servers), .None => break }
+        }
+    }
+    a.release()
+}
+
+pub fn Answerer.next(a: Answerer, mut known: Vec<Work>) -> (Option<Job>, bool) {
+    let news = std.sync.Shared.with(a.news, { n => n.load(.Acquire) })
+    std.sync.Shared.with_mutex(a.board, { mut b => b.job(mut known, news) })
+}
+pub fn Board.job(b: Board, mut known: Vec<Work>, news: u32) -> (Option<Job>, bool) {
+    if b.closed { return (.None, true) }
+    known.retain(|k| b.sessions.any(|s| s.id == k.id))
+    for s in b.sessions {
+        let i = b.at(s.index)
+        if i == std.u64.MAX { continue }
+        let old = std.u64.MAX
+        for k in 0..known.len() { if known[k].id == s.id { old = k } }
+        let fresh = old == std.u64.MAX || known[old].turn != s.turn
+        if !fresh && known[old].edition == b.indexes[i].edition && known[old].seen == b.indexes[i].blocks.len() && known[old].building == b.indexes[i].building && known[old].cover == b.indexes[i].cover { continue }
+        return (.Some(Job {
+            id: s.id, turn: s.turn, query: s.query.clone(), limit: s.limit, ask: if fresh { .Some(Ask.new(s.query, s.ranking, b.indexes[i].scope.roots)) } else { .None }, roots: b.indexes[i].scope.roots.clone(),
+            blocks: b.indexes[i].blocks.share(0, b.indexes[i].blocks.len()), edition: b.indexes[i].edition, building: b.indexes[i].building, cover: b.indexes[i].cover, news,
+        }), false)
+    }
+    (.None, false)
+}
+
+pub fn Answerer.work(a: Answerer, move j: Job, mut known: Vec<Work>, servers: Vec<Vec<u8>>) needs { strata.sys.Sys, std.sys.Threads } {
+    let Job { id, turn, query, limit, ask, roots, blocks, edition, building, cover, news } = move j
+    let at = std.u64.MAX
+    for k in 0..known.len() { if known[k].id == id { at = k } }
+    let asked = ask.is_some()
+    match move ask {
+        .Some(q) => {
+            let k = Work { id, turn, edition, ask: q, best: Best { limit }, query }
+            if at == std.u64.MAX { known.push(k); at = known.len() - 1; asked = turn > 0 } else { known[at] = k }
+        },
+        .None => {},
+    }
+    // Places in the blocks mean something else in another edition.
+    let anew = known[at].edition != edition
+    if anew { known[at].ask.roots = roots; known[at].edition = edition; known[at].seen = 0; known[at].best.hits.clear() }
+    let best = std.mem.replace(mut known[at].best, Best { limit })
+    let whole = a.score(known[at].ask, blocks, known[at].seen, mut best, news)
+    known[at].best = best
+    if !whole {
+        // Something else is wanted first; begin again after it.
+        known[at].best.hits.clear()
+        known[at].seen = 0
+        known[at].building = !building
+        blocks.release()
+        return
+    }
+    let changed = known[at].building != building || known[at].cover != cover
+    known[at].seen = blocks.len()
+    known[at].building = building
+    known[at].cover = cover
+    let hits = known[at].best.hits.clone()
+    sort_hits(blocks, mut hits)
+    let same = !asked && !changed && !anew && hits.len() == known[at].sent.len()
+    if same { for i in 0..hits.len() { if hits[i].block != known[at].sent[i].block || hits[i].run != known[at].sent[i].run || hits[i].item != known[at].sent[i].item { same = false; break } } }
+    if same || !asked && known[at].ask.empty && (building || !changed) { blocks.release(); return }
+    known[at].sent = hits.clone()
+    let list = listing_of(blocks, known[at].ask.roots, hits, servers)
+    blocks.release()
+    let more = hits.len() >= known[at].best.limit && known[at].best.limit < 200_000
+    let f = Found { id, query: known[at].query.clone(), list, building, cover, more, count: hits.len() }
+    std.sync.Shared.with_mutex(a.mail, { mut m =>
+        // One that nobody took yet is out of date.
+        m.found.retain(|x| x.id != id)
+        m.found.push(f)
+    })
+    strata.fs.ring(a.ready)
+}
+
+/// So many items are looked at by one thread; more are shared out.
+priv const ALONE: u64 = 40_000
+
+pub linear struct Piece { ask: Ask, blocks: Blocks, base: u32, limit: u64, news: std.sync.Shared<std.sync.Atomic<u32>>, turn: u32 }
+priv fn do_piece(move p: Piece) -> Vec<Hit> {
+    let Piece { ask, blocks, base, limit, news, turn } = move p
+    let best = Best { limit }
+    let _ = scan_all(ask, blocks, 0, mut best, news, turn)
+    blocks.release()
+    std.sync.Shared.release_atomic(move news)
+    for i in 0..best.hits.len() { best.hits[i].block += base }
+    best.hits
+}
+
+/// Adds the results in the blocks from `from` on. Answers false when there was news before it ended.
+pub fn Answerer.score(a: Answerer, ask: Ask, blocks: Blocks, from: u64, mut best: Best, turn: u32) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let items: u64 = 0
+    for i in from..blocks.len() { items += blocks.with(i, { b => b.items() }) }
+    let n = std.num.min(std.num.min(strata.fs.workers(), 4), items / ALONE + 1)
+    if n < 2 || ask.empty { return scan_all(ask, blocks, from, mut best, a.news, turn) }
+    let each = items / n + 1
+    let threads: Vec<std.sys.Thread<Vec<Hit>>> = Vec.new_linear()
+    let start = from
+    let mine = (from, blocks.len())
+    let count: u64 = 0
+    for i in from..blocks.len() {
+        count += blocks.with(i, { b => b.items() })
+        if count < each && i + 1 < blocks.len() { continue }
+        // The first piece is for this thread.
+        if start == from { mine = (from, i + 1) } else {
+            match std.sys.Thread.spawn(move Piece { ask: ask.clone(), blocks: blocks.share(start, i + 1), base: start.to_u32(), limit: best.limit, news: a.news.share(), turn },
+                std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move p => do_piece(move p) }) {
+                .Ok(t) => threads.push_linear(t),
+                .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; for h in do_piece(move arg) { best.offer(h, blocks) } },
+            }
+        }
+        start = i + 1
+        count = 0
+    }
+    let d = Desk {}
+    for i in mine.0..mine.1 {
+        if std.sync.Shared.with(a.news, { s => s.load(.Relaxed) }) != turn { break }
+        blocks.with(i, { b => scan(ask, b, i.to_u32(), blocks, mut best, mut d) })
+    }
+    while true {
+        let t = threads.pop_linear() catch { _ => break }
+        for h in t.join() { best.offer(h, blocks) }
+    }
+    threads.drain_with({ move t => let _ = t.join() })
+    std.sync.Shared.with(a.news, { s => s.load(.Relaxed) }) == turn
+}
+
+priv fn sort_hits(blocks: Blocks, mut hits: Vec<Hit>) {
+    hits.sort_by(|a, b| if precedes(blocks, a, b) { Ordering.Less } else if precedes(blocks, b, a) { Ordering.Greater } else { Ordering.Equal })
+}
+
+/// The results with all that is known of them. Those that don't exist any more are left out.
+priv fn listing_of(blocks: Blocks, roots: Vec<Vec<u8>>, hits: Vec<Hit>, servers: Vec<Vec<u8>>) -> strata.fs.Listing needs { strata.sys.Sys } {
+    let l = strata.fs.Listing.new(strata.fs.Location.local(if roots.len() == 1 { roots[0].clone() } else { std.bytes.of_str("/") }))
+    let me = strata.fs.Me.new()
+    for h in hits {
+        let e = strata.fs.Entry { at: 0, len: 0, kind: .Other }
+        let path = blocks.with(h.block.to_u64(), { b =>
+            let r = b.runs[h.run.to_u64()]
+            e.kind = kind_of(b.lens[(r.first + h.item).to_u64()])
+            strata.fs.join_path(disk_folder(roots, b, r), b.name(r, h.item))
+        })
+        // A server may take its time; the entry is shown without size and date.
+        if !servers.any(|s| strata.fs.path_within(path, s)) {
+            path.push(0)
+            let there = strata.fs.look_up(strata.sys.AT_FDCWD, path, mut e, me)
+            path.truncate(path.len() - 1)
+            if !there { continue }
+        }
+        let name = strata.fs.base_name(path).to_vec()
+        if name[0] == '.' { e.set_hidden(true) }
+        let _ = l.push(e, name, .Some(strata.fs.Extra { place: .Some(strata.fs.Location.local(path)) }))
+    }
+    l
+}

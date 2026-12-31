@@ -1,0 +1,343 @@
+/// The thread that keeps an index: it reads the folders, then waits for changes in them.
+namespace strata.fs.search
+
+/// What a thread that keeps an index works with.
+pub linear struct Keeper {
+    line: Line,
+    scope: Scope,
+    bell: i32,
+    mounts: strata.fs.Mounts,
+    ready: i32,
+    /// When the folders were read, in milliseconds since 1970.
+    read_at: i64 = 0,
+}
+
+/// Between two looks at folders that change, in milliseconds.
+priv const REST: i64 = 1000
+
+priv fn keep(move k: Keeper) needs { strata.sys.Sys, std.sys.Threads } {
+    let index = k.line.index
+    let last = strata.sys.now_ms()
+    k.build(false)
+    while !k.line.is_over() {
+        let (todo, again) = std.sync.Shared.with_mutex(k.line.board, { mut b =>
+            let i = b.at(index)
+            if i == std.u64.MAX { return (false, false) }
+            (!b.indexes[i].todo.is_empty(), b.indexes[i].again)
+        })
+        let rest = last + REST - strata.sys.now_ms()
+        if !again && (!todo || rest > 0) {
+            let _ = strata.sys.wait(k.bell, if todo { rest.to_i32() } else { -1 }, strata.sys.POLLIN)
+            strata.fs.hush(k.bell)
+            continue
+        }
+        last = strata.sys.now_ms()
+        if again { k.build(true); continue }
+        let folders = std.sync.Shared.with_mutex(k.line.board, { mut b => let i = b.at(index); std.mem.take(mut b.indexes[i].todo) })
+        for f in folders { if !k.line.stopped() { k.refresh(f) } }
+    }
+    let Keeper { line, ready, bell, .. } = move k
+    let big = std.sync.Shared.with_mutex(line.board, { mut b =>
+        let i = b.at(index)
+        if i == std.u64.MAX { return false }
+        b.indexes.swap(i, b.indexes.len_linear() - 1)
+        let x = b.indexes.pop_linear() catch { _ => return false }
+        let big = x.blocks.len() > 8
+        x.release()
+        big
+    })
+    let _ = strata.sys.Sys.close(bell)
+    if big { let _ = strata.sys.Sys.malloc_trim(0) }
+    std.sync.Shared.with_mutex(line.mail, { mut m => m.over.push(index) })
+    strata.fs.ring(ready)
+    line.release()
+}
+
+pub fn Index.release(move x: Index) {
+    let Index { blocks, stop, .. } = move x
+    blocks.release()
+    std.sync.Shared.release_atomic(move stop)
+}
+
+/// Nobody wants the index any more.
+pub fn Line.is_over(l: Line) -> bool { std.sync.Shared.with(l.stop, { s => s.load(.Relaxed) }) == 1 }
+
+pub linear struct Helper { line: Line, walk: Walk }
+
+/// One more thread for the same folders.
+priv fn hire(l: Line, w: Walk, mut team: Vec<std.sys.Thread<()>>) needs { strata.sys.Sys, std.sys.Threads } {
+    match std.sys.Thread.spawn(move Helper { line: l.share(), walk: w.twin() }, std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move h => help(move h) }) {
+        .Ok(t) => team.push_linear(t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; let Helper { line, .. } = move arg; line.release() },
+    }
+}
+priv fn help(move h: Helper) needs { strata.sys.Sys, std.sys.Threads } {
+    let Helper { line, walk } = move h
+    share_work(line, walk)
+    line.release()
+}
+
+/// Takes folders from others until nobody has any.
+priv fn share_work(l: Line, w: Walk) needs { strata.sys.Sys, std.sys.Threads } {
+    let w = w.twin()
+    let nobody: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    std.sync.Shared.with_mutex(l.crew, { mut c => c.idle += 1 })
+    while !l.stopped() {
+        let (seed, over) = std.sync.Shared.with_mutex(l.crew, { mut c =>
+            let none: Option<Seed> = .None
+            let s = c.seeds.pop() catch { _ => return (none, c.busy == 0) }
+            c.busy += 1
+            c.idle -= 1
+            (.Some(s), false)
+        })
+        match move seed {
+            .Some(s) => {
+                let Seed { branches, rules } = move s
+                w.rules = rules
+                for b in move branches { w.waiting += b.dirs.len(); w.branches.push_back(b) }
+                w.cover = Cover {}
+                let halt = w.run(l, mut nobody, 0)
+                std.sync.Shared.with_mutex(l.crew, { mut c =>
+                    c.busy -= 1
+                    c.idle += 1
+                    c.cover.add(w.cover)
+                    if !(halt is .Go) { c.seeds.clear() }
+                })
+                if !(halt is .Go) { break }
+            },
+            .None => { if over { break }; nap(1) },
+        }
+    }
+    std.sync.Shared.with_mutex(l.crew, { mut c => c.idle -= 1 })
+    nobody.drain_with({ move t => t.join() })
+}
+priv fn nap(ms: i32) needs { strata.sys.Sys } {
+    let none: [strata.sys.PollFd; 0] = []
+    let _ = strata.sys.Sys.poll(mut none, ms) catch { std.os.Errno { .. } => 0i32 }
+}
+
+/// A thread for a folder on a server, which may never answer.
+pub linear struct Far { thread: std.sys.Thread<()>, heard: std.sync.Shared<std.sync.Atomic<u32>>, count: u32, since: i64 }
+
+priv fn send_far(l: Line, w: Walk, move d: Dir, mut out: Vec<Far>) needs { strata.sys.Sys, std.sys.Threads } {
+    let t = w.twin()
+    t.far = true
+    t.plant(d)
+    let line = l.share()
+    let heard = line.heard.share()
+    match std.sys.Thread.spawn(move Helper { line, walk: t }, std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move h => read_far(move h) }) {
+        .Ok(thread) => out.push_linear(Far { thread, heard, count: 0, since: strata.sys.now_ms() }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Helper { line, .. } = move arg
+            line.release()
+            std.sync.Shared.release_atomic(move heard)
+            std.sync.Shared.with_mutex(l.crew, { mut c => c.cover.unreadable = true })
+        },
+    }
+}
+priv fn read_far(move h: Helper) needs { strata.sys.Sys, std.sys.Threads } {
+    let Helper { line, walk } = move h
+    let w = walk
+    let nobody: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let _ = w.run(line, mut nobody, 0)
+    nobody.drain_with({ move t => t.join() })
+    std.sync.Shared.with_mutex(line.crew, { mut c => c.cover.add(w.cover) })
+    line.release()
+}
+
+/// Reads all folders. With `anew` what there was stays until all is read.
+pub fn Keeper.build(mut k: Keeper, anew: bool) needs { strata.sys.Sys, std.sys.Threads } {
+    let index = k.line.index
+    k.read_at = strata.sys.epoch_ms()
+    if anew {
+        k.scope = std.sync.Shared.with_mutex(k.line.board, { mut b =>
+            let i = b.at(index)
+            b.indexes[i].again = false
+            b.indexes[i].building = true
+            b.indexes[i].todo.clear()
+            std.sync.Shared.with(b.indexes[i].stop, { s => let _ = s.compare_exchange(2, 0, .AcqRel, .Relaxed) })
+            b.indexes[i].scope.clone()
+        })
+        k.mounts = strata.fs.Mounts.read()
+    }
+    let crew = std.mem.replace(mut k.line.crew, std.sync.Shared.new_mutex(Crew { busy: 1 }))
+    std.sync.Shared.release_mutex(move crew)
+    let w = Walk.new(k.scope, k.mounts)
+    w.quiet = anew
+    w.start(k.line)
+    let team: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let halt = w.run(k.line, mut team, std.num.min(strata.fs.workers(), 4) - 1)
+    std.sync.Shared.with_mutex(k.line.crew, { mut c =>
+        c.busy -= 1
+        c.cover.add(w.cover)
+        if !(halt is .Go) { c.seeds.clear() }
+    })
+    if halt is .Go && team.len_linear() > 0 { share_work(k.line, w) }
+    team.drain_with({ move t => t.join() })
+    if k.line.stopped() { return }
+    if anew { k.commit(std.mem.take(mut w.done), .None) }
+    k.wait_far(w)
+    let cover = std.sync.Shared.with_mutex(k.line.crew, { mut c => c.cover })
+    std.sync.Shared.with_mutex(k.line.board, { mut b =>
+        let i = b.at(index)
+        if i == std.u64.MAX { return }
+        b.indexes[i].building = false
+        b.indexes[i].cover = cover
+    })
+    strata.fs.ring(k.line.bell)
+}
+
+/// Reads folders on servers, and gives up those that don't answer.
+pub fn Keeper.wait_far(k: Keeper, w: Walk) needs { strata.sys.Sys, std.sys.Threads } {
+    let all: Vec<Far> = Vec.new_linear()
+    while true {
+        let next = std.sync.Shared.with_mutex(k.line.crew, { mut c => std.mem.take(mut c.far) })
+        for d in move next { send_far(k.line, w, d, mut all) }
+        let now = strata.sys.now_ms()
+        let i: u64 = 0
+        while i < all.len_linear() {
+            let count = std.sync.Shared.with(all[i].heard, { h => h.load(.Relaxed) })
+            if count != all[i].count { all[i].count = count; all[i].since = now }
+            let over = all[i].thread.is_finished()
+            let late = now >= w.end
+            if !over && !late && !k.line.stopped() && now - all[i].since < strata.fs.SILENT_AFTER { i += 1; continue }
+            all.swap(i, all.len_linear() - 1)
+            let f = all.pop_linear() catch { _ => break }
+            let Far { thread, heard, .. } = move f
+            std.sync.Shared.release_atomic(move heard)
+            if over { thread.join(); continue }
+            // If it does answer one day, what it finds is still added.
+            std.sync.Shared.with_mutex(k.line.crew, { mut c => if late { c.cover.time = true } else { c.cover.unreadable = true } })
+            std.sync.Shared.with_mutex(k.line.mail, { mut m => m.left.push_linear(move thread) })
+        }
+        if all.len_linear() == 0 && std.sync.Shared.with_mutex(k.line.crew, { mut c => c.far.is_empty() }) { break }
+        nap(5)
+    }
+    all.drain_with({ move f => let Far { thread, heard, .. } = move f; std.sync.Shared.release_atomic(move heard); thread.join() })
+}
+
+/// Runs to take away, for each block.
+pub struct Drop { runs: Vec<Vec<bool>> }
+
+/// Adds blocks, after taking others away: all of them, or some runs.
+pub fn Keeper.commit(k: Keeper, move add: Vec<Block>, drop: Option<Drop>) needs { strata.sys.Sys } {
+    let index = k.line.index
+    let old = std.sync.Shared.with_mutex(k.line.board, { mut b =>
+        let i = b.at(index)
+        if i == std.u64.MAX { return Blocks.new() }
+        let n = if drop is .Some(d) { d.runs.len() } else { 0 }
+        let next = Blocks.new()
+        if drop is .Some(d) {
+            for x in 0..b.indexes[i].blocks.len() {
+                if x >= n || !d.runs[x].any(|g| g) { next.adopt(b.indexes[i].blocks.one(x)); continue }
+                let rest = b.indexes[i].blocks.with(x, { v => v.without(d.runs[x]) })
+                if rest.items() > 0 { next.push(rest) }
+            }
+        }
+        for x in move add { next.push(x) }
+        b.indexes[i].edition += 1
+        std.mem.replace(mut b.indexes[i].blocks, move next)
+    })
+    old.release()
+    strata.fs.ring(k.line.bell)
+}
+
+/// Looks at a folder again, in which something came, went or was renamed.
+pub fn Keeper.refresh(mut k: Keeper, folder: Vec<u8>) needs { strata.sys.Sys, std.sys.Threads } {
+    let index = k.line.index
+    let blocks = std.sync.Shared.with_mutex(k.line.board, { mut b =>
+        let i = b.at(index)
+        if i == std.u64.MAX { return Blocks.new() }
+        k.scope = b.indexes[i].scope.clone()
+        b.indexes[i].blocks.share(0, b.indexes[i].blocks.len())
+    })
+    let at = std.u64.MAX
+    for i in 0..k.scope.roots.len() {
+        let r = k.scope.roots[i].view_of()
+        if strata.fs.path_within(folder, r) && (at == std.u64.MAX || r.len() > k.scope.roots[at].len()) { at = i }
+    }
+    if at == std.u64.MAX { blocks.release(); return }
+    let root = k.scope.roots[at].len()
+    let below = if folder.len() == root { [] } else { folder[root + if root > 1 { 1 } else { 0 }..folder.len()].to_vec() }
+    if !k.scope.deep && !below.is_empty() { blocks.release(); return }
+    // Its items so far, the folders among them, and whether it is searched at all.
+    let drop = Drop { runs: [] }
+    let folders: std.Set<Vec<u8>> = std.Set.new()
+    let (items, here, all) = (0u64, below.is_empty(), 0u64)
+    let up = strata.fs.parent_path(folder) ?? ""
+    let name = strata.fs.base_name(folder)
+    let up_below = if below.len() > name.len() { below[0..below.len() - name.len() - 1].to_vec() } else { [] }
+    for x in 0..blocks.len() {
+        let gone: Vec<bool> = []
+        blocks.with(x, { b =>
+            all += b.items()
+            for r in b.runs {
+                let real = b.real_folder(r)
+                let mine = r.root.to_u64() == at && real.eq(below)
+                gone.push(mine)
+                if mine {
+                    here = true
+                    items += r.count.to_u64()
+                    for i in 0..r.count { if is_folder(b.lens[(r.first + i).to_u64()]) { folders.insert(strata.fs.join_path(folder, b.name(r, i))) } }
+                } else if !here && r.root.to_u64() == at && real.eq(up_below) {
+                    for i in 0..r.count { if is_folder(b.lens[(r.first + i).to_u64()]) && b.name(r, i).eq(name) { here = true } }
+                }
+            }
+        })
+        drop.runs.push(gone)
+    }
+    if !here { blocks.release(); return }
+    let w = Walk.new(k.scope, k.mounts)
+    w.quiet = true
+    for r in k.scope.roots { w.real.push(strata.fs.real_path(r)) }
+    w.others = all - items
+    let depth: u64 = if below.is_empty() { 0 } else { 1 + std.bytes.count_byte(below, '/') }
+    let d = Dir { rules: if k.scope.deep { rules_above(mut w.rules, folder) } else { 0 }, path: folder.clone(), root: at.to_u16(), depth: std.num.min(depth, 255).to_u8(), work: 0, turn: w.next(), batch: 1 }
+    // New rules may count for all that is in it.
+    let anew = k.scope.deep && has_new_rules(folder, k.read_at)
+    if !anew { w.known = folders.clone() }
+    w.plant(d)
+    let nobody: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    let halt = w.run(k.line, mut nobody, 0)
+    nobody.drain_with({ move t => t.join() })
+    if halt is .Cancel { blocks.release(); return }
+    let still: std.Set<Vec<u8>> = std.Set.new()
+    if !anew {
+        for b in w.done { for r in b.runs { if b.real_folder(r).eq(below) { for i in 0..r.count { if is_folder(b.lens[(r.first + i).to_u64()]) { still.insert(strata.fs.join_path(folder, b.name(r, i))) } } } } }
+    }
+    let left: Vec<Vec<u8>> = []
+    for f in folders.items_view() { if !still.contains(f) { left.push(f[folder.len() + if folder.len() > 1 { 1 } else { 0 }..f.len()].to_vec()) } }
+    if !left.is_empty() {
+        for i in 0..left.len() { left[i] = if below.is_empty() { left[i].clone() } else { strata.fs.join_path(below, left[i]) } }
+        for x in 0..blocks.len() {
+            blocks.with(x, { b =>
+                for i in 0..b.runs.len() {
+                    let r = b.runs[i]
+                    if !drop.runs[x][i] && r.root.to_u64() == at && left.any(|p| strata.fs.path_within(b.real_folder(r), p)) { drop.runs[x][i] = true }
+                }
+            })
+        }
+    }
+    blocks.release()
+    let cover = w.cover
+    let moved = std.sync.Shared.with_mutex(k.line.board, { mut b =>
+        let i = b.at(index)
+        // It may have been read where it isn't any more.
+        let moved = i != std.u64.MAX && b.indexes[i].scope.roots != k.scope.roots
+        if moved { b.indexes[i].again = true }
+        moved
+    })
+    if moved { return }
+    k.commit(std.mem.take(mut w.done), .Some(drop))
+    std.sync.Shared.with_mutex(k.line.board, { mut b => let i = b.at(index); if i != std.u64.MAX { b.indexes[i].cover.add(cover) } })
+}
+
+/// If the ignore files in a folder were written after `since`.
+priv fn has_new_rules(folder: [u8], since: i64) -> bool needs { strata.sys.Sys } {
+    for name in [".gitignore", ".ignore"] {
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, strata.fs.join_path(folder, name), 0, mut s) == 0 && s.mtime.sec >= since / 1000 { return true }
+    }
+    false
+}

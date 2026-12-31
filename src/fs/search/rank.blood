@@ -1,0 +1,455 @@
+/// Points for what is in a block, and the best of them.
+namespace strata.fs.search
+
+/// How results are chosen and put in order.
+pub enum Ranking {
+    /// For everywhere: the text in the name, then in the path, then its words, then its letters in order.
+    Fuzzy
+    /// As in the filter of a folder: parts of names, `*`, and words with one letter wrong.
+    Filter
+    /// Each word in the name or in the path, with the signs of `Term`. Folders that are often visited
+    /// bring what is in them forward.
+    Paths { visits: Visits }
+    /// The same for folders only. Without words, all folders come, the ones visited most first.
+    Folders { visits: Visits, refused: Refused }
+}
+
+/// Folders that can't be the target of a copy.
+pub struct Refused {
+    /// With everything in them.
+    pub trees: Vec<Vec<u8>> = [],
+    pub folder: Vec<u8> = [],
+}
+pub fn Refused.refuses(r: Refused, path: [u8]) -> bool { r.folder.view_of().eq(path) || r.trees.any(|t| strata.fs.path_within(path, t)) }
+
+/// How often folders are visited; see `strata.fs.History`.
+pub struct Visits { folders: std.Map<Vec<u8>, f64> = std.Map.new() }
+pub fn Visits.new(folders: Vec<(Vec<u8>, f64)>) -> Visits {
+    let v = Visits {}
+    for (path, often) in folders { if often > 0.0 { v.folders.insert(path.clone(), often) } }
+    v
+}
+/// The nearest folder at or above `path`, but below `root`, that was visited: how often, and how far up.
+pub fn Visits.near(v: Visits, path: [u8], root: u64) -> (f64, u32) {
+    if v.folders.is_empty() { return (0.0, 0) }
+    let to = path.len()
+    let far: u32 = 0
+    while to > root && to > 1 {
+        if v.folders.get_view(path[0..to].to_vec()) is .Some(f) { return (f, far) }
+        while to > 0 && path[to - 1] != '/' { to -= 1 }
+        if to > 0 { to -= 1 }
+        far += 1
+    }
+    (0.0, 0)
+}
+/// About as much as four letters at most: it only decides between results that are much alike.
+priv fn bias(often: f64, far: u32) -> i64 {
+    if often <= 0.0 { return 0 }
+    std.f64.trunc(std.num.min(std.f64.log1p(often * std.f64.pow(0.5, far.to_f64())) * 12.0, 48.0)).to_i64()
+}
+
+/// A question, ready to be asked of blocks.
+pub struct Ask {
+    /// Folded and without spaces at its ends.
+    text: Vec<u8>,
+    ranking: Ranking,
+    /// The letters an item must have in its name or path, and how many of them may be missing.
+    need: u32 = 0,
+    slack: u32 = 0,
+    /// It has a slash, so it may start in a folder's name and end in the item's.
+    slash: bool = false,
+    /// The words of a text with spaces, and all its characters: from and to.
+    words: Vec<(u64, u64)> = [],
+    chars: Vec<(u64, u64)> = [],
+    filter: Option<strata.fs.Filter> = .None,
+    wild: bool = false,
+    terms: Terms = Terms {},
+    /// Nothing can match.
+    pub empty: bool = false,
+    /// The roots of the index, for places on the disk.
+    roots: Vec<Vec<u8>>,
+}
+
+pub fn Ask.new(query: str, ranking: Ranking, roots: Vec<Vec<u8>>) -> Ask {
+    let s = std.text.from_utf8_lossy(strata.fs.fold_search(std.text.trim(query)))
+    let text: Vec<u8> = std.bytes.of_str(s)
+    let a = Ask { text, ranking: ranking.clone(), roots: roots.clone() }
+    match ranking {
+        .Paths { .. } | .Folders { .. } => {
+            a.terms = parse_terms(s)
+            for t in a.terms.want { a.need |= t.marks }
+            a.empty = a.terms.want.is_empty() && a.terms.avoid.is_empty() && !(ranking is .Folders { .. } && s == "")
+        },
+        .Filter | .Fuzzy => {
+            a.empty = s == ""
+            let from = std.u64.MAX
+            let at: u64 = 0
+            let spaces = false
+            while at < a.text.len() {
+                let (c, n) = strata.fs.scalar(a.text, at)
+                let space = std.text.is_whitespace(std.text.Char.check(c) ?? 'x')
+                a.chars.push((at, at + n))
+                if space {
+                    spaces = true
+                    if from != std.u64.MAX { a.words.push((from, at)); from = std.u64.MAX }
+                } else {
+                    if from == std.u64.MAX { from = at }
+                    if c != '*' || ranking is .Fuzzy { a.need |= letters(a.text[at..at + n]) }
+                }
+                at += n
+            }
+            if from != std.u64.MAX { a.words.push((from, at)) }
+            if ranking is .Filter {
+                let f = strata.fs.Filter.folded(a.text.clone())
+                if !f.is_wild() { for w in a.words { if strata.fs.allows_typos(a.text[w.0..w.1]) { a.slack += 1 } } }
+                a.wild = f.is_wild()
+                a.filter = .Some(f)
+            }
+            if !spaces { a.words.clear() }
+        },
+    }
+    a.slash = a.text.any(|c| c == '/')
+    a
+}
+
+/// A result: its points and where it is.
+@derive(Copy)
+pub struct Hit {
+    points: i64,
+    /// The start of the folded name, to compare most without looking.
+    key: u64,
+    block: u32,
+    run: u32,
+    item: u32,
+}
+
+/// The blocks of an index at one time. They are shared, so taking a copy is quick.
+pub linear struct Blocks { all: Vec<std.sync.Shared<Block>> }
+pub fn Blocks.new() -> Blocks { Blocks { all: Vec.new_linear() } }
+@inline
+pub fn Blocks.len(b: Blocks) -> u64 { b.all.len_linear() }
+/// Some of them: `from` up to `to`.
+pub fn Blocks.share(b: Blocks, from: u64, to: u64) -> Blocks {
+    let all: Vec<std.sync.Shared<Block>> = Vec.new_linear()
+    for i in from..to { all.push_linear(b.all.view_linear()[i].share()) }
+    Blocks { all }
+}
+pub fn Blocks.push(mut b: Blocks, move block: Block) { b.all.push_linear(std.sync.Shared.new(block)) }
+pub fn Blocks.one(b: Blocks, i: u64) -> std.sync.Shared<Block> { b.all.view_linear()[i].share() }
+pub fn Blocks.adopt(mut b: Blocks, move block: std.sync.Shared<Block>) { b.all.push_linear(move block) }
+@inline
+pub fn Blocks.with<R>(b: Blocks, i: u64, f: |Block| -> R from { f }) -> R { std.sync.Shared.with(b.all.view_linear()[i], f) }
+pub fn Blocks.release(move b: Blocks) {
+    let Blocks { all } = move b
+    all.drain_with({ move x => std.sync.Shared.release(move x) })
+}
+
+priv fn name_key(name: [u8]) -> u64 {
+    if name.len() >= 8 { return std.bytes.load_u64_be(name, 0) }
+    let k: u64 = 0
+    for i in 0..name.len() { k |= name[i].to_u64() << (56 - i * 8) }
+    k
+}
+
+/// If `a` comes before `b`: more points, then by name, by path, and as they were found.
+priv fn precedes(blocks: Blocks, a: Hit, b: Hit) -> bool {
+    if a.points != b.points { return a.points > b.points }
+    if a.key != b.key { return a.key < b.key }
+    let o = blocks.with(a.block.to_u64(), { x =>
+        let r = x.runs[a.run.to_u64()]
+        blocks.with(b.block.to_u64(), { y =>
+            let s = y.runs[b.run.to_u64()]
+            let o = std.bytes.cmp(x.folded(r, a.item), y.folded(s, b.item))
+            if !(o is .Equal) { o } else { compare_folders(x.folder(r), y.folder(s), x.folded(r, a.item)) }
+        })
+    })
+    if !(o is .Equal) { return o is .Less }
+    if a.block != b.block { return a.block < b.block }
+    if a.run != b.run { a.run < b.run } else { a.item < b.item }
+}
+/// Compares `a/name` with `b/name`.
+priv fn compare_folders(a: [u8], b: [u8], name: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    let o = std.bytes.cmp(a[0..n], b[0..n])
+    if !(o is .Equal) || a.len() == b.len() { return o }
+    let x: Vec<u8> = []
+    let y: Vec<u8> = []
+    for (part, all) in [(a, 0u8), (b, 1u8)] {
+        let s: Vec<u8> = part.to_vec()
+        if !s.is_empty() { s.push('/') }
+        s.push_bytes(name)
+        if all == 0 { x = s } else { y = s }
+    }
+    std.bytes.cmp(x, y)
+}
+
+/// The best results so far, the worst of them first (a heap).
+pub struct Best { limit: u64, hits: Vec<Hit> = [] }
+
+@inline
+pub fn Best.is_full(b: Best) -> bool { b.hits.len() >= b.limit }
+/// Fewer points than this don't matter any more.
+@inline
+pub fn Best.floor(b: Best) -> i64 { if b.is_full() { b.hits[0].points } else { std.i64.MIN } }
+
+pub fn Best.offer(mut b: Best, h: Hit, blocks: Blocks) {
+    if !b.is_full() {
+        let i = b.hits.len()
+        b.hits.push(h)
+        while i > 0 {
+            let up = (i - 1) / 2
+            if !precedes(blocks, b.hits[up], b.hits[i]) { break }
+            b.hits.swap(up, i)
+            i = up
+        }
+        return
+    }
+    if b.limit == 0 || !precedes(blocks, h, b.hits[0]) { return }
+    b.hits[0] = h
+    let n = b.hits.len()
+    let i: u64 = 0
+    while true {
+        let k = i * 2 + 1
+        if k >= n { return }
+        if k + 1 < n && precedes(blocks, b.hits[k], b.hits[k + 1]) { k += 1 }
+        if !precedes(blocks, b.hits[i], b.hits[k]) { return }
+        b.hits.swap(i, k)
+        i = k
+    }
+}
+
+/// What a folder's path already has of the text, so that its items need only their names looked at.
+@derive(Copy)
+priv struct Above {
+    /// Of the path with its slash.
+    len: u64 = 0,
+    at: u64 = 0,
+    found: bool = false,
+    /// The words that are in it, one bit each.
+    words: u64 = 0,
+    /// Characters found in order, the points for them, and the end of the last one.
+    used: u64 = 0,
+    points: i64 = 1000,
+    end: u64 = std.u64.MAX,
+}
+
+@inline
+priv fn find_in(d: [u8], needle: [u8]) -> u64 {
+    if needle.len() > d.len() { return std.u64.MAX }
+    let at = std.bytes.find(d, 0, d.len(), needle)
+    if at + needle.len() > d.len() { std.u64.MAX } else { at }
+}
+
+/// Goes on looking for the characters of the text in order, in `part`, which starts at `base`.
+priv fn follow(a: Ask, mut s: Above, part: [u8], base: u64, before: u8) {
+    let at: u64 = 0
+    while s.used < a.chars.len() {
+        let (from, to) = a.chars[s.used]
+        let i = if to - from == 1 { std.bytes.find_byte(part, at, part.len(), a.text[from]) } else {
+            let i = std.bytes.find(part, at, part.len(), a.text[from..to])
+            if i + (to - from) > part.len() { part.len() } else { i }
+        }
+        if i >= part.len() { return }
+        let place = base + i
+        s.points -= place.to_i64()
+        if s.end == place { s.points += 80 }
+        let last = if i > 0 { part[i - 1] } else { before }
+        if place == 0 || last is '/' | '-' | '_' | ' ' | '.' { s.points += 45 }
+        s.end = place + (to - from)
+        s.used += 1
+        at = i + (to - from)
+    }
+}
+
+priv fn above(a: Ask, path: [u8]) -> Above {
+    let s = Above { len: path.len() }
+    let at = find_in(path, a.text)
+    if at != std.u64.MAX { s.at = at; s.found = true }
+    for i in 0..std.num.min(a.words.len(), 64) { if find_in(path, a.text[a.words[i].0..a.words[i].1]) != std.u64.MAX { s.words |= 1u64 << i } }
+    follow(a, mut s, path, 0, 0)
+    s
+}
+
+/// Memory for one scan.
+pub struct Desk { path: Vec<u8> = [], room: Room = Room {}, left: Vec<u64> = [] }
+
+/// Points as the search everywhere gives them, or `std.i64.MIN`. `d.path` is the folder with its slash.
+priv fn fuzzy(a: Ask, s: Above, name: [u8], folder: bool, depth: u8, mut d: Desk) -> i64 {
+    let n = name.len().to_i64()
+    let all = s.len.to_i64() + n
+    let tier: i64 = 0
+    let p: i64 = 0
+    let at = find_in(name, a.text)
+    if at != std.u64.MAX { tier = 5; p = 10_000 - at.to_i64() * 12 - n } else {
+        at = if s.found { s.at } else if a.slash {
+            d.path.truncate(s.len)
+            d.path.push_bytes(name)
+            find_in(d.path, a.text)
+        } else { std.u64.MAX }
+        if at != std.u64.MAX { tier = 4; p = 7_000 - at.to_i64() * 4 - all }
+        else if a.words.len() > 0 {
+            let missing: u64 = 0
+            let in_name = true
+            for i in 0..a.words.len() {
+                let w = a.text[a.words[i].0..a.words[i].1]
+                if find_in(name, w) != std.u64.MAX { continue }
+                in_name = false
+                if i < 64 && s.words >> i & 1 != 0 { continue }
+                if a.slash {
+                    d.path.truncate(s.len)
+                    d.path.push_bytes(name)
+                    if find_in(d.path, w) != std.u64.MAX { continue }
+                }
+                missing += 1
+                break
+            }
+            if in_name { tier = 3; p = 5_000 - n } else if missing == 0 { tier = 2; p = 3_000 - all }
+        }
+        if tier == 0 {
+            let t = s
+            follow(a, mut t, name, s.len, if s.len > 0 { '/' } else { 0 })
+            if t.used < a.chars.len() { return std.i64.MIN }
+            tier = 1
+            p = t.points
+        }
+    }
+    if name.eq(a.text) { p += 20_000 }
+    if folder { p += 20 }
+    p -= depth.to_i64() * 32
+    (tier << 32) + std.num.clamp(p, std.i32.MIN.to_i64(), std.i32.MAX.to_i64())
+}
+
+/// Offers everything in block `no` that matches.
+priv fn scan(a: Ask, b: Block, no: u32, blocks: Blocks, mut best: Best, mut d: Desk) {
+    match a.ranking {
+        .Fuzzy => scan_names(a, b, no, blocks, mut best, mut d, false),
+        .Filter => scan_names(a, b, no, blocks, mut best, mut d, true),
+        .Paths { visits } => scan_paths(a, b, no, blocks, mut best, mut d, visits, .None),
+        .Folders { visits, refused } => scan_paths(a, b, no, blocks, mut best, mut d, visits, .Some(refused)),
+    }
+}
+
+/// Puts the folded path of a run's folder in `d.path`, with a slash unless it is the root.
+priv fn enter(b: Block, r: Run, mut d: Desk) {
+    d.path.clear()
+    d.path.push_bytes(b.folder(r))
+    if !d.path.is_empty() { d.path.push('/') }
+}
+
+priv fn scan_names(a: Ask, b: Block, no: u32, blocks: Blocks, mut best: Best, mut d: Desk, filter: bool) {
+    for k in 0..b.runs.len() {
+        let r = b.runs[k]
+        let need = if filter { a.need } else { a.need & ~r.marks }
+        let s = Above {}
+        let ready = false
+        let at = r.name.to_u64()
+        let first = r.first.to_u64()
+        for i in 0..r.count.to_u64() {
+            let tag = b.lens[first + i]
+            let from = at
+            at += (tag & LEN).to_u64()
+            let lack = need & ~b.marks[first + i]
+            if lack != 0 && (a.slack == 0 || std.u32.popcount(lack) > a.slack) { continue }
+            let name = b.names[from..at]
+            let points = std.i64.MIN
+            if filter {
+                if a.filter is .Some(f) { if !f.test(name) { continue } }
+                points = if is_folder(tag) { 20 } else { 0 } - r.depth.to_i64() * 32
+                if a.wild || find_in(name, a.text) == std.u64.MAX { best.consider(points, no, k, i, name, blocks); continue }
+            }
+            if !ready { enter(b, r, mut d); s = above(a, d.path); ready = true }
+            points = fuzzy(a, s, name, is_folder(tag), r.depth, mut d)
+            if points != std.i64.MIN { best.consider(points, no, k, i, name, blocks) }
+        }
+    }
+}
+
+@inline
+pub fn Best.consider(mut b: Best, points: i64, block: u32, run: u64, item: u64, name: [u8], blocks: Blocks) {
+    if b.is_full() && points < b.hits[0].points { return }
+    b.offer(Hit { points, key: name_key(name), block, run: run.to_u32(), item: item.to_u32() }, blocks)
+}
+
+/// The path on the disk of a run's folder.
+priv fn disk_folder(roots: Vec<Vec<u8>>, b: Block, r: Run) -> Vec<u8> {
+    let root = roots[r.root.to_u64()].view_of()
+    if r.real_len == 0 { root.to_vec() } else { strata.fs.join_path(root, b.real_folder(r)) }
+}
+
+priv fn scan_paths(a: Ask, b: Block, no: u32, blocks: Blocks, mut best: Best, mut d: Desk, visits: Visits, refused: Option<view Refused>) {
+    let none = a.terms.want.is_empty() && a.terms.avoid.is_empty()
+    for k in 0..b.runs.len() {
+        let r = b.runs[k]
+        let need = a.need & ~r.marks
+        let ready = false
+        let head: u64 = 0
+        let folder: Vec<u8> = []
+        let near: (f64, u32) = (0.0, 0)
+        let root = a.roots[r.root.to_u64()].len()
+        let at = r.name.to_u64()
+        let first = r.first.to_u64()
+        for i in 0..r.count.to_u64() {
+            let tag = b.lens[first + i]
+            let from = at
+            at += (tag & LEN).to_u64()
+            let marks = b.marks[first + i]
+            if need & ~marks != 0 || (refused.is_some() && !is_folder(tag)) { continue }
+            if !ready {
+                enter(b, r, mut d)
+                head = d.path.len()
+                if refused.is_some() || !visits.folders.is_empty() { folder = disk_folder(a.roots, b, r); near = visits.near(folder, root) }
+                ready = true
+            }
+            let name = b.names[from..at]
+            let in_names: i64 = 0
+            let quality: i64 = 0
+            let whole = false
+            if !none {
+                let later: i64 = 0
+                d.left.clear()
+                for i in 0..a.terms.want.len() {
+                    let p = if a.terms.want[i].marks & ~marks != 0 { -1 } else { points(a.terms.want[i], name, mut d.room) }
+                    if p >= 0 { in_names += 1; quality += p.to_i64() } else { d.left.push(i); later += a.terms.want[i].most.to_i64() }
+                }
+                if !d.left.is_empty() || !a.terms.avoid.is_empty() {
+                    // The rest can't bring enough; 48 is for frequent visits.
+                    if refused.is_none() && (in_names << 32) + quality + later + 48 < best.floor() { continue }
+                    d.path.truncate(head)
+                    d.path.push_bytes(name)
+                    whole = true
+                    if a.terms.avoid.any(|t| points(t, d.path, mut d.room) >= 0) { continue }
+                    let missing = false
+                    for i in d.left {
+                        let p = points(a.terms.want[i], d.path, mut d.room)
+                        if p < 0 { missing = true; break }
+                        quality += p.to_i64()
+                    }
+                    if missing { continue }
+                }
+            }
+            let v = bias(near.0, near.1)
+            if is_folder(tag) && !folder.is_empty() {
+                let path = strata.fs.join_path(folder, b.name(r, i.to_u32()))
+                if refused is .Some(x) { if x.refuses(path) { continue } }
+                v = if visits.folders.get_view(path) is .Some(f) { bias(f, 0) } else { bias(near.0, near.1 + 1) }
+            }
+            let p = if none { v * 256 - r.depth.to_i64() } else { (in_names << 32) + quality + v }
+            if refused.is_some() && !none {
+                if !whole { d.path.truncate(head); d.path.push_bytes(name) }
+                if d.path.view_of().eq(a.text) { p += 1i64 << 31 } else if name.eq(a.text) { p += 192 }
+            }
+            best.consider(p, no, k, i, name, blocks)
+        }
+    }
+}
+
+/// Goes through blocks `from..`; stops early when `stop` changes.
+priv fn scan_all(a: Ask, blocks: Blocks, from: u64, mut best: Best, stop: std.sync.Shared<std.sync.Atomic<u32>>, turn: u32) -> bool {
+    let d = Desk {}
+    if a.empty { return true }
+    for i in from..blocks.len() {
+        if std.sync.Shared.with(stop, { s => s.load(.Relaxed) }) != turn { return false }
+        blocks.with(i, { b => scan(a, b, i.to_u32(), blocks, mut best, mut d) })
+    }
+    true
+}

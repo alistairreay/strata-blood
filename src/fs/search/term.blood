@@ -1,0 +1,312 @@
+/// One word of a query for paths: letters in this order, or `^start`, `end$`, `'part` and `!not`.
+/// The scores are those of frizbee (https://github.com/saghen/frizbee, MIT), which the original uses,
+/// so results come in the same order.
+namespace strata.fs.search
+
+@derive(Copy, Eq)
+priv enum Mode {
+    /// All letters in order, with gaps.
+    Loose
+    Part
+    Start
+    End
+    Whole
+}
+
+pub struct Term {
+    /// Folded.
+    text: Vec<u8>,
+    /// Its characters when it isn't ASCII, else nothing.
+    wide: Vec<u32> = [],
+    mode: Mode,
+    /// A text that has it has these; see `letters`.
+    marks: u32,
+    /// The most points it can have.
+    most: i32,
+}
+
+/// The words of a query, and those that must not be there.
+pub struct Terms { want: Vec<Term> = [], avoid: Vec<Term> = [] }
+
+priv const MATCH: i32 = 16
+priv const MISMATCH: i32 = 6
+priv const GAP_OPEN: i32 = 4
+priv const GAP: i32 = 1
+/// At the start of the text, and after a character that is neither letter nor digit.
+priv const AT_START: i32 = 12
+priv const AT_WORD: i32 = 4
+priv const ALL_OF_IT: i32 = 8
+
+/// `text` is folded.
+priv fn parse_terms(text: str) -> Terms {
+    let out = Terms {}
+    let atom: Vec<(std.text.Char, bool)> = []
+    let escaped = false
+    for c in text.chars() {
+        if escaped { atom.push((c, true)); escaped = false; continue }
+        if c == '\\' { escaped = true; continue }
+        if std.text.is_whitespace(c) { out.add(atom); atom.clear(); continue }
+        atom.push((c, false))
+    }
+    if escaped { atom.push((std.text.Char('\\'), false)) }
+    out.add(atom)
+    out
+}
+
+priv fn is_sign(atom: Vec<(std.text.Char, bool)>, from: u64, to: u64, at: u64, c: u8) -> bool { from < to && !atom[at].1 && atom[at].0 == c.to_u32() }
+
+/// Adds a word whose characters after a backslash are marked.
+pub fn Terms.add(mut t: Terms, atom: Vec<(std.text.Char, bool)>) {
+    let from: u64 = 0
+    let to = atom.len()
+    let not = is_sign(atom, from, to, from, '!')
+    if not { from += 1 }
+    let start = is_sign(atom, from, to, from, '^')
+    if start { from += 1 }
+    let part = !start && is_sign(atom, from, to, from, '\'')
+    if part { from += 1 }
+    let end = from < to && is_sign(atom, from, to, to - 1, '$')
+    if end { to -= 1 }
+    let s = ""
+    for i in from..to {
+        let (c, escaped) = atom[i]
+        if escaped && !(c == '!' || c == '^' || c == '\'' || c == '$' || std.text.is_whitespace(c)) { s.push("\\") }
+        s.push_char(c)
+    }
+    if s == "" { return }
+    let mode: Mode = if start && end { .Whole } else if start { .Start } else if end { .End } else if part || not { .Part } else { .Loose }
+    let text: Vec<u8> = std.bytes.of_str(s)
+    let wide: Vec<u32> = []
+    if !text.view_of().is_ascii() { spell(text, mut wide) }
+    let n = std.num.max(wide.len(), if wide.is_empty() { text.len() } else { 0 }).to_i32()
+    let term = Term { marks: letters(text), text, wide, mode, most: n * (MATCH + AT_WORD) + AT_START + ALL_OF_IT }
+    if not { t.avoid.push(term) } else { t.want.push(term) }
+}
+
+/// Memory for comparing, used again and again.
+pub struct Room { row: Vec<i32> = [], hit: Vec<bool> = [], wide: Vec<u32> = [] }
+
+@inline
+priv fn is_break(c: u32) -> bool { c < 0x80 && !std.text.is_ascii_alnum(c.to_u8()) }
+
+/// Points for `term` in a folded text, or -1.
+priv fn points(t: Term, text: [u8], mut room: Room) -> i32 {
+    if t.text.len() > text.len() { return -1 }
+    if t.mode is .Loose {
+        if t.wide.is_empty() { return loose(t.text, text, mut room) }
+        let wide = std.mem.take(mut room.wide)
+        spell(text, mut wide)
+        let p = loose(t.wide, wide, mut room)
+        room.wide = wide
+        return p
+    }
+    place_of(t, text).1
+}
+
+/// The characters of a text.
+priv fn spell(text: [u8], mut out: Vec<u32>) {
+    out.clear()
+    let i: u64 = 0
+    while i < text.len() { let (c, n) = strata.fs.scalar(text, i); out.push(c); i += n }
+}
+
+/// Where a text has all characters of `need` in order: from the first place of the first one to the
+/// last place of the last. Equal when it doesn't.
+@inline
+priv fn span<T: Copy + Eq>(need: [T], text: [T]) -> (u64, u64) {
+    let from = std.u64.MAX
+    let k: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == need[k] {
+            if k == 0 { from = i }
+            k += 1
+            if k == need.len() { break }
+        }
+        i += 1
+    }
+    if k < need.len() { return (0, 0) }
+    let last = need[k - 1]
+    let to = text.len()
+    while text[to - 1] != last { to -= 1 }
+    (from, to)
+}
+
+priv trait Letter { fn code(c: Self) -> u32 }
+impl Letter for u8 { fn code(c: u8) -> u32 { c.to_u32() } }
+impl Letter for u32 { fn code(c: u32) -> u32 { c } }
+
+/// The best alignment of all letters (Smith and Waterman's, with the cost of a gap in two parts).
+priv fn loose<T: Letter + Copy + Eq>(need: [T], text: [T], mut room: Room) -> i32 {
+    let (from, to) = span(need, text)
+    if to == 0 { return -1 }
+    // The character before may be the end of a word.
+    if from > 0 { from -= 1 }
+    let n = to - from
+    let whole = from == 0 && to == text.len() && need.len() == n
+    while room.row.len() < n { room.row.push(0); room.hit.push(false) }
+    let row: [i32] = room.row.slice_mut(0, n)
+    let hit: [bool] = room.hit.slice_mut(0, n)
+    for i in 0..n { row[i] = 0; hit[i] = false }
+    let best: i32 = 0
+    for r in 0..need.len() {
+        let c = need[r]
+        // The row above, one to the left; this row, one to the left; the gap that reaches here.
+        let diagonal: i32 = 0
+        let gap: i32 = 0
+        let left_break = false
+        best = 0
+        for i in 0..n {
+            let above = row[i]
+            let same = text[from + i] == c
+            let v = if same {
+                let bonus = if from + i == 0 { AT_START } else if left_break && !is_break(Letter.code<T>(text[from + i])) { AT_WORD } else { 0 }
+                diagonal + MATCH + bonus
+            } else { diagonal - MISMATCH }
+            v = std.num.max(v, above - GAP - if hit[i] { GAP_OPEN } else { 0 })
+            v = std.num.max(std.num.max(v, gap), 0)
+            row[i] = v
+            hit[i] = same
+            diagonal = above
+            gap = std.num.max(gap, v - if same { GAP_OPEN } else { 0 }) - GAP
+            left_break = is_break(Letter.code<T>(text[from + i]))
+            best = std.num.max(best, v)
+        }
+    }
+    if whole { best + ALL_OF_IT } else { best }
+}
+
+/// Where a term that isn't loose is in the text and its points; the points are -1 when it isn't there.
+priv fn place_of(t: Term, text: [u8]) -> (u64, i32) {
+    let n = t.text.len()
+    let none = (0u64, -1i32)
+    if n > text.len() { return none }
+    match t.mode {
+        .Whole => if text.eq(t.text) { (0, t.solid(text, 0)) } else { none },
+        .Start => if std.bytes.starts_with(text, t.text) { (0, t.solid(text, 0)) } else { none },
+        .End => if std.bytes.ends_with(text, t.text) { (text.len() - n, t.solid(text, text.len() - n)) } else { none },
+        .Part | .Loose => {
+            let best = none
+            let from: u64 = 0
+            while from + n <= text.len() {
+                let at = std.bytes.find(text, from, text.len(), t.text)
+                if at + n > text.len() { break }
+                let p = t.solid(text, at)
+                if p > best.1 { best = (at, p) }
+                from = at + 1
+            }
+            best
+        },
+    }
+}
+
+/// Points for the whole term at one place.
+pub fn Term.solid(t: Term, text: [u8], at: u64) -> i32 {
+    let p: i32 = 0
+    let i = at
+    let end = at + t.text.len()
+    while i < end {
+        let (c, n) = strata.fs.scalar(text, i)
+        p += MATCH + if i == 0 { AT_START } else if is_break(text[i - 1].to_u32()) && !is_break(c) { AT_WORD } else { 0 }
+        i += n
+    }
+    if at == 0 && end == text.len() { p + ALL_OF_IT } else { p }
+}
+
+/// The places in the text that `loose` counts, last one first.
+priv fn loose_places<T: Letter + Copy + Eq>(need: [T], text: [T]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (from, to) = span(need, text)
+    if to == 0 { return out }
+    if from > 0 { from -= 1 }
+    let n = to - from
+    let m = need.len()
+    // One row and column more than `loose` has, all zero.
+    let w = n + 1
+    let all: Vec<i32> = Vec.filled((m + 1) * w, 0)
+    let hit: Vec<bool> = Vec.filled((m + 1) * w, false)
+    for r in 1..=m {
+        let gap: i32 = 0
+        for i in 1..=n {
+            let k = r * w + i
+            let c = text[from + i - 1]
+            let same = c == need[r - 1]
+            let v = if same {
+                let bonus = if from + i == 1 { AT_START } else if i > 1 && is_break(Letter.code<T>(text[from + i - 2])) && !is_break(Letter.code<T>(c)) { AT_WORD } else { 0 }
+                all[k - w - 1] + MATCH + bonus
+            } else { all[k - w - 1] - MISMATCH }
+            v = std.num.max(v, all[k - w] - GAP - if hit[k - w] { GAP_OPEN } else { 0 })
+            v = std.num.max(std.num.max(v, gap), 0)
+            all[k] = v
+            hit[k] = same
+            gap = std.num.max(gap, v - if same { GAP_OPEN } else { 0 }) - GAP
+        }
+    }
+    let i: u64 = 1
+    for k in 1..=n { if all[m * w + k] > all[m * w + i] { i = k } }
+    let r = m
+    while r > 0 && i > 0 && all[r * w + i] > 0 {
+        let k = r * w + i
+        if hit[k] { out.push(from + i - 1); r -= 1; i -= 1; continue }
+        let left = all[k - 1]
+        // A letter would be left out: what follows isn't a match.
+        if all[k - w - 1] >= left || all[k - w] > left { break }
+        i -= 1
+    }
+    out
+}
+
+/// Bytes of `text` that belong to a match, from and to, to show them; `name` is where the last part
+/// starts. Terms are looked for there first.
+pub fn Terms.marked(t: Terms, text: [u8], name: u64) -> Vec<(u64, u64)> {
+    // Not composed, unlike what is compared, so that each byte has its place.
+    let folded: Vec<u8> = []
+    let from: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let name_at: u64 = 0
+    while at < text.len() {
+        if at <= name { name_at = folded.len() }
+        let (c, n) = strata.fs.scalar(text, at)
+        let l = std.text.lower_char(std.text.Char.check(c) ?? 'x')
+        if c == 0x130 || c == 0x131 { l = std.text.Char('i') }
+        if l == 0x307 && !folded.is_empty() && folded[folded.len() - 1] == 'i' { from[from.len() - 1].1 = at + n; at += n; continue }
+        let before = folded.len()
+        let _ = folded.push_scalar(l)
+        for _ in before..folded.len() { from.push((at, at + n)) }
+        at += n
+    }
+    if at <= name { name_at = folded.len() }
+    let hits: Vec<(u64, u64)> = []
+    for w in t.want {
+        let places = w.places(folded[name_at..folded.len()])
+        let base = name_at
+        if places.is_empty() { places = w.places(folded); base = 0 }
+        for p in places { hits.push(from[base + p]) }
+    }
+    hits.sort_by_key(|h| h.0)
+    let out: Vec<(u64, u64)> = []
+    for h in hits {
+        let k = out.len()
+        if k > 0 && h.0 <= out[k - 1].1 { out[k - 1].1 = std.num.max(out[k - 1].1, h.1) } else { out.push(h) }
+    }
+    out
+}
+
+/// The bytes a term takes in a folded text.
+pub fn Term.places(t: Term, text: [u8]) -> Vec<u64> {
+    if text.len() < t.text.len() { return [] }
+    if t.mode is .Loose {
+        if t.wide.is_empty() { return loose_places(t.text, text) }
+        let wide: Vec<u32> = []
+        let at: Vec<u64> = []
+        let i: u64 = 0
+        while i < text.len() { let (c, n) = strata.fs.scalar(text, i); wide.push(c); at.push(i); i += n }
+        let out: Vec<u64> = []
+        for p in loose_places(t.wide, wide) { for k in at[p]..at[p] + strata.fs.scalar(text, at[p]).1 { out.push(k) } }
+        return out
+    }
+    let (at, p) = place_of(t, text)
+    let out: Vec<u64> = []
+    if p >= 0 { for k in at..at + t.text.len() { out.push(k) } }
+    out
+}

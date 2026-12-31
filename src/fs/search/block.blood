@@ -1,0 +1,202 @@
+/// What the search index is made of: blocks of names that never change once they are read by
+/// others. A file costs 6 bytes and its name; a folder about 40 bytes and its path.
+namespace strata.fs.search
+
+/// Files and folders of one folder, one after another in a block. A big folder has several runs.
+@derive(Copy)
+priv struct Run {
+    /// The first item, and how many there are.
+    first: u32,
+    count: u32,
+    /// Where the first folded name starts in `Block.names`.
+    name: u32,
+    /// Where names that aren't their folded text start in `Block.own`.
+    own: u32,
+    /// The folder below the root, folded, in `Block.paths`: empty for the root, else without a slash
+    /// at either end.
+    path: u32,
+    path_len: u16,
+    /// The same as it is on the disk.
+    real: u32,
+    real_len: u16,
+    root: u16,
+    /// Folders between the root and the items.
+    depth: u8,
+    /// The letters in `path`.
+    marks: u32,
+}
+
+/// The low bits of `Block.lens` are the length of the folded name.
+priv const LEN: u16 = 1023
+/// The name on the disk differs from the folded one.
+priv const OWN: u16 = 1024
+priv const KIND_AT: u16 = 11
+
+pub struct Block {
+    names: Vec<u8> = [],
+    lens: Vec<u16> = [],
+    /// The letters in each name; see `letters`.
+    marks: Vec<u32> = [],
+    runs: Vec<Run> = [],
+    paths: Vec<u8> = [],
+    /// Names as they are on the disk, each after its length.
+    own: Vec<u8> = [],
+}
+
+/// Blocks are passed on when they have so many items.
+priv const BLOCK_ITEMS: u64 = 4096
+/// A longer run would make finding the name of one item slow.
+priv const RUN_ITEMS: u32 = 256
+
+/// The bit of a character: one for each letter, less exact for the others.
+priv const BITS: [u32; 256] = letter_bits()
+priv fn letter_bits() -> [u32; 256] {
+    let t: [u32; 256] = [1u32 << 31; 256]
+    for i in 0..128u64 {
+        let c = i.to_u8()
+        t[i] = if c >= 'a' && c <= 'z' { 1u32 << (c - 'a') } else if c >= '0' && c <= '4' { 1u32 << 26 }
+            else if c >= '5' && c <= '9' { 1u32 << 27 } else if c == '.' { 1u32 << 28 }
+            else if c == ' ' || c == '-' || c == '_' { 1u32 << 29 } else { 1u32 << 30 }
+    }
+    t
+}
+/// Which characters there are in a folded text. A text that contains another has all its bits.
+@inline
+priv fn letters(d: [u8]) -> u32 {
+    let m: u32 = 0
+    for i in 0..d.len() { m |= BITS[d[i].to_u64()] }
+    m
+}
+
+@inline
+priv fn kind_of(len: u16) -> strata.fs.Kind {
+    match len >> KIND_AT { 0 => .Folder, 1 => .FolderLink, 2 => .File, 3 => .FileLink, 4 => .BrokenLink, _ => .Other }
+}
+@inline
+priv fn kind_bits(k: strata.fs.Kind) -> u16 {
+    let n: u16 = match k { .Folder => 0, .FolderLink => 1, .File => 2, .FileLink => 3, .BrokenLink => 4, .Other => 5 }
+    n << KIND_AT
+}
+/// If it counts as a folder: a link to one does only where links are looked at, in a list of one folder.
+@inline
+priv fn is_folder(len: u16) -> bool { len >> KIND_AT < 2 }
+
+/// Starts the items of a folder. `path` is below the root.
+pub fn Block.begin(mut b: Block, root: u16, depth: u8, path: [u8]) {
+    let at = b.paths.len()
+    let len = std.num.min(path.len(), 21845)
+    strata.fs.fold_search_into(mut b.paths, path[0..len])
+    let end = b.paths.len()
+    let marks = letters(b.paths[at..end]) | if end > at { BITS['/'] } else { 0 }
+    let real = at
+    let real_len = end - at
+    if !b.paths[at..end].eq(path[0..len]) {
+        real = end
+        real_len = len
+        b.paths.push_bytes(path[0..len])
+    }
+    b.runs.push(Run {
+        first: b.lens.len().to_u32(), count: 0, name: b.names.len().to_u32(), own: b.own.len().to_u32(), path: at.to_u32(), path_len: (end - at).to_u16(),
+        real: real.to_u32(), real_len: real_len.to_u16(), root, depth, marks,
+    })
+}
+
+/// Adds an item to the folder that was begun last.
+pub fn Block.add(mut b: Block, name: [u8], kind: strata.fs.Kind) {
+    let at = b.names.len()
+    let own = b.own.len()
+    strata.fs.fold_search_into(mut b.names, name)
+    let len = b.names.len() - at
+    let tag = kind_bits(kind)
+    if !b.names[at..at + len].eq(name) {
+        tag |= OWN
+        b.own.push(name.len().to_u8())
+        b.own.push_bytes(name)
+    }
+    let last = b.runs.len() - 1
+    let r = b.runs[last]
+    if r.count >= RUN_ITEMS {
+        r.first = b.lens.len().to_u32()
+        r.count = 0
+        r.name = at.to_u32()
+        r.own = own.to_u32()
+        b.runs.push(r)
+        last += 1
+    }
+    b.lens.push(len.to_u16() | tag)
+    b.marks.push(letters(b.names[at..at + len]))
+    b.runs[last].count += 1
+}
+
+pub fn Block.items(b: Block) -> u64 { b.lens.len() }
+
+/// The same without room to grow, for `b` to be filled again.
+pub fn Block.pack(mut b: Block) -> Block {
+    let runs: Vec<Run> = Vec.with_capacity(b.runs.len())
+    for r in b.runs { if r.count > 0 { runs.push(r) } }
+    let out = Block { names: b.names.view_of().to_vec(), lens: b.lens.view_of().to_vec(), marks: b.marks.view_of().to_vec(), runs, paths: b.paths.view_of().to_vec(), own: b.own.view_of().to_vec() }
+    b.names.clear()
+    b.lens.clear()
+    b.marks.clear()
+    b.runs.clear()
+    b.paths.clear()
+    b.own.clear()
+    out
+}
+
+/// Memory it takes.
+pub fn Block.bytes(b: Block) -> u64 { b.names.cap() + b.lens.cap() * 2 + b.marks.cap() * 4 + b.runs.cap() * std.mem.size_of<Run>() + b.paths.cap() + b.own.cap() }
+
+/// The folded path of a run's folder, and the one on the disk.
+@inline
+pub fn Block.folder(b: Block, r: Run) -> [u8] from { b } { b.paths.view_range(r.path.to_u64(), r.path.to_u64() + r.path_len.to_u64()) }
+@inline
+pub fn Block.real_folder(b: Block, r: Run) -> [u8] from { b } { b.paths.view_range(r.real.to_u64(), r.real.to_u64() + r.real_len.to_u64()) }
+
+/// Where the folded name of item `i` of a run starts.
+priv fn Block.name_at(b: Block, r: Run, i: u32) -> u64 {
+    let at = r.name.to_u64()
+    let first = r.first.to_u64()
+    for k in first..first + i.to_u64() { at += (b.lens[k] & LEN).to_u64() }
+    at
+}
+pub fn Block.folded(b: Block, r: Run, i: u32) -> [u8] from { b } {
+    let at = b.name_at(r, i)
+    b.names.view_range(at, at + (b.lens[(r.first + i).to_u64()] & LEN).to_u64())
+}
+/// The name of an item on the disk.
+pub fn Block.name(b: Block, r: Run, i: u32) -> [u8] from { b } {
+    let k = (r.first + i).to_u64()
+    if b.lens[k] & OWN == 0 { return b.folded(r, i) }
+    let at = r.own.to_u64()
+    for j in r.first.to_u64()..k { if b.lens[j] & OWN != 0 { at += 1 + b.own[at].to_u64() } }
+    b.own.view_range(at + 1, at + 1 + b.own[at].to_u64())
+}
+
+/// The block without some of its runs.
+pub fn Block.without(b: Block, gone: Vec<bool>) -> Block {
+    let out = Block {}
+    for k in 0..b.runs.len() {
+        if gone[k] { continue }
+        let r = b.runs[k]
+        let n = r
+        n.first = out.lens.len().to_u32()
+        n.name = out.names.len().to_u32()
+        n.own = out.own.len().to_u32()
+        n.path = out.paths.len().to_u32()
+        out.paths.push_bytes(b.folder(r))
+        n.real = if r.real == r.path { n.path } else { out.paths.len().to_u32() }
+        if r.real != r.path { out.paths.push_bytes(b.real_folder(r)) }
+        let (first, end) = (r.first.to_u64(), r.first.to_u64() + r.count.to_u64())
+        out.names.push_bytes(b.names[r.name.to_u64()..b.name_at(r, r.count)])
+        let own = r.own.to_u64()
+        for i in first..end {
+            out.lens.push(b.lens[i])
+            out.marks.push(b.marks[i])
+            if b.lens[i] & OWN != 0 { own += 1 + b.own[own].to_u64() }
+        }
+        out.own.push_bytes(b.own[r.own.to_u64()..own])
+        out.runs.push(n)
+    }
+    out.pack()
+}
