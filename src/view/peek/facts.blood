@@ -1,4 +1,4 @@
-/// What Properties says of a picture: its size and what the camera wrote. The helper reads it.
+/// What Properties says of a picture: its size and what the camera wrote; and of a sound or a video. The helper reads it.
 namespace strata.view.peek
 
 priv struct Facts {
@@ -8,21 +8,26 @@ priv struct Facts {
     name: Vec<u8>,
     /// The helper's number, once it has the question.
     job: u64 = 0,
+    /// A sound or a video, and whether others have such names too: then nothing is said until it is known.
+    film: bool = false,
+    maybe: bool = false,
     rows: Option<Vec<(str, str)>> = .None,
 }
 
 /// Reads what is known about this file. `path` is where it is on a disk, `name` what it is called.
 /// It is forgotten when `keep_facts` says so.
-pub fn State.look_into(mut s: State, path: [u8], name: [u8]) -> u64 {
+pub fn State.look_into(mut s: State, path: [u8], name: [u8], types: strata.fs.Types) -> u64 {
     s.asked_of += 1
-    let f = Facts { number: s.asked_of, path: path.to_vec(), name: name.to_vec() }
-    if path.is_empty() || !strata.preview.picture_name(name) { f.rows = .Some([]) }
+    let picture = strata.preview.picture_name(name)
+    let film = !picture && is_film(types, name)
+    let f = Facts { number: s.asked_of, path: path.to_vec(), name: name.to_vec(), film, maybe: film && strata.view.play.kind_by_name(types, name) is .None }
+    if path.is_empty() || !picture && !film { f.rows = .Some([]) }
     s.facts.push(f)
     s.asked_of
 }
-/// Label and value of each line, in the user's language; `.None` while it is read. No lines for what is no picture.
+/// Label and value of each line, in the user's language; `.None` while it is read. No lines for what is neither a picture nor a sound or a video.
 pub fn State.facts_of(s: State, number: u64) -> Option<Vec<(str, str)>> {
-    for f in s.facts { if f.number == number { if f.rows is .Some(r) { return .Some(r.clone()) } } }
+    for f in s.facts { if f.number == number { if f.rows is .Some(r) { return .Some(r.clone()) }; if f.maybe { return .Some([]) } } }
     .None
 }
 /// Forgets what isn't wanted any more. Costs nothing while nothing was asked.
@@ -31,6 +36,37 @@ pub fn State.keep_facts(mut s: State, wanted: [u64]) {
         let one = s.facts[i].number
         if !wanted.any({ n => n == one }) { s.facts[i].number = 0 }
     }
+}
+
+/// Whether it may be a sound or a video, by its name.
+fn is_film(types: strata.fs.Types, name: [u8]) -> bool { strata.view.play.kind_of(types.guess(name, []).0) is .Some(_) }
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// What Properties says of a sound or a video.
+fn film_rows(f: strata.preview.media.Facts) -> Vec<(str, str)> needs { strata.sys.Sys } {
+    let rows: Vec<(str, str)> = []
+    let (w, h) = f.sides()
+    if w > 0 { rows.push((strata.words.t("RESOLUTION"), strata.words.t2("%{width} × %{height} pixels", "width", "$w", "height", "$h"))) }
+    if f.length > 0 {
+        let s = f.seconds()
+        rows.push((strata.words.t("DURATION"), "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}"))
+    }
+    if f.rate >= 1_000_000 { rows.push((strata.words.t("BITRATE"), strata.words.t1("%{rate} Mb/s", "rate", strata.words.decimal(f.rate.to_f64() / 1_000_000.0, 2)))) }
+    else if f.rate > 0 { rows.push((strata.words.t("BITRATE"), strata.words.t1("%{rate} kb/s", "rate", strata.words.decimal(f.rate.to_f64() / 1000.0, 0)))) }
+    if !f.video.is_empty() { rows.push((strata.words.t("VIDEO CODEC"), f.video.clone())) }
+    match f.transfer { "smpte2084" => rows.push((strata.words.t("HDR"), "HDR10")), "arib-std-b67" => rows.push((strata.words.t("HDR"), "HLG")), _ => {} }
+    if f.fps > 0.0 { rows.push((strata.words.t("FRAME RATE"), strata.words.t1("%{rate} fps", "rate", strata.words.decimal(f.fps, 2)))) }
+    if !f.audio.is_empty() { rows.push((strata.words.t("AUDIO CODEC"), f.audio.clone())) }
+    if f.hz > 0 { rows.push((strata.words.t("SAMPLE RATE"), strata.words.t1("%{rate} kHz", "rate", strata.words.decimal(f.hz.to_f64() / 1000.0, 1)))) }
+    if f.channels > 0 { rows.push((strata.words.t("CHANNELS"), match f.channels { 1 => strata.words.t("1 (Mono)"), 2 => strata.words.t("2 (Stereo)"), n => "$n" })) }
+    if !f.subtitles.is_empty() {
+        let said: Vec<str> = []
+        for l in f.subtitles { if !l.is_empty() { said.push(l.clone()) } }
+        rows.push((strata.words.t("SUBTITLES"), if said.is_empty() { "${f.subtitles.len()}" } else { "${f.subtitles.len()} (${std.text.join(said, ", ")})" }))
+    }
+    if !f.chapters.is_empty() { rows.push((strata.words.t("CHAPTERS"), "${f.chapters.len()}")) }
+    rows
 }
 
 fn State.find_facts(mut s: State) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
@@ -42,7 +78,7 @@ fn State.find_facts(mut s: State) needs { strata.sys.Sys, strata.preview.Kernel,
             continue
         }
         if s.facts[i].job == 0 && s.facts[i].rows is .None {
-            let q = strata.preview.Request { kind: .Shot, ext: strata.preview.extension(s.facts[i].name) }
+            let q = strata.preview.Request { kind: if s.facts[i].film { .Facts } else { .Shot }, ext: strata.preview.extension(s.facts[i].name) }
             s.facts[i].job = s.helper.ask(s.facts[i].path, q)
         }
         i += 1
@@ -54,8 +90,9 @@ fn State.told(mut s: State, move e: strata.preview.Event) -> Option<strata.previ
     for i in 0..s.facts.len() {
         if s.facts[i].job != e.id || e.id == 0 { continue }
         s.facts[i].job = 0
-        let rows = if e.answer is .Shot(x) { x.rows() } else { [] }
-        if rows.is_empty() { rows.push((strata.words.t("MEDIA"), strata.words.t("Unavailable"))) }
+        let rows = match e.answer { .Shot(x) => x.rows(), .Facts(f) => film_rows(f), _ => [] }
+        // A text has nothing to say here, whatever it is called.
+        if rows.is_empty() && !(s.facts[i].maybe && e.answer is .Failed(.Nothing)) { rows.push((strata.words.t("MEDIA"), strata.words.t("Unavailable"))) }
         s.facts[i].rows = .Some(rows)
         return .None
     }
