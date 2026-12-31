@@ -47,6 +47,8 @@ pub linear struct Devices {
     out: Vec<Event>,
     /// Which question of the crew belongs to which operation.
     sync: Vec<(u32, u32)>,
+    /// The same for administrators, with 0 for a question that is still to be put.
+    elevating: Vec<(u32, u32)> = [],
     /// Servers that people agreed to use without encryption, until the program ends.
     plain: Vec<str> = [],
     /// How full the disks are is looked at again while someone sees it.
@@ -57,7 +59,7 @@ pub linear struct Devices {
 priv const LOOK_EVERY: i64 = 30_000
 
 /// Connects to the session's bus and asks the monitors. Nothing here waits for an answer.
-pub fn Devices.start(session: str, move places: Places) -> Devices needs { strata.sys.Sys, std.sys.Threads, Calls } {
+pub fn Devices.start(session: str, move places: Places) -> Devices needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     let d = Devices {
         bus: strata.bus.Bus.connect(session), system: strata.bus.Bus.none(), crew: Crew.new(places), monitors: Monitors {}, table: MountTable.read(),
         facts: Facts {}, ops: [], out: [], sync: [],
@@ -85,7 +87,7 @@ pub fn Devices.fds(d: Devices) -> Vec<i32> {
 /// When to call `take` even if nothing comes.
 pub fn Devices.due(d: Devices) -> i64 {
     let t = std.num.min(d.bus.due(), d.system.due())
-    if d.out.len() > 0 { return 0 }
+    if d.out.len() > 0 || d.elevating.any(|e| e.0 == 0) { return 0 }
     if d.seen { t = std.num.min(t, d.next_look) }
     for o in d.ops { t = std.num.min(t, std.num.min(o.shows_at, o.until)) }
     t
@@ -98,7 +100,7 @@ pub fn Devices.show(mut d: Devices, seen: bool, now: i64) {
 }
 
 /// Call when the table of mounts changed.
-pub fn Devices.mounts_changed(mut d: Devices, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+pub fn Devices.mounts_changed(mut d: Devices, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     d.table = MountTable.read()
     let _ = d.crew.ask(.Fstab)
     d.next_look = now
@@ -129,7 +131,7 @@ priv fn Devices.rows_and_disks(d: Devices, how: Shown) -> (Vec<Row>, Vec<SystemD
 
 /// Asks about devices that nobody asked about yet, and again about all when something was plugged in
 /// or out.
-priv fn Devices.look_up(mut d: Devices, again: bool) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+priv fn Devices.look_up(mut d: Devices, again: bool) needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     let want: Vec<str> = []
     for v in d.monitors.volumes { if !v.device.is_empty() { want.push(v.device.clone()) } }
     d.facts.devices.retain { f => { let there = false; for w in want { there = there || w == f.device }; there } }
@@ -143,7 +145,7 @@ priv fn Devices.look_up(mut d: Devices, again: bool) needs { strata.sys.Sys, std
     }
 }
 
-priv fn Devices.look_how_full(mut d: Devices) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+priv fn Devices.look_how_full(mut d: Devices) needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     let points: Vec<Vec<u8>> = []
     for r in d.rows_and_disks(Shown { system_disks: true }).0 {
         let .Some(p) = r.mount_point() else { continue }
@@ -160,7 +162,7 @@ priv fn Devices.look_how_full(mut d: Devices) needs { strata.sys.Sys, std.sys.Th
 }
 
 /// Everything that happened since the last time.
-pub fn Devices.take(mut d: Devices, now: i64) -> Vec<Event> needs { strata.sys.Sys, std.sys.Threads, Calls } {
+pub fn Devices.take(mut d: Devices, now: i64) -> Vec<Event> needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     let changed = false
     for m in d.bus.receive() {
         if m.kind == strata.bus.CALL { d.asked_by_share(m); continue }
@@ -190,6 +192,7 @@ pub fn Devices.take(mut d: Devices, now: i64) -> Vec<Event> needs { strata.sys.S
         for i in 0..d.ops.len() { d.look_for(i, now) }
         if d.seen { d.look_how_full() }
     }
+    d.elevate()
     for i in 0..d.ops.len() { d.tick(i, now) }
     if d.seen && now >= d.next_look {
         d.next_look = now + LOOK_EVERY
@@ -215,7 +218,7 @@ priv fn one_change(move list: Vec<Event>) -> Vec<Event> {
 }
 
 /// True when the rows change with it.
-priv fn Devices.learned(mut d: Devices, id: u32, move done: Done, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls } {
+priv fn Devices.learned(mut d: Devices, id: u32, move done: Done, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     match move done {
         .Device(f) => {
             for i in 0..d.facts.devices.len() {
@@ -264,6 +267,7 @@ priv fn Devices.learned(mut d: Devices, id: u32, move done: Done, now: i64) -> b
             }
             false
         },
+        .Elevate(why) => { d.elevated(id, why); false },
     }
 }
 
@@ -275,7 +279,7 @@ fn Devices.number(mut d: Devices) -> u32 {
 }
 
 /// For Properties, and with `tools` for the Format dialog: comes as `Event.Facts`.
-pub fn Devices.facts(mut d: Devices, row: Row, tools: bool) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+pub fn Devices.facts(mut d: Devices, row: Row, tools: bool) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls, Glib } {
     let op = d.number()
     let device = d.block_device(row)
     let asked = d.crew.ask(.Facts(device, row.mount_point() ?? [], tools))

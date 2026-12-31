@@ -137,7 +137,19 @@ test "the Network folder says why it is empty" { provide { std.Unsafe } { provid
     v.stop()
 } } }
 
+/// The kernel gives a user only so many of these, and every program of GVfs takes some.
+priv fn can_watch() -> bool needs { strata.sys.Sys } {
+    let all: Vec<i32> = []
+    for _ in 0..16 {
+        let fd = strata.sys.Sys.inotify_init1(0) catch { std.os.Errno { .. } => -1i32 }
+        if fd >= 0 { all.push(fd) }
+    }
+    for fd in all { let _ = strata.sys.Sys.close(fd) }
+    all.len() == 16
+}
+
 test "what changes in a folder that GVfs watches" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    if !can_watch() { return }
     let .Some(v) = Servers.start("watch") else { return }
     v.enter()
     let bin = "${v.dir}/.local/share/Trash"
@@ -164,4 +176,65 @@ test "what changes in a folder that GVfs watches" { provide { std.Unsafe } { pro
     assert f.fds().len() == 1
     f.close()
     v.stop()
+} } }
+
+test "administrator access: refused, then given" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    if !strata.sys.exists("/usr/libexec/gvfsd-admin") || !strata.sys.exists("/usr/bin/python3.12") || strata.sys.Sys.geteuid() != 0 { return }
+    let dir = "/tmp/strata-remote-${strata.sys.Sys.getpid()}-admin"
+    strata.sys.make_dirs("$dir/mounts")
+    strata.sys.make_dirs("$dir/secret/below")
+    let _ = strata.sys.replace_file("$dir/secret/file", "root")
+    // As GVfs starts it, without pkexec.
+    let run = "PKEXEC_UID=0 DBUS_SYSTEM_BUS_ADDRESS=\"$$DBUS_SESSION_BUS_ADDRESS\" /usr/libexec/gvfsd-admin \"$$@\" --address \"$$DBUS_SESSION_BUS_ADDRESS\" --dir \"$$XDG_RUNTIME_DIR\""
+    let _ = strata.sys.replace_file("$dir/mounts/admin.mount", "[Mount]\nType=admin\nExec=/bin/sh -c '$run' gvfsd-admin\nAutoMount=false\nDBusName=org.gtk.vfs.mountpoint_admin\nMountPerClient=true\n")
+    let .Some(s) = strata.bus.Stage.start(dir) else { return }
+    enter(s, dir)
+    assert s.program(["/usr/bin/python3.12", "tests/polkit.py", dir.clone()])
+    assert s.program(["env", "GVFS_MOUNTABLE_DIR=$dir/mounts", "/usr/libexec/gvfsd"])
+    let b = s.join()
+    for name in ["org.freedesktop.PolicyKit1", "org.gtk.vfs.Daemon"] {
+        for _ in 0..100 {
+            let ask = b.has_owner(name, 1000)
+            if b.reply(ask) is .Some(m) { let at: u64 = 0; if strata.bus.flag(m.body.view_of(), mut at) { break } }
+            let _ = strata.sys.wait(-1, 50, 0)
+        }
+    }
+    b.close()
+    let at = uri("admin://$dir/secret")
+    let d = Devices.start(s.address, Places { system_bus: s.address.clone() })
+    let seen = Seen {}
+    let f = Files.new(s.address)
+    let c = Came {}
+    let _ = f.check(at)
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "mount That location is not mounted yet."
+
+    let op = d.connect(at)
+    assert op != 0 && d.connect(at) == op
+    assert seen.until(mut d, { _, list => ended(list) })
+    // GVfs asks for permission here; whoever says no knows it, and hears nothing more about it.
+    let first = opened(seen.list)
+    assert failure(seen.list) == ""
+    let _ = strata.sys.replace_file("$dir/allow", "")
+    if first.is_empty() {
+        seen.list = []
+        let _ = d.connect(at)
+        assert seen.until(mut d, { _, list => ended(list) })
+        assert failure(seen.list) == "" && !opened(seen.list).is_empty()
+    }
+    c.list = []
+    let _ = f.load(at, strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == ""
+    assert c.names() == "below/ file:4 "
+    assert loaded(c.list) is .Some(l) && !l.can_trash && l.can_write
+    let _ = strata.sys.child.run(["rm", "$dir/allow"])
+    c.list = []
+    let _ = f.check(at)
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "Administrator access wasn't granted."
+    f.close()
+    d.close()
+    s.stop()
+    let _ = strata.sys.child.run(["rm", "-r", "--one-file-system", dir])
 } } }
