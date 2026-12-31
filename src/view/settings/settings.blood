@@ -1,16 +1,107 @@
-/// The settings.
+/// The settings: the dialog that shows them, and what happens when one changes.
 namespace strata.view.settings
 
-pub struct State {}
+pub struct State {
+    looks: Looks,
+    hands: Hands,
+    /// To be told to the user: something can't be saved.
+    notice: Option<strata.desktop.SaveNotice> = .None,
+}
+
+/// `s` are the settings as they were read; what they say about the theme is put right.
+pub fn State.new(mut s: strata.desktop.Settings, is_new: bool) -> State needs { strata.sys.Sys } { State { looks: Looks.open(mut s, is_new), hands: Hands.new() } }
+pub fn State.close(move s: State) needs { strata.sys.Sys } {
+    let State { looks, hands, .. } = move s
+    looks.close()
+    hands.close()
+}
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
-pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {}
+pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    // A see-through window is more so when another one is used.
+    if ui.active() != app.settings.looks.active {
+        app.settings.looks.active = ui.active()
+        if app.saved.now.transparency_enabled { app.settings.looks.stirred |= DRESS }
+    }
+}
+/// The look has to be derived again.
+priv const DRESS: u32 = 16
 
 /// Does a command if it is one of this part's and can be done now.
 pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
 
+/// Saves what was changed in `app.saved.now`, and has it take effect.
+pub fn save(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    let changed = app.saved.commit(mut app.writer)
+    if changed.is_empty() { return }
+    if app.saved.unread_notice() is .Some(n) { app.settings.notice = .Some(n) }
+    took_effect(mut ui, mut app, changed)
+}
+
+/// The settings whose change gives the program another look.
+priv const OF_THE_LOOK: [str; 22] = [
+    "mode", "theme", "omarchy_variants", "omarchy_corner_roundness", "corner_roundness", "element_glow", "text_size", "interface_font", "interface_font_weight",
+    "reduce_motion", "transparency_enabled", "background_transparency", "raised_surface_transparency", "frosted_glass", "unfocused_transparency_multiplier",
+    "browser_density", "browser_density_custom_px", "frame_density", "frame_density_custom_px", "scrollbar_expand_on_hover", "scrollbar_hover_width", "file_icon_colors",
+]
+fn is_one(s: str, of: [str]) -> bool { for o in of { if o == s { return true } }; false }
+priv fn took_effect(mut ui: strata.ui.Ui, mut app: strata.view.App, changed: Vec<str>) needs { strata.sys.Sys } {
+    app.version += 1
+    if changed.any(|k| is_one(k, OF_THE_LOOK)) { dress(mut ui, mut app) }
+}
+
 /// What its background work is waited for with, when it wants to be called at the latest, and that
 /// call: it answers whether anything shown has changed.
-pub fn fds(app: strata.view.App) -> Vec<i32> { [] }
-pub fn due(app: strata.view.App) -> i64 { std.i64.MAX }
-pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
+pub fn fds(app: strata.view.App) -> Vec<i32> {
+    let out = app.settings.looks.fds()
+    out.push(app.settings.hands.ready)
+    out.push(app.writer.fd)
+    out
+}
+pub fn due(app: strata.view.App) -> i64 { std.num.min(app.settings.looks.due(), app.folders.due()) }
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let changed = false
+    let dress_now = false
+    for w in app.writer.take() {
+        if app.saved.written(w) is .Some(h) {
+            if h.notice is .Some(n) { app.settings.notice = .Some(n); changed = true }
+            if !h.changed.is_empty() { took_effect(mut ui, mut app, h.changed); changed = true }
+        } else if app.folders.written(w, now) is .Some(h) {
+            if h.notice is .Some(n) { app.settings.notice = .Some(n); changed = true }
+            if h.changed { app.version += 1; changed = true }
+        }
+    }
+    if app.folders.run(mut app.writer, now) is .Some(n) { app.settings.notice = .Some(n); changed = true }
+
+    if app.settings.looks.inotify >= 0 {
+        let what = stirred(app.settings.looks.inotify, app.settings.looks.watched)
+        if what != 0 { app.settings.looks.stirred |= what; app.settings.looks.due = now + SETTLE }
+    }
+    let what = app.settings.looks.stirred
+    if what & DRESS != 0 { dress_now = true; app.settings.looks.stirred &= ~DRESS }
+    if app.settings.looks.due <= now {
+        app.settings.looks.due = std.i64.MAX
+        app.settings.looks.stirred = 0
+        if what & SAVED != 0 { app.saved.reload(mut app.writer) }
+        if what & FOLDERS != 0 { app.folders.reload(mut app.writer) }
+        if what & (LOOKS | MOVED) != 0 { app.settings.looks.asked = app.settings.hands.ask(.Look { places: app.settings.looks.places.clone(), inotify: app.settings.looks.inotify }) }
+    }
+    for (id, done) in move app.settings.hands.take() {
+        match move done {
+            .Look { found } => {
+                // An older answer; its watches are the same ones or gone.
+                if id != app.settings.looks.asked { continue }
+                if app.settings.looks.adopt(move found, app.saved.now) { dress_now = true }
+                if app.settings.looks.omarchy is .Some(_) { app.settings.looks.corners.follow(false) } else if app.saved.now.look == .Omarchy {
+                    app.saved.now.look = .Theme
+                    save(mut ui, mut app)
+                    dress_now = true
+                }
+            },
+        }
+    }
+    if app.settings.looks.desk.hear() { dress_now = true }
+    if app.settings.looks.corners.hear(now) { dress_now = true }
+    if dress_now { dress(mut ui, mut app) }
+    changed || dress_now
+}

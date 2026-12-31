@@ -1,0 +1,123 @@
+/// Files that the look and the settings come from, watched even while they aren't there yet, are
+/// links, or have folders above them that come and go.
+namespace strata.view.settings
+
+// What to do when a place stirs.
+const LOOKS: u32 = 1
+const SAVED: u32 = 2
+const FOLDERS: u32 = 4
+/// A folder above came or went: other places have to be watched.
+const MOVED: u32 = 8
+
+/// Editors and theme switchers touch a file several times in a row.
+const SETTLE: i64 = 75
+const MOST_LINKS: u32 = 40
+
+/// A name in a folder; an empty one stands for every theme file.
+@derive(Eq)
+struct Spot { folder: Vec<u8>, name: Vec<u8>, what: u32 }
+
+/// Everything whose change may change what `path` leads to: each folder on the way from `top`, or
+/// from the last one that exists, and what links on the way lead to.
+fn spots(path: [u8], what: u32, home: [u8], mut out: Vec<Spot>, links: u32 = 0) needs { strata.sys.Sys } {
+    let full = tidy(path)
+    let at = home.len()
+    if !(full.len() > at && full[at] == '/' && strata.sys.parse.starts(full, home)) {
+        // Outside of the home folder only the nearest folder counts.
+        at = full.len()
+        while at > 0 && full[at - 1] != '/' { at -= 1 }
+        if at > 0 { at -= 1 }
+        while at > 0 && !is_folder(full[0..at]) { at -= 1; while at > 0 && full[at] != '/' { at -= 1 } }
+    }
+    while at < full.len() {
+        let folder = if at == 0 { std.bytes.of_str("/") } else { full[0..at].to_vec() }
+        let end = std.bytes.find_byte(full, at + 1, full.len(), '/')
+        let spot = Spot { folder, name: full[at + 1..end].to_vec(), what: if end < full.len() { what | MOVED } else { what } }
+        if !out.contains(spot) { out.push(spot.clone()) }
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, full[0..end], strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { return }
+        if s.mode.to_u32() & 0o170000 == 0o120000 {
+            if links == MOST_LINKS { return }
+            let to = strata.desktop.join(spot.folder, std.bytes.of_str(strata.sys.read_link(strata.sys.AT_FDCWD, full[0..end])))
+            to.push_bytes(full[end..full.len()])
+            spots(to, what, home, mut out, links + 1)
+            return
+        }
+        at = end
+    }
+}
+
+/// Without `.`, `..` and doubled slashes, as far as that can be told without looking.
+priv fn tidy(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part = path[at..end]
+        at = end + 1
+        if part.is_empty() || strata.sys.parse.same(part, ".") { continue }
+        if strata.sys.parse.same(part, "..") { while let_go(mut out) != '/' {}; continue }
+        out.push('/')
+        out.push_bytes(part)
+    }
+    out
+}
+/// The last byte, taken away; `/` when nothing is left.
+priv fn let_go(mut v: Vec<u8>) -> u8 { v.pop() catch { _ => '/' } }
+
+fn is_folder(path: [u8]) -> bool needs { strata.sys.Sys } { strata.desktop.disk_state(path).mode & 0o170000 == 0o040000 }
+fn is_theme_file(name: [u8]) -> bool { name.len() > 5 && strata.sys.parse.ends(name, ".toml") }
+
+/// A spot with the number inotify gave its folder.
+struct Watch { wd: i32, spot: Spot }
+
+fn watch(inotify: i32, all: Vec<Spot>) -> Vec<Watch> needs { strata.sys.Sys } {
+    let out: Vec<Watch> = []
+    for s in all {
+        let p = std.bytes.Bytes.new()
+        strata.sys.cpath(mut p, s.folder)
+        // CLOSE_WRITE, MOVED_FROM, MOVED_TO, CREATE, DELETE, DELETE_SELF, MOVE_SELF; folders only.
+        let wd = strata.sys.Sys.inotify_add_watch(inotify, p.view_of(), 0x1000fc8) catch { std.os.Errno { .. } => -1i32 }
+        if wd >= 0 { out.push(Watch { wd, spot: s.clone() }) }
+    }
+    out
+}
+
+/// Reads what inotify has to say; which of `LOOKS`, `SAVED` and `FOLDERS` it is about.
+fn stirred(inotify: i32, all: Vec<Watch>) -> u32 needs { strata.sys.Sys } {
+    let what: u32 = 0
+    let buf: [u8; 4096] = [0; 4096]
+    while true {
+        let n = strata.sys.get(inotify, mut buf)
+        if n <= 0 { return what }
+        let at: u64 = 0
+        while at + 16 <= n.to_u64() {
+            let wd = std.bytes.load_i32_le(buf, at)
+            let mask = std.bytes.load_u32_le(buf, at + 4)
+            let len = std.bytes.load_u32_le(buf, at + 12).to_u64()
+            let end = std.bytes.find_byte(buf, at + 16, at + 16 + len, 0)
+            what |= about(all, wd, mask, buf[at + 16..end])
+            at += 16 + len
+        }
+    }
+    what
+}
+fn about(all: Vec<Watch>, wd: i32, mask: u32, name: [u8]) -> u32 {
+    // Too much happened to say what.
+    if mask & 0x4000 != 0 { return LOOKS | SAVED | FOLDERS | MOVED }
+    let what: u32 = 0
+    for w in all {
+        if w.wd != wd { continue }
+        // Something about the folder itself has no name.
+        if name.is_empty() { what |= w.spot.what | MOVED; continue }
+        let same = if w.spot.name.is_empty() { is_theme_file(name) } else { strata.sys.parse.same(name, w.spot.name) }
+        if same { what |= w.spot.what }
+    }
+    what
+}
+/// Stops watching what isn't in `new` any more.
+fn unwatch(inotify: i32, old: Vec<Watch>, new: Vec<Watch>) needs { strata.sys.Sys } {
+    let gone: Vec<i32> = []
+    for w in old { if !new.any(|n| n.wd == w.wd) && !gone.contains(w.wd) { gone.push(w.wd) } }
+    for wd in gone { let _ = strata.sys.Sys.inotify_rm_watch(inotify, wd) }
+}

@@ -30,6 +30,11 @@ State that a part needs from another is read (`app.shell.x`) or changed through 
 `docs/NEEDS.md` what you are missing, with a signature. What must happen outside of a pass goes to `app.todo`. Add variants to `Todo`,
 and fields to `App`, `Window` and `Tab`, as you need them: small commits of their own, landed at once.
 
+Settings are in `app.saved.now` (`strata.desktop.Settings`). To change one, set it there and call `app.save(mut ui)`: it is written to
+the file in the background, and what depends on it is redone. What is kept per folder is in `app.folders.views`; call
+`app.folders.changed(now)` after a change. `app.version` goes up with every change of either, also when another program made it, so
+remember it with whatever you derive from them. `strata.view.settings` makes the look from the settings: read `ui.look`, never set it.
+
 Texts go through `strata.words` (`t`, `tf`, `count`) with the original's keys, which are the English texts. Text in
 `data/locales` that nothing uses is a hint that something is missing.
 

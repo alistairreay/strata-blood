@@ -1,0 +1,95 @@
+/// What this part has done on threads: reading files and asking programs. Each question gets a
+/// thread of its own, so that one that hangs holds up nothing else.
+namespace strata.view.settings
+
+enum Job {
+    /// Reads all that the look comes from.
+    Look { places: Places, inotify: i32 }
+}
+
+enum Done {
+    Look { found: Found }
+}
+
+priv struct Mail {
+    done: Vec<(u32, Done)> = [],
+    /// Threads that were still at it at the end.
+    left: Vec<std.sys.Thread<()>>,
+}
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, id: u32, job: Job }
+
+linear struct Hands {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when an answer is there.
+    ready: i32,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u32 = 0,
+}
+
+fn Hands.new() -> Hands needs { strata.sys.Sys } {
+    let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    Hands { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), ready, threads: Vec.new_linear() }
+}
+
+/// Answers the number that the answer comes with; 0 when no thread could be had.
+fn Hands.ask(mut h: Hands, move job: Job) -> u32 needs { strata.sys.Sys, std.sys.Threads } {
+    h.last += 1
+    let one = Hand { mail: h.mail.share(), ready: h.ready, id: h.last, job }
+    match std.sys.Thread.spawn(move one, std.sys.Thread.Options { name: .Some("settings"), stack_bytes: .Some(524288) }, { move o => work(move o) }) {
+        .Ok(t) => { h.threads.push_linear(move t); h.last },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+            0
+        },
+    }
+}
+
+fn Hands.take(mut h: Hands) -> Vec<(u32, Done)> needs { strata.sys.Sys } {
+    if h.threads.is_empty_linear() { return [] }
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(h.ready, mut b)
+    let out: Vec<(u32, Done)> = std.sync.Shared.with_mutex(h.mail, { mut m => std.mem.take(mut m.done) })
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !h.threads.is_empty_linear() {
+        let t = h.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut h.threads, move still)
+    old.drain_with({ move t => t.join() })
+    out
+}
+
+/// Doesn't wait for what is still going on.
+fn Hands.close(move h: Hands) needs { strata.sys.Sys } {
+    let Hands { mail, threads, .. } = move h
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+
+/// The last to go. When that is a thread that was left behind, it can't wait for itself, so it
+/// sleeps until the program ends.
+priv fn close_mail(move m: Mail) needs { strata.sys.Sys } {
+    let Mail { left, .. } = move m
+    while !left.is_empty_linear() {
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+    }
+    left.drain_with({ move t => t.join() })
+}
+
+priv fn work(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, id, job } = move h
+    let done: Done = match move job {
+        .Look { places, inotify } => .Look { found: gather(places, inotify) },
+    }
+    std.sync.Shared.with_mutex(mail, { mut m => m.done.push((id, done)) })
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(ready, one)
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}

@@ -1,0 +1,101 @@
+/// What the desktop wants of programs: dark or light, animations, larger text. The portal for
+/// settings says it, and says when it changes.
+namespace strata.view.settings
+
+priv const PORTAL: str = "org.freedesktop.portal.Desktop"
+priv const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+priv const PORTAL_SETTINGS: str = "org.freedesktop.portal.Settings"
+priv const COMMON: str = "org.freedesktop.appearance"
+priv const GNOME: str = "org.gnome.desktop.interface"
+/// So long the first frame waits when the settings follow the desktop.
+priv const PORTAL_FIRST_WAIT: i64 = 500
+priv const PORTAL_WAIT: i64 = 10_000
+
+struct Desk {
+    bus: strata.bus.Bus = strata.bus.Bus.none(),
+    asked: u32 = 0,
+    /// The portal answered, or has yet to: `gone` once it is clear that it won't.
+    gone: bool = false,
+    /// 1 for dark, 2 for light, 0 when it is all the same; `.None` as long as nobody said.
+    scheme: Option<u32> = .None,
+    gnome_dark: Option<bool> = .None,
+    animations: bool = true,
+    less_motion: bool = false,
+    text_scale: f64 = 1.0,
+}
+
+/// Asks. `first` waits a moment for the answer.
+fn Desk.open(address: str, first: bool) -> Desk needs { strata.sys.Sys } {
+    let d = Desk { bus: strata.bus.Bus.connect(address) }
+    if !d.bus.connected() { d.gone = true; return d }
+    d.bus.listen("sender='$PORTAL',path='$PORTAL_PATH',interface='$PORTAL_SETTINGS',member='SettingChanged',arg0='$COMMON'")
+    d.bus.listen("sender='$PORTAL',path='$PORTAL_PATH',interface='$PORTAL_SETTINGS',member='SettingChanged',arg0='$GNOME'")
+    let o = strata.bus.Body.new()
+    o.texts([COMMON, GNOME])
+    d.asked = d.bus.call(PORTAL, PORTAL_PATH, PORTAL_SETTINGS, "ReadAll", "as", o, 0, PORTAL_WAIT)
+    d.bus.flush()
+    let end = strata.sys.now_ms() + PORTAL_FIRST_WAIT
+    while first && d.asked != 0 && d.bus.connected() {
+        let left = end - strata.sys.now_ms()
+        if left <= 0 { break }
+        let _ = strata.sys.wait(d.bus.fd, left.to_i32(), strata.sys.POLLIN)
+        let _ = d.hear()
+    }
+    d
+}
+
+/// Whether the desktop can be followed.
+fn Desk.is_there(d: Desk) -> bool { !d.gone || d.gnome_dark is .Some(_) }
+/// `.None` when it doesn't say.
+fn Desk.dark(d: Desk) -> Option<bool> {
+    match d.scheme { .Some(1) => .Some(true), .Some(2) => .Some(false), .Some(_) => .Some(d.gnome_dark ?? false), .None => d.gnome_dark }
+}
+fn Desk.moves(d: Desk) -> bool { d.animations && !d.less_motion }
+
+/// Takes over one setting.
+fn Desk.set(mut d: Desk, group: str, key: str, v: strata.bus.Value) {
+    if group == COMMON {
+        if key == "color-scheme" { d.scheme = .Some(v.number().to_u32()) }
+        if key == "reduced-motion" { d.less_motion = v.number() == 1.0 }
+    } else if group == GNOME {
+        if key == "color-scheme" { d.gnome_dark = .Some(v.text() == "prefer-dark") }
+        if key == "enable-animations" { d.animations = v.is_true() }
+        if key == "text-scaling-factor" { let n = v.number(); d.text_scale = if n > 0.0 && n < 100.0 { n } else { 1.0 } }
+    }
+}
+/// The answer to `ReadAll`, an "a{sa{sv}}".
+fn Desk.read(mut d: Desk, body: [u8]) {
+    let at: u64 = 0
+    let end = strata.bus.items(body, mut at, '{')
+    while at < end {
+        strata.bus.pad(body, mut at, 8)
+        let group = strata.bus.text(body, mut at)
+        let last = strata.bus.items(body, mut at, '{')
+        while at < last {
+            strata.bus.pad(body, mut at, 8)
+            let key = strata.bus.text(body, mut at)
+            d.set(group, key, strata.bus.value(body, mut at))
+        }
+    }
+    // It is there, and has no wish.
+    if d.scheme is .None { d.scheme = .Some(0) }
+}
+
+/// Whether something is different now.
+fn Desk.hear(mut d: Desk) -> bool needs { strata.sys.Sys } {
+    if d.bus.fd < 0 && d.asked == 0 { return false }
+    let was = d.wishes()
+    for m in d.bus.receive() {
+        if d.asked != 0 && m.reply_to == d.asked {
+            d.asked = 0
+            if m.kind == strata.bus.ANSWER { d.read(m.body) } else { d.gone = true }
+        } else if m.kind == strata.bus.SIGNAL && m.member == "SettingChanged" {
+            let at: u64 = 0
+            let group = strata.bus.text(m.body, mut at)
+            let key = strata.bus.text(m.body, mut at)
+            d.set(group, key, strata.bus.value(m.body, mut at))
+        }
+    }
+    d.wishes() != was
+}
+priv fn Desk.wishes(d: Desk) -> (Option<bool>, bool, bool, f64) { (d.dark(), d.is_there(), d.moves(), d.text_scale) }

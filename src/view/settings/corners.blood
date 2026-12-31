@@ -1,0 +1,113 @@
+/// How round Hyprland makes its windows. A theme of Omarchy, the user's own configuration and
+/// `omarchy hyprland corners` can each set that, so Hyprland is asked for what is in effect.
+namespace strata.view.settings
+
+/// The first frame waits so long at most, so that it has the right corners.
+priv const FIRST_WAIT: i64 = 100
+/// Hyprland can be slow to answer just after it read its configuration again.
+priv const WAIT: i64 = 2_000
+priv const RETRY: i64 = 1_000
+priv const LAST_RETRY: i64 = 60_000
+priv const MOST: u64 = 8192
+
+struct Corners {
+    /// Where the two sockets are; empty outside of Hyprland.
+    folder: str = "",
+    /// What the windows have, in pixels, once it is known.
+    radius: Option<u32> = .None,
+    following: bool = false,
+    question: i32 = -1,
+    until: i64 = std.i64.MAX,
+    said: Vec<u8> = [],
+    news: i32 = -1,
+    line: Vec<u8> = [],
+    again: i64 = std.i64.MAX,
+    wait: i64 = RETRY,
+}
+
+fn hyprland_folder(runtime: str, signature: str) -> str {
+    if !runtime.starts_with("/") || signature.is_empty() { return "" }
+    let d: [u8] = signature
+    for c in d { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-') { return "" } }
+    "$runtime/hypr/$signature"
+}
+
+/// `"int": 8` in what `j/getoption` answers.
+fn rounding(answer: [u8]) -> Option<u32> {
+    let text = std.text.from_utf8_lossy(answer)
+    let parts = text.split("\"int\"")
+    if parts.len() < 2 { return .None }
+    let rest = parts[1].trim()
+    if !rest.starts_with(":") { return .None }
+    let d: [u8] = rest
+    let at: u64 = 1
+    while at < d.len() && d[at] == ' ' { at += 1 }
+    let from = at
+    while at < d.len() && d[at] >= '0' && d[at] <= '9' { at += 1 }
+    if at == from || at - from > 6 { return .None }
+    .Some(strata.sys.parse.to_u64(d[from..at]).to_u32())
+}
+/// The roundness that gives menus the radius of the windows around them.
+fn percent_of(radius: u32) -> u32 { std.num.min((radius.to_f64() / 9.0 * 100.0).round(), 200.0).to_u32() }
+
+/// From now on `radius` is kept right. `first` waits a moment for it.
+fn Corners.follow(mut c: Corners, first: bool) needs { strata.sys.Sys } {
+    if c.following || c.folder.is_empty() { return }
+    c.following = true
+    c.listen()
+    if !first { return }
+    let end = strata.sys.now_ms() + FIRST_WAIT
+    while c.question >= 0 {
+        let left = end - strata.sys.now_ms()
+        if left <= 0 || !strata.sys.wait(c.question, left.to_i32(), strata.sys.POLLIN) { return }
+        let _ = c.hear(strata.sys.now_ms())
+    }
+}
+priv fn Corners.listen(mut c: Corners) needs { strata.sys.Sys } {
+    c.again = std.i64.MAX
+    c.news = strata.sys.connect("${c.folder}/.socket2.sock")
+    if c.news >= 0 { c.wait = RETRY; c.line = []; c.ask(); return }
+    // Each instance has its own path: without it, that instance has ended.
+    if !strata.sys.exists("${c.folder}/.socket2.sock") { return }
+    c.again = strata.sys.now_ms() + c.wait
+    c.wait = std.num.min(c.wait * 2, LAST_RETRY)
+}
+priv fn Corners.ask(mut c: Corners) needs { strata.sys.Sys } {
+    if c.question >= 0 { let _ = strata.sys.Sys.close(c.question) }
+    c.said = []
+    c.until = strata.sys.now_ms() + WAIT
+    c.question = strata.sys.connect("${c.folder}/.socket.sock")
+    if c.question >= 0 { let _ = strata.sys.post(c.question, "j/getoption decoration:rounding") } else { c.until = std.i64.MAX }
+}
+
+fn Corners.fds(c: Corners) -> Vec<i32> { let out: Vec<i32> = []; if c.question >= 0 { out.push(c.question) }; if c.news >= 0 { out.push(c.news) }; out }
+fn Corners.due(c: Corners) -> i64 { std.num.min(c.until, c.again) }
+
+/// Whether the radius is another one now.
+fn Corners.hear(mut c: Corners, now: i64) -> bool needs { strata.sys.Sys } {
+    let was = c.radius
+    let buf: [u8; 4096] = [0; 4096]
+    while c.question >= 0 {
+        let n = strata.sys.get(c.question, mut buf)
+        if n == -(strata.sys.EAGAIN.to_i64()) && now < c.until { break }
+        if n > 0 && c.said.len() < MOST { c.said.push_bytes(buf[0..n.to_u64()]); continue }
+        if n == 0 { if rounding(c.said) is .Some(r) { c.radius = .Some(r) } }
+        let _ = strata.sys.Sys.close(c.question)
+        c.question = -1
+        c.until = std.i64.MAX
+    }
+    let reload = false
+    while c.news >= 0 {
+        let n = strata.sys.get(c.news, mut buf)
+        if n == -(strata.sys.EAGAIN.to_i64()) { break }
+        if n <= 0 { let _ = strata.sys.Sys.close(c.news); c.news = -1; c.again = now + c.wait; break }
+        // Titles of windows pass through here as well; only how a line begins is kept.
+        for b in buf[0..n.to_u64()] {
+            if b == '\n' { reload = reload || strata.sys.parse.same(c.line, "configreloaded>>"); c.line.clear() } else if c.line.len() < 16 { c.line.push(b) }
+        }
+    }
+    if reload { c.ask() }
+    if c.again <= now { c.listen() }
+    c.radius != was
+}
+fn Corners.close(mut c: Corners) needs { strata.sys.Sys } { for fd in c.fds() { let _ = strata.sys.Sys.close(fd) }; c.question = -1; c.news = -1 }

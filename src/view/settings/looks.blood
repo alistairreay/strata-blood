@@ -1,0 +1,275 @@
+/// The look of the program: which theme is shown, and what `strata.ui.derive` is to make of it.
+/// The theme comes from the settings, from Omarchy, or is the dark or light one of a pair.
+namespace strata.view.settings
+
+struct Places { config: Vec<u8>, state: Vec<u8>, home: Vec<u8>, omarchy: Vec<u8> }
+fn usual_places() -> Places needs { strata.sys.Sys } {
+    let home = strata.desktop.home_dir()
+    Places { config: strata.desktop.config_dir(), state: strata.desktop.state_dir(), omarchy: strata.desktop.join_str(home, ".local/state/omarchy/current"), home }
+}
+
+/// The theme that Omarchy has chosen.
+@derive(Eq)
+struct Quattro { slug: str, colors: str }
+enum Omarchy {
+    There { theme: Quattro }
+    /// It has one, but its files are just being replaced, or are wrong.
+    Unsure
+    Gone
+}
+
+/// What was read from the disk in one go.
+struct Found {
+    own: Vec<strata.ui.theme.Theme>,
+    /// The ids of all theme files, also of those that can't be read.
+    there: Vec<str>,
+    overrides: strata.ui.overrides.Overrides,
+    /// The text that `overrides` was made of.
+    rows: str,
+    omarchy: Omarchy,
+    watched: Vec<Watch>,
+    /// What is wrong with the files, for whoever wrote them.
+    wrong: Vec<str>,
+}
+
+fn gather(p: Places, inotify: i32) -> Found needs { strata.sys.Sys } {
+    let themes = strata.desktop.join_str(p.config, "themes")
+    let rows = strata.desktop.join_str(p.config, "overrides.toml")
+    let all: Vec<Spot> = []
+    spots(strata.desktop.join_str(p.config, "settings.toml"), SAVED, p.home, mut all)
+    spots(strata.desktop.join_str(p.state, "folder-views.toml"), FOLDERS, p.home, mut all)
+    spots(rows, LOOKS, p.home, mut all)
+    spots(themes, LOOKS, p.home, mut all)
+    spots(strata.desktop.join_str(p.omarchy, "theme.name"), LOOKS, p.home, mut all)
+    spots(strata.desktop.join_str(p.omarchy, "theme/colors.toml"), LOOKS, p.home, mut all)
+    let files: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, themes, mut files)
+    files.sort()
+    if is_folder(themes) { all.push(Spot { folder: themes.clone(), name: [], what: LOOKS }) }
+    for f in files { if is_theme_file(f) { spots(strata.desktop.join_str(themes, f), LOOKS, p.home, mut all) } }
+
+    // First watch, then read: nothing that changes in between is missed.
+    let out = Found { own: [], there: [], overrides: strata.ui.overrides.none(), rows: "", omarchy: read_omarchy(p.omarchy), watched: if inotify >= 0 { watch(inotify, all) } else { [] }, wrong: [] }
+    for f in files {
+        let path = strata.desktop.join_str(themes, f)
+        if !is_theme_file(f) || is_folder(path) { continue }
+        let id = f[0..f.len() - 5].clone()
+        out.there.push(id.clone())
+        let text = strata.desktop.read_text(path) catch { strata.desktop.Refused { why } => { out.wrong.push("${strata.desktop.shown(path)}: $why"); .None } }
+        if text is .Some(t) {
+            match strata.ui.theme.read(id, t) { .Ok(theme) => out.own.push(move theme), .Err(why) => out.wrong.push("${strata.desktop.shown(path)}: $why") }
+        }
+    }
+    out.own.sort_by(|a, b| a.name.cmp(b.name))
+    let text = strata.desktop.read_text(rows) catch { strata.desktop.Refused { why } => { out.wrong.push("${strata.desktop.shown(rows)}: $why"); .None } }
+    if text is .Some(t) {
+        out.overrides = strata.ui.overrides.read(t)
+        for e in out.overrides.errors { out.wrong.push("${strata.desktop.shown(rows)}: $e") }
+        out.rows = t
+    }
+    out
+}
+
+priv fn read_omarchy(folder: [u8]) -> Omarchy needs { strata.sys.Sys } {
+    let at = strata.desktop.join_str(folder, "theme.name")
+    let name = strata.desktop.read_text(at) catch { strata.desktop.Refused { .. } => return .Unsure }
+    let slug = (name ?? return .Gone).trim().clone()
+    let colors = strata.desktop.read_text(strata.desktop.join_str(folder, "theme/colors.toml")) catch { strata.desktop.Refused { .. } => .None }
+    let text = colors ?? return .Unsure
+    if slug.is_empty() || strata.ui.theme.omarchy(slug, text, .Darker) is .None { return .Unsure }
+    .There { theme: Quattro { slug, colors: text } }
+}
+
+/// The dark and the light one of a family, for following the desktop.
+const PAIRS: [(str, str); 28] = [
+    ("atelier-cave", "atelier-cave-light"), ("atelier-dune", "atelier-dune-light"), ("atelier-forest", "atelier-forest-light"),
+    ("atelier-heath", "atelier-heath-light"), ("atelier-lakeside", "atelier-lakeside-light"), ("atelier-seaside", "atelier-seaside-light"),
+    ("ayu-dark", "ayu-light"), ("catppuccin-mocha", "catppuccin-latte"), ("classic-dark", "classic-light"),
+    ("everforest-dark-hard", "everforest-light-hard"), ("everforest-dark-soft", "everforest-light-medium"), ("flexoki-dark", "flexoki-light"),
+    ("github-dark", "github"), ("github-dark-high-contrast", "github-light-high-contrast"), ("google-dark", "google-light"),
+    ("grayscale-dark", "grayscale-light"), ("gruvbox-dark-hard", "gruvbox-light-hard"), ("gruvbox-material-dark-medium", "gruvbox-material-light-medium"),
+    ("horizon-dark", "horizon-light"), ("material-darker", "material-lighter"), ("neovim-dark", "neovim-light"), ("nord", "nord-light"),
+    ("onedark-dark", "one-light"), ("oxocarbon-dark", "oxocarbon-light"), ("papercolor-dark", "papercolor-light"), ("rose-pine", "rose-pine-dawn"),
+    ("solarized-dark", "solarized-light"), ("tomorrow-night", "tomorrow"),
+]
+fn paired(id: str, dark: bool) -> str {
+    for p in PAIRS { if p.0 == id || p.1 == id { return if dark { p.0.clone() } else { p.1.clone() } } }
+    id.clone()
+}
+
+/// Whose roundness of corners it is.
+@derive(Copy, Eq)
+enum Rounded { Saved, Windows, Theme }
+
+struct Looks {
+    places: Places,
+    inotify: i32 = -1,
+    own: Vec<strata.ui.theme.Theme> = [],
+    overrides: strata.ui.overrides.Overrides,
+    rows: str = "",
+    omarchy: Option<Quattro> = .None,
+    watched: Vec<Watch> = [],
+    wrong: Vec<str> = [],
+    /// What stirred, and when it is looked at.
+    stirred: u32 = 0,
+    due: i64 = std.i64.MAX,
+    asked: u32 = 0,
+    desk: Desk,
+    corners: Corners,
+    /// The one that is being edited is shown instead.
+    preview: Option<strata.ui.theme.Theme> = .None,
+    /// The last bundled theme that was used: finding one means reading the catalog.
+    bundled: Option<strata.ui.theme.Theme> = .None,
+    /// The window is in front, and the fonts are set to this.
+    active: bool = true,
+    font: Option<(str, u32)> = .None,
+}
+
+/// Reads everything on this thread: the first frame depends on it. Puts right what the settings
+/// say about the theme.
+fn Looks.open(mut s: strata.desktop.Settings, is_new: bool) -> Looks needs { strata.sys.Sys } {
+    let inotify = strata.sys.Sys.inotify_init1(strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let places = usual_places()
+    let found = gather(places, inotify)
+    let l = Looks { places, inotify, overrides: strata.ui.overrides.none(), desk: Desk {}, corners: Corners { folder: hyprland_folder(strata.sys.env("XDG_RUNTIME_DIR"), strata.sys.env("HYPRLAND_INSTANCE_SIGNATURE")) } }
+    let _ = l.adopt(move found, s)
+    if l.omarchy is .Some(_) { l.corners.follow(true) }
+    l.normalize(mut s, is_new)
+    l.desk = Desk.open(strata.bus.session_address(), s.look == .System)
+    l
+}
+
+/// Omarchy is followed from the first start on, where it is; and nothing is followed or chosen
+/// that isn't there.
+fn Looks.normalize(mut l: Looks, mut s: strata.desktop.Settings, is_new: bool) needs { strata.sys.Sys } {
+    if l.named(s.theme) is .None { s.theme = strata.ui.theme.FALLBACK }
+    if l.omarchy is .None { if s.look == .Omarchy { s.look = .Theme } } else if is_new { s.look = .Omarchy }
+}
+
+/// Takes over what was read. Whether something is different.
+fn Looks.adopt(mut l: Looks, move f: Found, s: strata.desktop.Settings) -> bool needs { strata.sys.Sys } {
+    let Found { own, there, overrides, rows, omarchy, watched, wrong } = move f
+    unwatch(l.inotify, l.watched, watched)
+    l.watched = watched
+    for w in wrong { if !l.wrong.contains(w) { let _ = strata.sys.put(2, "strata: $w\n") } }
+    l.wrong = wrong
+    // A theme in use stays as it was while its file is wrong, half written say.
+    let used: Vec<str> = [s.theme.clone(), if s.look == .System { paired(s.theme, l.desk.dark() ?? true) } else { s.theme.clone() }]
+    for old in l.own { if there.contains(old.id) && used.contains(old.id) && !own.any(|t| t.id == old.id) { own.push(old.clone()) } }
+    let changed = rows != l.rows || !same_themes(own, l.own)
+    l.own = own
+    l.overrides = overrides
+    l.rows = rows
+    match move omarchy {
+        .There { theme } => if l.omarchy != .Some(theme.clone()) { l.omarchy = .Some(theme); changed = true },
+        .Unsure => {},
+        .Gone => if l.omarchy is .Some(_) { l.omarchy = .None; changed = true },
+    }
+    changed
+}
+priv fn same_themes(a: Vec<strata.ui.theme.Theme>, b: Vec<strata.ui.theme.Theme>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// A theme by its id: one's own hides one that comes along.
+fn Looks.named(mut l: Looks, id: str) -> Option<strata.ui.theme.Theme> needs { strata.sys.Sys } {
+    for t in l.own { if t.id == id { return .Some(t.clone()) } }
+    if l.bundled is .Some(t) { if t.id == id { return .Some(t.clone()) } }
+    let t = strata.ui.theme.bundled(id) ?? return .None
+    l.bundled = .Some(t.clone())
+    .Some(t)
+}
+/// All themes to choose from, one's own first.
+fn Looks.all(l: Looks) -> Vec<strata.ui.theme.Theme> needs { strata.sys.Sys } {
+    let out = l.own.clone()
+    for t in strata.ui.theme.all_bundled() { if !l.own.any(|o| o.id == t.id) { out.push(t.clone()) } }
+    out
+}
+
+fn Looks.follows_omarchy(l: Looks, s: strata.desktop.Settings) -> bool { s.look == .Omarchy && l.omarchy is .Some(_) }
+/// The name of Omarchy's theme if it is followed.
+fn Looks.followed(l: Looks, s: strata.desktop.Settings) -> Option<str> {
+    if s.look != .Omarchy { return .None }
+    if l.omarchy is .Some(q) { .Some(q.slug.clone()) } else { .None }
+}
+
+/// The theme that the settings mean.
+fn Looks.theme(mut l: Looks, s: strata.desktop.Settings) -> strata.ui.theme.Theme needs { strata.sys.Sys } {
+    if s.look == .Omarchy {
+        if l.omarchy is .Some(q) {
+            let variant: strata.ui.theme.Variant = match s.shade(q.slug) { .Lighter => .Lighter, .Darker => .Darker, .Contrast => .Contrast }
+            if strata.ui.theme.omarchy(q.slug, q.colors, variant) is .Some(t) { return t }
+        }
+    }
+    let id = s.theme.clone()
+    if s.look == .System { if l.desk.dark() is .Some(dark) { id = paired(id, dark) } }
+    l.named(id) ?? l.named(strata.ui.theme.FALLBACK) ?? strata.ui.theme.plain()
+}
+
+/// The roundness in percent, and who says so.
+fn Looks.roundness(l: Looks, s: strata.desktop.Settings) -> (u32, Rounded) {
+    if l.followed(s) is .Some(slug) {
+        if s.omarchy_corner_roundness.int_of(slug) is .Some(n) { return (std.num.clamp(n, 0, 200).to_u32(), .Theme) }
+        if l.corners.radius is .Some(r) { return (percent_of(r), .Windows) }
+    }
+    (s.corner_roundness, .Saved)
+}
+
+fn Looks.tastes(l: Looks, s: strata.desktop.Settings) -> strata.ui.Tastes {
+    let font: str = if s.interface_font is .Some(f) { f.clone() } else { "" }
+    strata.ui.Tastes {
+        roundness: l.roundness(s).0.to_f64(),
+        frame_density: s.frame_density.px(s.frame_density_custom_px, strata.desktop.FRAME_DENSITY).to_f64(),
+        content_density: s.browser_density.px(s.browser_density_custom_px, strata.desktop.CONTENT_DENSITY).to_f64(),
+        text_size: s.text_size.to_f64(), text_scale: l.desk.text_scale, font, weight: s.interface_font_weight.to_f64(),
+        glow: s.element_glow, animations: l.desk.moves() && !s.reduce_motion,
+        clear: s.transparency_enabled, clear_background: s.background_transparency.to_f64(), clear_raised: s.raised_surface_transparency.to_f64(),
+        frosted: s.frosted_glass, clear_unfocused: s.unfocused_transparency.to_f64() / 100.0,
+    }
+}
+
+fn Looks.look(mut l: Looks, s: strata.desktop.Settings) -> strata.ui.Look needs { strata.sys.Sys } {
+    let t = l.theme(s)
+    if l.preview is .Some(p) { if !l.follows_omarchy(s) { t = p.clone() } }
+    strata.ui.derive(t, l.tastes(s), l.overrides, l.active)
+}
+
+/// The fonts of the interface in the order of the kit's slots. The weights keep their distance from
+/// that of plain text; code keeps its own font and weight.
+fn fonts(family: str, weight: u32) -> Vec<strata.ui.canvas.Wanted> {
+    let out: Vec<strata.ui.canvas.Wanted> = []
+    for f in FONTS {
+        let w = if f.2 { f.0 } else { std.num.clamp(f.0 + weight.to_f64() - 400.0, 100.0, 900.0) }
+        out.push(strata.ui.canvas.Wanted { family: if f.2 { "" } else { family.clone() }, weight: w, italic: f.1 })
+    }
+    out
+}
+/// Weight, italic, for code.
+priv const FONTS: [(f64, bool, bool); 9] = [(400.0, false, false), (500.0, false, false), (600.0, false, false), (700.0, false, false), (400.0, false, true), (700.0, false, true), (400.0, true, false), (700.0, true, false), (400.0, true, true)]
+
+/// Gives the kit the look that the settings ask for now.
+pub fn dress(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+    let s = app.saved.now.clone()
+    ui.set_look(app.settings.looks.look(s))
+    let font = (s.interface_font ?? "", s.interface_font_weight)
+    if app.settings.looks.font != .Some(font.clone()) {
+        ui.c.set_fonts(fonts(font.0, font.1))
+        app.settings.looks.font = .Some(font)
+    }
+}
+
+fn Looks.fds(l: Looks) -> Vec<i32> {
+    let out = l.corners.fds()
+    if l.inotify >= 0 { out.push(l.inotify) }
+    if l.desk.bus.fd >= 0 { out.push(l.desk.bus.fd) }
+    out
+}
+fn Looks.due(l: Looks) -> i64 { std.num.min(l.due, std.num.min(l.corners.due(), l.desk.bus.due())) }
+
+fn Looks.close(mut l: Looks) needs { strata.sys.Sys } {
+    if l.inotify >= 0 { let _ = strata.sys.Sys.close(l.inotify); l.inotify = -1 }
+    l.desk.bus.close()
+    l.corners.close()
+}
