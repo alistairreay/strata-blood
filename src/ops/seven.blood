@@ -1,0 +1,503 @@
+/// Reading 7z.
+namespace strata.ops
+
+priv struct Coding { method: u64, ins: u64, first: u64, settings: Vec<u8> }
+/// Files that were compressed as one stream, by one or more coders.
+priv struct Block {
+    coders: Vec<Coding> = Vec.new(),
+    /// Which coder's outcome goes into which input, and which inputs come from the file.
+    bonds: Vec<(u64, u64)> = Vec.new(),
+    packed: Vec<u64> = Vec.new(),
+    /// What each coder makes.
+    sizes: Vec<u64> = Vec.new(),
+    /// The first of its streams in the file.
+    first: u64 = 0,
+    files: u64 = 0,
+    crc: Option<u32> = Option.None,
+}
+pub struct SevenItem { pub name: Vec<u8>, pub size: u64, pub crc: Option<u32>, pub folder: bool, pub link: bool, pub about: About, pub block: Option<u64>, pub anti: bool }
+
+pub struct Seven {
+    fd: i32,
+    bytes: u64,
+    password: Vec<u8>,
+    /// The start of each packed stream in the file, and the end of the last one.
+    starts: Vec<u64> = Vec.new(),
+    blocks: Vec<Block> = Vec.new(),
+    /// For each file: its size, what it was summed up to and its block.
+    sizes: Vec<u64> = Vec.new(),
+    crcs: Vec<Option<u32>> = Vec.new(),
+    homes: Vec<u32> = Vec.new(),
+    names: Vec<u8> = Vec.new(),
+    name_at: Vec<u32> = Vec.new(),
+    folders: Vec<u8> = Vec.new(),
+    antis: Vec<u8> = Vec.new(),
+    times: Vec<u64> = Vec.new(),
+    attributes: Vec<u32> = Vec.new(),
+    /// A key takes its time, so it is made once for all with the same salt.
+    key_for: Vec<u8> = Vec.new(),
+    key: [u8; 32] = [0; 32],
+}
+
+pub const NO_BLOCK: u32 = 0xffff_ffff
+
+/// Reads the header, which must hold all that it promises.
+priv struct Reading { d: Vec<u8>, at: u64 = 0 }
+priv fn broken() -> strata.ops.codec.Bad { .Damaged }
+priv fn Reading.left(r: Reading) -> u64 { r.d.len() - r.at }
+priv fn Reading.byte(mut r: Reading) -> u8 fails { strata.ops.codec.Bad } {
+    if r.at >= r.d.len() { fail broken() }
+    r.at += 1
+    r.d[r.at - 1]
+}
+priv fn Reading.skip(mut r: Reading, n: u64) fails { strata.ops.codec.Bad } {
+    if n > r.left() { fail broken() }
+    r.at += n
+}
+/// As many bytes follow as there are bits set at the start of the first one.
+priv fn Reading.number(mut r: Reading) -> u64 fails { strata.ops.codec.Bad } {
+    let first = r.byte()?.to_u64()
+    let v: u64 = 0
+    let bit: u64 = 0x80
+    for i in 0..8 {
+        if first & bit == 0 { return v | ((first & (bit - 1)) << (8 * i)) }
+        v |= r.byte()?.to_u64() << (8 * i)
+        bit = bit >> 1
+    }
+    v
+}
+/// How many of something there are, of which each takes at least a byte.
+priv fn Reading.count(mut r: Reading) -> u64 fails { strata.ops.codec.Bad } {
+    let n = r.number()?
+    if n > r.d.len() { fail broken() }
+    n
+}
+priv fn Reading.word(mut r: Reading) -> u32 fails { strata.ops.codec.Bad } { r.skip(4)?; u32_at(r.d, r.at - 4).to_u32() }
+priv fn Reading.bits(mut r: Reading, n: u64) -> Vec<u8> fails { strata.ops.codec.Bad } {
+    let out: Vec<u8> = Vec.new()
+    let b: u8 = 0
+    for i in 0..n {
+        if i % 8 == 0 { b = r.byte()? }
+        out.push(if b & (128u8 >> (i % 8).to_u8()) != 0 { 1 } else { 0 })
+    }
+    out
+}
+priv fn Reading.maybe_bits(mut r: Reading, n: u64) -> Vec<u8> fails { strata.ops.codec.Bad } { if r.byte()? != 0 { std.Vec.filled(n, 1) } else { r.bits(n)? } }
+priv fn Reading.sums(mut r: Reading, n: u64) -> Vec<Option<u32>> fails { strata.ops.codec.Bad } {
+    let there = r.maybe_bits(n)?
+    let out: Vec<Option<u32>> = Vec.new()
+    for i in 0..n { out.push(if there[i] == 1 { .Some(r.word()?) } else { .None }) }
+    out
+}
+
+pub fn Seven.open(fd: i32, bytes: u64, password: [u8]) -> Seven needs { Files } fails { strata.ops.codec.Bad } {
+    let s = Seven { fd, bytes, password: password.to_vec() }
+    if bytes < 32 { fail broken() }
+    let h = read_some(fd, 0, 32)?
+    if !h[0..6].eq([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]) { fail broken() }
+    if h[6] != 0 { fail strata.ops.codec.Bad.Unsupported }
+    if std.hash.crc32(h[12..32]) != u32_at(h, 8).to_u32() { fail broken() }
+    let (from, size) = (u64_at(h, 12), u64_at(h, 20))
+    if size == 0 { return s }
+    if from > bytes - 32 || size > bytes - 32 - from { fail broken() }
+    if size > header_most() { fail strata.ops.codec.Bad.TooLarge }
+    let d = read_some(fd, 32 + from, size)?
+    if std.hash.crc32(d) != u32_at(h, 28).to_u32() { fail broken() }
+    for _ in 0..8 {
+        let r = Reading { d: move d }
+        let kind = r.byte()?
+        if kind == 1 { s.header(mut r)?; return s }
+        if kind != 0x17 { fail broken() }
+        // The header is packed itself.
+        let outer = Seven { fd, bytes, password: password.to_vec() }
+        outer.streams(mut r)?
+        if outer.blocks.len() == 0 { fail broken() }
+        let size = outer.made(0)?
+        if size > header_most() { fail strata.ops.codec.Bad.TooLarge }
+        let locked = outer.locked(0)
+        let sum = outer.blocks[0].crc
+        let body = outer.block(0)?
+        d = body.exactly(size) catch { e => fail if locked && (e == .Damaged || e == .Short) { strata.ops.codec.Bad.WrongPassword } else { e } }
+        if sum is .Some(c) { if c != std.hash.crc32(d) { fail if locked { strata.ops.codec.Bad.WrongPassword } else { broken() } } }
+    }
+    fail broken()
+}
+priv fn header_most() -> u64 { if strata.sys.narrow() { 64 << 20 } else { 512 << 20 } }
+
+priv fn Seven.streams(mut s: Seven, mut r: Reading) fails { strata.ops.codec.Bad } {
+    let id = r.byte()?
+    if id == 6 {
+        let start = r.number()?
+        let n = r.count()?
+        if start > s.bytes - 32 { fail broken() }
+        s.starts.push(32 + start)
+        while true {
+            id = r.byte()?
+            if id == 0 { break }
+            if id == 9 {
+                for i in 0..n {
+                    let size = r.number()?
+                    let from = s.starts[s.starts.len() - 1]
+                    if size > s.bytes - from { fail broken() }
+                    s.starts.push(from + size)
+                }
+            } else if id == 10 { let _ = r.sums(n)? } else { fail broken() }
+        }
+        if s.starts.len() != n + 1 { fail broken() }
+        id = r.byte()?
+    }
+    if id == 7 {
+        s.coders(mut r)?
+        id = r.byte()?
+    }
+    // What is in each block.
+    let counts: Vec<u64> = Vec.new()
+    for i in 0..s.blocks.len() { counts.push(1) }
+    let sizes: Vec<u64> = Vec.new()
+    let sums: Vec<Option<u32>> = Vec.new()
+    if id == 8 {
+        id = r.byte()?
+        let all = s.blocks.len()
+        if id == 13 {
+            all = 0
+            for i in 0..counts.len() { counts[i] = r.count()?; all += counts[i] }
+            if all > r.d.len() { fail broken() }
+            id = r.byte()?
+        }
+        for b in 0..counts.len() {
+            let rest = s.made(b)?
+            for k in 0..counts[b] {
+                if k + 1 == counts[b] { sizes.push(rest); break }
+                if id != 9 { fail broken() }
+                let size = r.number()?
+                if size > rest { fail broken() }
+                rest -= size
+                sizes.push(size)
+            }
+        }
+        if id == 9 { id = r.byte()? }
+        let unknown: u64 = 0
+        for b in 0..counts.len() { if !(counts[b] == 1 && s.blocks[b].crc is .Some(_)) { unknown += counts[b] } }
+        let found: Vec<Option<u32>> = std.Vec.filled(unknown, .None)
+        while id != 0 {
+            if id == 10 { found = r.sums(unknown)? } else { r.skip(r.number()?)? }
+            id = r.byte()?
+        }
+        let next: u64 = 0
+        for b in 0..counts.len() {
+            if counts[b] == 1 && s.blocks[b].crc is .Some(_) { sums.push(s.blocks[b].crc); continue }
+            for k in 0..counts[b] { sums.push(found[next]); next += 1 }
+        }
+        id = r.byte()?
+    } else {
+        for b in 0..s.blocks.len() { sizes.push(s.made(b)?); sums.push(s.blocks[b].crc) }
+    }
+    if id != 0 { fail broken() }
+    for b in 0..counts.len() { s.blocks[b].files = counts[b] }
+    s.sizes = move sizes
+    s.crcs = move sums
+}
+
+priv fn Seven.coders(mut s: Seven, mut r: Reading) fails { strata.ops.codec.Bad } {
+    if r.byte()? != 11 { fail broken() }
+    let n = r.count()?
+    if r.byte()? != 0 { fail strata.ops.codec.Bad.Unsupported }
+    let stream: u64 = 0
+    for _ in 0..n {
+        let b = Block { first: stream }
+        let count = r.number()?
+        if count == 0 || count > 32 { fail broken() }
+        let ins: u64 = 0
+        for _ in 0..count {
+            let kind = r.byte()?
+            if kind & 0xc0 != 0 || kind & 15 > 8 { fail strata.ops.codec.Bad.Unsupported }
+            let method: u64 = 0
+            for _ in 0..kind & 15 { method = (method << 8) | r.byte()?.to_u64() }
+            let c = Coding { method, ins: 1, first: ins, settings: Vec.new() }
+            if kind & 16 != 0 {
+                c.ins = r.number()?
+                if r.number()? != 1 || c.ins == 0 || c.ins > 32 { fail strata.ops.codec.Bad.Unsupported }
+            }
+            if kind & 32 != 0 {
+                let size = r.number()?
+                r.skip(size)?
+                c.settings = r.d.view_range(r.at - size, r.at).to_vec()
+            }
+            ins += c.ins
+            if ins > 32 { fail strata.ops.codec.Bad.Unsupported }
+            b.coders.push(move c)
+        }
+        for _ in 0..count - 1 {
+            let (into, out) = (r.number()?, r.number()?)
+            if into >= ins || out >= count { fail broken() }
+            for k in b.bonds { if k.0 == into || k.1 == out { fail broken() } }
+            b.bonds.push((into, out))
+        }
+        if ins < count - 1 { fail broken() }
+        let packed = ins - (count - 1)
+        if packed == 1 { for i in 0..ins { if !bound(b, i) { b.packed.push(i); break } } } else {
+            for _ in 0..packed {
+                let i = r.number()?
+                if i >= ins || bound(b, i) { fail broken() }
+                b.packed.push(i)
+            }
+        }
+        if b.packed.len() != packed { fail broken() }
+        stream += packed
+        s.blocks.push(move b)
+    }
+    if stream >= std.num.max(s.starts.len(), 1) && n > 0 { fail broken() }
+    if r.byte()? != 12 { fail broken() }
+    for i in 0..n { for _ in 0..s.blocks[i].coders.len() { s.blocks[i].sizes.push(r.number()?) } }
+    while true {
+        let id = r.byte()?
+        if id == 0 { break }
+        if id == 10 {
+            let sums = r.sums(n)?
+            for i in 0..n { s.blocks[i].crc = sums[i] }
+        } else { r.skip(r.number()?)? }
+    }
+}
+priv fn bound(b: Block, into: u64) -> bool {
+    for k in b.bonds { if k.0 == into { return true } }
+    false
+}
+/// The coder whose outcome is the block's.
+priv fn Seven.last(s: Seven, b: u64) -> u64 fails { strata.ops.codec.Bad } {
+    let k = s.blocks[b].view_last()
+    if k < s.blocks[b].coders.len() { k } else { fail broken() }
+}
+priv fn Block.view_last(b: Block) -> u64 {
+    for c in 0..b.coders.len() {
+        let used = false
+        for k in b.bonds { if k.1 == c { used = true } }
+        if !used { return c }
+    }
+    b.coders.len()
+}
+/// How much a block makes.
+priv fn Seven.made(s: Seven, b: u64) -> u64 fails { strata.ops.codec.Bad } { let k = s.last(b)?; s.blocks[b].sizes[k] }
+
+priv fn Seven.header(mut s: Seven, mut r: Reading) fails { strata.ops.codec.Bad } {
+    let id = r.byte()?
+    if id == 2 {
+        while true {
+            let kind = r.number()?
+            if kind == 0 { break }
+            r.skip(r.number()?)?
+        }
+        id = r.byte()?
+    }
+    if id == 3 { fail strata.ops.codec.Bad.Unsupported }
+    if id == 4 { s.streams(mut r)?; id = r.byte()? }
+    if id == 0 { return }
+    if id != 5 { fail broken() }
+    let n = r.count()?
+    let bare: Vec<u8> = std.Vec.zeroed_u8(n)
+    let hollow: Vec<u8> = Vec.new()
+    let anti: Vec<u8> = Vec.new()
+    while true {
+        let kind = r.number()?
+        if kind == 0 { break }
+        let size = r.number()?
+        if size > r.left() { fail broken() }
+        let end = r.at + size
+        let empties: u64 = 0
+        for b in bare { empties += b.to_u64() }
+        match kind {
+            14 => bare = r.bits(n)?
+            15 => hollow = r.bits(empties)?
+            16 => anti = r.bits(empties)?
+            17 => {
+                if r.byte()? != 0 { fail strata.ops.codec.Bad.Unsupported }
+                if r.at > end { fail broken() }
+                s.read_names(r.d.view_range(r.at, end), n)?
+            }
+            20 => {
+                let there = r.maybe_bits(n)?
+                if r.byte()? != 0 { fail strata.ops.codec.Bad.Unsupported }
+                s.times = std.Vec.filled(n, 0)
+                for i in 0..n { if there[i] == 1 { r.skip(8)?; s.times[i] = u64_at(r.d, r.at - 8) } }
+            }
+            21 => {
+                let there = r.maybe_bits(n)?
+                if r.byte()? != 0 { fail strata.ops.codec.Bad.Unsupported }
+                s.attributes = std.Vec.filled(n, 0)
+                for i in 0..n { if there[i] == 1 { s.attributes[i] = r.word()? } }
+            }
+            _ => ()
+        }
+        if r.at > end { fail broken() }
+        r.at = end
+    }
+    if s.name_at.len() != n + 1 { if n == 0 { s.name_at = [0] } else { fail broken() } }
+    // The files with something in them take the streams in their order.
+    let (sizes, crcs, homes): (Vec<u64>, Vec<Option<u32>>, Vec<u32>) = (Vec.new(), Vec.new(), Vec.new())
+    let (stream, empties, block, within): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..n {
+        let (folder, gone) = (false, false)
+        if bare[i] == 1 {
+            folder = !(empties < hollow.len() && hollow[empties] == 1)
+            gone = empties < anti.len() && anti[empties] == 1
+            empties += 1
+            sizes.push(0)
+            crcs.push(.None)
+            homes.push(NO_BLOCK)
+        } else {
+            while block < s.blocks.len() && within == s.blocks[block].files { block += 1; within = 0 }
+            if block >= s.blocks.len() || stream >= s.sizes.len() { fail broken() }
+            sizes.push(s.sizes[stream])
+            crcs.push(s.crcs[stream])
+            homes.push(block.to_u32())
+            stream += 1
+            within += 1
+        }
+        s.folders.push(if folder { 1 } else { 0 })
+        s.antis.push(if gone { 1 } else { 0 })
+    }
+    s.sizes = move sizes
+    s.crcs = move crcs
+    s.homes = move homes
+}
+priv fn Seven.read_names(mut s: Seven, d: [u8], n: u64) fails { strata.ops.codec.Bad } {
+    s.names.clear()
+    s.name_at = [0]
+    let i: u64 = 0
+    while s.name_at.len() <= n {
+        if i + 2 > d.len() { fail broken() }
+        let c = u16_at(d, i).to_u32()
+        i += 2
+        if c == 0 { s.name_at.push(s.names.len().to_u32()); continue }
+        if c >= 0xd800 && c < 0xdc00 && i + 2 <= d.len() {
+            let low = u16_at(d, i).to_u32()
+            if low >= 0xdc00 && low < 0xe000 { c = 0x1_0000 + ((c - 0xd800) << 10) + (low - 0xdc00); i += 2 }
+        }
+        if c >= 0xd800 && c < 0xe000 { c = 0xfffd }
+        push_letter(mut s.names, c)
+    }
+}
+pub fn push_letter(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xc0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x1_0000 {
+        out.push((0xe0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xf0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+pub fn Seven.len(s: Seven) -> u64 { s.folders.len() }
+pub fn Seven.name(s: Seven, i: u64) -> [u8] { s.names.view_range(s.name_at[i].to_u64(), s.name_at[i + 1].to_u64()) }
+/// The block that a file is in, or `NO_BLOCK`.
+pub fn Seven.home(s: Seven, i: u64) -> u32 { s.homes[i] }
+pub fn Seven.item(s: Seven, i: u64) -> SevenItem {
+    let attributes = if i < s.attributes.len() { s.attributes[i] } else { 0 }
+    let folder = s.folders[i] == 1 || (s.homes[i] == NO_BLOCK && attributes & 0x10 != 0)
+    let mode: Option<u32> = if attributes & 0x8000 != 0 { .Some(attributes >> 16) } else { .None }
+    let item = SevenItem { name: s.name(i).to_vec(), size: s.sizes[i], crc: s.crcs[i], folder, link: false, about: About { }, block: if s.homes[i] == NO_BLOCK { .None } else { .Some(s.homes[i].to_u64()) }, anti: s.antis[i] == 1 }
+    if mode is .Some(m) {
+        item.link = !folder && m & 0o170000 == 0o120000
+        if m & 0o170000 == (if folder { 0o040000 } else { 0o100000 }) { item.about.mode = .Some(m & 0o7777) }
+    }
+    if i < s.times.len() { item.about.mtime = from_windows(s.times[i]) }
+    item
+}
+/// Whether a block was encrypted.
+pub fn Seven.locked(s: Seven, b: u64) -> bool {
+    for c in s.blocks[b].coders { if c.method == AES { return true } }
+    false
+}
+pub fn Seven.claimed(s: Seven) -> u64 {
+    let all: u64 = 0
+    for n in s.sizes { all = if n > std.u64.MAX - all { std.u64.MAX } else { all + n } }
+    all
+}
+
+priv const AES: u64 = 0x06f1_0701
+
+/// All that a block makes, one file after the other.
+pub fn Seven.block(mut s: Seven, b: u64) -> strata.ops.codec.Node needs { Files } fails { strata.ops.codec.Bad } {
+    let last = s.last(b)?
+    s.outcome(b, last, 0)?
+}
+priv fn Seven.outcome(mut s: Seven, b: u64, c: u64, depth: u64) -> strata.ops.codec.Node needs { Files } fails { strata.ops.codec.Bad } {
+    if depth > 32 { fail broken() }
+    let (method, ins, first, size) = (s.blocks[b].coders[c].method, s.blocks[b].coders[c].ins, s.blocks[b].coders[c].first, s.blocks[b].sizes[c])
+    let settings = s.blocks[b].coders[c].settings.clone()
+    let from: Vec<strata.ops.codec.Node> = Vec.new()
+    for i in first..first + ins { from.push(s.input(b, i, depth)?) }
+    if method == 0x0303_011b {
+        if ins != 4 { fail strata.ops.codec.Bad.Unsupported }
+        return strata.ops.codec.Node.fourfold(move from, size)
+    }
+    if ins != 1 { fail strata.ops.codec.Bad.Unsupported }
+    let n = from.pop() catch { _ => fail broken() }
+    let start: u32 = if settings.len() == 4 { u32_at(settings, 0).to_u32() } else { 0 }
+    match method {
+        0 => move n
+        0x21 => { if settings.len() < 1 { fail broken() }; strata.ops.codec.Node.lzma2(move n, settings[0], .Some(size))? }
+        0x0301_01 => { if settings.len() < 5 { fail broken() }; strata.ops.codec.Node.lzma(move n, settings, .Some(size))? }
+        3 => { if settings.len() < 1 { fail broken() }; strata.ops.codec.Node.delta(move n, settings[0].to_u64() + 1)? }
+        4 => strata.ops.codec.Node.branch(move n, .X86, start)?
+        0x0303_0103 => strata.ops.codec.Node.branch(move n, .X86, start)?
+        5 => strata.ops.codec.Node.branch(move n, .Ppc, start)?
+        0x0303_0205 => strata.ops.codec.Node.branch(move n, .Ppc, start)?
+        6 => strata.ops.codec.Node.branch(move n, .Ia64, start)?
+        0x0303_0401 => strata.ops.codec.Node.branch(move n, .Ia64, start)?
+        7 => strata.ops.codec.Node.branch(move n, .Arm, start)?
+        0x0303_0501 => strata.ops.codec.Node.branch(move n, .Arm, start)?
+        8 => strata.ops.codec.Node.branch(move n, .Thumb, start)?
+        0x0303_0701 => strata.ops.codec.Node.branch(move n, .Thumb, start)?
+        9 => strata.ops.codec.Node.branch(move n, .Sparc, start)?
+        0x0303_0805 => strata.ops.codec.Node.branch(move n, .Sparc, start)?
+        10 => strata.ops.codec.Node.branch(move n, .Arm64, start)?
+        11 => strata.ops.codec.Node.branch(move n, .Riscv, start)?
+        0x0401_08 => strata.ops.codec.Node.inflate(move n, false)?
+        0x0401_09 => strata.ops.codec.Node.inflate(move n, true)?
+        0x0402_02 => strata.ops.codec.Node.bunzip(move n)?
+        0x04f7_1101 => strata.ops.codec.Node.zstd(move n)?
+        AES => {
+            if s.password.len() == 0 { fail strata.ops.codec.Bad.NoPassword }
+            if settings.len() < 1 { fail broken() }
+            let rounds = (settings[0] & 63).to_u64()
+            let (salt_size, start_size): (u64, u64) = (0, 0)
+            let salt_at: u64 = 1
+            if settings[0] & 0xc0 != 0 {
+                if settings.len() < 2 { fail broken() }
+                salt_size = (settings[0] >> 7).to_u64() + (settings[1] >> 4).to_u64()
+                start_size = ((settings[0] >> 6) & 1).to_u64() + (settings[1] & 15).to_u64()
+                salt_at = 2
+            }
+            if settings.len() < salt_at + salt_size + start_size { fail broken() }
+            let begin = std.Vec.zeroed_u8(16)
+            begin.copy_from_slice(0, settings.view_of(), salt_at + salt_size, start_size)
+            let wanted = settings.view_range(salt_at, salt_at + salt_size).to_vec()
+            wanted.push(settings[0] & 63)
+            if s.key_for != wanted {
+                s.key = strata.ops.codec.seven_key(s.password, settings.view_range(salt_at, salt_at + salt_size), rounds)?
+                s.key_for = move wanted
+            }
+            strata.ops.codec.Node.chained(move n, s.key, begin)?
+        }
+        _ => fail strata.ops.codec.Bad.Unsupported
+    }
+}
+priv fn Seven.input(mut s: Seven, b: u64, i: u64, depth: u64) -> strata.ops.codec.Node needs { Files } fails { strata.ops.codec.Bad } {
+    let from = std.u64.MAX
+    for k in s.blocks[b].bonds { if k.0 == i { from = k.1 } }
+    if from != std.u64.MAX { return s.outcome(b, from, depth + 1)? }
+    for k in 0..s.blocks[b].packed.len() {
+        if s.blocks[b].packed[k] == i {
+            let at_byte = s.blocks[b].first + k
+            if at_byte + 1 >= s.starts.len() { fail broken() }
+            return strata.ops.codec.Node.file(s.fd, s.starts[at_byte], s.starts[at_byte + 1] - s.starts[at_byte])
+        }
+    }
+    fail broken()
+}

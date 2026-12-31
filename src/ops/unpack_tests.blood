@@ -1,0 +1,343 @@
+namespace strata.ops
+
+/// An item of a small archive that a test makes by hand.
+pub struct Sample { pub name: str, pub kind: u8 = '0', pub data: str = "", pub link: str = "", pub mode: u32 = 0o644, pub time: u64 = 1_600_000_000, pub claims: Option<u64> = Option.None }
+pub fn Sample.file(move name: str, move data: str) -> Sample { Sample { name, data } }
+pub fn Sample.folder(move name: str) -> Sample { Sample { name, kind: '5', mode: 0o755 } }
+pub fn Sample.link(move name: str, move link: str) -> Sample { Sample { name, kind: '2', link } }
+pub fn Sample.hard(move name: str, move link: str) -> Sample { Sample { name, kind: '1', link } }
+
+priv fn octal(mut h: Vec<u8>, at_byte: u64, digits: u64, v: u64) { for i in 0..digits { h[at_byte + digits - 1 - i] = '0' + ((v >> (3 * i)) & 7).to_u8() } }
+pub fn tar_of(items: Vec<Sample>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for i in items {
+        let h = std.Vec.zeroed_u8(512)
+        let name = raw(i.name)
+        h.copy_from_slice(0, name, 0, std.num.min(name.len(), 100))
+        octal(mut h, 100, 7, i.mode.to_u64())
+        octal(mut h, 124, 11, i.claims ?? i.data.len())
+        octal(mut h, 136, 11, i.time)
+        h[156] = i.kind
+        let link = raw(i.link)
+        h.copy_from_slice(157, link, 0, std.num.min(link.len(), 100))
+        h.copy_from_slice(257, b"ustar\x0000", 0, 8)
+        let sum: u64 = 8 * 32
+        for c in h { sum += c.to_u64() }
+        octal(mut h, 148, 6, sum)
+        out.push_bytes(h)
+        out.push_bytes(raw(i.data))
+        out.resize_u8((out.len() + 511) / 512 * 512, 0)
+    }
+    out.resize_u8(out.len() + 1024, 0)
+    out
+}
+pub fn zip_of(items: Vec<Sample>) -> Vec<u8> {
+    let (out, dir): (Vec<u8>, Vec<u8>) = (Vec.new(), Vec.new())
+    for i in items {
+        let start = out.len()
+        let data = if i.kind == '2' { raw(i.link) } else { raw(i.data) }
+        let kind = if i.kind == '2' { 0o120000 } else if i.kind == '5' { 0o040000 } else { 0o100000 }
+        let name = raw(i.name)
+        let common: Vec<u8> = Vec.new()
+        common.push_bytes([20, 0, 0, 8, 0, 0, 0, 0, 0x21, 0x50])
+        common.push_u32_le(std.hash.crc32(data))
+        common.push_u32_le(data.len().to_u32())
+        common.push_u32_le((i.claims ?? data.len()).to_u32())
+        common.push_u16_le(name.len().to_u16())
+        out.push_bytes([0x50, 0x4b, 3, 4])
+        out.push_bytes(common)
+        out.push_u16_le(0)
+        out.push_bytes(name)
+        out.push_bytes(data)
+        dir.push_bytes([0x50, 0x4b, 1, 2, 20, 3])
+        dir.push_bytes(common)
+        dir.push_u16_le(9)
+        dir.push_bytes([0, 0, 0, 0, 0, 0])
+        dir.push_u32_le((kind | i.mode) << 16)
+        dir.push_u32_le(start.to_u32())
+        dir.push_bytes(name)
+        dir.push_bytes([0x55, 0x54, 5, 0, 1])
+        dir.push_u32_le(i.time.to_u32())
+    }
+    let from = out.len()
+    out.push_bytes(dir)
+    out.push_bytes([0x50, 0x4b, 5, 6, 0, 0, 0, 0])
+    out.push_u16_le(items.len().to_u16())
+    out.push_u16_le(items.len().to_u16())
+    out.push_u32_le(dir.len().to_u32())
+    out.push_u32_le(from.to_u32())
+    out.push_u16_le(0)
+    out
+}
+/// The same archive as zip and as tar.
+priv fn both_ways(b: Bench, items: Vec<Sample>) needs { Files } { b.put("t.zip", zip_of(items)); b.put("t.tar", tar_of(items)) }
+priv fn taken_apart(b: Bench, name: str, to: str = "out", only: Option<Vec<Vec<u8>>> = Option.None) -> str needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    if b.read(to) == "(none)" { b.folder(to) }
+    report_text(b, unpack(b.at(name), b.at(to), .None, only))
+}
+
+test "one item at the top comes under its own name, several in a folder" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for ending in ["zip", "tar"] {
+            let b = Bench.quick()
+            both_ways(b, [Sample.folder("top/"), Sample.file("top/a", "one"), Sample.link("top/to a", "a")])
+            assert taken_apart(b, "t.$ending") == "done0 failed0 left0"
+            assert b.tree("out") == "top/(a=one to a-> a)"
+            // Again: it gets a number.
+            assert taken_apart(b, "t.$ending") == "done0 failed0 left0"
+            assert b.tree("out") == "top/(a=one to a-> a) top (2)/(a=one to a-> a)"
+            both_ways(b, [Sample.file("a", "one"), Sample.file("b/c", "two"), Sample.folder("./"), Sample.folder(".//./"), Sample.file("./b/../d", "three")])
+            assert taken_apart(b, "t.$ending", "more") == "done0 failed0 left0"
+            assert taken_apart(b, "t.$ending", "more") == "done0 failed0 left0"
+            assert b.tree("more") == "t/(a=one b/(c=two) d=three) t (1)/(a=one b/(c=two) d=three)"
+            both_ways(b, [Sample.file("only.txt", "one")])
+            let r = unpack(b.at("t.$ending"), b.at("new/deep"), .None, .None)
+            assert b.tree("new") == "deep/(only.txt=one)" && r.made == [b.at("new/deep/only.txt")]
+            assert r.undo is .Some(_)
+            both_ways(b, [])
+            assert report_text(b, unpack(b.at("t.$ending"), b.at("nothing/here"), .None, .None)) == "done0 failed0 left0"
+            assert b.read("nothing") == "(none)"
+            assert tidy(b)
+            b.drop()
+        }
+    } } }
+}
+
+test "modes and times come along, and set-user-id does not" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for ending in ["zip", "tar"] {
+            let b = Bench.quick()
+            both_ways(b, [Sample { name: "d/", kind: '5', mode: 0o550, time: 1_500_000_000 }, Sample { name: "d/deep/", kind: '5', mode: 0o700, time: 1_400_000_000 }, Sample { name: "d/deep/run", data: "x", mode: 0o4755 }, Sample { name: "d/shy", data: "y", mode: 0o600 }])
+            assert taken_apart(b, "t.$ending") == "done0 failed0 left0"
+            for (name, mode, time) in [("out/d", 0o550u32, 1_500_000_000i64), ("out/d/deep", 0o700, 1_400_000_000), ("out/d/deep/run", 0o755, 1_600_000_000), ("out/d/shy", 0o600, 1_600_000_000)] {
+                let s = Files.stat(b.fd, name, false)?
+                assert s.mode & 0o7777 == mode && s.mtime.sec == time
+            }
+            let fd = Files.open(b.fd, b"out/d", RDONLY, 0, 0)?; let _ = Files.chmod(fd, 0o755); let_go(fd)
+            // The folder that is made for several has a usual mode, however the hidden one was.
+            both_ways(b, [Sample.file("a", ""), Sample.file("b", "")])
+            assert taken_apart(b, "t.$ending") == "done0 failed0 left0"
+            assert Files.stat(b.fd, "out/t", false)?.mode & 0o777 == 0o777 & ~umask_now()
+            b.drop()
+        }
+    } } }
+}
+
+test "nothing gets out of the folder" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for ending in ["zip", "tar"] {
+            for (name, why) in [("/etc/evil", "Refusing unsafe archive path: /etc/evil"), ("\\evil", "Refusing unsafe archive path: \\evil"), ("C:\\evil", "Refusing unsafe archive path: C:\\evil"), ("a/../..", "Refusing empty archive path: a/../..")] {
+                let b = Bench.quick()
+                both_ways(b, [Sample.file(name.clone(), "x")])
+                let said = taken_apart(b, "t.$ending")
+                if said != "done0 failed0 left0 why: $why" { let _ = dbg(said); assert false }
+                assert b.tree("out") == "" && tidy(b)
+                b.drop()
+            }
+            let b = Bench.quick()
+            both_ways(b, [Sample.file("../../up", "x"), Sample.file("..\\..\\up2", "x"), Sample.file("a/../../../b", "y")])
+            assert taken_apart(b, "t.$ending") == "done0 failed0 left0"
+            assert b.tree("out") == "t/(b=y up=x up2=x)"
+            // Not through a link that the archive brought itself, nor under a file.
+            for (link, to) in [("way", "/etc"), ("way", ".."), ("way", ".")] {
+                both_ways(b, [Sample.link(link.clone(), to.clone()), Sample.file("way/evil", "x")])
+                assert taken_apart(b, "t.$ending", "led") == "done0 failed0 left0 why: Refusing to extract through the symbolic link “way”. Extracted entries remain in “t”."
+                assert b.tree("led") == "t/(way-> $to)"
+                wipe(b.fd, b"led")
+            }
+            both_ways(b, [Sample.file("way", "1"), Sample.file("way/evil", "x")])
+            assert taken_apart(b, "t.$ending", "led") == "done0 failed0 left0 why: Could not create “way”: Not a folder. Extracted entries remain in “t”."
+            assert b.read("/etc/evil") == "(none)"
+            assert tidy(b)
+            b.drop()
+        }
+    } } }
+}
+
+test "an archive that lies about its sizes or is damaged gives what was whole" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        let bad = "This file is not a valid archive or is damaged."
+        let kept = "Extracted entries remain in “t”."
+        let none = "done0 failed0 left0 why:"
+        b.put("t.zip", zip_of([Sample { name: "bomb", data: "0123456789", claims: .Some(4) }]))
+        assert taken_apart(b, "t.zip") == "$none Archive member “bomb” declared 4 bytes but produced more"
+        b.put("t.zip", zip_of([Sample { name: "less", data: "01234", claims: .Some(1000) }]))
+        assert taken_apart(b, "t.zip") == "$none Archive member “less” declared 1,000 bytes but produced 5 bytes"
+        assert b.tree("out") == ""
+        for text in ["", "not an archive", "PK\x03\x04", "BZh9", "7z"] {
+            for ending in ["zip", "tar", "tar.gz", "tgz", "tar.bz2", "tar.xz", "tar.zst", "gz", "bz2", "xz", "zst"] {
+                b.write("t.$ending", text)
+                let said = taken_apart(b, "t.$ending")
+                // A tar without anything in it is an empty one.
+                let ok = said == "$none $bad" || (text == "" && ending == "tar" && said == "done0 failed0 left0")
+                if !ok { let _ = dbg("$ending of ${text.len()}: $said") }
+                assert ok && b.tree("out") == ""
+            }
+        }
+        // One changed byte in what is stored.
+        for ending in ["zip", "tar"] {
+            both_ways(b, [Sample.file("done.txt", "done"), Sample.file("broken.txt", "payload")])
+            let d = b.bytes("t.$ending")
+            if ending == "zip" { d[std.bytes.find(d, 0, d.len(), b"payload")] = 'P' } else { d.truncate(512 * 3 + 5) }
+            b.put("t.$ending", d)
+            let why = if ending == "zip" { bad.clone() } else { "Archive member “broken.txt” declared 7 bytes but produced 5 bytes." }
+            assert taken_apart(b, "t.$ending", "part $ending") == "$none $why $kept"
+            assert b.tree("part $ending") == "t/(done.txt=done)"
+        }
+        // What stands behind the end of a compressed tar.
+        b.put("t.tar", tar_of([Sample.file("a", "1"), Sample.file("b", "2")]))
+        for (how, ending) in [("gzip", "gz"), ("xz", "xz"), ("zstd", "zst"), ("bzip2", "bz2")] {
+            let _ = strata.sys.child.run(["sh", "-c", "cd '${shown(b.path)}' && $how -q -c t.tar > t.tar.$ending"])
+            let d = b.bytes("t.tar.$ending")
+            if d.len() == 0 { continue }
+            assert taken_apart(b, "t.tar.$ending", "ok $how") == "done0 failed0 left0"
+            assert b.tree("ok $how") == "t/(a=1 b=2)"
+            let junk = d.clone()
+            junk.push_bytes(b"junk")
+            b.put("t.tar.$ending", junk)
+            assert taken_apart(b, "t.tar.$ending", "junk $how") == "$none $bad $kept"
+            assert b.tree("junk $how") == "t/(a=1 b=2)"
+            let less = d.len()
+            for cut in 1..12 {
+                b.put("t.tar.$ending", d[..less - cut])
+                assert taken_apart(b, "t.tar.$ending", "cut $how").starts_with("$none $bad")
+            }
+        }
+        assert tidy(b)
+    } } }
+}
+
+test "what can't be in an archive is refused, and hard links lead to what came before" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        let kept = "Extracted entries remain in “t”."
+        for (kind, why) in [(54u8, "is a FIFO"), ('3', "is a device"), ('4', "is a device")] {
+            b.put("t.tar", tar_of([Sample.file("ok", "1"), Sample { name: "odd", kind }]))
+            assert taken_apart(b, "t.tar", "out$kind") == "done0 failed0 left0 why: Archive member “odd” $why and cannot be extracted. $kept"
+            assert b.tree("out$kind") == "t/(ok=1)"
+        }
+        b.put("t.tar", tar_of([Sample.file("ok", "1"), Sample.hard("h", "missing")]))
+        assert taken_apart(b, "t.tar", "o2") == "done0 failed0 left0 why: Archive member “h” is a hard link to “missing”, which was not extracted. $kept"
+        b.put("t.tar", tar_of([Sample.file("d/a", "1"), Sample.hard("h", "d/a"), Sample.file("d/a", "2"), Sample.hard("h2", "./d/a"), Sample.hard("h3", "/etc/passwd")]))
+        assert taken_apart(b, "t.tar", "o3") == "done0 failed0 left0 why: Archive member “h3” is a hard link to “/etc/passwd”, which was not extracted. $kept"
+        // The second `d/a` has another name, and the last one is what the link means.
+        assert b.tree("o3") == "t/(d/(a=1 a (2)=2) h=1 h2=2)"
+        assert Files.stat(b.fd, "o3/t/h", false)?.inode == Files.stat(b.fd, "o3/t/d/a", false)?.inode
+        assert Files.stat(b.fd, "o3/t/h2", false)?.inode == Files.stat(b.fd, "o3/t/d/a (2)", false)?.inode
+        // Where there are no hard links they become copies, and where there are no links they are left out.
+        w.reset(Trouble { links: PERM, symlinks: PERM })
+        b.put("t.tar", tar_of([Sample.file("a", "1"), Sample.hard("h", "a"), Sample.link("s", "a"), Sample.hard("hs", "s"), Sample.link("d/s", "a")]))
+        assert taken_apart(b, "t.tar", "o4") == "done0 failed0 left0 skipped o4/t/s skipped o4/t/hs skipped o4/t/d/s"
+        assert b.tree("o4") == "t/(a=1 d/() h=1)"
+        assert tidy(b)
+    } } }
+}
+
+test "only what was chosen comes, from the folder that it was chosen in" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for ending in ["zip", "tar"] {
+            let b = Bench.quick()
+            both_ways(b, [Sample.file("x/a", "1"), Sample.file("x/b", "2"), Sample.file("x/d/e", "3"), Sample.folder("x/d/f/"), Sample.file("x/dd", "4"), Sample.file("y", "5"), Sample.link("x/l", "y")])
+            b.folder("out")
+            b.write("out/a", "old")
+            assert taken_apart(b, "t.$ending", "out", .Some([raw("x/a"), raw("x/d"), raw("x/l")])) == "done0 failed0 left0"
+            assert b.tree("out") == "a=old a (2)=1 d/(e=3 f/()) l-> y"
+            assert taken_apart(b, "t.$ending", "top", .Some([raw("y")])) == "done0 failed0 left0"
+            assert b.tree("top") == "y=5"
+            assert taken_apart(b, "t.$ending", "none", .Some([raw("zzz")])) == "done0 failed0 left0"
+            assert b.tree("none") == "" && tidy(b)
+            b.drop()
+        }
+    } } }
+}
+
+/// What may be there after unpacking was stopped: whole files under the archive's name or nothing.
+priv fn whole(tree: str) -> bool { !tree.contains("=on ") && !tree.contains("=on)") && !tree.contains(".strata") }
+
+test "unpacking can be cancelled at any moment, and any step may fail" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let items: Vec<Sample> = [Sample.folder("d/"), Sample.file("d/a", "one"), Sample.link("d/l", "a"), Sample.file("b", "two"), Sample { name: "d/e/", kind: '5', mode: 0o500 }, Sample.file("d/e/f", "three")]
+        for ending in ["zip", "tar"] {
+            let all = if ending == "zip" { zip_of(items) } else { tar_of(items) }
+            let n: i64 = 1
+            while true {
+                let b = Bench.quick()
+                b.put("t.$ending", all)
+                w.reset(Trouble { })
+                std.sync.Shared.with_mutex(w.board, { mut board => board.stop_at = n })
+                let r = unpack(b.at("t.$ending"), b.at("out"), .None, .None)
+                let tree = b.tree("out")
+                if !(tidy(b) && whole(tree) && r.why == "" && (r.cancelled || tree == "t/(b=two d/(a=one e/(f=three) l-> a))")) { let _ = dbg("$ending cancelled at $n: $tree ${report_text(b, r)}"); assert false }
+                if r.cancelled {
+                    for p in r.done { assert read_text(CWD, p) != "(none)" }
+                    for p in r.left { let there = read_text(CWD, p); assert there == "(none)" || there == "(folder)" }
+                }
+                b.drop()
+                if !r.cancelled { break }
+                n += 1
+            }
+            assert n > 6
+            // Each call fails once, and once it says so after it was done.
+            for acted in [false, true] {
+                for op in ["create", "open", "stat", "stat_fd", "rename_noreplace", "link", "mkdir", "symlink", "list", "read", "write", "chmod", "set_times"] {
+                    for skip in 0..200u32 {
+                        let b = Bench.quick()
+                        b.put("t.$ending", all)
+                        w.reset(Trouble { rules: [Rule { op: op.clone(), code: EIO, skip, acted }] })
+                        let r = unpack(b.at("t.$ending"), b.at("out"), .None, .None)
+                        let hit = std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > skip })
+                        w.trouble_is(Trouble { })
+                        let tree = b.tree("out")
+                        let good = tree == "t/(b=two d/(a=one e/(f=three) l-> a))"
+                        // Hidden folders stay only where the report names them.
+                        let hidden_told = tidy(b) || r.why.contains(".strata")
+                        if !(hidden_told && !tree.contains("=on ") && (good || r.why != "" || (acted && r.renamed.len() > 0))) { let _ = dbg("$ending: $op $skip acted $acted: $tree ${report_text(b, r)}"); assert false }
+                        b.drop()
+                        if !hit { break }
+                    }
+                }
+            }
+        }
+    } } }
+}
+
+test "names that the disk can't hold are changed, and a full disk is noticed" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        w.reset(Trouble { kind: "vfat", refused: ":?*", symlinks: PERM })
+        b.put("t.zip", zip_of([Sample.file("aa:b", "1"), Sample.file("aa?b", "2"), Sample.file("d?/c.", "3"), Sample.link("l", "x")]))
+        let r = unpack(b.at("t.zip"), b.at("out"), .None, .None)
+        assert report_text(b, r) == "done0 failed0 left0 skipped out/t/l out/t/aa:b->aa_b out/t/aa?b->aa_b (2) out/t/d?->d_ out/t/d_/c.->c"
+        assert b.tree("out") == "t/(aa_b=1 aa_b (2)=2 d_/(c=3))"
+        w.reset(Trouble { })
+        b.put("t.zip", zip_of([Sample.file("a", "1"), Sample { name: "big", data: std.text.repeat("x", 300) }]))
+        b.put("t.tar", tar_of([Sample.file("a", "1"), Sample { name: "big", data: std.text.repeat("x", 300) }]))
+        w.reset(Trouble { room: 100 })
+        let none = "done0 failed0 left0 why: There is not enough space on the device"
+        assert taken_apart(b, "t.zip", "full") == "$none. Extracted entries remain in “t”."
+        assert b.tree("full") == "t/(a=1)"
+        let said = taken_apart(b, "t.tar", "full")
+        assert said.starts_with(none) && !b.tree("full").contains("big")
+        assert tidy(b)
+    } } }
+}

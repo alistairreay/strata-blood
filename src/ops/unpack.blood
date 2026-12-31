@@ -1,0 +1,220 @@
+/// Unpacking an archive.
+namespace strata.ops
+
+/// Unpacks `archive` into the folder `to`, which is made if it isn't there: all of it, or only the
+/// members at the paths in `only` with what is in them. One item at its top goes there under its own
+/// name, several into a new folder named after the archive. Where a password is needed the report says
+/// so and nothing was made.
+pub fn unpack(archive: [u8], to: [u8], password: Option<Vec<u8>>, only: Option<Vec<Vec<u8>>>) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let name = split_path(archive).1.to_vec()
+    Job.phase(.Working)
+    let format = Format.of(name) ?? { return refused(about_word("Unsupported archive format: %{name}", name)) }
+    let fd = Files.open(CWD, archive, RDONLY | NONBLOCK, 0, 0) catch { f => return refused(fault_text(f)) }
+    defer let_go(fd)
+    let there = Files.stat_fd(fd) catch { f => return refused(fault_text(f)) }
+    if there.kind != .File { return refused(about_word("Not an archive: “%{name}”", name)) }
+    let made = make_all(to) catch { f => return refused(strata.words.t1("Could not create folder: %{error}", "error", fault_detail(f))) }
+    let r = unpack_open(fd, there.size, name, archive, format, to, password, only)
+    if r.made.len() == 0 {
+        // The deepest first.
+        for i in 0..made.len() { if Files.rmdir(CWD, made[made.len() - 1 - i]) != 0 { break } }
+    }
+    r
+}
+priv fn refused(why: str) -> Report { Report { why: why.clone() } }
+
+/// Makes a folder with all above it, and answers which were new.
+priv fn make_all(path: [u8]) -> Vec<Vec<u8>> needs { Files } fails { Fault } {
+    let missing: Vec<Vec<u8>> = Vec.new()
+    let p = path.to_vec()
+    while p.len() > 0 {
+        let r = try Files.stat(CWD, p, true)
+        match r {
+            .Ok(s) => { if s.kind != .Folder { fail Fault.Io(NOTDIR) }; break }
+            .Err(f) => { if !(f is .Io(NOENT)) { fail f } }
+        }
+        missing.push(p.clone())
+        p = split_path(p).0.to_vec()
+    }
+    let made: Vec<Vec<u8>> = Vec.new()
+    while missing.try_pop() is .Some(next) {
+        let e = Files.mkdir(CWD, next, 0o777)
+        if e == EXIST { continue }
+        if e != 0 {
+            for i in 0..made.len() { let _ = Files.rmdir(CWD, made[made.len() - 1 - i]) }
+            fail Fault.Io(e)
+        }
+        made.push(move next)
+    }
+    made
+}
+
+priv fn unpack_open(fd: i32, bytes: u64, name: [u8], path: [u8], format: Format, to: [u8], password: Option<Vec<u8>>, only: Option<Vec<Vec<u8>>>) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    match format {
+        .Zip => {
+            let z = Zip.open(fd, bytes) catch { b => return refused(stop_text(.of(b, false))) }
+            let s = Session.open(to, name, only) catch { e => return refused(stop_text(move e)) }
+            let next: u64 = 0
+            let r = try unzip(z, mut s, mut next, password)
+            let rest: Vec<Vec<u8>> = Vec.new()
+            if r is .Err(.Cancelled) { for i in next..z.len() { { let item = z.item(i) catch { _ => continue }; rest.push(item.name.clone()) } } }
+            s.finish(match move r { .Ok(_) => .None, .Err(e) => .Some(e) }, rest)
+        }
+        .Tar(p) => {
+            let s = Session.open(to, name, only) catch { e => return refused(stop_text(move e)) }
+            let rest: Vec<Vec<u8>> = Vec.new()
+            let r = try untar(fd, bytes, p, mut s, mut rest)
+            s.finish(match move r { .Ok(_) => .None, .Err(e) => .Some(e) }, rest)
+        }
+        .Single(p) => {
+            let s = Session.open(to, name, only) catch { e => return refused(stop_text(move e)) }
+            let r = try unpack_one(fd, bytes, p, stem(name), mut s)
+            s.finish(match move r { .Ok(_) => .None, .Err(e) => .Some(e) }, [])
+        }
+        .SevenZ => {
+            let z = Seven.open(fd, bytes, password ?? Vec.new()) catch { b => return locked_out(b) }
+            let s = Session.open(to, name, only) catch { e => return refused(stop_text(move e)) }
+            let done = std.Vec.zeroed_u8(z.len())
+            let r = try unseven(mut z, mut s, mut done)
+            let rest: Vec<Vec<u8>> = Vec.new()
+            if r is .Err(.Cancelled) { for i in 0..z.len() { if done[i] == 0 { rest.push(z.name(i).to_vec()) } } }
+            s.finish(match move r { .Ok(_) => .None, .Err(e) => .Some(e) }, rest)
+        }
+        _ => refused(unfit_text())
+    }
+}
+/// What is encrypted can't even be opened.
+priv fn locked_out(b: strata.ops.codec.Bad) -> Report needs { strata.sys.Sys } {
+    let r = refused(stop_text(.of(b, false)))
+    match b { .NoPassword => r.password = .Needed, .WrongPassword => r.password = .Wrong, _ => () }
+    r
+}
+pub fn stop_text(move e: Stop) -> str needs { strata.sys.Sys } {
+    match move e { .Text(t) => t, .Foreign => unfit_text(), .Cancelled => strata.words.t("Operation cancelled"), .NoPassword => strata.words.t("A password is required to extract this archive."), .BadPassword(_) => strata.words.t("The password is incorrect.") }
+}
+
+priv fn unzip(z: Zip, mut s: Session, mut next: u64, password: Option<Vec<u8>>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let claimed = z.claimed()
+    s.claims(claimed)?
+    Job.expect(z.len(), claimed)
+    while next < z.len() {
+        if Job.cancelled() { fail Stop.Cancelled }
+        let i = z.item(next) catch { b => fail Stop.of(b, false) }
+        next += 1
+        if !s.wants(i.name) { Job.finished(1); continue }
+        if i.folder() { s.folder(i.name, i.about)?; continue }
+        let locked = i.locked && !(password is .None)
+        let body = z.data(i, password)?
+        if i.link {
+            let target = body.some(TARGET_MAX + 1) catch { b => fail Stop.of(b, locked) }
+            s.link(i.name, target, i.about)?
+            continue
+        }
+        let _ = s.file(i.name, mut body, Filing { size: .Some(i.size), whole: true, locked, crc: if i.silent { .None } else { .Some(i.crc) } }, i.about)?
+    }
+}
+
+priv fn unseven(mut z: Seven, mut s: Session, mut done: Vec<u8>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let claimed = z.claimed()
+    s.claims(claimed)?
+    Job.expect(z.len(), claimed)
+    let i: u64 = 0
+    while i < z.len() {
+        if Job.cancelled() { fail Stop.Cancelled }
+        let item = z.item(i)
+        if item.block is .Some(b) {
+            // All files of a block come out of one stream.
+            let end = i
+            let any = false
+            while end < z.len() {
+                let home = z.home(end)
+                if home != NO_BLOCK && home.to_u64() != b { break }
+                if home != NO_BLOCK && s.wants(z.name(end)) { any = true }
+                end += 1
+            }
+            let locked = z.locked(b) && z.password.len() > 0
+            let body = strata.ops.codec.Node.bytes(Vec.new())
+            if any { body = z.block(b) catch { e => fail Stop.of(e, locked) } }
+            while i < end {
+                if Job.cancelled() { fail Stop.Cancelled }
+                seven_member(z, i, mut s, mut body, locked, any, mut done)?
+                i += 1
+            }
+            continue
+        }
+        let body = strata.ops.codec.Node.bytes(Vec.new())
+        seven_member(z, i, mut s, mut body, false, true, mut done)?
+        i += 1
+    }
+}
+priv fn seven_member(z: Seven, i: u64, mut s: Session, mut body: strata.ops.codec.Node, locked: bool, any: bool, mut done: Vec<u8>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let item = z.item(i)
+    done[i] = 1
+    if item.anti || !s.wants(item.name) {
+        if any { body.skip(item.size) catch { e => fail Stop.of(e, locked) } }
+        Job.finished(1)
+        return
+    }
+    if item.folder { s.folder(item.name, item.about)?; return }
+    if item.link {
+        if item.size > TARGET_MAX { let long: Vec<u8> = std.Vec.zeroed_u8(TARGET_MAX + 1); s.link(item.name, long, item.about)?; return }
+        let target = body.exactly(item.size) catch { e => fail Stop.of(e, locked) }
+        if item.crc is .Some(c) { if c != std.hash.crc32(target) { fail if locked { Stop.BadPassword(true) } else { damaged() } } }
+        s.link(item.name, target, item.about)?
+        return
+    }
+    let _ = s.file(item.name, mut body, Filing { size: .Some(item.size), locked, crc: item.crc }, item.about)?
+}
+
+pub fn unpacked(fd: i32, bytes: u64, p: Packing) -> strata.ops.codec.Node fails { strata.ops.codec.Bad } {
+    let n = strata.ops.codec.Node.file(fd, 0, bytes)
+    match p {
+        .Plain => move n
+        .Gzip => strata.ops.codec.Node.gunzip(move n)?
+        .Xz => strata.ops.codec.Node.unxz(move n)?
+        .Zstd => strata.ops.codec.Node.zstd(move n)?
+        .Bzip2 => strata.ops.codec.Node.bunzip(move n)?
+    }
+}
+
+priv fn untar(fd: i32, bytes: u64, p: Packing, mut s: Session, mut rest: Vec<Vec<u8>>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let t = Tar.new(unpacked(fd, bytes, p) catch { b => fail Stop.of(b, false) })
+    s.by_input = true
+    Job.expect(0, bytes)
+    while true {
+        let i = (t.next() catch { b => fail Stop.of(b, false) }) ?? { break }
+        if Job.cancelled() { rest.push(i.name); fail Stop.Cancelled }
+        s.heard(t.body.reached())
+        if !s.wants(i.name) { Job.finished(1); continue }
+        match i.kind {
+            '5' => s.folder(i.name, i.about)?
+            '2' => s.link(i.name, tar_link(i)?, i.about)?
+            '1' => if i.stored == 0 { s.hard(i.name, tar_link(i)?, i.about)? } else { tar_file(mut t, mut s, i)? }
+            '3' => fail about_name("Archive member “%{name}” is a device and cannot be extracted", i.name)
+            '4' => fail about_name("Archive member “%{name}” is a device and cannot be extracted", i.name)
+            '6' => fail about_name("Archive member “%{name}” is a FIFO and cannot be extracted", i.name)
+            _ => tar_file(mut t, mut s, i)?
+        }
+    }
+    if p == .Plain { return }
+    // What stands behind its end may still show that it is damaged.
+    while t.body.more() catch { b => fail Stop.of(b, false) } {
+        if Job.cancelled() { fail Stop.Cancelled }
+        t.body.take(std.u64.MAX >> 1)
+        s.heard(t.body.reached())
+    }
+}
+priv fn tar_link(i: TarItem) -> Vec<u8> needs { strata.sys.Sys } fails { Stop } {
+    if i.link.len() == 0 { fail about_name("Archive member “%{name}” has no link target", i.name) }
+    i.link.clone()
+}
+priv fn tar_file(mut t: Tar, mut s: Session, i: TarItem) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    if s.file(i.name, mut t.body, Filing { size: .Some(i.stored), parts: i.parts.clone(), real: i.size }, i.about)? { t.took() }
+}
+priv fn unpack_one(fd: i32, bytes: u64, p: Packing, name: [u8], mut s: Session) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let body = unpacked(fd, bytes, p) catch { b => fail Stop.of(b, false) }
+    s.by_input = true
+    Job.expect(1, bytes)
+    if !s.wants(name) { Job.finished(1); return }
+    let _ = s.file(name, mut body, Filing { whole: true }, About { })?
+}

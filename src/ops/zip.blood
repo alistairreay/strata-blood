@@ -1,0 +1,278 @@
+/// Reading zip.
+namespace strata.ops
+
+pub struct ZipItem {
+    pub name: Vec<u8>,
+    pub size: u64,
+    pub about: About,
+    pub link: bool,
+    pub locked: bool,
+    pub crc: u32,
+    /// The data's CRC is not told, as it would give the data away.
+    pub silent: bool,
+    method: u16,
+    packed: u64,
+    header: u64,
+    /// What the first byte that is decrypted has to be.
+    check: u8,
+    /// 1, 2 or 3 for AES with 128, 192 or 256 bits.
+    aes: u8 = 0,
+}
+pub fn ZipItem.folder(i: ZipItem) -> bool { i.name.len() > 0 && (i.name[i.name.len() - 1] == '/' || i.name[i.name.len() - 1] == '\\') }
+
+/// An open archive: its directory as it is in the file, and where each entry starts in it.
+pub struct Zip {
+    fd: i32,
+    bytes: u64,
+    /// What was put before the archive, as in one that unpacks itself.
+    shift: u64 = 0,
+    dir: Vec<u8> = Vec.new(),
+    entries: Vec<u32> = Vec.new(),
+    /// Entries of the same name count once, the last of them.
+    pub repeated: bool = false,
+}
+
+priv const END: u32 = 0x0605_4b50
+priv const END64: u32 = 0x0606_4b50
+priv const LOCATOR: u32 = 0x0706_4b50
+priv const ENTRY: u32 = 0x0201_4b50
+priv const LOCAL: u32 = 0x0403_4b50
+
+priv fn u16_at(d: [u8], i: u64) -> u64 { d[i].to_u64() | (d[i + 1].to_u64() << 8) }
+priv fn u32_at(d: [u8], i: u64) -> u64 { u16_at(d, i) | (u16_at(d, i + 2) << 16) }
+priv fn u64_at(d: [u8], i: u64) -> u64 { u32_at(d, i) | (u32_at(d, i + 4) << 32) }
+
+pub fn read_some(fd: i32, at_byte: u64, bytes: u64) -> Vec<u8> needs { Files } fails { strata.ops.codec.Bad } {
+    let n = strata.ops.codec.Node.file(fd, at_byte, bytes)
+    n.exactly(bytes)?
+}
+
+priv struct Ending { at: u64, count: u64, bytes: u64, from: u64, disks: bool }
+priv fn Zip.ending(z: Zip, tail: [u8], base: u64, i: u64) -> Ending needs { Files } fails { strata.ops.codec.Bad } {
+    let e = Ending { at: base + i, count: u16_at(tail, i + 10), bytes: u32_at(tail, i + 12), from: u32_at(tail, i + 16), disks: u16_at(tail, i + 4) != u16_at(tail, i + 6) }
+    if e.at < 20 || !(e.count == 0xffff || e.bytes == 0xffff_ffff || e.from == 0xffff_ffff) { return e }
+    let l = read_some(z.fd, e.at - 20, 20)?
+    if u32_at(l, 0) != LOCATOR.to_u64() { return e }
+    // Where it says, or right before if something was put before the archive.
+    for from in [u64_at(l, 8), if e.at >= 76 { e.at - 76 } else { z.bytes }] {
+        if from > z.bytes || z.bytes - from < 56 { continue }
+        let d = read_some(z.fd, from, 56)?
+        if u32_at(d, 0) != END64.to_u64() { continue }
+        return Ending { at: from, count: u64_at(d, 32), bytes: u64_at(d, 40), from: u64_at(d, 48), disks: u32_at(d, 16) != u32_at(d, 20) }
+    }
+    fail strata.ops.codec.Bad.Damaged
+}
+
+pub fn Zip.open(fd: i32, bytes: u64) -> Zip needs { Files } fails { strata.ops.codec.Bad } {
+    let z = Zip { fd, bytes }
+    if bytes < 22 { fail strata.ops.codec.Bad.Damaged }
+    // The end stands last, but for a comment and what others may have added.
+    let length = std.num.min(bytes, 1 << 20)
+    let base = bytes - length
+    let tail = read_some(fd, base, length)?
+    let i = length - 22
+    while true {
+        if tail[i] == 'P' && u32_at(tail, i) == END.to_u64() {
+            let e = z.ending(tail, base, i)?
+            if e.disks { fail strata.ops.codec.Bad.Unsupported }
+            if e.bytes <= e.at && e.count * 46 <= e.bytes {
+                if z.directory(e)? { return z }
+                // Others take the directory that ends right here, so that is what it is.
+                if e.from <= e.at && e.at - e.from == e.bytes { fail strata.ops.codec.Bad.Damaged }
+            }
+        }
+        if i == 0 { break }
+        i -= 1
+    }
+    fail strata.ops.codec.Bad.Damaged
+}
+priv fn Zip.directory(mut z: Zip, e: Ending) -> bool needs { Files } fails { strata.ops.codec.Bad } {
+    if e.bytes > (if strata.sys.narrow() { 128 << 20 } else { 1 << 30 }) { fail strata.ops.codec.Bad.TooLarge }
+    let from = e.at - e.bytes
+    if from < e.from { return false }
+    let shift = from - e.from
+    if e.count > 0 && shift > 0 {
+        let first = read_some(z.fd, e.from, 4)?
+        // Something may stand between the directory and its end as well.
+        if u32_at(first, 0) == ENTRY.to_u64() { from = e.from; shift = 0 }
+    }
+    let dir = read_some(z.fd, from, e.bytes)?
+    let entries: Vec<u32> = Vec.new()
+    let at_byte: u64 = 0
+    let seen_names: Map<u64, u32> = Map.new()
+    for _ in 0..e.count {
+        if dir.len() - at_byte < 46 || u32_at(dir, at_byte) != ENTRY.to_u64() { return false }
+        let name_end = at_byte + 46 + u16_at(dir, at_byte + 28)
+        let next = name_end + u16_at(dir, at_byte + 30) + u16_at(dir, at_byte + 32)
+        if next > dir.len() { return false }
+        let key = name_key(0, dir.view_range(at_byte + 46, name_end))
+        let k = (seen_names.lookup(key) ?? std.u32.MAX).to_u64()
+        if k < entries.len() && same_name(dir, entries[k].to_u64(), at_byte) { entries[k] = at_byte.to_u32(); z.repeated = true } else {
+            seen_names.insert(key, entries.len().to_u32())
+            entries.push(at_byte.to_u32())
+        }
+        at_byte = next
+    }
+    z.dir = move dir
+    z.entries = move entries
+    z.shift = shift
+    true
+}
+priv fn same_name(d: [u8], a: u64, b: u64) -> bool {
+    let n = u16_at(d, a + 28)
+    n == u16_at(d, b + 28) && d[a + 46..a + 46 + n].eq(d[b + 46..b + 46 + n])
+}
+
+pub fn Zip.len(z: Zip) -> u64 { z.entries.len() }
+
+/// The letters above 127 of the first PC, which names have that say no other encoding.
+priv const LETTERS: str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+priv fn old_name(d: [u8]) -> Vec<u8> {
+    let all = raw(LETTERS)
+    let starts: Vec<u64> = Vec.new()
+    for i in 0..all.len() { if all[i] & 0xc0 != 0x80 { starts.push(i) } }
+    starts.push(all.len())
+    let out: Vec<u8> = Vec.new()
+    for c in d { if c < 128 { out.push(c) } else { let k = c.to_u64() - 128; out.push_bytes(all[starts[k]..starts[k + 1]]) } }
+    out
+}
+
+/// FILETIME, in 100 ns since 1601, as long as it is not before 1970.
+pub fn from_windows(t: u64) -> Option<Time> {
+    if t < 116_444_736_000_000_000 { return .None }
+    let rest = t - 116_444_736_000_000_000
+    .Some(Time { sec: (rest / 10_000_000).to_i64(), nsec: (rest % 10_000_000 * 100).to_u32() })
+}
+/// A date and time of DOS, which are local.
+pub fn from_dos(date: u64, time: u64) -> Option<Time> needs { strata.sys.Sys } {
+    let (year, month, day) = (1980 + (date >> 9), (date >> 5) & 15, date & 31)
+    let (hour, minute, second) = (time >> 11, (time >> 5) & 63, (time & 31) * 2)
+    if month < 1 || month > 12 || day < 1 || day > month_days(year, month) || hour > 23 || minute > 59 || second > 59 { return .None }
+    let wall = (days_since_1970(year, month, day) * 86400 + hour * 3600 + minute * 60 + second).to_i64()
+    let t = wall - strata.sys.local_time(wall).offset.to_i64()
+    t = wall - strata.sys.local_time(t).offset.to_i64()
+    if t < 0 { return .None }
+    .Some(Time { sec: t })
+}
+priv fn leap(y: u64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+priv fn month_days(y: u64, m: u64) -> u64 { if m == 2 { if leap(y) { 29 } else { 28 } } else if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 } }
+priv fn days_since_1970(y: u64, m: u64, d: u64) -> u64 {
+    let before = y - 1
+    let days = before * 365 + before / 4 - before / 100 + before / 400 - 719_162
+    for k in 1..m { days += month_days(y, k) }
+    days + d - 1
+}
+
+pub fn Zip.item(z: Zip, i: u64) -> ZipItem needs { strata.sys.Sys } fails { strata.ops.codec.Bad } {
+    let d = z.dir.view_of()
+    let e = z.entries[i].to_u64()
+    let flags = u16_at(d, e + 8)
+    let name_end = e + 46 + u16_at(d, e + 28)
+    let extra_end = name_end + u16_at(d, e + 30)
+    let name = d[e + 46..name_end].to_vec()
+    let item = ZipItem {
+        name: Vec.new(), size: u32_at(d, e + 24), about: About { }, link: false, locked: flags & 1 != 0,
+        crc: u32_at(d, e + 16).to_u32(), silent: false, method: u16_at(d, e + 10).to_u16(), packed: u32_at(d, e + 20), header: u32_at(d, e + 42),
+        check: if flags & 8 != 0 { d[e + 13] } else { d[e + 19] },
+    }
+    if flags & 0x2040 != 0 { fail strata.ops.codec.Bad.Unsupported }
+    let (extended, windows): (Option<Time>, Option<Time>) = (.None, .None)
+    let x = name_end
+    while x + 4 <= extra_end {
+        let kind = u16_at(d, x)
+        let n = u16_at(d, x + 2)
+        let from = x + 4
+        x = from + n
+        if x > extra_end { break }
+        let f = d[from..x]
+        if kind == 1 {
+            let k: u64 = 0
+            if item.size == 0xffff_ffff { if n < k + 8 { fail strata.ops.codec.Bad.Damaged }; item.size = u64_at(f, k); k += 8 }
+            if item.packed == 0xffff_ffff { if n < k + 8 { fail strata.ops.codec.Bad.Damaged }; item.packed = u64_at(f, k); k += 8 }
+            if item.header == 0xffff_ffff { if n < k + 8 { fail strata.ops.codec.Bad.Damaged }; item.header = u64_at(f, k) }
+        } else if kind == 0x5455 && n >= 5 && f[0] & 1 == 1 {
+            let t = u32_at(f, 1)
+            if t < 1 << 31 { extended = .Some(Time { sec: t.to_i64() }) }
+        } else if kind == 0x000a && n >= 16 {
+            let k: u64 = 4
+            while k + 4 <= n { let (tag, m) = (u16_at(f, k), u16_at(f, k + 2)); if tag == 1 && m >= 24 && k + 28 <= n { windows = from_windows(u64_at(f, k + 4)) }; k += 4 + m }
+        } else if kind == 0x7075 && n > 5 && f[0] == 1 {
+            // The name in UTF-8, as long as it goes with the other.
+            if u32_at(f, 1).to_u32() == std.hash.crc32(name) && std.bytes.is_valid_utf8(f[5..]) { name = f[5..].to_vec() }
+        } else if kind == 0x9901 && n >= 7 {
+            if f[2] != 'A' || f[3] != 'E' || f[4] < 1 || f[4] > 3 { fail strata.ops.codec.Bad.Unsupported }
+            item.aes = f[4]
+            item.silent = u16_at(f, 0) == 2
+            item.method = u16_at(f, 5).to_u16()
+        }
+    }
+    item.name = if std.bytes.is_valid_utf8(name) { name } else { old_name(name) }
+    let system = d[e + 5]
+    let attributes = u32_at(d, e + 38)
+    let mode: Option<u64> = if attributes == 0 { .None } else if system == 3 || system == 19 { .Some(attributes >> 16) } else { .None }
+    if mode is .Some(m) {
+        let kind = m & 0o170000
+        item.link = kind == 0o120000 && !item.folder()
+        if kind == (if item.folder() { 0o040000 } else { 0o100000 }) { item.about.mode = .Some((m & 0o7777).to_u32()) }
+    }
+    item.about.mtime = if extended is .Some(t) { .Some(t) } else if windows is .Some(t) { .Some(t) } else { from_dos(u16_at(d, e + 14), u16_at(d, e + 12)) }
+    item
+}
+
+/// What the directory says that all files take together.
+pub fn Zip.claimed(z: Zip) -> u64 needs { strata.sys.Sys } {
+    let all: u64 = 0
+    for i in 0..z.len() {
+        let item = z.item(i) catch { _ => continue }
+        all = if item.size > std.u64.MAX - all { std.u64.MAX } else { all + item.size }
+    }
+    all
+}
+
+/// The data of an entry.
+pub fn Zip.data(z: Zip, i: ZipItem, password: Option<Vec<u8>>) -> strata.ops.codec.Node needs { Files, strata.sys.Sys } fails { Stop } {
+    let locked = i.locked && !(password is .None)
+    if i.locked && !locked { fail Stop.NoPassword }
+    z.stream(i, password) catch { e => fail Stop.of(e, false) }
+}
+priv fn Zip.stream(z: Zip, i: ZipItem, password: Option<Vec<u8>>) -> strata.ops.codec.Node needs { Files } fails { strata.ops.codec.Bad } {
+    let start = i.header + z.shift
+    if start > z.bytes || z.bytes - start < 30 { fail strata.ops.codec.Bad.Damaged }
+    let h = read_some(z.fd, start, 30)?
+    if u32_at(h, 0) != LOCAL.to_u64() { fail strata.ops.codec.Bad.Damaged }
+    let from = start + 30 + u16_at(h, 26) + u16_at(h, 28)
+    if from > z.bytes || i.packed > z.bytes - from { fail strata.ops.codec.Bad.Damaged }
+    let n = strata.ops.codec.Node.file(z.fd, from, i.packed)
+    if i.locked {
+        let word = match password { .Some(p) => p.clone(), .None => Vec.new() }
+        if i.aes != 0 {
+            let key_bytes = 8 + 8 * i.aes.to_u64()
+            let salt = n.exactly(key_bytes / 2)?
+            let check = n.exactly(2)?
+            let s = strata.ops.codec.Sealed.new(word, salt, key_bytes)?
+            if s.check[0] != check[0] || s.check[1] != check[1] { fail strata.ops.codec.Bad.WrongPassword }
+            n = strata.ops.codec.Node.sealed(move n, move s)?
+        } else {
+            let head = n.exactly(12)?
+            let w = strata.ops.codec.Weak.new(word)
+            w.unlock(mut head.view_of_mut())
+            if head[11] != i.check { fail strata.ops.codec.Bad.WrongPassword }
+            n = strata.ops.codec.Node.weak(move n, move w)?
+        }
+    }
+    match i.method {
+        0 => move n
+        8 => strata.ops.codec.Node.inflate(move n, false)?
+        9 => strata.ops.codec.Node.inflate(move n, true)?
+        12 => strata.ops.codec.Node.bunzip(move n)?
+        14 => {
+            let head = n.exactly(4)?
+            if u16_at(head, 2) != 5 { fail strata.ops.codec.Bad.Unsupported }
+            let settings = n.exactly(5)?
+            strata.ops.codec.Node.lzma(move n, settings, .Some(i.size))?
+        }
+        93 => strata.ops.codec.Node.zstd(move n)?
+        95 => strata.ops.codec.Node.unxz(move n)?
+        _ => fail strata.ops.codec.Bad.Unsupported
+    }
+}
