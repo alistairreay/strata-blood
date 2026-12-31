@@ -1,0 +1,331 @@
+/// Pointers, wheels, fingers, keys and input methods.
+namespace strata.ui.wayland
+
+/// The pointer, and what else the seat's events leave to be known.
+struct Hand {
+    /// The last event of the user, and the last that can begin a move or a drag.
+    serial: u32 = 0,
+    press: u32 = 0,
+    /// The surface the pointer is on.
+    under: u32 = 0,
+    enter: u32 = 0,
+    shown: Option<strata.ui.Cursor> = .None,
+    picture: u32 = 0,
+    wheel_x: f64 = 0.0,
+    wheel_y: f64 = 0.0,
+    turn_x: f64 = 0.0,
+    turn_y: f64 = 0.0,
+    /// What scrolls: 0 and 3 are wheels.
+    scrolls: u32 = 9,
+    stopped: bool = false,
+    spread: f64 = 1.0,
+    /// When it scrolled.
+    time: u32 = 0,
+    /// The window that keys go to, and the fingers' windows.
+    keys_to: u32 = 0,
+    fingers: Vec<(i32, u32)> = [],
+}
+
+/// The input method: what it says until it is done, and what it was last told.
+struct Method {
+    on: bool = false,
+    here: bool = false,
+    commit: str = "",
+    preedit: str = "",
+    had_preedit: bool = false,
+    before: u32 = 0,
+    after: u32 = 0,
+    at: i32 = 0,
+    secret: bool = false,
+    spoke: bool = false,
+    window: u32 = 0,
+    told: str = "",
+    cursor: u64 = 0,
+    anchor: u64 = 0,
+    place: strata.ui.Box = strata.ui.Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+}
+
+priv fn Display.number_of(d: Display, surface: u32) -> u32 { match d.of(surface) { .Some(i) => d.wins[i].number, .None => 0 } }
+
+fn Display.capabilities(mut d: Display, caps: u32) {
+    let seat = d.ids.seat
+    if caps & 1 != 0 && d.ids.pointer == 0 {
+        d.ids.pointer = d.new_id()
+        d.call(seat, 0, [d.ids.pointer])
+        if d.ids.shapes != 0 {
+            d.ids.shape = d.new_id()
+            d.call(d.ids.shapes, 1, [d.ids.shape, d.ids.pointer])
+        }
+        if d.ids.gestures != 0 {
+            d.ids.pinch = d.new_id()
+            d.call(d.ids.gestures, 1, [d.ids.pinch, d.ids.pointer])
+        }
+    } else if caps & 1 == 0 && d.ids.pointer != 0 {
+        if d.ids.shape != 0 { d.call(d.ids.shape, 0, []) }
+        if d.ids.pinch != 0 { d.call(d.ids.pinch, 0, []) }
+        d.call(d.ids.pointer, 1, [])
+        d.ids.pinch = 0
+        d.ids.pointer = 0
+        d.ids.shape = 0
+        d.hand.under = 0
+    }
+    if caps & 2 != 0 && d.ids.keyboard == 0 {
+        d.ids.keyboard = d.new_id()
+        d.call(seat, 1, [d.ids.keyboard])
+    } else if caps & 2 == 0 && d.ids.keyboard != 0 {
+        d.call(d.ids.keyboard, 0, [])
+        d.ids.keyboard = 0
+    }
+    if caps & 4 != 0 && d.ids.touch == 0 {
+        d.ids.touch = d.new_id()
+        d.call(seat, 2, [d.ids.touch])
+    } else if caps & 4 == 0 && d.ids.touch != 0 {
+        d.call(d.ids.touch, 0, [])
+        d.ids.touch = 0
+        d.lift()
+    }
+}
+
+/// All fingers are gone, and what they did does not count.
+priv fn Display.lift(mut d: Display) {
+    for f in std.mem.take(mut d.hand.fingers) { d.news.push((f.1, .Touch { id: f.0, x: 0.0, y: 0.0, phase: .Cancel, time: 0 })) }
+}
+
+fn Display.input_news(mut d: Display, object: u32, op: u32, m: [u8]) -> bool needs { strata.sys.Sys } {
+    if object == 0 { return false }
+    if object == d.ids.pointer { d.pointer_news(op, m) }
+    else if object == d.ids.keyboard { d.keyboard_news(op, m) }
+    else if object == d.ids.touch { d.touch_news(op, m) }
+    else if object == d.ids.input { d.method_news(op, m) }
+    else if object == d.ids.pinch {
+        if op == 0 { d.hand.spread = 1.0 }
+        if op == 1 {
+            let now = fixed(m, 12)
+            if now > 0.0 && d.hand.spread > 0.0 { d.put(d.hand.under, .Pinch { by: now / d.hand.spread }) }
+            d.hand.spread = now
+        }
+    } else { return false }
+    true
+}
+
+/// Something the user did on a surface, if that is a window's.
+fn Display.put(mut d: Display, surface: u32, move i: strata.ui.Input) {
+    let n = d.number_of(surface)
+    if n != 0 { d.news.push((n, .In { input: move i })) }
+}
+
+priv fn Display.pointer_news(mut d: Display, op: u32, m: [u8]) {
+    match op {
+        0 => {
+            d.hand.enter = get(m, 0)
+            d.hand.shown = .None
+            d.hand.under = get(m, 4)
+            d.put(d.hand.under, .Motion { x: fixed(m, 8), y: fixed(m, 12), time: 0 })
+        },
+        1 => { d.put(d.hand.under, .Leave); d.hand.under = 0 },
+        2 => d.put(d.hand.under, .Motion { x: fixed(m, 4), y: fixed(m, 8), time: get(m, 0) }),
+        3 => {
+            let down = get(m, 12) == 1
+            d.hand.serial = get(m, 0)
+            if down { d.hand.press = d.hand.serial }
+            let n: u32 = match get(m, 8) { 0x110 => 0, 0x111 => 1, 0x112 => 2, 0x113 | 0x116 => 3, 0x114 | 0x115 => 4, _ => 9 }
+            if n < 9 { d.put(d.hand.under, .Button { n, down }) }
+        },
+        4 => { d.hand.time = get(m, 0); if get(m, 4) == 0 { d.hand.wheel_y += fixed(m, 8) } else { d.hand.wheel_x += fixed(m, 8) } },
+        5 => d.wheel(),
+        6 => d.hand.scrolls = get(m, 0),
+        7 => { d.hand.stopped = true; d.hand.time = get(m, 0) },
+        8 => if get(m, 0) == 0 { d.hand.turn_y += int(m, 4).to_f64() } else { d.hand.turn_x += int(m, 4).to_f64() },
+        // Wheels that turn in smaller steps: 120 are one notch.
+        9 => if get(m, 0) == 0 { d.hand.turn_y += int(m, 4).to_f64() / 120.0 } else { d.hand.turn_x += int(m, 4).to_f64() / 120.0 },
+        _ => {},
+    }
+}
+
+priv fn Display.wheel(mut d: Display) {
+    let h: view Hand = d.hand
+    let under = h.under
+    // A wheel that does not count its notches: ten pixels are one.
+    let wheel = h.scrolls == 0 || h.scrolls == 3
+    let k = if wheel { 0.1 } else { 1.0 }
+    let turns = h.turn_x != 0.0 || h.turn_y != 0.0
+    let (x, y) = if turns { (h.turn_x, h.turn_y) } else { (h.wheel_x * k, h.wheel_y * k) }
+    let stop = h.stopped
+    if x != 0.0 || y != 0.0 || stop { d.put(under, .Wheel { dx: x, dy: y, turns: turns || wheel && !stop, stop, time: h.time }) }
+    d.hand.stopped = false
+    d.hand.wheel_x = 0.0
+    d.hand.wheel_y = 0.0
+    d.hand.turn_x = 0.0
+    d.hand.turn_y = 0.0
+    d.hand.scrolls = 9
+}
+
+priv fn Display.touch_news(mut d: Display, op: u32, m: [u8]) {
+    match op {
+        0 => {
+            d.hand.serial = get(m, 0)
+            d.hand.press = d.hand.serial
+            let id = int(m, 12)
+            let n = d.number_of(get(m, 8))
+            if n != 0 {
+                d.hand.fingers.push((id, n))
+                d.news.push((n, .Touch { id, x: fixed(m, 16), y: fixed(m, 20), phase: .Down, time: get(m, 4) }))
+            }
+        },
+        1 | 2 => {
+            let id = int(m, if op == 1 { 8 } else { 4 })
+            for f in d.hand.fingers { if f.0 == id {
+                d.news.push((f.1, if op == 1 { .Touch { id, x: 0.0, y: 0.0, phase: .Up, time: get(m, 4) } } else { .Touch { id, x: fixed(m, 8), y: fixed(m, 12), phase: .Move, time: get(m, 0) } }))
+                break
+            } }
+            if op == 1 { d.hand.fingers.retain { f => f.0 != id } }
+        },
+        4 => d.lift(),
+        _ => {},
+    }
+}
+
+priv fn Display.keyboard_news(mut d: Display, op: u32, m: [u8]) needs { strata.sys.Sys } {
+    match op {
+        0 => { let fd = d.take_fd(); d.keys.keymap(fd, get(m, 4)) },
+        1 => { d.hand.serial = get(m, 0); d.hand.keys_to = d.number_of(get(m, 4)) },
+        2 => { if d.hand.keys_to != 0 { d.news.push((d.hand.keys_to, .Quiet)) }; d.hand.keys_to = 0 },
+        3 => {
+            d.hand.serial = get(m, 0)
+            let down = get(m, 12) != 0
+            let .Some(stroke) = d.keys.stroke(get(m, 8), down) else { return }
+            let to = d.hand.keys_to
+            if to == 0 { return }
+            if down { if d.keys.composes(stroke.sym) is .Some(text) { if !text.is_empty() { d.news.push((to, .In { input: .Text { text, before: 0, after: 0 } })) }; return } }
+            d.news.push((to, .Key { stroke }))
+        },
+        4 => {
+            d.keys.modifiers([get(m, 4), get(m, 8), get(m, 12), get(m, 16)])
+            // Something dragged over a window does not take the keyboard with it.
+            let to = if d.over.window != 0 { d.over.window } else { d.hand.keys_to }
+            if to != 0 { d.news.push((to, .In { input: .Mods { mods: d.keys.held() } })) }
+        },
+        5 => { d.keys.rate = int(m, 0); d.keys.delay = int(m, 4) },
+        _ => {},
+    }
+}
+
+// ---- on-screen keyboards and input methods
+
+priv fn Display.method_news(mut d: Display, op: u32, m: [u8]) {
+    match op {
+        // The next picture tells it what is being typed in.
+        0 => { d.method.here = true; d.method.on = false; d.method.window = d.number_of(get(m, 0)) },
+        1 => { d.method.here = false; d.method.on = false },
+        2 => {
+            let s = string_at(m, 0)
+            d.method.preedit = s.0
+            d.method.at = if int(m, s.1) < 0 { -1 } else { int(m, s.1 + 4) }
+        },
+        3 => d.method.commit = string_at(m, 0).0,
+        4 => { d.method.before = get(m, 0); d.method.after = get(m, 4) },
+        5 => {
+            d.method.spoke = true
+            let to = d.method.window
+            if !d.method.commit.is_empty() || d.method.before + d.method.after != 0 {
+                d.news.push((to, .In { input: .Text { text: std.mem.take(mut d.method.commit), before: d.method.before, after: d.method.after } }))
+            }
+            if !d.method.preedit.is_empty() || d.method.had_preedit {
+                d.method.had_preedit = !d.method.preedit.is_empty()
+                d.news.push((to, .In { input: .Preedit { text: std.mem.take(mut d.method.preedit), cursor: d.method.at } }))
+            }
+            d.method.before = 0
+            d.method.after = 0
+        },
+        _ => {},
+    }
+}
+
+/// Says whether text is being typed in a window, where its cursor is, and what stands around it: an
+/// on-screen keyboard follows this, and so does an input method's list of words.
+pub fn Display.set_typing(mut d: Display, number: u32, what: Option<strata.ui.Typing>) {
+    let to = d.ids.input
+    if to == 0 || !d.method.here || d.method.window != number { return }
+    let .Some(t) = what else {
+        if d.method.on {
+            d.method.on = false
+            d.call(to, 2, [])
+            d.call(to, 7, [])
+        }
+        return
+    }
+    let start = !d.method.on || t.secret != d.method.secret
+    if !start && d.method.place == t.at && d.method.cursor == t.cursor && d.method.anchor == t.anchor && d.method.told == t.text { return }
+    d.method.on = true
+    d.method.secret = t.secret
+    if start {
+        d.call(to, 1, [])
+        d.call(to, 5, if t.secret { [0xc0, 8] } else { [0, 0] }) // hidden, sensitive; password
+    }
+    if !t.secret && t.text.len() < 4000 {
+        let from = d.begin(to, 3)
+        d.string(t.text)
+        d.word(t.cursor.to_u32())
+        d.word(t.anchor.to_u32())
+        d.end(from)
+        d.call(to, 4, [if d.method.spoke { 0 } else { 1 }])
+    }
+    d.method.spoke = false
+    d.call(to, 6, [signed(t.at.x.to_i32()), signed(t.at.y.to_i32()), signed(std.num.max(t.at.w.to_i32(), 1)), signed(t.at.h.to_i32())])
+    d.call(to, 7, [])
+    d.method.told = if t.secret { "" } else { t.text.clone() }
+    d.method.cursor = t.cursor
+    d.method.anchor = t.anchor
+    d.method.place = t.at
+}
+
+// ---- what the pointer looks like
+
+priv fn names(c: strata.ui.Cursor) -> [str; 3] {
+    match c {
+        .Arrow => ["default", "left_ptr", "arrow"], .Text => ["text", "xterm", "ibeam"], .Hand => ["pointer", "hand2", "pointing_hand"],
+        .Grab => ["grab", "openhand", "hand1"], .Grabbing => ["grabbing", "closedhand", "fleur"],
+        .Columns => ["col-resize", "sb_h_double_arrow", "ew-resize"], .Rows => ["row-resize", "sb_v_double_arrow", "ns-resize"],
+        .Wait => ["wait", "watch", "progress"], .Forbidden => ["not-allowed", "crossed_circle", "no-drop"],
+        .Copy => ["copy", "dnd-copy", "default"], .Move => ["move", "dnd-move", "fleur"], .Link => ["alias", "dnd-link", "default"], .Cross => ["crosshair", "cross", "default"],
+        .Top => ["n-resize", "top_side", "ns-resize"], .Bottom => ["s-resize", "bottom_side", "ns-resize"],
+        .Left => ["w-resize", "left_side", "ew-resize"], .Right => ["e-resize", "right_side", "ew-resize"],
+        .TopLeft => ["nw-resize", "top_left_corner", "nwse-resize"], .TopRight => ["ne-resize", "top_right_corner", "nesw-resize"],
+        .BottomLeft => ["sw-resize", "bottom_left_corner", "nesw-resize"], .BottomRight => ["se-resize", "bottom_right_corner", "nwse-resize"],
+    }
+}
+/// The numbers of wp_cursor_shape_device_v1.
+priv fn shape(c: strata.ui.Cursor) -> u32 {
+    match c {
+        .Arrow => 1, .Hand => 4, .Wait => 6, .Cross => 8, .Text => 9, .Link => 11, .Copy => 12, .Move => 13, .Forbidden => 15, .Grab => 16, .Grabbing => 17,
+        .Right => 18, .Top => 19, .TopRight => 20, .TopLeft => 21, .Bottom => 22, .BottomRight => 23, .BottomLeft => 24, .Left => 25, .Columns => 30, .Rows => 31,
+    }
+}
+
+/// Sets what the pointer looks like while it is over that window.
+pub fn Display.cursor(mut d: Display, number: u32, c: strata.ui.Cursor) needs { strata.sys.Sys } {
+    if d.hand.shown == .Some(c) || d.ids.pointer == 0 || d.hand.enter == 0 || d.number_of(d.hand.under) != number { return }
+    d.hand.shown = .Some(c)
+    if d.ids.shape != 0 { d.call(d.ids.shape, 1, [d.hand.enter, shape(c)]); return }
+    // A compositor without cursor shapes: the theme's own picture.
+    let scale: i32 = 1
+    for o in d.outputs { scale = std.num.max(scale, o.1) }
+    let p = strata.ui.cursors.find(d.cursor_theme, d.home, names(c), d.cursor_size * scale.to_u32()) ?? strata.ui.cursors.arrow()
+    if p.w % scale != 0 || p.h % scale != 0 { scale = 1 }
+    let b = d.shared(p.w, p.h, 0)
+    if b.addr == 0 { return }
+    let _ = strata.sys.Sys.copy_words_to(b.addr, p.pixels, b.bytes)
+    let _ = strata.sys.Sys.munmap(b.addr, b.bytes)
+    if d.ids.cursor == 0 {
+        d.ids.cursor = d.new_id()
+        d.call(d.ids.compositor, 0, [d.ids.cursor])
+    }
+    d.call(d.ids.cursor, 8, [scale.to_u32()])
+    d.call(d.ids.cursor, 1, [b.id, 0, 0])
+    d.call(d.ids.cursor, 2, [0, 0, 512, 512])
+    d.call(d.ids.pointer, 0, [d.hand.enter, d.ids.cursor, signed(p.x / scale), signed(p.y / scale)])
+    d.call(d.ids.cursor, 6, [])
+    // The compositor keeps the pixels for as long as it shows them.
+    if d.hand.picture != 0 { d.call(d.hand.picture, 0, []) }
+    d.hand.picture = b.id
+}

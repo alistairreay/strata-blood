@@ -12,10 +12,9 @@ struct Scroll {
     rolls: bool = false,
     w: f64 = 0.0, h: f64 = 0.0,
     whole_w: f64 = 0.0, whole_h: f64 = 0.0,
-    at: i64 = 0,
+    at: f64 = 0.0,
     /// When it last moved, so that its bars show for a while.
     moved: i64 = -100000,
-    pushed: i64 = 0,
     seen: u32 = 0,
 }
 
@@ -50,8 +49,63 @@ fn Scroll.moves(s: Scroll, dx: f64, dy: f64) -> bool {
 
 fn Ui.scroll_index(mut ui: Ui, id: Id) -> u64 {
     for i in 0..ui.win.scrolls.len() { if ui.win.scrolls[i].id == id { return i } }
-    ui.win.scrolls.push(Scroll { id, at: ui.now, seen: ui.win.pass })
+    ui.win.scrolls.push(Scroll { id, at: ui.tick, seen: ui.win.pass })
     ui.win.scrolls.len() - 1
+}
+
+/// Where fingers have been lately, to tell how fast they went when they let go: by the times at
+/// which the window system saw them, whenever the program got to look at that.
+struct Track { samples: Vec<Sample> = [], x: f64 = 0.0, y: f64 = 0.0, last: u32 = 0, done: bool = true }
+@derive(Copy)
+struct Sample { time: u32, x: f64, y: f64 }
+
+/// The speed is that of the last ms; fingers that then stood still for so long throw nothing.
+priv const LATELY: i64 = 100
+priv const PAUSE: i64 = 50
+
+/// From one time to another, on a clock that starts over.
+fn passed(from: u32, to: u32) -> i64 {
+    let d = to.to_i64() - from.to_i64()
+    if d < -0x8000_0000 { d + 0x1_0000_0000 } else if d >= 0x8000_0000 { d - 0x1_0000_0000 } else { d }
+}
+
+fn Track.begin(mut t: Track, time: u32) { t.samples.clear(); t.x = 0.0; t.y = 0.0; t.last = time; t.done = false; t.samples.push(Sample { time, x: 0.0, y: 0.0 }) }
+/// They moved by so much until then.
+fn Track.add(mut t: Track, dx: f64, dy: f64, time: u32) {
+    // A touchpad does not say when fingers come down: the first movement is where it begins.
+    if t.done { t.begin(time); return }
+    t.x += dx
+    t.y += dy
+    t.last = time
+    t.samples.push(Sample { time, x: t.x, y: t.y })
+    // One sample from before is enough.
+    while t.samples.len() > 2 && passed(t.samples[1].time, time) >= LATELY { let _ = t.samples.try_remove(0) }
+}
+fn Track.over(mut t: Track, time: u32) { t.last = time; t.done = true }
+
+/// Pixels per ms at the end: the slope of a line through the samples.
+fn Track.speed(t: Track) -> (f64, f64) {
+    let n = t.samples.len()
+    if n < 2 { return (0.0, 0.0) }
+    let end = t.samples[n - 1].time
+    if passed(end, t.last) >= PAUSE { return (0.0, 0.0) }
+    let (count, st, sx, sy, stt, stx, sty): (f64, f64, f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    for i in 0..n {
+        let s = t.samples[i]
+        let ago = passed(end, s.time).to_f64()
+        if ago < -150.0 { continue }
+        count += 1.0
+        st += ago
+        sx += s.x
+        sy += s.y
+        stt += ago * ago
+        stx += ago * s.x
+        sty += ago * s.y
+    }
+    let below = count * stt - st * st
+    // All at the same time: nothing can be said.
+    if below < 1.0 { return (0.0, 0.0) }
+    (std.num.clamp((count * stx - st * sx) / below, -12.0, 12.0), std.num.clamp((count * sty - st * sy) / below, -12.0, 12.0))
 }
 
 /// Pixels that a turn of the wheel scrolls.
@@ -84,28 +138,24 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
             s.to_y = std.num.clamp(s.to_y + dy * TURN, 0.0, s.most_y())
             s.moved = ui.now
         } else {
-            let past = std.num.clamp((ui.now - s.pushed).to_f64(), 1.0, 100.0)
             if dx != 0.0 || dy != 0.0 {
-                // The speed of the last moments, for when the fingers let go.
-                let k = std.num.min(past / 40.0, 1.0)
-                s.vx = s.vx * (1.0 - k) + dx / past * k
-                s.vy = s.vy * (1.0 - k) + dy / past * k
                 s.x = std.num.clamp(s.x + dx, 0.0, s.most_x())
                 s.y = std.num.clamp(s.y + dy, 0.0, s.most_y())
                 s.to_x = s.x
                 s.to_y = s.y
-                s.pushed = ui.now
                 s.moved = ui.now
                 s.rolls = false
             }
             if ui.win.wheel.stop {
-                s.rolls = !ui.still && ui.now - s.pushed < 60 && (s.vx.abs() > 0.1 || s.vy.abs() > 0.1)
-                if !s.rolls { s.vx = 0.0; s.vy = 0.0 }
+                let (vx, vy) = ui.win.track.speed()
+                s.rolls = !ui.still && (vx.abs() > 0.1 || vy.abs() > 0.1)
+                s.vx = if s.rolls { vx } else { 0.0 }
+                s.vy = if s.rolls { vy } else { 0.0 }
             }
         }
         ui.win.wheel = Wheel {}
     }
-    s.go(ui.now, ui.still)
+    s.go(ui.tick, ui.still)
     if s.x != s.to_x || s.y != s.to_y || s.rolls { ui.move_on() }
     if s.x != was_x || s.y != was_y { s.moved = ui.now }
     let v = View { id, box: b, x: s.x, y: s.y, w, h, bars, was: ui.c.clip_to(b) }
@@ -114,8 +164,8 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
 }
 
 /// Moves on to now.
-priv fn Scroll.go(mut s: Scroll, now: i64, still: bool) {
-    let past = std.num.clamp((now - s.at).to_f64(), 0.0, 50.0)
+fn Scroll.go(mut s: Scroll, now: f64, still: bool) {
+    let past = std.num.clamp(now - s.at, 0.0, 100.0)
     s.at = now
     let (mx, my) = (s.most_x(), s.most_y())
     s.to_x = std.num.clamp(s.to_x, 0.0, mx)
@@ -224,7 +274,7 @@ pub fn Ui.scroll_to(mut ui: Ui, id: Id, x: f64, y: f64, smooth: bool = false) {
     s.halt()
     s.to_x = std.num.max(x, 0.0)
     s.to_y = std.num.max(y, 0.0)
-    if !smooth || ui.still { s.x = s.to_x; s.y = s.to_y } else { s.at = ui.now }
+    if !smooth || ui.still { s.x = s.to_x; s.y = s.to_y } else { s.at = ui.tick }
     ui.win.scrolls[n] = s
     ui.again = true
 }

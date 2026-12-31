@@ -173,14 +173,30 @@ answers the lines and the width, for a fill behind them (`ui.c.caption(name, sty
 
 ## The clipboard and dragging
 
-`ui.copy_text(s)`, `ui.copy_as([Clip { kind, bytes }, ..])`, `ui.paste(id, kinds)`, then `ui.pasted(id) -> Option<Clip>` in a later pass.
-`ui.drag(Drag { clips, actions, label, icon, count })` when a touch starts `dragging`; `ui.drop_over(id)`, `ui.dropped(id)` for an area with `DROPS`;
-`ui.drag_has(kind)`, `ui.drag_is_own()`, `ui.drag_over()`. (Not wired to the window system yet, but for text.)
+    ui.copy_text(s)   ui.copy_as(clips)          // clips: Clip { to: NOBODY, kind, bytes }, the same thing as each of several kinds
+    ui.copy_as(strata.ui.file_clips(uris, cut, text))      // files, as this and other file managers read them
+    ui.can_paste(strata.ui.file_kinds())   ui.clip_own     // whether there is any of that; whether it was copied here
+    ui.paste(id, kinds)                          // asks; text if no kinds are given
+    if ui.pasted(id) is .Some(clip) { if clip.files() is .Some((uris, cut)) { .. } }       // in a later pass; no kind: there was nothing
+    ui.asks.push(.Uncopy)                        // after files that were cut have been moved
+
+Out of the window: when a touch starts `dragging`, once, `ui.drag(Drag { clips, actions: [.Copy, .Move, .Link], label, icon, count })`. When it is over,
+`ui.drag_over()` answers what became of it (`.None`: nothing). Into it, over an area with `DROPS`:
+
+    if ui.drop_over(id) {                        // something is dragged over it; ui.drag_is_own(), ui.drag_has(kind)
+        ui.accept(strata.ui.file_kinds(), if ui.mods() & CTRL != 0 { .Copy } else { .Move })     // in every pass, or it can't be dropped
+    }
+    if ui.dropped(id) is .Some((clip, action)) { .. }      // action: what was agreed on with the other program
 
 ## The window
 
 `ui.w`, `ui.h`, `ui.window` (`maximized`, `fullscreen`, `tiled`, `server`; `floats()`), `ui.active()`. The program draws its own bar:
-`ui.asks.push(.Move)`, `.Minimize`, `.Maximize`, `.Fullscreen`, `.Close`, `.WindowMenu { x, y }`, `.Title { text }`.
+`ui.asks.push(.Move)`, `.Minimize`, `.Maximize`, `.Fullscreen`, `.Close`, `.WindowMenu { x, y }`, `.Title { text }`. The edges of a window
+that floats are dragged without your doing.
+
+`Shell.window(spec)` opens as many windows as you like; each is declared by its own `begin(number, now)`..`end(now)`, and `ui` keeps their states
+apart. `close(number)`, `closing(number)`, `present(number, token)` (to the front). Before you start another program: `ui.ask_token(id)`, then
+`ui.token(id) -> Option<str>` in a later pass is its XDG_ACTIVATION_TOKEN ("" if there is none).
 
 ## Accessibility
 
@@ -189,5 +205,4 @@ costs nothing while no one listens.
 
 ## Coming
 
-In this order, with these names: `code`, `editor`; several windows; clipboard and drag and drop with all kinds; touch on real
-hardware; effects on the graphics processor; AT-SPI; X11.
+In this order: scrolling at 60 pictures a second on slow machines; `code`, `editor`; effects on the graphics processor; AT-SPI; X11.

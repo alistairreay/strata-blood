@@ -1,0 +1,530 @@
+/// The connection to a Wayland compositor, spoken to directly over its socket: no libwayland, no
+/// toolkit. It has any number of windows. Pixels go through shared memory, or stay with the graphics
+/// processor if it draws them.
+///
+/// Opcodes and arguments are those of the protocols' XML files.
+namespace strata.ui.wayland
+
+/// The ids of the objects in use; 0 for what the compositor does not offer.
+@derive(Copy)
+struct Ids {
+    registry: u32 = 0,
+    compositor: u32 = 0,
+    shm: u32 = 0,
+    wm: u32 = 0,
+    seat: u32 = 0,
+    pointer: u32 = 0,
+    keyboard: u32 = 0,
+    touch: u32 = 0,
+    viewporter: u32 = 0,
+    fractions: u32 = 0,
+    shapes: u32 = 0,
+    shape: u32 = 0,
+    decorations: u32 = 0,
+    inputs: u32 = 0,
+    input: u32 = 0,
+    activation: u32 = 0,
+    gestures: u32 = 0,
+    pinch: u32 = 0,
+    sync: u32 = 0,
+    cursor: u32 = 0,
+    /// Blur behind windows: the common protocol, and KDE's.
+    effects: u32 = 0,
+    kde_blur: u32 = 0,
+}
+
+struct Win {
+    number: u32,
+    surface: u32,
+    xdg: u32,
+    toplevel: u32,
+    viewport: u32 = 0,
+    fraction: u32 = 0,
+    decoration: u32 = 0,
+    effect: u32 = 0,
+    /// The callback of the last picture.
+    frame: u32 = 0,
+    /// The screens it is on.
+    screens: Vec<u32> = [],
+    want_w: i32 = 0,
+    want_h: i32 = 0,
+    active: bool = false,
+    hidden: bool = false,
+    state: strata.ui.Frame = strata.ui.Frame {},
+    buffers: Vec<Buffer> = [],
+    /// What is on the screen, as the canvas hashed it.
+    shown: Vec<u32> = [],
+    size: (i32, i32),
+    /// Whether the compositor was told that nothing shows through, or to blur what does.
+    solid: bool = false,
+    blurred: bool = false,
+    painted: i64 = 0,
+}
+
+/// How a window is to be opened.
+pub struct Wanted { pub number: u32, pub title: str, pub app_id: str, pub token: str, pub w: i32, pub h: i32, pub least_w: i32, pub least_h: i32 }
+
+pub struct Display {
+    pub fd: i32,
+    /// Memory at a known address: a msghdr, its iovec, its control data, then the bytes.
+    priv page: u64,
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    fds: Vec<i32> = [],
+    priv last_id: u32 = 1,
+    priv free: Vec<u32> = [],
+    ids: Ids = Ids {},
+    priv synced: bool = false,
+    /// Screens and their whole scales.
+    outputs: Vec<(u32, i32)> = [],
+    wins: Vec<Win> = [],
+    offered: Offered = Offered {},
+    gpu: Option<strata.ui.gpu.Gpu> = .None,
+    can_blur: bool = false,
+    /// The compositor went away, or refused something.
+    pub broken: bool = false,
+    pub error: str = "",
+    /// What happened, and in which window.
+    pub news: Vec<(u32, strata.ui.News)> = [],
+    /// Tokens that were asked for, and for whom.
+    tokens: Vec<(u32, strata.ui.Id)> = [],
+    // See input.blood.
+    pub keys: strata.ui.Keyboard = strata.ui.Keyboard.new("C"),
+    pub cursor_theme: str = "default",
+    pub cursor_size: u32 = 24,
+    pub home: str = "/",
+    hand: Hand = Hand {},
+    method: Method = Method {},
+    // See boards.blood.
+    boards: Vec<Board> = [],
+    offers: Vec<Offer> = [],
+    reads: Vec<Read> = [],
+    writes: Vec<Write> = [],
+    over: Over = Over {},
+    dragging: Dragged = Dragged {},
+}
+
+priv const PAGE: u64 = 69632
+priv const DATA: u64 = 4096
+priv const ROOM: u64 = 65536
+
+// ---- the wire
+
+fn Display.new_id(mut d: Display) -> u32 {
+    if d.free.try_pop() is .Some(id) { return id }
+    d.last_id += 1
+    d.last_id
+}
+
+fn Display.begin(mut d: Display, object: u32, opcode: u32) -> u64 {
+    let at = d.out.len()
+    d.out.push_u32_le(object)
+    d.out.push_u32_le(opcode)
+    at
+}
+fn Display.end(mut d: Display, at: u64) {
+    let len = (d.out.len() - at).to_u32()
+    d.out.put_u32_le(at + 4, len << 16 | d.out.byte(at + 4).to_u32())
+}
+fn Display.word(mut d: Display, v: u32) { d.out.push_u32_le(v) }
+fn Display.string(mut d: Display, s: str) {
+    d.out.push_u32_le(s.len().to_u32() + 1)
+    d.out.push_bytes(s)
+    d.out.push_byte(0)
+    while d.out.len() % 4 != 0 { d.out.push_byte(0) }
+}
+/// A request whose arguments are all numbers or ids.
+fn Display.call(mut d: Display, object: u32, opcode: u32, args: [u32]) {
+    let at = d.begin(object, opcode)
+    for a in args { d.out.push_u32_le(a) }
+    d.end(at)
+}
+/// One whose only argument is a text.
+fn Display.tell(mut d: Display, object: u32, opcode: u32, text: str) {
+    let at = d.begin(object, opcode)
+    d.string(text)
+    d.end(at)
+}
+fn signed(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
+
+pub fn Display.flush(mut d: Display) needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < d.out.len() && !d.broken {
+        let n = strata.sys.Sys.send(d.fd, d.out.view_of()[at..d.out.len()], 0x4000) catch { std.os.Errno { code } => {
+            if code == strata.sys.EAGAIN {
+                let p: [strata.sys.PollFd; 1] = [strata.sys.PollFd { fd: d.fd, events: strata.sys.POLLOUT, revents: 0 }]
+                let _ = strata.sys.Sys.poll(mut p, 1000) catch { std.os.Errno { .. } => 0i32 }
+            } else if code != strata.sys.EINTR { d.broken = true }
+            0i64
+        } }
+        at += n.to_u64()
+    }
+    d.out.clear()
+}
+
+/// Writes the msghdr, with room for `control` bytes of descriptors, and its one iovec behind it.
+priv fn Display.message_head(d: Display, control: u64, bytes: u64) needs { strata.sys.Sys } {
+    let head = strata.sys.native([0, 0, d.page + 64, 1, d.page + 128, control, 0])
+    let part = strata.sys.native([d.page + DATA, bytes])
+    let out = std.bytes.Bytes.new()
+    for v in head { out.push_u64_le(v) }
+    out.resize(64, 0)
+    for v in part { out.push_u64_le(v) }
+    let _ = strata.sys.Sys.copy_to(d.page, out.view_of(), out.len())
+}
+
+/// Sends the request that starts at `at` along with a descriptor.
+fn Display.send_with(mut d: Display, at: u64, fd: i32) needs { strata.sys.Sys } {
+    let msg = d.out.view_of()[at..d.out.len()].to_vec()
+    d.out.truncate(at)
+    d.flush()
+    let word = strata.sys.WORD
+    d.message_head(word * 2 + 8, msg.len())
+    let control = std.bytes.Bytes.new()
+    control.push_u64_le(word + 12) // cmsg_len: the header and one descriptor
+    control.truncate(word)
+    control.push_u32_le(1) // SOL_SOCKET
+    control.push_u32_le(1) // SCM_RIGHTS
+    control.push_u32_le(fd.to_u32())
+    control.push_u32_le(0)
+    let _ = strata.sys.Sys.copy_to(d.page + 128, control.view_of(), control.len())
+    let _ = strata.sys.Sys.copy_to(d.page + DATA, msg, msg.len())
+    let n = strata.sys.Sys.sendmsg(d.fd, d.page, 0x4000) catch { std.os.Errno { .. } => -1i64 }
+    if n != msg.len().to_i64() { d.broken = true }
+}
+
+/// Reads what has come and turns it into news.
+pub fn Display.receive(mut d: Display) needs { strata.sys.Sys } {
+    d.message_head(1024, ROOM)
+    let n = strata.sys.Sys.recvmsg(d.fd, d.page, 0x40000000) catch { std.os.Errno { code } => { // close-on-exec
+        if code == strata.sys.EAGAIN || code == strata.sys.EINTR { return }
+        0i64
+    } }
+    if n <= 0 { d.broken = true; return }
+    let back = std.bytes.Bytes.new()
+    back.resize(1152, 0)
+    let _ = strata.sys.Sys.copy_from(mut back.slice_mut(0, 1152), d.page, 1152)
+    let c = back.view_of()
+    // A cmsghdr is its length, a word, then its level and its type.
+    let word = strata.sys.WORD
+    let used = std.num.min(strata.sys.native_at(c, word * 5), 1024)
+    let at: u64 = 0
+    while at + word + 8 <= used {
+        let len = strata.sys.native_at(c, 128 + at)
+        if len < word + 8 || len > used - at { break }
+        if get(c, 128 + at + word + 4) == 1 {
+            for i in 0..(len - word - 8) / 4 { d.fds.push(get(c, 128 + at + word + 8 + i * 4).to_i32()) }
+        }
+        at += (len + word - 1) / word * word
+    }
+    let from = d.inbox.len()
+    d.inbox.resize(from + n.to_u64(), 0)
+    let _ = strata.sys.Sys.copy_from(mut d.inbox.slice_mut(from, from + n.to_u64()), d.page + DATA, n.to_u64())
+    let inbox = std.mem.replace(mut d.inbox, std.bytes.Bytes.new())
+    let m = inbox.view_of()
+    let at: u64 = 0
+    while at + 8 <= m.len() {
+        let size = (get(m, at + 4) >> 16).to_u64()
+        if size < 8 { d.broken = true; return }
+        if at + size > m.len() { break }
+        d.handle(get(m, at), get(m, at + 4) & 0xffff, m[at + 8..at + size])
+        at += size
+    }
+    d.inbox.push_bytes(m[at..m.len()])
+}
+
+fn get(m: [u8], at: u64) -> u32 {
+    if at + 4 > m.len() { return 0 }
+    m[at].to_u32() | m[at + 1].to_u32() << 8 | m[at + 2].to_u32() << 16 | m[at + 3].to_u32() << 24
+}
+fn get64(m: [u8], at: u64) -> u64 { get(m, at).to_u64() | get(m, at + 4).to_u64() << 32 }
+fn int(m: [u8], at: u64) -> i32 {
+    let v = get(m, at).to_i64()
+    (if v >= 0x8000_0000 { v - 0x1_0000_0000 } else { v }).to_i32()
+}
+fn fixed(m: [u8], at: u64) -> f64 { int(m, at).to_f64() / 256.0 }
+/// A string argument at `at`, and where the next argument is.
+fn string_at(m: [u8], at: u64) -> (str, u64) {
+    let n = get(m, at).to_u64()
+    if n == 0 || at + 4 + n > m.len() { return ("", at + 4) }
+    (std.text.from_utf8_lossy(m[at + 4..at + 3 + n]), at + 4 + (n + 3) / 4 * 4)
+}
+fn Display.take_fd(mut d: Display) -> i32 { d.fds.try_remove(0) ?? -1 }
+
+// ---- connecting
+
+/// `socket` is the number of a connection this program was started with, if any. `.None` without a
+/// compositor.
+pub fn Display.connect(name: str, runtime: str, socket: str) -> Option<Display> needs { strata.sys.Sys } {
+    let fd: i32 = -1
+    if !socket.is_empty() {
+        fd = strata.sys.parse.to_i64(socket).to_i32()
+        // Not blocking, and not for the programs this one starts.
+        let _ = strata.sys.Sys.fcntl(fd, 4, strata.sys.O_RDWR | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+        let _ = strata.sys.Sys.fcntl(fd, 2, 1) catch { std.os.Errno { .. } => return .None }
+    } else {
+        let name = if name.is_empty() { "wayland-0" } else { name.clone() }
+        fd = strata.sys.connect(if name.starts_with("/") { name } else { "$runtime/$name" })
+    }
+    if fd < 0 { return .None }
+    let page = strata.sys.map_pages(PAGE)
+    if page == 0 { return .None }
+    let d = Display { fd, page }
+    d.boards = [Board {}, Board {}]
+    d.ids.registry = d.new_id()
+    d.call(1, 1, [d.ids.registry])
+    d.settle()
+    if d.broken || d.ids.compositor == 0 || d.ids.shm == 0 || d.ids.wm == 0 { let _ = strata.sys.Sys.close(fd); return .None }
+    if d.ids.seat != 0 {
+        if d.ids.inputs != 0 {
+            d.ids.input = d.new_id()
+            d.call(d.ids.inputs, 1, [d.ids.input, d.ids.seat])
+        }
+        for n in 0u64..2 {
+            if d.boards[n].manager == 0 { continue }
+            d.boards[n].device = d.new_id()
+            d.call(d.boards[n].manager, 1, [d.boards[n].device, d.ids.seat])
+        }
+    }
+    .Some(d)
+}
+
+/// Waits until the compositor has answered everything so far. Only for the beginning.
+fn Display.settle(mut d: Display) needs { strata.sys.Sys } {
+    d.synced = false
+    d.ids.sync = d.new_id()
+    d.call(1, 0, [d.ids.sync])
+    d.flush()
+    while !d.synced && !d.broken {
+        let p: [strata.sys.PollFd; 1] = [strata.sys.PollFd { fd: d.fd, events: strata.sys.POLLIN, revents: 0 }]
+        let _ = strata.sys.Sys.poll(mut p, 5000) catch { std.os.Errno { .. } => 0i32 }
+        if p[0].revents == 0 { d.broken = true }
+        d.receive()
+    }
+}
+
+fn Display.bind(mut d: Display, name: u32, interface: str, version: u32) -> u32 {
+    let id = d.new_id()
+    let at = d.begin(d.ids.registry, 0)
+    d.word(name)
+    d.string(interface)
+    d.word(version)
+    d.word(id)
+    d.end(at)
+    id
+}
+
+priv fn Display.global(mut d: Display, name: u32, interface: str, version: u32) {
+    match interface {
+        "wl_compositor" => d.ids.compositor = d.bind(name, interface, std.num.min(version, 4)),
+        "wl_shm" => d.ids.shm = d.bind(name, interface, 1),
+        "wl_output" => { let id = d.bind(name, interface, std.num.min(version, 2)); d.outputs.push((id, 1)) },
+        "wl_seat" => if d.ids.seat == 0 { d.ids.seat = d.bind(name, interface, std.num.min(version, 8)) },
+        "wl_data_device_manager" => d.boards[0].manager = d.bind(name, interface, std.num.min(version, 3)),
+        "zwp_primary_selection_device_manager_v1" => d.boards[1].manager = d.bind(name, interface, 1),
+        "zwp_pointer_gestures_v1" => d.ids.gestures = d.bind(name, interface, 1),
+        "xdg_activation_v1" => d.ids.activation = d.bind(name, interface, 1),
+        "xdg_wm_base" => d.ids.wm = d.bind(name, interface, std.num.min(version, 6)),
+        "zwp_linux_dmabuf_v1" => { d.offered.global = name; d.offered.version = version },
+        "wp_viewporter" => d.ids.viewporter = d.bind(name, interface, 1),
+        "wp_fractional_scale_manager_v1" => d.ids.fractions = d.bind(name, interface, 1),
+        "wp_cursor_shape_manager_v1" => d.ids.shapes = d.bind(name, interface, 1),
+        "zxdg_decoration_manager_v1" => d.ids.decorations = d.bind(name, interface, 1),
+        "zwp_text_input_manager_v3" => d.ids.inputs = d.bind(name, interface, 1),
+        "ext_background_effect_manager_v1" => d.ids.effects = d.bind(name, interface, 1),
+        "org_kde_kwin_blur_manager" => { d.ids.kde_blur = d.bind(name, interface, 1); d.can_blur = true },
+        _ => {},
+    }
+}
+
+// ---- windows
+
+/// Opens a window.
+pub fn Display.open(mut d: Display, with: Wanted) needs { strata.sys.Sys } {
+    // An id must be used before the next one is made.
+    let w = Win { number: with.number, surface: d.new_id(), xdg: 0, toplevel: 0, size: (0, 0) }
+    d.call(d.ids.compositor, 0, [w.surface])
+    if d.ids.viewporter != 0 && d.ids.fractions != 0 {
+        w.viewport = d.new_id()
+        d.call(d.ids.viewporter, 1, [w.viewport, w.surface])
+        w.fraction = d.new_id()
+        d.call(d.ids.fractions, 1, [w.fraction, w.surface])
+    }
+    w.xdg = d.new_id()
+    d.call(d.ids.wm, 2, [w.xdg, w.surface])
+    w.toplevel = d.new_id()
+    d.call(w.xdg, 1, [w.toplevel])
+    d.tell(w.toplevel, 2, with.title)
+    d.tell(w.toplevel, 3, with.app_id)
+    d.call(w.toplevel, 8, [signed(with.least_w), signed(with.least_h)])
+    // Opens maximized: on a tablet or phone there is nothing to gain from a small window.
+    if with.w == 0 { d.call(w.toplevel, 9, []) }
+    if d.ids.decorations != 0 {
+        w.decoration = d.new_id()
+        d.call(d.ids.decorations, 1, [w.decoration, w.toplevel])
+        d.call(w.decoration, 1, [1]) // the program draws its own bar
+    }
+    if !with.token.is_empty() { d.activate_surface(w.surface, with.token) }
+    d.call(w.surface, 6, [])
+    d.wins.push(move w)
+    d.flush()
+}
+
+priv fn Display.activate_surface(mut d: Display, surface: u32, token: str) {
+    if d.ids.activation == 0 { return }
+    let at = d.begin(d.ids.activation, 2)
+    d.string(token)
+    d.word(surface)
+    d.end(at)
+}
+/// Has a window come to the front, with what another program was given for that.
+pub fn Display.activate(mut d: Display, number: u32, token: str) { if d.at(number) is .Some(i) { d.activate_surface(d.wins[i].surface, token) } }
+
+/// Asks for what lets a program that is about to be started come to the front.
+pub fn Display.want_token(mut d: Display, number: u32, to: strata.ui.Id) {
+    let .Some(i) = d.at(number) else { return }
+    if d.ids.activation == 0 { d.news.push((number, .Token { to, text: "" })); return }
+    let t = d.new_id()
+    d.call(d.ids.activation, 1, [t])
+    if d.ids.seat != 0 && d.hand.serial != 0 { d.call(t, 0, [d.hand.serial, d.ids.seat]) }
+    d.call(t, 2, [d.wins[i].surface])
+    d.call(t, 3, [])
+    d.tokens.push((t, to))
+}
+
+pub fn Display.close(mut d: Display, number: u32) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    let .Some(i) = d.at(number) else { return }
+    let .Some(w) = d.wins.try_remove(i) else { return }
+    for b in w.buffers { d.drop_buffer(b) }
+    if w.effect != 0 { d.call(w.effect, if d.ids.effects != 0 { 0 } else { 2 }, []) }
+    if w.decoration != 0 { d.call(w.decoration, 0, []) }
+    if w.fraction != 0 { d.call(w.fraction, 0, []) }
+    if w.viewport != 0 { d.call(w.viewport, 0, []) }
+    d.call(w.toplevel, 0, [])
+    d.call(w.xdg, 0, [])
+    d.call(w.surface, 0, [])
+    d.flush()
+}
+/// Ends the connection.
+pub fn Display.hang_up(mut d: Display) needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.close(d.fd)
+    let _ = strata.sys.Sys.munmap(d.page, PAGE)
+    d.broken = true
+}
+
+fn Display.at(d: Display, number: u32) -> Option<u64> { for i in 0..d.wins.len() { if d.wins[i].number == number { return .Some(i) } }; .None }
+/// The window that a surface is of.
+fn Display.of(d: Display, surface: u32) -> Option<u64> { if surface != 0 { for i in 0..d.wins.len() { if d.wins[i].surface == surface { return .Some(i) } } }; .None }
+
+pub fn Display.state(d: Display, number: u32) -> strata.ui.Frame { match d.at(number) { .Some(i) => d.wins[i].state, .None => strata.ui.Frame {} } }
+
+pub fn Display.move_window(mut d: Display, number: u32) { if d.at(number) is .Some(i) { d.call(d.wins[i].toplevel, 5, [d.ids.seat, d.hand.press]) } }
+pub fn Display.resize_window(mut d: Display, number: u32, edge: strata.ui.Cursor) {
+    let n: u32 = match edge { .Top => 1, .Bottom => 2, .Left => 4, .TopLeft => 5, .BottomLeft => 6, .Right => 8, .TopRight => 9, .BottomRight => 10, _ => 0 }
+    if n != 0 { if d.at(number) is .Some(i) { d.call(d.wins[i].toplevel, 6, [d.ids.seat, d.hand.press, n]) } }
+}
+pub fn Display.minimize(mut d: Display, number: u32) { if d.at(number) is .Some(i) { d.call(d.wins[i].toplevel, 13, []) } }
+pub fn Display.toggle_maximized(mut d: Display, number: u32) { if d.at(number) is .Some(i) { d.call(d.wins[i].toplevel, if d.wins[i].state.maximized { 10 } else { 9 }, []) } }
+pub fn Display.toggle_fullscreen(mut d: Display, number: u32) { if d.at(number) is .Some(i) { if d.wins[i].state.fullscreen { d.call(d.wins[i].toplevel, 12, []) } else { d.call(d.wins[i].toplevel, 11, [0]) } } }
+/// The compositor's menu for the window.
+pub fn Display.window_menu(mut d: Display, number: u32, x: f64, y: f64) { if d.at(number) is .Some(i) { d.call(d.wins[i].toplevel, 4, [d.ids.seat, d.hand.press, signed(x.to_i32()), signed(y.to_i32())]) } }
+pub fn Display.title(mut d: Display, number: u32, title: str) { if d.at(number) is .Some(i) { d.tell(d.wins[i].toplevel, 2, title) } }
+
+// ---- what the compositor says
+
+priv fn Display.handle(mut d: Display, object: u32, op: u32, m: [u8]) needs { strata.sys.Sys } {
+    let i = d.ids
+    if object == 1 {
+        if op == 0 {
+            d.broken = true
+            d.error = string_at(m, 8).0
+        } else {
+            d.free.push(get(m, 0))
+        }
+    } else if object == i.registry {
+        if op == 0 {
+            let s = string_at(m, 4)
+            d.global(get(m, 0), s.0, get(m, s.1))
+        }
+    } else if object == i.sync {
+        d.synced = true
+        d.ids.sync = 0
+    } else if object == i.wm {
+        d.call(i.wm, 3, [get(m, 0)])
+    } else if object == i.seat {
+        if op == 0 { d.capabilities(get(m, 0)) }
+    } else if object == i.effects {
+        d.can_blur = get(m, 0) & 1 != 0
+    } else if d.input_news(object, op, m) || d.board_news(object, op, m) || d.window_news(object, op, m) {
+    } else if object == d.offered.feedback && object != 0 {
+        d.offer_event(op, m)
+    } else if object == d.offered.params && object != 0 {
+        d.offered.tried = if op == 0 { get(m, 0) } else { 0 }
+    } else {
+        for n in 0..d.outputs.len() {
+            if d.outputs[n].0 == object {
+                if op == 3 { d.outputs[n] = (object, int(m, 0)); for k in 0..d.wins.len() { d.whole_scale(k) } }
+                return
+            }
+        }
+        for n in 0..d.tokens.len() {
+            if d.tokens[n].0 == object {
+                let number = if d.wins.is_empty() { 0 } else { d.wins[0].number }
+                d.news.push((number, .Token { to: d.tokens[n].1, text: string_at(m, 0).0 }))
+                d.call(object, 4, [])
+                let _ = d.tokens.try_remove(n)
+                return
+            }
+        }
+    }
+}
+
+priv fn Display.window_news(mut d: Display, object: u32, op: u32, m: [u8]) -> bool {
+    for n in 0..d.wins.len() {
+        let number = d.wins[n].number
+        if object == d.wins[n].frame {
+            d.wins[n].frame = 0
+            d.news.push((number, .Shown))
+            return true
+        }
+        for k in 0..d.wins[n].buffers.len() { if d.wins[n].buffers[k].id == object { d.wins[n].buffers[k].busy = false; return true } }
+        if object == d.wins[n].toplevel {
+            if op == 0 {
+                d.wins[n].want_w = int(m, 0)
+                d.wins[n].want_h = int(m, 4)
+                let (on, hidden) = (false, false)
+                let s = strata.ui.Frame { server: d.wins[n].state.server }
+                for k in 0..get(m, 8).to_u64() / 4 {
+                    match get(m, 12 + k * 4) { 1 => s.maximized = true, 2 => s.fullscreen = true, 4 => on = true, 5 | 6 | 7 | 8 => s.tiled = true, 9 => hidden = true, _ => {} }
+                }
+                d.wins[n].state = s
+                if on != d.wins[n].active { d.wins[n].active = on; d.news.push((number, .In { input: .Active { on } })) }
+                if hidden != d.wins[n].hidden { d.wins[n].hidden = hidden; d.news.push((number, .Hidden { on: hidden })) }
+            } else if op == 1 { d.news.push((number, .Close)) }
+            return true
+        }
+        if object == d.wins[n].xdg {
+            d.call(object, 4, [get(m, 0)])
+            d.news.push((number, .Configure { w: d.wins[n].want_w.to_f64(), h: d.wins[n].want_h.to_f64() }))
+            return true
+        }
+        if object == d.wins[n].decoration { d.wins[n].state.server = get(m, 0) == 2; return true }
+        if object == d.wins[n].fraction { d.news.push((number, .Scale { scale: get(m, 0).to_f64() / 120.0 })); return true }
+        if object == d.wins[n].surface {
+            let screen = get(m, 0)
+            if op == 0 { d.wins[n].screens.push(screen) }
+            if op == 1 { d.wins[n].screens.retain { o => o != screen } }
+            d.whole_scale(n)
+            return true
+        }
+    }
+    false
+}
+
+/// Without fractional scales: the scale of the finest screen the window is on.
+priv fn Display.whole_scale(mut d: Display, n: u64) {
+    if d.wins[n].viewport != 0 { return }
+    let scale: i32 = 0
+    for o in d.outputs { if d.wins[n].screens.contains(o.0) { scale = std.num.max(scale, o.1) } }
+    if scale > 0 { d.news.push((d.wins[n].number, .Scale { scale: scale.to_f64() })) }
+}

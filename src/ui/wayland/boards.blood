@@ -1,0 +1,401 @@
+/// The clipboard, the last selection, and what is dragged. Board 0 is the clipboard and board 1 the
+/// last selection, which the middle button pastes; the two protocols say the same with other numbers.
+namespace strata.ui.wayland
+
+struct Board {
+    manager: u32 = 0,
+    device: u32 = 0,
+    /// What this program has copied, if that is what there is.
+    source: u32 = 0,
+    clips: Vec<strata.ui.Clip> = [],
+    /// What another one has.
+    offer: u32 = 0,
+}
+
+/// Something that another program has, or this one: for the compositor that makes no difference.
+struct Offer { id: u32, board: u64, kinds: Vec<str> = [], actions: u32 = 0, action: u32 = 0 }
+
+/// Contents on their way here through a pipe.
+struct Read {
+    fd: i32,
+    offer: u32,
+    window: u32,
+    to: strata.ui.Id,
+    marked: bool,
+    /// The kind; and whether this is only the mark that files were cut, with `kind` to follow.
+    kind: str,
+    marker: bool = false,
+    cut: bool = false,
+    /// Where it was dropped.
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    since: i64 = 0,
+    /// It was dropped, to be done this with.
+    drop: Option<strata.ui.Action> = .None,
+}
+/// Contents on their way to another program that takes its time.
+struct Write { fd: i32, bytes: std.bytes.Bytes, at: u64 = 0, since: i64 = 0 }
+
+/// What is dragged over one of the windows.
+struct Over {
+    offer: u32 = 0,
+    window: u32 = 0,
+    serial: u32 = 0,
+    /// What the window would take it as and do with it, and what the compositor was told.
+    told: str = "",
+    wish: strata.ui.Action = .None,
+    asked: u32 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+}
+
+/// What is dragged out of one of the windows.
+struct Dragged {
+    source: u32 = 0,
+    window: u32 = 0,
+    clips: Vec<strata.ui.Clip> = [],
+    icon: u32 = 0,
+    picture: u32 = 0,
+    action: strata.ui.Action = .None,
+    /// It was dropped on this program itself.
+    home: bool = false,
+}
+
+/// Other names for plain text, that older programs look for.
+priv const TEXTS: [str; 4] = ["UTF8_STRING", "text/plain", "STRING", "TEXT"]
+/// The most that is taken from another program.
+priv const MOST: u64 = 268435456
+priv const PATIENCE: i64 = 10000
+
+priv fn bits(a: strata.ui.Action) -> u32 { match a { .Copy | .Link => 1, .Move => 2, .Ask => 4, .None => 0 } }
+priv fn action_of(b: u32) -> strata.ui.Action { if b & 4 != 0 { .Ask } else if b & 2 != 0 { .Move } else if b & 1 != 0 { .Copy } else { .None } }
+
+fn Display.board_news(mut d: Display, object: u32, op: u32, m: [u8]) -> bool needs { strata.sys.Sys } {
+    if object == 0 { return false }
+    for n in 0u64..2 {
+        let less = n.to_u32()
+        if object == d.boards[n].device {
+            if op == 0 { d.offers.push(Offer { id: get(m, 0), board: n }) }
+            else if op == 5 - less * 4 {
+                d.boards[n].offer = get(m, 0)
+                d.drop_offers(n)
+                if n == 0 { d.tell_selection() }
+            } else if n == 0 { d.drag_news(op, m) }
+            return true
+        }
+        if object == d.boards[n].source {
+            if op == 1 - less { let fd = d.take_fd(); if send(d.boards[n].clips.view_of(), string_at(m, 0).0, fd) is .Some(w) { d.writes.push(w) } }
+            else if op == 2 - less {
+                d.call(object, 1, [])
+                d.boards[n].source = 0
+                d.boards[n].clips.clear()
+                if n == 0 { d.tell_selection() }
+            }
+            return true
+        }
+    }
+    if object == d.dragging.source {
+        match op {
+            1 => { let fd = d.take_fd(); if send(d.dragging.clips.view_of(), string_at(m, 0).0, fd) is .Some(w) { d.writes.push(w) } },
+            2 => d.dragged(.None),
+            4 => { let done = d.dragging.action; d.dragged(done) },
+            5 => if !d.dragging.home { d.dragging.action = action_of(get(m, 0)) },
+            _ => {},
+        }
+        return true
+    }
+    for n in 0..d.offers.len() {
+        if d.offers[n].id != object { continue }
+        if op == 0 { d.offers[n].kinds.push(string_at(m, 0).0.clone()) }
+        if op == 1 { d.offers[n].actions = get(m, 0) }
+        if op == 2 { d.offers[n].action = get(m, 0) }
+        return true
+    }
+    false
+}
+
+priv fn Display.kinds_of(d: Display, offer: u32) -> Vec<str> { for o in d.offers { if o.id == offer { return o.kinds.clone() } }; [] }
+
+priv fn Display.tell_selection(mut d: Display) {
+    let kinds = d.kinds_of(d.boards[0].offer)
+    let own = d.boards[0].source != 0
+    for w in d.wins { d.news.push((w.number, .Selection { kinds: kinds.clone(), own })) }
+}
+
+/// Gives back a board's offers that are over.
+priv fn Display.drop_offers(mut d: Display, board: u64) {
+    let i: u64 = 0
+    while i < d.offers.len() {
+        let id = d.offers[i].id
+        let used = id == d.boards[board].offer || id == d.over.offer
+        for r in d.reads { if r.offer == id { used = true } }
+        if d.offers[i].board == board && !used {
+            d.call(id, 2 - board.to_u32(), [])
+            let _ = d.offers.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+// ---- copying
+
+/// Offers everything that the clips are, on a new source of that manager.
+priv fn Display.source(mut d: Display, manager: u32, clips: Vec<strata.ui.Clip>) -> u32 {
+    let source = d.new_id()
+    d.call(manager, 0, [source])
+    for c in clips {
+        d.tell(source, 0, c.kind)
+        if c.kind == strata.ui.TEXT { for name in TEXTS { d.tell(source, 0, name) } }
+    }
+    source
+}
+
+/// Copies to the clipboard, or marks as the last selection.
+pub fn Display.put_copy(mut d: Display, move clips: Vec<strata.ui.Clip>, marked: bool) {
+    let n: u64 = if marked { 1 } else { 0 }
+    if d.boards[n].device == 0 { return }
+    if d.boards[n].source != 0 { d.call(d.boards[n].source, 1, []) }
+    d.boards[n].source = d.source(d.boards[n].manager, clips)
+    d.boards[n].clips = move clips
+    d.call(d.boards[n].device, 1 - n.to_u32(), [d.boards[n].source, d.hand.serial])
+}
+/// Empties the clipboard, if what is in it is from here.
+pub fn Display.uncopy(mut d: Display) {
+    if d.boards[0].source == 0 { return }
+    d.call(d.boards[0].device, 1, [0, d.hand.serial])
+}
+
+/// The clip that is a kind, and whether files among the others were cut.
+priv fn pick(clips: [strata.ui.Clip], kind: str) -> Option<strata.ui.Clip> {
+    let cut = false
+    for c in clips { if c.kind == strata.ui.KDE_CUT && c.bytes.len() > 0 && c.bytes.byte(0) == '1' { cut = true } }
+    let name = kind.clone()
+    for t in TEXTS { if t == kind { name = strata.ui.TEXT.clone() } }
+    for c in clips { if c.kind == name { return .Some(strata.ui.Clip { to: strata.ui.NOBODY, kind: c.kind.clone(), bytes: c.bytes.clone(), cut }) } }
+    .None
+}
+
+/// Gives another program what it asked for; what the pipe does not take at once waits.
+priv fn send(clips: [strata.ui.Clip], kind: str, fd: i32) -> Option<Write> needs { strata.sys.Sys } {
+    if fd < 0 { return .None }
+    let _ = strata.sys.Sys.fcntl(fd, 4, 1 | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => 0i32 }
+    let .Some(c) = pick(clips, kind) else { let _ = strata.sys.Sys.close(fd); return .None }
+    let w = Write { fd, bytes: c.bytes.clone() }
+    if w.go() { .None } else { .Some(w) }
+}
+/// Writes as much as goes; true when it is over.
+priv fn Write.go(mut w: Write) -> bool needs { strata.sys.Sys } {
+    while w.at < w.bytes.len() {
+        let end = std.num.min(w.at + 65536, w.bytes.len())
+        let n = strata.sys.Sys.write(w.fd, w.bytes.view_of()[w.at..end]) catch { std.os.Errno { code } => { if code == strata.sys.EAGAIN { return false }; if code == strata.sys.EINTR { 0i64 } else { -1i64 } } }
+        if n < 0 { break }
+        w.at += n.to_u64()
+    }
+    let _ = strata.sys.Sys.close(w.fd)
+    true
+}
+
+// ---- pasting
+
+/// Asks for the clipboard, or the last selection, as the first of `kinds` that it has. It comes as
+/// news; an empty one of no kind when there is nothing.
+pub fn Display.paste(mut d: Display, window: u32, to: strata.ui.Id, kinds: Vec<str>, marked: bool, now: i64) needs { strata.sys.Sys } {
+    let n: u64 = if marked { 1 } else { 0 }
+    let have: Vec<str> = []
+    if d.boards[n].source != 0 { for c in d.boards[n].clips { have.push(c.kind.clone()); if c.kind == strata.ui.TEXT { for t in TEXTS { have.push(t.clone()) } } } } else { have = d.kinds_of(d.boards[n].offer) }
+    let kind = strata.ui.best_kind(kinds, have)
+    let own = d.boards[n].source != 0
+    if own || kind.is_empty() {
+        let c = pick(d.boards[n].clips.view_of(), kind) ?? strata.ui.Clip { to, kind: "", bytes: std.bytes.Bytes.new() }
+        d.hand_over(window, to, marked, c)
+        return
+    }
+    let r = Read { fd: -1, offer: d.boards[n].offer, window, to, marked, kind, since: now }
+    d.fetch(move r, have.contains(strata.ui.KDE_CUT))
+}
+priv fn Display.hand_over(mut d: Display, window: u32, to: strata.ui.Id, marked: bool, move c: strata.ui.Clip) {
+    let out = c
+    out.to = to
+    out.marked = marked
+    d.news.push((window, .In { input: .Paste { clip: move out } }))
+}
+
+/// Opens the pipe. A list of files has beside it whether they were cut, in KDE's way: that first.
+priv fn Display.fetch(mut d: Display, move one: Read, marks: bool) needs { strata.sys.Sys } {
+    let r = one
+    r.marker = marks && r.kind == strata.ui.URI_LIST && !r.marker
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.socketpair(1, 1 | strata.sys.O_CLOEXEC, 0, mut ends) catch { std.os.Errno { .. } => return }
+    let _ = strata.sys.Sys.fcntl(ends.first, 4, 2 | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => 0i32 }
+    let board: u32 = if r.marked { 1 } else { 0 }
+    let at = d.begin(r.offer, 1 - board)
+    d.string(if r.marker { strata.ui.KDE_CUT } else { r.kind })
+    d.end(at)
+    d.send_with(at, ends.second)
+    let _ = strata.sys.Sys.close(ends.second)
+    r.fd = ends.first
+    d.reads.push(move r)
+}
+
+/// What to wait for besides the connection itself.
+pub fn Display.fds(d: Display) -> Vec<i32> { let out: Vec<i32> = [d.fd]; for r in d.reads { out.push(r.fd) }; out }
+/// When `work` has something to do though nothing comes.
+pub fn Display.due(d: Display) -> i64 {
+    let at = d.rests()
+    for w in d.writes { at = std.num.min(at, w.since + 8) }
+    for r in d.reads { at = std.num.min(at, r.since + PATIENCE) }
+    at
+}
+
+/// Moves what is copied from or to other programs on.
+pub fn Display.work(mut d: Display, ready: Vec<i32>, now: i64) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    if !d.writes.is_empty() {
+        for one in move std.mem.take(mut d.writes) {
+            let w = one
+            w.since = now
+            if !w.go() { d.writes.push(move w) }
+        }
+    }
+    if !d.reads.is_empty() {
+        for one in move std.mem.take(mut d.reads) {
+            let r = one
+            let over = false
+            if ready.contains(r.fd) {
+                let part: Vec<u8> = Vec.filled(65536, 0)
+                while !over {
+                    let n = strata.sys.Sys.read(r.fd, mut part) catch { std.os.Errno { code } => { if code == strata.sys.EAGAIN { break }; if code == strata.sys.EINTR { continue }; 0i64 } }
+                    if n <= 0 { over = true } else { r.bytes.push_bytes(part.view_of()[0..n.to_u64()]); r.since = now }
+                    if r.bytes.len() > MOST { r.bytes.clear(); over = true }
+                }
+            } else if now >= r.since + PATIENCE { over = true }
+            if !over { d.reads.push(move r); continue }
+            let _ = strata.sys.Sys.close(r.fd)
+            if r.marker {
+                r.cut = r.bytes.len() > 0 && r.bytes.byte(0) == '1'
+                r.bytes.clear()
+                r.since = now
+                d.fetch(move r, true)
+                continue
+            }
+            let c = strata.ui.Clip { to: r.to, kind: r.kind.clone(), bytes: r.bytes.clone(), marked: r.marked, cut: r.cut }
+            if r.drop is .Some(action) {
+                d.finish(r.offer)
+                d.news.push((r.window, .In { input: .Drop { clip: move c, action, x: r.x, y: r.y } }))
+            } else { d.news.push((r.window, .In { input: .Paste { clip: move c } })); d.drop_offers(if r.marked { 1 } else { 0 }) }
+        }
+    }
+    if now >= d.rests() { d.rest(now) }
+}
+
+// ---- things dragged over a window
+
+priv fn Display.drag_news(mut d: Display, op: u32, m: [u8]) needs { strata.sys.Sys } {
+    if op == 1 {
+        let number = match d.of(get(m, 4)) { .Some(i) => d.wins[i].number, .None => 0 }
+        d.over = Over { offer: get(m, 16), window: number, serial: get(m, 0), x: fixed(m, 8), y: fixed(m, 12) }
+        let own = d.dragging.source != 0
+        if number != 0 && (d.over.offer != 0 || own) {
+            d.news.push((number, .In { input: .DragEnter { kinds: d.kinds_of(d.over.offer), own } }))
+            d.news.push((number, .In { input: .DragMove { x: fixed(m, 8), y: fixed(m, 12), action: .None } }))
+        }
+    } else if op == 3 {
+        if d.over.window == 0 { return }
+        d.over.x = fixed(m, 4)
+        d.over.y = fixed(m, 8)
+        let action = strata.ui.Action.None
+        for o in d.offers { if o.id == d.over.offer { action = action_of(o.action) } }
+        d.news.push((d.over.window, .In { input: .DragMove { x: fixed(m, 4), y: fixed(m, 8), action } }))
+    } else if op == 2 {
+        if d.over.window != 0 { d.news.push((d.over.window, .In { input: .DragLeave })) }
+        d.over = Over {}
+        d.drop_offers(0)
+    } else if op == 4 { d.fall() }
+}
+
+/// What the part under the pointer would take it as, and do with it. No kinds: nothing.
+pub fn Display.accept(mut d: Display, window: u32, kinds: Vec<str>, action: strata.ui.Action) {
+    if d.over.window != window || d.over.offer == 0 { return }
+    let kind = if kinds.is_empty() || action == .None { "" } else { strata.ui.best_kind(kinds, d.kinds_of(d.over.offer)) }
+    d.over.wish = action
+    if kind != d.over.told {
+        d.over.told = kind.clone()
+        let at = d.begin(d.over.offer, 0)
+        d.word(d.over.serial)
+        if kind.is_empty() { d.word(0) } else { d.string(kind) }
+        d.end(at)
+    }
+    let want = if kind.is_empty() { 0 } else { bits(action) }
+    if want != d.over.asked && d.boards[0].manager != 0 {
+        d.over.asked = want
+        // Copying is always better than nothing.
+        d.call(d.over.offer, 4, [if want == 0 { 0 } else if want == 4 { 7 } else { want | 1 }, want])
+    }
+}
+
+/// It was let go over a window.
+priv fn Display.fall(mut d: Display) needs { strata.sys.Sys } {
+    let over = std.mem.replace(mut d.over, Over {})
+    if over.window == 0 { return }
+    d.news.push((over.window, .In { input: .DragLeave }))
+    if over.told.is_empty() || over.offer == 0 { d.drop_offers(0); return }
+    if d.dragging.source != 0 {
+        // From here to here: nothing has to travel, and links are possible.
+        if pick(d.dragging.clips.view_of(), over.told) is .Some(c) { d.news.push((over.window, .In { input: .Drop { clip: move c, action: over.wish, x: over.x, y: over.y } })) }
+        d.dragging.home = true
+        d.dragging.action = over.wish
+        d.finish(over.offer)
+        return
+    }
+    let action = strata.ui.Action.None
+    for o in d.offers { if o.id == over.offer { action = action_of(o.action) } }
+    if action == .None { action = .Copy }
+    let r = Read { fd: -1, offer: over.offer, window: over.window, to: strata.ui.NOBODY, marked: false, kind: over.told.clone(), since: strata.sys.now_ms(), drop: .Some(action), x: over.x, y: over.y }
+    d.fetch(move r, d.kinds_of(over.offer).contains(strata.ui.KDE_CUT))
+}
+
+/// Tells the program it came from that all is done.
+priv fn Display.finish(mut d: Display, offer: u32) {
+    for o in d.offers {
+        if o.id != offer { continue }
+        if o.action == 4 { d.call(offer, 4, [1, 1]) }
+        if o.action != 0 { d.call(offer, 3, []) }
+    }
+    d.drop_offers(0)
+}
+
+// ---- things dragged out of a window
+
+/// Starts to drag. `picture` is what follows the pointer: its buffer is `shared` memory of w by h,
+/// with the pointer at (x, y) in it.
+pub fn Display.drag(mut d: Display, window: u32, move clips: Vec<strata.ui.Clip>, actions: Vec<strata.ui.Action>, picture: Picture) needs { strata.sys.Sys } {
+    let .Some(i) = d.at(window) else { return }
+    if d.boards[0].device == 0 || d.dragging.source != 0 { return }
+    let source = d.source(d.boards[0].manager, clips)
+    let mask: u32 = 0
+    for a in actions { mask |= bits(a) }
+    d.call(source, 2, [if mask == 0 { 1 } else { mask }])
+    let icon: u32 = 0
+    if picture.id != 0 { icon = d.new_id(); d.call(d.ids.compositor, 0, [icon]) }
+    d.call(d.boards[0].device, 0, [source, d.wins[i].surface, icon, d.hand.press])
+    if icon != 0 {
+        d.call(icon, 8, [picture.scale.to_u32()])
+        d.call(icon, 1, [picture.id, signed(0 - picture.x), signed(0 - picture.y)])
+        d.call(icon, 9, [0, 0, 4096, 4096])
+        d.call(icon, 6, [])
+    }
+    d.dragging = Dragged { source, window, clips: move clips, icon, picture: picture.id }
+}
+/// A picture for `drag`.
+@derive(Copy)
+pub struct Picture { pub id: u32 = 0, pub addr: u64 = 0, pub bytes: u64 = 0, pub x: i32 = 0, pub y: i32 = 0, pub scale: i32 = 1 }
+/// Memory for one; `shown` when it is drawn.
+pub fn Display.picture(mut d: Display, w: i32, h: i32) -> Picture needs { strata.sys.Sys } { let b = d.shared(w, h, 0); Picture { id: b.id, addr: b.addr, bytes: b.bytes } }
+
+/// The drag is over.
+priv fn Display.dragged(mut d: Display, action: strata.ui.Action) {
+    let g = std.mem.replace(mut d.dragging, Dragged {})
+    d.call(g.source, 1, [])
+    if g.icon != 0 { d.call(g.icon, 0, []) }
+    if g.picture != 0 { d.call(g.picture, 0, []) }
+    d.news.push((g.window, .In { input: .Dragged { action } }))
+}

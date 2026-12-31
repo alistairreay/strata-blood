@@ -1,0 +1,319 @@
+/// Pictures of windows: buffers of shared memory, or of the graphics processor.
+namespace strata.ui.wayland
+
+struct Buffer {
+    id: u32,
+    addr: u64,
+    bytes: u64,
+    w: i32,
+    h: i32,
+    busy: bool,
+    /// What it shows, as the canvas hashed it.
+    seen: Vec<u32>,
+    /// Pixels have an alpha.
+    clear: bool = false,
+    /// The graphics processor's, if that draws it; `addr` is 0 then.
+    target: strata.ui.gpu.Target = strata.ui.gpu.Target {},
+}
+
+/// What the compositor says about buffers of the graphics processor.
+struct Offered {
+    /// The global's name and version; 0 when there is none.
+    global: u32 = 0,
+    version: u32 = 0,
+    manager: u32 = 0,
+    feedback: u32 = 0,
+    params: u32 = 0,
+    /// The buffer that was tried; 0 when the compositor refused it.
+    tried: u32 = 0,
+    device: u64 = 0,
+    /// Formats and their modifiers, by the numbers the compositor uses.
+    table: Vec<(u32, u64)> = [],
+    modifiers: Vec<u64> = [],
+}
+
+/// Has the graphics processor draw the window from now on. Answers why not when that can't be:
+/// the software goes on then.
+pub fn Display.use_gpu(mut d: Display) -> str needs { strata.sys.Sys, strata.ui.shaping.Native, strata.ui.gpu.Gl } {
+    // Version 4 says which device to use.
+    if d.offered.version < 4 { return "the compositor does not take its buffers" }
+    d.offered.manager = d.bind(d.offered.global, "zwp_linux_dmabuf_v1", 4)
+    d.offered.feedback = d.new_id()
+    d.call(d.offered.manager, 2, [d.offered.feedback])
+    d.settle()
+    if d.offered.feedback != 0 { d.call(d.offered.feedback, 0, []) }
+    d.offered.feedback = 0
+    d.offered.table = []
+    if d.broken || d.offered.modifiers.is_empty() { return "the compositor does not say which buffers it takes" }
+    let fd = strata.ui.gpu.render_node(d.offered.device)
+    if fd < 0 { return "the graphics device can't be opened" }
+    match strata.ui.gpu.open(fd, d.offered.modifiers) {
+        .Err(why) => return why,
+        .Ok(gpu) => {
+            // A buffer the compositor can't take would cost the window, so one is tried first.
+            let g = gpu
+            let planes: Vec<strata.ui.gpu.Plane> = []
+            let modifier: u64 = 0
+            let .Some(t) = g.target(64, 64, mut planes, mut modifier) else { g.close(); return "the driver has no memory the compositor can read" }
+            d.offered.params = d.describe(planes, modifier)
+            d.call(d.offered.params, 2, [64, 64, strata.ui.gpu.FORMAT, 0])
+            d.settle()
+            d.call(d.offered.params, 0, [])
+            d.offered.params = 0
+            g.drop(t)
+            if d.offered.tried == 0 { g.close(); return "the compositor refuses the driver's buffers" }
+            d.call(d.offered.tried, 0, [])
+            d.gpu = .Some(g)
+        },
+    }
+    ""
+}
+
+/// What draws the windows, if not the software.
+pub fn Display.renderer(d: Display) -> str { match d.gpu { .Some(g) => g.renderer.clone(), .None => "" } }
+
+/// zwp_linux_dmabuf_feedback_v1.
+fn Display.offer_event(mut d: Display, op: u32, m: [u8]) needs { strata.sys.Sys } {
+    if op == 1 {
+        let fd = d.take_fd()
+        let bytes = get(m, 0).to_u64()
+        let at = strata.sys.Sys.mmap(0, bytes, 1, 2, fd, 0)
+        let _ = strata.sys.Sys.close(fd)
+        if at == ~0u64 { return }
+        let copy = std.bytes.Bytes.new()
+        copy.resize(bytes, 0)
+        let _ = strata.sys.Sys.copy_from(mut copy.slice_mut(0, bytes), at, bytes)
+        let _ = strata.sys.Sys.munmap(at, bytes)
+        d.offered.table = []
+        for n in 0..bytes / 16 { d.offered.table.push((get(copy.view_of(), n * 16), get64(copy.view_of(), n * 16 + 8))) }
+    } else if op == 2 && m.len() >= 12 {
+        d.offered.device = get64(m, 4)
+    } else if op == 5 {
+        for n in 0..get(m, 0).to_u64() / 2 {
+            let i = m[4 + n * 2].to_u64() | m[5 + n * 2].to_u64() << 8
+            if i >= d.offered.table.len() { continue }
+            let (format, modifier) = d.offered.table[i]
+            if format == strata.ui.gpu.FORMAT && !d.offered.modifiers.contains(modifier) { d.offered.modifiers.push(modifier) }
+        }
+    }
+}
+
+/// Tells the compositor what memory a buffer is made of, and closes the descriptors. Answers the
+/// zwp_linux_buffer_params_v1 that knows it.
+fn Display.describe(mut d: Display, planes: Vec<strata.ui.gpu.Plane>, modifier: u64) -> u32 needs { strata.sys.Sys } {
+    let params = d.new_id()
+    d.call(d.offered.manager, 1, [params])
+    for n in 0..planes.len() {
+        let p = planes[n]
+        let at = d.begin(params, 1)
+        for v in [n.to_u32(), p.offset, p.stride, (modifier >> 32).to_u32(), (modifier & 0xffff_ffff).to_u32()] { d.word(v) }
+        d.end(at)
+        d.send_with(at, p.fd)
+    }
+    strata.ui.gpu.shut(planes)
+    params
+}
+
+/// A buffer for the graphics processor to draw into; its id is 0 when there is no memory.
+fn Display.gpu_buffer(mut d: Display, mut g: strata.ui.gpu.Gpu, wide: i32, high: i32) -> Buffer needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    let b = Buffer { id: 0, addr: 0, bytes: 0, w: wide, h: high, busy: false, seen: [] }
+    let planes: Vec<strata.ui.gpu.Plane> = []
+    let modifier: u64 = 0
+    let .Some(t) = g.target(wide, high, mut planes, mut modifier) else { return b }
+    b.target = t
+    let params = d.describe(planes, modifier)
+    b.id = d.new_id()
+    d.call(params, 3, [b.id, wide.to_u32(), high.to_u32(), strata.ui.gpu.FORMAT, 0])
+    d.call(params, 0, [])
+    b
+}
+
+// ---- pixels
+
+/// A shared buffer and its mapping. The format is 0 for ARGB, 1 for XRGB.
+fn Display.shared(mut d: Display, wide: i32, high: i32, format: u32) -> Buffer needs { strata.sys.Sys } {
+    let bytes = (wide * high * 4).to_u64()
+    let b = Buffer { id: 0, addr: 0, bytes, w: wide, h: high, busy: false, seen: [] }
+    let fd = strata.sys.Sys.memfd_create("strata\0", 1) catch { std.os.Errno { .. } => return b }
+    let _ = strata.sys.Sys.ftruncate(fd, bytes.to_i64()) catch { std.os.Errno { .. } => 0i32 }
+    let addr = strata.sys.Sys.mmap(0, bytes, 3, 1, fd, 0)
+    if addr != ~0u64 {
+        let pool = d.new_id()
+        let at = d.begin(d.ids.shm, 0)
+        d.word(pool)
+        d.word(bytes.to_u32())
+        d.end(at)
+        d.send_with(at, fd)
+        b.id = d.new_id()
+        d.call(pool, 0, [b.id, 0, wide.to_u32(), high.to_u32(), wide.to_u32() * 4, format])
+        d.call(pool, 1, [])
+        b.addr = addr
+    }
+    let _ = strata.sys.Sys.close(fd)
+    b
+}
+
+/// A picture of a window: how large that is in interface pixels, and whether what lies behind it
+/// shows, blurred or not.
+@derive(Copy)
+pub struct Showing { pub w: f64, pub h: f64, pub clear: bool, pub blur: bool, pub now: i64 }
+
+/// Shows what the canvas holds in a window, if it differs from what is shown there. Answers whether
+/// it did.
+pub fn Display.present(mut d: Display, number: u32, mut c: strata.ui.canvas.Canvas, how: Showing) -> bool needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    let .Some(n) = d.at(number) else { return false }
+    let surface = d.wins[n].surface
+    let size = (how.w.to_i32(), how.h.to_i32())
+    if d.wins[n].solid == how.clear || d.wins[n].size != size && !how.clear {
+        // The compositor need not draw what lies behind.
+        d.wins[n].solid = !how.clear
+        if how.clear { d.call(surface, 4, [0]) } else {
+            let all = d.region(size.0, size.1)
+            d.call(surface, 4, [all])
+            d.call(all, 0, [])
+        }
+    }
+    let blur = how.clear && how.blur && d.can_blur
+    if d.wins[n].blurred != blur || blur && d.wins[n].size != size { d.blur(n, blur, size) }
+    d.wins[n].size = size
+    // Buffers of another size, or another kind, go.
+    let gone: Vec<Buffer> = []
+    let kept: Vec<Buffer> = []
+    let hard = d.gpu.is_some() && !how.clear
+    for b in move std.mem.take(mut d.wins[n].buffers) {
+        if !b.busy && (b.w != c.w || b.h != c.h || b.clear != how.clear || (b.addr == 0) != hard) { gone.push(b) } else { kept.push(b) }
+    }
+    d.wins[n].buffers = move kept
+    for b in gone { d.drop_buffer(b) }
+
+    c.clear = how.clear
+    let had = std.mem.replace(mut c.shown, std.mem.take(mut d.wins[n].shown))
+    let damage: Vec<strata.ui.canvas.Area> = []
+    let id: u32 = 0
+    if hard {
+        let gpu = std.mem.replace(mut d.gpu, .None)
+        if gpu is .Some(one) {
+            let g = one
+            let at = d.idle(n, c, true, false)
+            if at.is_none() {
+                let b = d.gpu_buffer(mut g, c.w, c.h)
+                if b.id != 0 { d.wins[n].buffers.push(b); at = .Some(d.wins[n].buffers.len() - 1) }
+            }
+            if at is .Some(k) {
+                damage = c.changes()
+                if !damage.is_empty() { g.paint(c, d.wins[n].buffers[k].target) }
+                d.wins[n].buffers[k].busy = !damage.is_empty()
+                id = d.wins[n].buffers[k].id
+                d.gpu = .Some(g)
+            } else {
+                // It has no memory left: the software takes over.
+                g.close()
+                c.repaint()
+            }
+        }
+    }
+    if id == 0 {
+        let at = d.idle(n, c, false, how.clear)
+        if at.is_none() {
+            let b = d.shared(c.w, c.h, if how.clear { 0 } else { 1 })
+            b.clear = how.clear
+            if b.addr != 0 { d.wins[n].buffers.push(b); at = .Some(d.wins[n].buffers.len() - 1) }
+        }
+        if at is .Some(k) {
+            damage = c.render(mut d.wins[n].buffers[k].seen, d.wins[n].buffers[k].addr)
+            d.wins[n].buffers[k].busy = !damage.is_empty()
+            id = d.wins[n].buffers[k].id
+        }
+    }
+    d.wins[n].shown = std.mem.replace(mut c.shown, move had)
+    if id == 0 || damage.is_empty() { return false }
+    d.wins[n].painted = how.now
+    d.call(surface, 1, [id, 0, 0])
+    for a in damage { d.call(surface, 9, [signed(a.x0), signed(a.y0), signed(a.x1 - a.x0), signed(a.y1 - a.y0)]) }
+    if d.wins[n].viewport != 0 { d.call(d.wins[n].viewport, 2, [signed(size.0), signed(size.1)]) } else { d.call(surface, 8, [signed(c.scale.to_i32())]) }
+    d.wins[n].frame = d.new_id()
+    d.call(surface, 3, [d.wins[n].frame])
+    d.call(surface, 6, [])
+    true
+}
+
+/// Has a window drawn anew, whatever was there.
+pub fn Display.repaint(mut d: Display, number: u32) { if d.at(number) is .Some(i) { d.wins[i].shown.clear() } }
+
+/// Whether the compositor scales in fractions; without that only whole scales work.
+pub fn Display.fractional(d: Display, number: u32) -> bool { match d.at(number) { .Some(i) => d.wins[i].viewport != 0, .None => false } }
+
+/// A buffer of the canvas's size that the compositor is done with.
+priv fn Display.idle(d: Display, n: u64, c: strata.ui.canvas.Canvas, hard: bool, clear: bool) -> Option<u64> {
+    for i in 0..d.wins[n].buffers.len() {
+        let b: view Buffer = d.wins[n].buffers[i]
+        if !b.busy && b.w == c.w && b.h == c.h && b.clear == clear && (b.addr == 0) == hard { return .Some(i) }
+    }
+    .None
+}
+
+fn Display.drop_buffer(mut d: Display, b: Buffer) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    d.call(b.id, 0, [])
+    if b.addr != 0 { let _ = strata.sys.Sys.munmap(b.addr, b.bytes) } else if d.gpu is .Some(g) { g.drop(b.target) }
+}
+
+/// How long a window must stand still before it gives back the memory it needs only while it moves.
+priv const REST: i64 = 2000
+/// When `rest` has something to do.
+pub fn Display.rests(d: Display) -> i64 {
+    let at = std.i64.MAX
+    for w in d.wins { if w.buffers.len() > 1 { at = std.num.min(at, w.painted + REST) } }
+    at
+}
+/// Gives back buffers that no one looks at.
+pub fn Display.rest(mut d: Display, now: i64) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    for n in 0..d.wins.len() {
+        if d.wins[n].buffers.len() < 2 || now < d.wins[n].painted + REST { continue }
+        d.wins[n].painted = now
+        // The one drawn last knows the most, and is the one that can still be busy.
+        let newest: u64 = 0
+        let best: u64 = 0
+        for i in 0..d.wins[n].buffers.len() {
+            let same: u64 = 0
+            let b: view Buffer = d.wins[n].buffers[i]
+            if b.seen.len() == d.wins[n].shown.len() { for k in 0..b.seen.len() { if b.seen[k] == d.wins[n].shown[k] { same += 1 } } }
+            if same >= best { best = same; newest = i }
+        }
+        let gone: Vec<Buffer> = []
+        let kept: Vec<Buffer> = []
+        let i: u64 = 0
+        for b in move std.mem.take(mut d.wins[n].buffers) { if i != newest && !b.busy { gone.push(b) } else { kept.push(b) }; i += 1 }
+        d.wins[n].buffers = move kept
+        for b in gone { d.drop_buffer(b) }
+    }
+}
+
+/// A region of that size; whoever asks destroys it.
+priv fn Display.region(mut d: Display, w: i32, h: i32) -> u32 {
+    let r = d.new_id()
+    d.call(d.ids.compositor, 1, [r])
+    d.call(r, 1, [0, 0, signed(w), signed(h)])
+    r
+}
+
+priv fn Display.blur(mut d: Display, n: u64, on: bool, size: (i32, i32)) {
+    d.wins[n].blurred = on
+    let surface = d.wins[n].surface
+    let common = d.ids.effects != 0
+    if !on {
+        if common { d.call(d.wins[n].effect, 1, [0]) } else {
+            d.call(d.ids.kde_blur, 1, [surface])
+            d.call(d.wins[n].effect, 2, [])
+            d.wins[n].effect = 0
+        }
+        return
+    }
+    if d.wins[n].effect == 0 {
+        d.wins[n].effect = d.new_id()
+        if common { d.call(d.ids.effects, 1, [d.wins[n].effect, surface]) } else { d.call(d.ids.kde_blur, 0, [d.wins[n].effect, surface]) }
+    }
+    let all = d.region(size.0, size.1)
+    d.call(d.wins[n].effect, 1, [all])
+    if !common { d.call(d.wins[n].effect, 0, []) }
+    d.call(all, 0, [])
+}

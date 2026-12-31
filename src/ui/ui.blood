@@ -28,15 +28,17 @@ pub fn Id.at(i: Id, n: u64) -> Id { let h = stir(i.n ^ 0x2545f491, n + 1); Id { 
 
 // ---- what the user does
 
-/// What comes from the window system, in the window's own pixels.
+/// What comes from the window system, in the window's own pixels. `time` is when it happened, in ms
+/// of a clock of the window system's own that starts over after 49 days: only differences mean
+/// something.
 pub enum Input {
-    Motion { x: f64, y: f64 },
+    Motion { x: f64, y: f64, time: u32 },
     Leave,
     /// 0 is the left button, 1 the right one, 2 the middle one; 3 and 4 are the keys Back and Forward.
     Button { n: u32, down: bool },
     /// Pixels, or turns of a wheel. `stop`: the fingers left the touchpad.
-    Wheel { dx: f64, dy: f64, turns: bool, stop: bool },
-    Finger { x: f64, y: f64, phase: Phase },
+    Wheel { dx: f64, dy: f64, turns: bool, stop: bool, time: u32 },
+    Finger { x: f64, y: f64, phase: Phase, time: u32 },
     Pinch { by: f64 },
     Key { stroke: Stroke },
     /// From an input method, or a compose sequence: `before` and `after` are bytes around the cursor
@@ -44,10 +46,13 @@ pub enum Input {
     Text { text: str, before: u32, after: u32 },
     Preedit { text: str, cursor: i32 },
     Paste { clip: Clip },
-    /// Something is dragged over the window: from another one, or this one.
-    DragOver { x: f64, y: f64, kinds: Vec<str>, action: Action, own: bool },
+    /// Modifiers went down or up.
+    Mods { mods: u32 },
+    /// Something is dragged over the window: by another program, or this one.
+    DragEnter { kinds: Vec<str>, own: bool },
+    DragMove { x: f64, y: f64, action: Action },
     DragLeave,
-    Drop { clip: Clip, action: Action },
+    Drop { clip: Clip, action: Action, x: f64, y: f64 },
     /// What was dragged from here has been dropped, or not.
     Dragged { action: Action },
     Active { on: bool },
@@ -60,7 +65,7 @@ pub enum Phase { Down, Move, Up, Cancel }
 pub enum Action { None, Copy, Move, Link, Ask }
 
 /// Contents of the clipboard, or of a drop.
-pub struct Clip { pub to: Id, pub kind: str, pub bytes: std.bytes.Bytes, pub marked: bool = false }
+pub struct Clip { pub to: Id, pub kind: str, pub bytes: std.bytes.Bytes, pub marked: bool = false, pub cut: bool = false }
 pub fn Clip.text(c: Clip) -> str { std.text.from_utf8_lossy(c.bytes.view_of()) }
 
 /// What the user does to an area.
@@ -135,6 +140,11 @@ pub enum Ask {
     /// The window's own menu.
     WindowMenu { x: f64, y: f64 },
     Title { text: str },
+    /// What lets the window of a program that is about to be started come to the front: it comes as
+    /// `ui.token(id)`, for XDG_ACTIVATION_TOKEN.
+    Token { to: Id },
+    /// Forgets what was copied here.
+    Uncopy,
 }
 
 /// Something dragged out of the window: what it is as each of several kinds, what may be done with
@@ -187,6 +197,7 @@ struct Win {
     click_id: Id = NOBODY,
     finger: Fingers = Fingers {},
     wheel: Wheel = Wheel {},
+    track: Track = Track {},
     grab: f64 = 0.0,
     // Keys.
     stroke: Option<Stroke> = .None,
@@ -217,7 +228,11 @@ struct Win {
     stale: bool = false,
     clip: Option<Clip> = .None,
     drag: Option<Dragging> = .None,
+    /// What the part under the pointer would take what is dragged as, and do with it.
+    takes: Option<(Vec<str>, Action)> = .None,
     dropped: Option<(Clip, Action)> = .None,
+    /// Where the pointer is while a pass goes by the place of a drop.
+    back: Option<(f64, f64, bool)> = .None,
     dragged: Option<Action> = .None,
     pinch: f64 = 1.0,
     typing: Option<Typing> = .None,
@@ -240,7 +255,7 @@ priv const NEVER: i64 = 0x7fff_ffff_ffff_ffff
 @derive(Copy)
 struct Fingers { on: bool = false, since: i64 = 0, scrolls: bool = false, pressed: bool = false, x: f64 = 0.0, y: f64 = 0.0 }
 
-struct Dragging { x: f64, y: f64, kinds: Vec<str>, action: Action, own: bool }
+struct Dragging { kinds: Vec<str>, action: Action, own: bool }
 priv fn nothing() -> (u32, u32) { (0, 0) }
 struct Tip { id: Id, box: Box, text: str = "", since: i64 = 0, wait: i64 = 0, keep: bool = false, gone: bool = false }
 
@@ -252,6 +267,9 @@ pub struct Ui {
     pub w: f64 = 0.0,
     pub h: f64 = 0.0,
     pub now: i64 = 0,
+    /// The same, but as even as the screen's pictures come: what moves goes by this.
+    pub tick: f64 = 0.0,
+    nudge: f64 = 0.0,
     /// Nothing moves by itself: the user, or the desktop, wants less motion.
     pub still: bool = false,
     pub asks: Vec<Ask> = [],
@@ -260,6 +278,10 @@ pub struct Ui {
     /// What the window system made of the window.
     pub window: Frame = Frame {},
     pub nodes: Vec<Node> = [],
+    /// As what kinds the clipboard can be pasted, and whether it was filled by this program.
+    pub clip_kinds: Vec<str> = [],
+    pub clip_own: bool = false,
+    tokens: Vec<(Id, str)> = [],
     win: Win,
     wins: Vec<Win> = [],
     layer: u32 = 0,
@@ -309,7 +331,7 @@ pub fn Ui.wants(mut ui: Ui, window: u32, now: i64) -> bool {
     if quiet { for i in ui.win.queue { if !(i is .Motion { .. }) { quiet = false; break } } }
     if !quiet { return true }
     let (x, y) = (ui.win.x, ui.win.y)
-    if ui.win.queue[ui.win.queue.len() - 1] is .Motion { x: mx, y: my } { x = mx; y = my }
+    if ui.win.queue[ui.win.queue.len() - 1] is .Motion { x: mx, y: my, .. } { x = mx; y = my }
     let (hot, flags, _) = ui.win.find(x, y)
     if !ui.win.here || hot != ui.win.hot || flags & TRACKS != 0 { return true }
     ui.win.x = x
@@ -328,6 +350,7 @@ pub fn Ui.moves(ui: Ui) -> bool { ui.win.moves }
 pub fn Ui.begin(mut ui: Ui, window: u32, w: f64, h: f64, scale: f64, now: i64) {
     ui.enter(window)
     ui.now = now
+    ui.tick = now.to_f64() + ui.nudge
     ui.w = w
     ui.h = h
     ui.win.w = w
@@ -346,6 +369,7 @@ pub fn Ui.begin(mut ui: Ui, window: u32, w: f64, h: f64, scale: f64, now: i64) {
     ui.win.types_next = false
     ui.win.focus_seen = false
     ui.win.typing = .None
+    ui.win.takes = .None
     ui.win.cursor = .Arrow
     ui.take()
     ui.c.begin((w * scale + 0.5).floor().to_i32(), (h * scale + 0.5).floor().to_i32(), scale)
@@ -356,6 +380,7 @@ pub fn Ui.begin(mut ui: Ui, window: u32, w: f64, h: f64, scale: f64, now: i64) {
 pub fn Ui.end(mut ui: Ui) -> bool needs { strata.ui.Kit } {
     ui.show_tip()
     ui.show_toasts()
+    ui.edges()
     ui.tab()
     ui.c.finish()
     let had = std.mem.replace(mut ui.win.zones, std.mem.take(mut ui.win.next))
@@ -368,6 +393,7 @@ pub fn Ui.end(mut ui: Ui) -> bool needs { strata.ui.Kit } {
     if ui.win.focus != NOBODY && !ui.win.focus_seen { ui.win.focus = NOBODY; ui.win.types = false }
     if ui.win.release { ui.win.held = NOBODY; ui.win.held_flags = 0; ui.win.held_button = 0 }
     let was = ui.win.hot
+    if std.mem.replace(mut ui.win.back, .None) is .Some((x, y, here)) { ui.win.x = x; ui.win.y = y; ui.win.here = here }
     ui.win.locate()
     if ui.win.hot != was { ui.again = true }
     ui.win.last_x = ui.win.x
@@ -443,29 +469,38 @@ priv fn Ui.take(mut ui: Ui) {
         let .Some(i) = ui.win.queue.try_remove(0) else { break }
         let stop = true
         match i {
-            .Motion { x, y } => { ui.win.go(x, y); stop = false },
+            .Motion { x, y, .. } => { ui.win.go(x, y); stop = false },
             .Leave => { if ui.win.held == NOBODY { ui.win.here = false }; stop = false },
             .Button { n, down } => if n < 3 { ui.pushed(n, down) } else if down { ui.win.stroke = .Some(Stroke { sym: if n == 3 { 0x1008ff26 } else { 0x1008ff27 }, mods: ui.win.mods }) },
-            .Wheel { dx, dy, turns, stop: over } => {
+            .Wheel { dx, dy, turns, stop: over, time } => {
                 let w = ui.win.wheel
+                if turns { ui.win.track.begin(time) } else if over { ui.win.track.over(time) } else { ui.win.track.add(dx, dy, time) }
                 ui.win.wheel = Wheel { x: w.x + dx, y: w.y + dy, turns: turns || w.turns, stop: over || w.stop, set: true }
                 stop = false
             },
-            .Finger { x, y, phase } => stop = ui.finger(x, y, phase),
+            .Finger { x, y, phase, time } => stop = ui.finger(x, y, phase, time),
             .Pinch { by } => { ui.win.pinch *= by; stop = false },
             .Key { stroke } => { ui.win.stroke = .Some(stroke); ui.win.mods = stroke.mods; if stroke.types() { ui.win.text = character(stroke.text) }; ui.hide_tip() },
             .Text { text, before, after } => { ui.win.text = text.clone(); ui.win.delete = (before, after) },
             .Preedit { text, cursor } => { ui.win.preedit = text.clone(); ui.win.preedit_at = cursor },
             .Paste { clip } => ui.win.clip = .Some(copy_of(clip)),
-            .DragOver { x, y, kinds, action, own } => {
+            .Mods { mods } => { ui.win.mods = mods; stop = false },
+            .DragEnter { kinds, own } => { ui.win.drag = .Some(Dragging { kinds: kinds.clone(), action: .None, own }); ui.hide_tip(); stop = false },
+            .DragMove { x, y, action } => {
                 ui.win.here = true
                 ui.win.x = x
                 ui.win.y = y
-                ui.win.drag = .Some(Dragging { x, y, kinds: kinds.clone(), action, own })
+                if ui.win.drag is .Some(g) { ui.win.drag = .Some(Dragging { kinds: g.kinds.clone(), action, own: g.own }) }
                 stop = false
             },
             .DragLeave => { ui.win.drag = .None; ui.win.here = false; stop = false },
-            .Drop { clip, action } => { ui.win.dropped = .Some((copy_of(clip), action)); ui.win.drag = .None },
+            .Drop { clip, action, x, y } => {
+                ui.win.dropped = .Some((copy_of(clip), action))
+                ui.win.drag = .None
+                // It may have taken a while to come, and the pointer be elsewhere now.
+                ui.win.back = .Some((ui.win.x, ui.win.y, ui.win.here))
+                ui.win.go(x, y)
+            },
             .Dragged { action } => { ui.win.dragged = .Some(action); ui.win.held = NOBODY },
             .Active { on } => { ui.win.active = on; if !on { ui.win.mods = 0; ui.hide_tip() }; stop = false },
         }
@@ -484,7 +519,7 @@ priv fn Ui.take(mut ui: Ui) {
     }
 }
 
-priv fn copy_of(c: Clip) -> Clip { Clip { to: c.to, kind: c.kind.clone(), bytes: c.bytes.clone(), marked: c.marked } }
+priv fn copy_of(c: Clip) -> Clip { Clip { to: c.to, kind: c.kind.clone(), bytes: c.bytes.clone(), marked: c.marked, cut: c.cut } }
 
 priv fn Win.go(mut w: Win, x: f64, y: f64) {
     w.x = x
@@ -517,13 +552,17 @@ priv fn Ui.pushed(mut ui: Ui, n: u32, down: bool) {
 
 /// One finger is the pointer: a tap clicks, a stay asks for the menu, and a move scrolls what
 /// scrolls, or drags what is dragged. Answers whether the pass must look at it first.
-priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase) -> bool {
+priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase, time: u32) -> bool {
     match phase {
         .Down => {
             ui.win.go(x, y)
             ui.win.locate()
             ui.win.finger = Fingers { on: true, since: ui.now, x, y }
-            ui.halt(ui.win.wheel_to)
+            let to = ui.win.wheel_to
+            ui.halt(to)
+            // What was thrown just before has been caught.
+            ui.win.wheel.stop = false
+            ui.win.track.begin(time)
             if ui.win.hot_flags & DRAGS != 0 { ui.win.finger.pressed = true; ui.pushed(0, true) }
             true
         },
@@ -535,6 +574,7 @@ priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase) -> bool {
             }
             if ui.win.finger.scrolls {
                 let w = ui.win.wheel
+                ui.win.track.add(ui.win.finger.x - x, ui.win.finger.y - y, time)
                 ui.win.wheel = Wheel { x: w.x + ui.win.finger.x - x, y: w.y + ui.win.finger.y - y, stop: w.stop, set: true }
                 ui.win.finger.x = x
                 ui.win.finger.y = y
@@ -547,7 +587,7 @@ priv fn Ui.finger(mut ui: Ui, x: f64, y: f64, phase: Phase) -> bool {
             let f = ui.win.finger
             ui.win.finger = Fingers {}
             if !f.on { return false }
-            if f.scrolls { ui.win.wheel.stop = true; ui.win.wheel.set = true; ui.win.queue.push(.Leave); return true }
+            if f.scrolls { ui.win.track.over(time); ui.win.wheel.stop = true; ui.win.wheel.set = true; ui.win.queue.push(.Leave); return true }
             if f.pressed { ui.win.release = true; ui.win.queue.push(.Leave); return true }
             ui.pushed(0, true)
             ui.win.queue.push(.Button { n: 0, down: false })
@@ -873,9 +913,20 @@ pub fn Ui.paste(mut ui: Ui, id: Id, move kinds: Vec<str> = [], marked: bool = fa
     if kinds.is_empty() { kinds = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "STRING"] }
     ui.asks.push(.Paste { to: id, kinds: move kinds, marked })
 }
+/// It has no kind if there was nothing to paste.
 pub fn Ui.pasted(mut ui: Ui, id: Id) -> Option<Clip> {
     if ui.win.clip is .Some(c) { if c.to != id { return .None } } else { return .None }
     std.mem.replace(mut ui.win.clip, .None)
+}
+
+/// Whether the clipboard has any of these kinds.
+pub fn Ui.can_paste(ui: Ui, kinds: Vec<str>) -> bool { !best_kind(kinds, ui.clip_kinds).is_empty() }
+
+/// Asks for what lets a program that is about to be started come to the front; `token` answers it.
+pub fn Ui.ask_token(mut ui: Ui, id: Id) { ui.asks.push(.Token { to: id }) }
+pub fn Ui.token(mut ui: Ui, id: Id) -> Option<str> {
+    for i in 0..ui.tokens.len() { if ui.tokens[i].0 == id { if ui.tokens.try_remove(i) is .Some(t) { return .Some(t.1) } } }
+    .None
 }
 
 /// Starts to drag something: call it when a touch is `dragging`, once.
@@ -885,9 +936,15 @@ pub fn Ui.dragged_over(ui: Ui) -> bool { ui.win.drag.is_some() }
 pub fn Ui.drag_has(ui: Ui, kind: str) -> bool { match ui.win.drag { .Some(d) => d.kinds.contains(kind), .None => false } }
 /// Whether it comes from this program.
 pub fn Ui.drag_is_own(ui: Ui) -> bool { match ui.win.drag { .Some(d) => d.own, .None => false } }
-/// Whether what is dragged is over an area that was declared with `DROPS`, and what would be done.
-pub fn Ui.drop_over(ui: Ui, id: Id) -> Option<Action> { match ui.win.drag { .Some(d) => if ui.win.hot == id && ui.win.hot_flags & DROPS != 0 { .Some(d.action) } else { .None }, .None => .None } }
-/// What was dropped on it now.
+/// Whether something is dragged over an area that was declared with `DROPS`. Then say with `accept`
+/// what would become of it.
+pub fn Ui.drop_over(ui: Ui, id: Id) -> bool { ui.win.drag.is_some() && ui.win.hot == id && ui.win.hot_flags & DROPS != 0 }
+/// What is dragged would be taken as the first of these kinds that it is, and that be done with it.
+/// Say so in every pass in which it is over your part; what no one accepts can't be dropped.
+pub fn Ui.accept(mut ui: Ui, move kinds: Vec<str>, action: Action) { ui.win.takes = .Some((move kinds, action)) }
+/// What the other program and the compositor made of the action that was asked for.
+pub fn Ui.drop_action(ui: Ui) -> Action { match ui.win.drag { .Some(d) => d.action, .None => .None } }
+/// What was dropped on it now, and what is to be done with it. In this pass the pointer is where that was.
 pub fn Ui.dropped(mut ui: Ui, id: Id) -> Option<(Clip, Action)> {
     if ui.win.dropped.is_none() || ui.win.hot != id { return .None }
     std.mem.replace(mut ui.win.dropped, .None)
@@ -917,4 +974,25 @@ pub struct Node { pub id: Id, pub role: Role, pub name: str, pub box: Box, pub f
 pub fn Ui.say(mut ui: Ui, id: Id, role: Role, name: str, b: Box, flags: u32 = 0, value: str = "") {
     if !ui.listened { return }
     ui.nodes.push(Node { id, role, name: name.clone(), box: b, flags: flags | (if ui.win.focus == id { FOCUSED } else { 0 }), value: value.clone(), depth: ui.layer })
+}
+
+// ---- the window's edges
+
+/// Edges and corners of a window that has them, to drag; and with the drawing of its frame.
+fn Ui.edges(mut ui: Ui) {
+    if !ui.window.floats() { return }
+    let (w, h) = (ui.w, ui.h)
+    ui.layer = 5000
+    let base = id("edge")
+    let n: u64 = 0
+    for (b, c) in [
+        (box(8.0, 0.0, w - 16.0, 4.0), Cursor.Top), (box(8.0, h - 5.0, w - 16.0, 5.0), Cursor.Bottom), (box(0.0, 8.0, 5.0, h - 16.0), Cursor.Left), (box(w - 5.0, 8.0, 5.0, h - 16.0), Cursor.Right),
+        (box(0.0, 0.0, 8.0, 8.0), Cursor.TopLeft), (box(w - 8.0, 0.0, 8.0, 8.0), Cursor.TopRight), (box(0.0, h - 8.0, 8.0, 8.0), Cursor.BottomLeft), (box(w - 8.0, h - 8.0, 8.0, 8.0), Cursor.BottomRight),
+    ] {
+        n += 1
+        let t = ui.area(base.at(n), b, DRAGS)
+        if t.hovered { ui.cursor(c) }
+        if t.pressed && !t.finger { ui.win.held = NOBODY; ui.asks.push(.Resize { edge: c }) }
+    }
+    ui.layer = 0
 }
