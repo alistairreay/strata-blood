@@ -17,7 +17,8 @@ pub enum End {
     Merge,
 }
 
-pub struct Failure { pub fault: Fault, pub name: Vec<u8>, pub left: Option<Fault> = Option.None }
+/// `top` is the item that was asked for, `name` what it was about: that, or something in it.
+pub struct Failure { pub fault: Fault, pub name: Vec<u8>, pub top: u32 = 0, pub left: Option<Fault> = Option.None }
 
 /// An item that was asked for.
 pub struct Top {
@@ -88,10 +89,6 @@ priv enum Step { Top(u32), Folder(u32, u32), Files(u32) }
 /// Something unfinished under a name of its own.
 priv struct Hidden { dir: i32, name: Vec<u8>, mark: Mark }
 
-/// A folder on another mount that got something.
-@derive(Copy)
-pub struct Reached { pub mount: Mount, pub fd: i32 }
-
 pub struct State {
     pub record: Record,
     pub tops: Vec<Top>,
@@ -108,7 +105,8 @@ pub struct State {
     priv stages: Vec<Hidden> = Vec.new(),
     /// Folders that had to be made under their own names.
     priv plain: Vec<(i32, u32)> = Vec.new(),
-    pub reached: Vec<Reached> = Vec.new(),
+    /// The other mounts that got something, if it is to be durable.
+    pub reached: Vec<Barrier> = Vec.new(),
 }
 
 pub linear struct Copying {
@@ -156,6 +154,12 @@ pub fn Copying.ask(c: Copying, ends: u32, name: [u8], wanted: [u8], taken: Taken
         (s.tops.len() - 1).to_u32()
     })
 }
+/// The same as `ends`, from folders that are open.
+pub fn Copying.between(c: Copying, from: [u8], from_dir: i32, to: [u8], to_dir: i32) -> u32 needs { Files } fails { Fault } {
+    let from_fd = Files.open(from_dir, b".", PATHONLY | folder_flag(), 0, 0)?
+    let to_fd = Files.open(to_dir, b".", PATHONLY | folder_flag(), 0, 0) catch { f => { let_go(from_fd); fail f } }
+    std.sync.Mutex.with(c.state, { mut s => s.record.add_ends(Ends { from: from.to_vec(), to: to.to_vec(), from_fd, to_fd }) })
+}
 pub fn Copying.avoid(c: Copying, top: u32, keys: Vec<Vec<u8>>) { std.sync.Mutex.with(c.state, { mut s => s.tops[top.to_u64()].avoid = keys.clone() }) }
 
 // The queue. A worker takes the step that came last, so that few folders are open at a time.
@@ -173,7 +177,21 @@ priv fn State.next_step(mut s: State) -> Option<Step> { .Some(s.steps.pop() catc
 priv fn Copying.stopped(c: Copying) -> bool { std.sync.Mutex.with(c.state, { mut s => s.failure is .Some(_) }) }
 /// The first failure ends the copying.
 priv fn Copying.stop(c: Copying, f: Fault, item: u32) {
-    std.sync.Mutex.with(c.state, { mut s => if s.failure is .None { s.failure = .Some(Failure { fault: f, name: s.record.name(item).to_vec() }) } })
+    std.sync.Mutex.with(c.state, { mut s => if s.failure is .None { s.failure = .Some(Failure { fault: f, name: s.record.name(item).to_vec(), top: s.top_of(item) }) } })
+}
+priv fn State.top_of(s: State, item: u32) -> u32 {
+    let at = item
+    while !s.record.item(at).top() { at = s.record.item(at).parent }
+    for i in 0..s.tops.len() { if s.tops[i].item == at { return i.to_u32() } }
+    0
+}
+/// An item that was asked for is there.
+priv fn Copying.top_done(c: Copying, top: u32) needs { Job } {
+    let made = std.sync.Mutex.with(c.state, { mut s =>
+        s.tops[top.to_u64()].done = true
+        if s.tops[top.to_u64()].end == .Publish && !c.o.moving { Option<Vec<u8>>.Some(s.record.to(s.tops[top.to_u64()].item)) } else { Option<Vec<u8>>.None }
+    })
+    if made is .Some(path) { Job.tell(News.Made(path)) }
 }
 /// Copies what was asked for and is not done yet. After a failure or a cancellation nothing remains
 /// of an item that is not done, except what others may have used already in folders that were merged.
@@ -248,7 +266,7 @@ priv fn Copying.end(c: Copying) needs { Files, Job } fails { Failure } {
     })
     for fd in fds { let_go(fd) }
     while c.ready.try_acquire(1) { }
-    if failure is .Some(f) { fail Failure { fault: f.fault, name: f.name.clone(), left } }
+    if failure is .Some(f) { fail Failure { fault: f.fault, name: f.name.clone(), top: f.top, left } }
 }
 
 /// Removes what is not finished. Answers why something could not be removed, if so.
@@ -450,7 +468,7 @@ priv fn Copying.top_item(c: Copying, mut w: Worker, i: u32, item: u32) needs { F
         .File => c.file(mut w, i, item, at(from, name), fm, p, end)?
         .Link | .Pipe => {
             c.node(i, item, at(from, name), s.kind, p, end)?
-            std.sync.Mutex.with(c.state, { mut st => st.tops[i.to_u64()].done = true })
+            c.top_done(i)
         }
         _ => fail Fault.NotCopyable
     }
@@ -480,11 +498,19 @@ priv fn Copying.folder(c: Copying, top: u32, item: u32, dir: i32, dir_mount: Mou
         let made = Files.stat_fd(to) catch { f => { let_go(to); fail f } }
         let merged = there >= 0
         let mount = if merged { mount_of(to) } else { p.mount }
+        let other = Option<Barrier>.None
+        if merged && c.o.durable && mount.key != p.mount.key {
+            let path = std.sync.Mutex.with(c.state, { mut st => st.record.to(item) })
+            match try Barrier.open(to, path) {
+                .Ok(b) => other = .Some(b)
+                .Err(f) => { let_go(to); fail f }
+            }
+        }
         std.sync.Mutex.with(c.state, { mut st =>
             st.record.read(item, s.bare())
             st.record.made(item, made.bare())
             st.record.set(item, if merged { .Merged } else { .Claimed })
-            if merged && mount.key != p.mount.key { st.reached.push(Reached { mount, fd: -1 }) }
+            if other is .Some(b) { st.reached.push(b) }
             let desk = Desk {
                 from, to, item, top, spot: p, root: p.root, mount, from_mount, from_id: s.mount, device: made.device,
                 mode: made.mode, uid: made.uid, gid: made.gid, merged, staged,
@@ -751,8 +777,7 @@ priv fn Copying.done(c: Copying, start: u32) needs { Files, Job } {
 priv fn Copying.finish_folder(c: Copying, i: u32, d: Desk) needs { Files, Job } fails { Fault } {
     let top = d.top.to_u64()
     if d.merged {
-        if d.spot.desk == NOTHING { std.sync.Mutex.with(c.state, { mut s => s.tops[top].done = true }) }
-        Job.finished(1)
+        if d.spot.desk == NOTHING { c.top_done(d.top) }
         return
     }
     let (snapshot, stage) = std.sync.Mutex.with(c.state, { mut s => (s.open[i.to_u64()].snapshot.take(), s.open[i.to_u64()].stage.clone()) })
@@ -761,7 +786,6 @@ priv fn Copying.finish_folder(c: Copying, i: u32, d: Desk) needs { Files, Job } 
     if c.o.durable && flushes_each(d.mount, c.kernel) { must(Files.sync(d.to))? }
     let mark = Files.stat_fd(d.to)?.bare()
     std.sync.Mutex.with(c.state, { mut s => s.record.made(d.item, mark) })
-    Job.finished(1)
     if !d.spot.live { return }
     let end = std.sync.Mutex.with(c.state, { mut s => if d.spot.desk == NOTHING { s.tops[top].end } else { End.Publish } })
     if d.staged && end != .Keep {
@@ -787,11 +811,9 @@ priv fn Copying.finish_folder(c: Copying, i: u32, d: Desk) needs { Files, Job } 
     }
     c.tighten(d)
     if d.spot.desk == NOTHING {
-        std.sync.Mutex.with(c.state, { mut s =>
-            s.tops[top].done = true
-            if end == .Keep { s.tops[top].stage = stage.clone() }
-        })
+        if end == .Keep { std.sync.Mutex.with(c.state, { mut s => s.tops[top].stage = stage.clone() }) }
         c.forget(stage)
+        c.top_done(d.top)
     }
 }
 priv fn Copying.forget(c: Copying, stage: Vec<u8>) {
@@ -943,7 +965,7 @@ priv fn Copying.file(c: Copying, mut w: Worker, top: u32, item: u32, from: At, f
             c.done(desk)
         }
     }
-    if p.desk == NOTHING { std.sync.Mutex.with(c.state, { mut st => st.tops[top.to_u64()].done = true }) }
+    if p.desk == NOTHING { c.top_done(top) }
 }
 /// Gives the copy that `first` got the name of `item` too. Answers false where that can't be done.
 priv fn Copying.link_again(c: Copying, top: u32, item: u32, first: u32, s: Stat, p: Spot) -> bool needs { Files, Job } fails { Fault } {

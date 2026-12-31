@@ -1,0 +1,108 @@
+/// What an operation did, what it could not do, and how it can be undone.
+namespace strata.ops
+
+/// An item that has another name than it should have.
+pub struct Renamed { pub wanted: Vec<u8>, pub saved: Vec<u8>, pub cause: Cause }
+pub struct Skipped { pub path: Vec<u8>, pub kind: Kind }
+
+pub struct Report {
+    /// The items of the request that all went well with, those that didn't, and those that nothing was
+    /// done about.
+    pub done: Vec<Vec<u8>> = Vec.new(),
+    pub failed: Vec<Vec<u8>> = Vec.new(),
+    pub left: Vec<Vec<u8>> = Vec.new(),
+    /// Where they are now, or what was made.
+    pub made: Vec<Vec<u8>> = Vec.new(),
+    pub renamed: Vec<Renamed> = Vec.new(),
+    /// Left out, as the target can't hold them.
+    pub skipped: Vec<Skipped> = Vec.new(),
+    /// Still where they were, although they should be gone.
+    pub kept: Vec<Kept> = Vec.new(),
+    pub kept_in_trash: Vec<Kept> = Vec.new(),
+    /// Those of `kept` whose move can't be undone, as only a part of it happened.
+    pub beyond_undo: Vec<Vec<u8>> = Vec.new(),
+    /// What the trash refused and could only be deleted for good.
+    pub retry: Vec<Vec<u8>> = Vec.new(),
+    /// Why it stopped or what failed: sentences.
+    pub why: str = "",
+    pub cancelled: bool = false,
+    pub password: Password = Password.No,
+    pub undo: Option<Undo> = Option.None,
+}
+@derive(Copy, Eq)
+pub enum Password { No, Needed, Wrong }
+
+pub fn Report.good(r: Report) -> bool { !r.cancelled && r.why == "" && r.failed.len() == 0 }
+/// Adds a sentence, once.
+pub fn Report.says(mut r: Report, text: str) needs { strata.sys.Sys } {
+    if text == "" || r.why.contains(text) { return }
+    r.why = if r.why == "" { text } else { strata.words.sentences(r.why, text) }
+}
+
+/// Why an operation stops.
+pub enum Halt {
+    Cancelled,
+    Text(str),
+    /// The target can't hold this kind of item. It is left out, and the rest goes on.
+    Unheld(Kind),
+}
+
+/// A name as people see it: control characters could change how a text reads.
+pub fn seen(name: [u8]) -> str {
+    let out = ""
+    for c in std.text.from_utf8_lossy(name).chars() {
+        let code: u32 = c
+        if code < 32 || (code >= 127 && code < 160) { out.push("\u{fffd}") } else { out.push_char(c) }
+    }
+    out
+}
+pub fn fault_text(f: Fault) -> str needs { strata.sys.Sys } {
+    strata.words.t(match f {
+        .Exists => "An item with that name already exists"
+        .InvalidName => "The name isn’t valid at this location"
+        .IntoItself => "Can’t put a folder inside itself"
+        .Changed => "The target changed while the operation was in progress"
+        .Unconfirmed => "The result could not be confirmed. Check both locations before trying again."
+        .CrossDevice => "The destination is on a different file system"
+        .Unsupported => "This location can’t guarantee that another item won’t be overwritten"
+        .Io(e) => return strata.words.error(e)
+        _ => "An unexpected system error occurred"
+    })
+}
+pub fn fault_detail(f: Fault) -> str needs { strata.sys.Sys } { strata.words.detail(fault_text(f)) }
+/// `key` has the places `%{name}` and `%{error}`.
+priv fn about(key: str, name: [u8], f: Fault) -> Halt needs { strata.sys.Sys } {
+    match f {
+        .Cancelled => return .Cancelled
+        .IntoItself => return .Text(fault_text(f))
+        .Changed => return .Text(strata.words.t1("%{name} changed while the operation was in progress", "name", seen(name)))
+        .SourceChanged => return .Text(strata.words.t1("%{name} changed while it was being copied", "name", seen(name)))
+        .NotCopyable => return .Text(strata.words.t1("Cannot copy %{name}: it is not a regular file, directory, or symbolic link", "name", seen(name)))
+        _ => ()
+    }
+    .Text(strata.words.t2(key, "name", seen(name), "error", if f.refuses_name() && !(f is .Io(NAMETOOLONG)) { strata.words.detail(fault_text(.InvalidName)) } else { fault_detail(f) }))
+}
+pub fn move_halt(name: [u8], f: Fault) -> Halt needs { strata.sys.Sys } { about("Could not move %{name}: %{error}", name, f) }
+pub fn copy_halt(f: Failure) -> Halt needs { strata.sys.Sys } {
+    let h = about("Could not copy %{name}: %{error}", f.name, f.fault)
+    if f.left is .Some(l) {
+        let first = match h { .Text(t) => t, _ => strata.words.t("The copy stopped unexpectedly") }
+        return .Text(strata.words.t2("%{error}; the incomplete copy could not be removed: %{cleanup_error}", "error", first, "cleanup_error", fault_detail(l)))
+    }
+    h
+}
+pub fn inspect_halt(path: [u8], f: Fault) -> Halt needs { strata.sys.Sys } {
+    if f == Fault.Cancelled { return .Cancelled }
+    .Text(strata.words.t2("Could not inspect %{path}: %{error}", "path", seen(path), "error", fault_detail(f)))
+}
+pub fn replace_halt(name: [u8], f: Fault) -> Halt needs { strata.sys.Sys } {
+    match about("%{name}: %{error}", name, f) {
+        .Text(t) => if f == Fault.IntoItself || f == Fault.Changed { .Text(t) } else { .Text(strata.words.t1("Could not safely replace the item: %{error}", "error", fault_detail(f))) }
+        h => h
+    }
+}
+pub fn flush_text(f: Fault) -> str needs { strata.sys.Sys } {
+    strata.words.t1("The device could not finish writing: %{error}. Earlier writes may still be pending; wait for safe eject before unplugging.", "error", fault_detail(f))
+}
+/// An error's number for `Why`.
+pub fn Fault.code(f: Fault) -> i32 { match f { .Io(e) => e, .Exists => EXIST, .CrossDevice => XDEV, .Changed => STALE, _ => EIO } }

@@ -14,9 +14,33 @@ pub struct Question {
     pub there: Side,
     /// Both are folders.
     pub mergeable: bool,
+    /// False as well where replacing is not safe; then `fixed` says so.
     pub replaceable: bool,
-    /// How many more there may be, so that asking about all of them makes sense.
+    /// How many more there are, so that asking about all of them makes sense.
     pub more: u64,
+    /// The rest goes on without this one.
+    pub others: bool = false,
+    /// What `coming` is called there, if it can't have its own name.
+    pub saved_as: Option<Vec<u8>> = Option.None,
+    pub moving: bool = false,
+    /// What is replaced goes to the trash; else it is deleted.
+    pub trash: bool = true,
+    /// Names below change too, and overwrite what has the new names.
+    pub renames_inside: bool = false,
+    /// `there` has another name, of which the taken one is the short form.
+    pub short_name: bool = false,
+    pub fixed: bool = false,
+    /// Giving up this step of an undo is an answer: nothing else can be done about it.
+    pub discard: bool = false,
+}
+
+/// Something that a window with one of the folders in it wants to show at once.
+pub enum News {
+    /// Deleted, or thrown away.
+    Gone(Vec<u8>),
+    /// From, to, and whether it went into a folder that was there.
+    Moved(Vec<u8>, Vec<u8>, bool),
+    Made(Vec<u8>),
 }
 @derive(Copy, Eq)
 pub struct Answer { pub what: Choice, pub all: bool = false }
@@ -38,6 +62,8 @@ pub struct Count { pub items: u64 = 0, pub total_items: u64 = 0, pub bytes: u64 
 pub shareable service Job {
     /// Asked between any two steps; a step is never longer than one block of a file.
     fn cancelled() -> bool;
+    /// While this is on, `cancelled` says no: what is done then has to be finished.
+    fn steady(on: bool);
     fn phase(p: Phase);
     /// More that is to be done.
     fn expect(items: u64, bytes: u64);
@@ -46,6 +72,7 @@ pub shareable service Job {
     fn finished(items: u64);
     /// The name of a file that is worked on, for the person who waits.
     fn at_file(name: [u8]);
+    fn tell(move n: News);
     /// Waits for the answer. When the operation is cancelled meanwhile, the answer is `Skip`.
     fn ask(move q: Question) -> Answer;
     /// What is known of a mount, by its key.
@@ -61,9 +88,11 @@ pub fn go_on() needs { Job } fails { Fault } { if Job.cancelled() { fail Fault.C
 /// What the layers below share: the window's side reads it, the workers write it.
 pub struct Board {
     pub cancelled: bool = false,
+    pub steady: bool = false,
     pub phase: Phase = Phase.Preparing,
     pub count: Count = Count {},
     pub name: Vec<u8> = Vec.new(),
+    pub news: Vec<News> = Vec.new(),
     pub question: Option<Question> = Option.None,
     pub answer: Option<Answer> = Option.None,
     pub asked: u64 = 0,
@@ -74,6 +103,9 @@ pub struct Board {
     /// For tests: cancelled at the call of `cancelled` with this number, and what is answered.
     pub stop_at: i64 = -1,
     pub always: Option<Answer> = Option.None,
+    /// What is answered first, in this order, and what was asked then.
+    pub script: Vec<Answer> = Vec.new(),
+    pub heard: Vec<Question> = Vec.new(),
 }
 /// What is known of the mounts, kept from one operation to the next.
 pub struct Mounts { pub list: Vec<Mount> = Vec.new() }
@@ -87,9 +119,10 @@ pub layer Job.Live(move board: std.sync.Shared<std.sync.Mutex<Board>>, move moun
                 b.stop_at -= 1
                 if b.stop_at == 0 { b.cancelled = true }
             }
-            b.cancelled
+            b.cancelled && !b.steady
         })
     }
+    fn steady(on: bool) { std.sync.Shared.with_mutex(board, { mut b => b.steady = on }) }
     fn phase(p: Phase) { std.sync.Shared.with_mutex(board, { mut b => b.phase = p }) }
     fn expect(items: u64, bytes: u64) {
         std.sync.Shared.with_mutex(board, { mut b =>
@@ -105,12 +138,23 @@ pub layer Job.Live(move board: std.sync.Shared<std.sync.Mutex<Board>>, move moun
             add(mut b.name, name)
         })
     }
+    fn tell(move n: News) {
+        let news = Option<News>.Some(n)
+        std.sync.Shared.with_mutex(board, { mut b => if news.take() is .Some(x) { b.news.push(x) } })
+    }
     fn ask(move q: Question) -> Answer {
         let question = Option<Question>.Some(q)
         let (to_window, to_worker, always) = std.sync.Shared.with_mutex(board, { mut b =>
             b.asked += 1
-            if b.always is .None { b.question = question.take() }
-            (b.to_window, b.to_worker, b.always)
+            let known = b.always
+            if b.script.len() > 0 {
+                known = .Some(b.script[0])
+                b.script.reverse()
+                let _ = b.script.pop() ?? Answer { what: .Skip }
+                b.script.reverse()
+            }
+            if question.take() is .Some(q) { if known is .None { b.question = .Some(q) } else { b.heard.push(q) } }
+            (b.to_window, b.to_worker, known)
         })
         if always is .Some(a) { return a }
         Files.signal(to_window)

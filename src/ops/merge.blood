@@ -1,0 +1,273 @@
+/// Merging a folder into one that is there. Files that get replaced go to the trash first, or, where
+/// there is none, into a hidden folder until everything has been copied.
+namespace strata.ops
+
+/// What a merge will do: the paths below the target folder that get something new, the topmost only,
+/// and the files that are there and get replaced.
+pub struct Survey { pub made: Vec<Vec<u8>> = Vec.new(), pub covered: Vec<Vec<u8>> = Vec.new(), pub unlike: Option<Vec<u8>> = Option.None }
+
+/// Goes through both folders with the names that `Copying` will give.
+pub fn survey(from: i32, to: i32, below: [u8], mut out: Survey) needs { Files, Job } fails { Fault } {
+    go_on()?
+    let m = mount_of(to)
+    let fm = mount_of(from)
+    let names = Files.list(from)?
+    let r = m.names()
+    let order: Vec<u32> = []
+    for n in 0..names.len() { order.push(n.to_u32()) }
+    order.sort_by { a, b => names.name(a.to_u64()).cmp(names.name(b.to_u64())) }
+    let planned: Vec<Planned> = []
+    let kinds: Vec<Kind> = []
+    let source: Vec<u32> = []
+    for n in order {
+        let name = names.name(n.to_u64())
+        let kind = names.kind(n.to_u64())
+        if kind == .Unknown { kind = (Files.stat(from, name, false) catch { Fault.Io(NOENT) => continue, f => fail f }).kind }
+        if kind != .Folder && fm.silly != .None && foreign_leftover(name) == fm.silly { continue }
+        planned.push(Planned { name: name.to_vec(), folder: kind == .Folder, fixing: true })
+        kinds.push(kind)
+        source.push(n)
+    }
+    plan_names(mut planned, r, r.folds)?
+    for i in 0..planned.len() {
+        let kind = kinds[i]
+        if kind == .Socket || kind == .Char || kind == .Block || (kind == .Link && m.symlinks == .No) { continue }
+        let name = planned[i].target.clone()
+        let path = if below.len() == 0 { name.clone() } else { join_path(below, name) }
+        let there = at(to, name).stat() catch {
+            Fault.Io(NOENT) => { out.made.push(path); continue }
+            f => fail f
+        }
+        let own = at(from, names.name(source[i].to_u64())).stat() catch { _ => continue }
+        if own.bare().is(there) { fail Fault.IntoItself }
+        if there.folder() != (kind == .Folder) {
+            out.unlike = .Some(path)
+            return
+        }
+        if !there.folder() { out.covered.push(path); continue }
+        let a = open_child(from, names.name(source[i].to_u64()))?
+        defer let_go(a)
+        let b = open_child(to, name)?
+        defer let_go(b)
+        survey(a, b, path, mut out)?
+        if out.unlike is .Some(_) { return }
+    }
+}
+
+priv struct Moved { path: Vec<u8>, dir: i32, aside: i32, mark: Mark }
+/// The hidden folder for the files that a merge replaces, with the same folders as around it.
+pub struct Mirror { root: i32, folder: Vec<u8>, o: Originals, dirs: Vec<(Vec<u8>, i32)> = Vec.new(), moved: Vec<Moved> = Vec.new() }
+
+/// `root` is the folder that is merged into, `folder` its path.
+pub fn Mirror.new(root: i32, folder: [u8]) -> Mirror needs { Files, Job } fails { Fault } {
+    if !can_set_aside(root, false)? { fail Fault.Unsupported }
+    let own = Files.open(root, b".", PATHONLY | folder_flag(), 0, 0)?
+    let o = Originals.new(own, HIDDEN_MERGE) catch { f => { let_go(own); fail f } }
+    Mirror { root: own, folder: folder.to_vec(), o }
+}
+pub fn Mirror.path(m: Mirror) -> Vec<u8> { join_path(m.folder, m.o.name) }
+priv fn Mirror.dir(mut m: Mirror, path: [u8]) -> i32 needs { Files, Job } fails { Fault } {
+    if path.len() == 0 { return m.o.fd }
+    for d in m.dirs { if d.0.view_of().eq(path) { return d.1 } }
+    let (up, name) = split_below(path)
+    let above = m.dir(up)?
+    let e = Files.mkdir(above, name, 0o700)
+    if e != 0 { fail creation_fault(e) }
+    let fd = open_beneath(above, name) catch { f => { let _ = Files.rmdir(above, name); fail f } }
+    m.dirs.push((path.to_vec(), fd))
+    fd
+}
+pub fn Mirror.set_aside(mut m: Mirror, path: [u8]) needs { Files, Job } fails { Fault } {
+    let (up, name) = split_below(path)
+    let to = m.dir(up)?
+    let dir = if up.len() == 0 { Files.open(m.root, b".", PATHONLY | folder_flag(), 0, 0)? } else { open_beneath(m.root, up)? }
+    let r = try {
+        let s = at(dir, name).stat()?
+        if s.folder() { fail Fault.Changed }
+        move_aside(at(dir, name), at(to, name), s.mark())?
+    }
+    match r {
+        .Ok(mark) => m.moved.push(Moved { path: path.to_vec(), dir, aside: to, mark })
+        .Err(f) => { let_go(dir); fail f }
+    }
+}
+/// Puts the originals back, over the copies in `r` that took their names if nobody changed those.
+/// Answers why one of them is still in the hidden folder.
+pub fn Mirror.put_back(mut m: Mirror, r: Record) -> Option<Fault> needs { Files, Job } {
+    let out = Option<Fault>.None
+    let i = m.moved.len()
+    while i > 0 {
+        i -= 1
+        let (_, name) = split_below(m.moved[i].path)
+        let from = at(m.moved[i].aside, name)
+        let to = at(m.moved[i].dir, name)
+        let done = try place_back(from, to, m.moved[i].mark)
+        if done is .Err(Fault.Exists) {
+            if item_at(r, join_path(m.folder, m.moved[i].path)) is .Some(k) {
+                let s = to.stat() catch { _ => Stat { } }
+                if r.twin(k).holds(traits_of(to.dir), s) && remove_if(to, r.twin(k), false) { done = try place_back(from, to, m.moved[i].mark) }
+            }
+        }
+        if done is .Err(f) { if out is .None { out = .Some(f) } }
+    }
+    if m.clear() is .Some(f) { if out is .None { out = .Some(f) } }
+    out
+}
+/// Puts those back whose names are free after all.
+pub fn Mirror.put_back_unreplaced(mut m: Mirror) -> Option<Fault> needs { Files, Job } {
+    let out = Option<Fault>.None
+    for x in m.moved {
+        let (_, name) = split_below(x.path)
+        if !at(x.dir, name).gone() { continue }
+        if (try place_back(at(x.aside, name), at(x.dir, name), x.mark)) is .Err(f) { out = .Some(f) }
+    }
+    out
+}
+/// Removes the empty folders.
+priv fn Mirror.clear(m: Mirror) -> Option<Fault> needs { Files, Job } {
+    let i = m.dirs.len()
+    while i > 0 {
+        i -= 1
+        let (up, name) = split_below(m.dirs[i].0)
+        let above = m.o.fd
+        for d in m.dirs { if d.0.view_of().eq(up) { above = d.1 } }
+        let s = Files.stat_fd(m.dirs[i].1) catch { _ => continue }
+        let _ = try remove_folder(at(above, name), s.bare())
+    }
+    match try m.o.remove(m.root) { .Ok(_) => .None, .Err(r) => .Some(.Io(r.code())) }
+}
+/// Deletes the originals. Answers why something of them is left.
+pub fn Mirror.discard(m: Mirror) -> Option<Fault> needs { Files, Job } {
+    let s = Files.stat_fd(m.o.fd) catch { f => return .Some(f) }
+    let d = Deletion.new([Doomed { dir: m.root, name: m.o.name.clone(), mark: .Some(s.bare()) }], 1)
+    d.run_here()
+    let out = Option<Fault>.None
+    for x in move d.finish() { if x.stopped is .Some(s) { out = .Some(s.why.fault()) } }
+    out
+}
+pub fn Mirror.close(m: Mirror) needs { Files } {
+    for x in m.moved { let_go(x.dir) }
+    for d in m.dirs { let_go(d.1) }
+    let_go(m.o.fd)
+    let_go(m.root)
+}
+
+/// The item of a record that was made at `path`.
+pub fn item_at(r: Record, path: [u8]) -> Option<u32> {
+    let (_, name) = split_path(path)
+    for i in 0..r.items.len() {
+        let k = i.to_u32()
+        if (r.items[i].made == .Yes || r.items[i].made == .Merged) && r.saved(k).eq(name) && r.to(k).view_of().eq(path) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn not_alike() -> Halt needs { strata.sys.Sys } { Halt.Text(strata.words.t("A file and a folder cannot safely replace one another")) }
+
+/// Merges a folder into the one under its name.
+pub fn Pasting.merge(mut x: Pasting, i: u64) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
+    x.things[i].fate = .Failed
+    let name = x.things[i].target.clone()
+    let folder = join_path(x.p.to, name)
+    let there = x.things[i].there ?? Stat { }
+    let from = open_child(x.source(i).dir, x.things[i].name) catch { f => fail inspect_halt(x.things[i].path, f) }
+    defer let_go(from)
+    let to = open_child(x.to, name) catch { f => fail inspect_halt(folder, f) }
+    defer let_go(to)
+    if !there.bare().is(Files.stat_fd(to) catch { _ => Stat { } }) { fail Halt.Text(fault_text(.Changed)) }
+    let plan = Survey { }
+    survey(from, to, b"", mut plan) catch { f => { if f == Fault.Cancelled { x.things[i].fate = .Waiting }; fail inspect_halt(x.things[i].path, f) } }
+    if plan.unlike is .Some(_) { fail not_alike() }
+    let thrown: Vec<Covered> = []
+    let aside: Vec<Mirror> = []
+    let r = try x.make_room(to, folder, plan.covered, mut thrown, mut aside)
+    if r is .Err(h) {
+        for c in move thrown { x.undo.deed = .Merge; x.undo.thrown.push(c.thrown) }
+        if h is .Cancelled { x.things[i].fate = .Waiting }
+        fail x.abandon(move aside, Record { }, h)
+    }
+    if x.p.how == .Move || aside.len() > 0 {
+        if (try x.bar()) is .Err(h) {
+            for c in move thrown { x.undo.deed = .Merge; x.undo.thrown.push(c.thrown) }
+            fail x.abandon(move aside, Record { }, h)
+        }
+    }
+    let moving = x.p.how == .Move
+    let c = Copying.new(Options { moving, durable: moving || aside.len() > 0, workers: x.workers_for([i]) })
+    let ends = try c.between(x.from[x.things[i].from].path, x.source(i).dir, x.p.to, x.to)
+    let ran = match ends {
+        .Ok(e) => { let _ = c.ask(e, x.things[i].name, name, .Fail, .Merge); try c.run() }
+        .Err(f) => Result<(), Failure>.Err(Failure { fault: f, name: name.clone() })
+    }
+    let s = c.finish()
+    for b in move s.reached { x.nested.push(b) }
+    for k in 0..thrown.len() { thrown[k].item = item_at(s.record, thrown[k].path) ?? NOTHING }
+    let made: Vec<Vec<u8>> = []
+    if !moving || ran is .Err(_) {
+        for k in 0..s.record.items.len() {
+            let it = s.record.items[k]
+            if it.made != .Yes || it.top() || s.record.items[it.parent.to_u64()].made != .Merged { continue }
+            let path = s.record.to(k.to_u32())
+            // Taking those away whose originals are gone would leave nothing at all.
+            let below = path[folder.len() + 1..]
+            if !(plan.covered.any({ c => c.view_of().eq(below) })) { made.push(path.clone()) }
+        }
+    }
+    x.taken_over(s.record, [i], [0u32])
+    if ran is .Err(f) {
+        // What was made so far can be taken away again, and what was replaced comes back.
+        let h = x.abandon(move aside, s.record, copy_halt(f))
+        s.record.close()
+        x.merged_undo(move thrown, made, move s.record)
+        fail h
+    }
+    x.things[i].now = folder
+    x.things[i].fate = .Waiting
+    let left = Option<Mirror>.None
+    for m in move aside {
+        if m.put_back_unreplaced() is .Some(f) { x.report.says(strata.words.t2("The folders were merged, but originals that could not be put back are in “%{folder}”: %{error}", "folder", seen(m.path()), "error", fault_detail(f))); m.close() } else { left = .Some(m) }
+    }
+    if moving { x.owe(move s.record, [i], [0u32], .None, move left); return }
+    s.record.close()
+    x.merged_undo(move thrown, made, move s.record)
+    x.done(i)
+    if left is .Some(_) { x.owe(Record { }, [], [], .None, move left) }
+}
+priv fn Pasting.merged_undo(mut x: Pasting, move thrown: Vec<Covered>, made: Vec<Vec<u8>>, move r: Record) {
+    x.undo.deed = .Merge
+    let n = if thrown.len() > 0 || !x.trashes { x.undo.prove(move r) } else { NOTHING }
+    for c in move thrown { x.undo.covered.push(Covered { proof: if c.item == NOTHING { NOTHING } else { n }, ..c }) }
+    for p in made { x.undo.made.push(p.clone()) }
+}
+/// Throws away what will be replaced, or sets it aside.
+priv fn Pasting.make_room(mut x: Pasting, to: i32, folder: Vec<u8>, covered: Vec<Vec<u8>>, mut thrown: Vec<Covered>, mut aside: Vec<Mirror>) needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    for path in covered {
+        if Job.cancelled() { fail Halt.Cancelled }
+        let (up, name) = split_below(path)
+        let whole = join_path(folder, path)
+        let dir = if up.len() == 0 { Files.open(to, b".", PATHONLY | folder_flag(), 0, 0) catch { f => fail inspect_halt(whole, f) } } else { Files.open(to, up, PATHONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS) catch { f => fail inspect_halt(whole, f) } }
+        defer let_go(dir)
+        let t = x.trash.take(at(dir, name), whole, .None) catch {
+            Fault.Unsupported => {
+                let e = try {
+                    if aside.len() == 0 { aside.push(Mirror.new(to, folder)?) }
+                    aside[0].set_aside(path)?
+                }
+                if e is .Err(f) { fail Halt.Text(strata.words.t2("Could not move “%{name}” out of the way before merging: %{error}", "name", seen(name), "error", fault_detail(f))) }
+                continue
+            }
+            Fault.Cancelled => fail Halt.Cancelled
+            f => fail Halt.Text(strata.words.t2("Could not move %{name} to Trash before merging: %{error}", "name", seen(name), "error", fault_detail(f)))
+        }
+        thrown.push(Covered { path: whole, thrown: t })
+    }
+}
+/// Puts back what was set aside after `h` stopped a merge.
+priv fn Pasting.abandon(x: Pasting, move aside: Vec<Mirror>, r: Record, move h: Halt) -> Halt needs { Files, Job, strata.sys.Sys } {
+    let out = move h
+    for m in move aside {
+        if m.put_back(r) is .Some(f) { out = .Text(strata.words.t2("The merge stopped. Originals that could not be put back are in “%{folder}”: %{error}", "folder", seen(m.path()), "error", fault_detail(f))) }
+        m.close()
+    }
+    out
+}

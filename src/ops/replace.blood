@@ -1,0 +1,195 @@
+/// Replacing one item with another. The one that is there leaves only when its replacement is
+/// complete, or is moved there in one step.
+namespace strata.ops
+
+priv fn in_trash(f: Fault) -> Halt needs { strata.sys.Sys } { .Text(strata.words.t1("Could not finish placing the replacement item; the original is in Trash: %{error}", "error", fault_detail(f))) }
+priv fn unsafe_here(name: [u8]) -> Halt needs { strata.sys.Sys } { .Text(strata.words.t1("“%{name}” can’t be replaced safely at this location. Delete or rename it first, then try again.", "name", seen(name))) }
+/// The words for a failure to replace `name`, whose original is where it was.
+priv fn not_replaced(name: [u8], f: Fault) -> Halt needs { strata.sys.Sys } {
+    match f {
+        .Cancelled => .Cancelled
+        .Unsupported => unsafe_here(name)
+        .Changed => .Text(fault_text(.Changed))
+        _ => .Text(strata.words.t1("Could not safely replace the item: %{error}", "error", fault_detail(f)))
+    }
+}
+priv fn stuck_halt(name: [u8], s: Stuck) -> Halt needs { strata.sys.Sys } {
+    match s {
+        .Place(f) => not_replaced(name, f)
+        .Stranded(kept, f) => kept_aside(name, kept, f)
+    }
+}
+priv fn kept_aside(name: [u8], kept: [u8], f: Fault) -> Halt needs { strata.sys.Sys } {
+    .Text(strata.words.t3("Could not replace “%{name}”; the original was kept as “%{kept}”: %{error}", "name", seen(name), "kept", seen(kept), "error", fault_detail(f)))
+}
+
+/// What a finished stage needs to get its place.
+priv struct Staged { stage: Vec<u8>, mark: Mark }
+
+pub fn Pasting.replace(mut x: Pasting, i: u64) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
+    let s = x.things[i].s
+    let there = x.things[i].there ?? Stat { }
+    let name = x.things[i].target.clone()
+    if x.p.how != .Link && s.bare().is(there) { x.things[i].now = join_path(x.p.to, name); x.things[i].idle = true; x.done(i); return }
+    if x.p.how != .Link && s.folder() != there.folder() { x.things[i].fate = .Failed; fail Halt.Text(strata.words.t("A file and a folder cannot safely replace one another")) }
+    let r = try x.replaced(i, name, there)
+    if r is .Err(h) { if !(h is .Cancelled) { x.things[i].fate = .Failed }; fail h }
+}
+priv fn Pasting.replaced(mut x: Pasting, i: u64, name: Vec<u8>, there: Stat) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
+    let target = at(x.to, name)
+    let now = target.stat() catch { _ => fail Halt.Text(fault_text(.Changed)) }
+    if !there.bare().unchanged(traits_of(x.to), now) { fail Halt.Text(fault_text(.Changed)) }
+    // Held, so that it keeps its number where numbers don't last.
+    let held = pin(x.to, name, traits_of(x.to), now) catch { f => fail not_replaced(name, f) }
+    defer let_go(held)
+    let m = now.mark()
+    if x.p.how == .Move && !x.things[i].crossing && x.things[i].s.device == x.here.device { if x.swapped(i, name, m)? { return } }
+    if x.things[i].replaced is .None && !x.trashes { if (displacement(x.to, now.folder()) catch { f => fail not_replaced(name, f) }) is .None { fail unsafe_here(name) } }
+    if x.p.how == .Link { x.link_over(i, name, m)? } else { x.copy_over(i, name, m)? }
+}
+
+/// Moves an item over another in the same file system. False where it has to be copied.
+priv fn Pasting.swapped(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark) -> bool needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    let target = at(x.to, name)
+    let own_name = x.things[i].name.clone()
+    let source = at(x.source(i).dir, own_name)
+    let own = x.things[i].s.mark()
+    if x.things[i].s.folder() && contains(own, x.to) != .Some(false) { fail move_halt(x.things[i].name, .IntoItself) }
+    let t = x.trash.take(target, join_path(x.p.to, name), .Some(m)) catch {
+        Fault.Unsupported => {
+            let can = can_set_aside(x.to, x.things[i].s.folder()) catch { f => fail not_replaced(name, f) }
+            if !can { return false }
+            x.bar()?
+            let a = set_aside(target, m) catch { s => fail stuck_halt(name, s) }
+            match patiently(source, { => try place(source, target, .Some(own)) }) {
+                .Ok(_) => {
+                    x.quick(i, name)
+                    x.things[i].for_good = true
+                    let mark = a.mark
+                    x.owed.push(Owing { things: [i], displaced: .Some(Displaced { place: a.folder, name: a.name, mark }) })
+                    return true
+                }
+                .Err(f) => {
+                    let kept = a.kept()
+                    if (try put_back(a, x.to, name)) is .Err(_) { fail kept_aside(name, kept, f) }
+                    if f == Fault.CrossDevice || f == Fault.Unsupported { return false }
+                    fail not_replaced(name, f)
+                }
+            }
+        }
+        f => fail not_replaced(name, f)
+    }
+    x.things[i].replaced = .Some(t)
+    match patiently(source, { => try place(source, target, .Some(own)) }) {
+        .Ok(_) => { x.quick(i, name); true }
+        .Err(f) => match f {
+            .Exists | .Changed | .Unconfirmed | .IntoItself | .Cancelled => fail in_trash(f)
+            _ => false
+        }
+    }
+}
+
+/// Copies an item beside the one that it replaces, and swaps them when it is complete.
+priv fn Pasting.copy_over(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
+    let moving = x.p.how == .Move
+    let durable = moving || !x.trashes
+    if durable { x.bar()? }
+    if moving { x.measure(i, std.u64.MAX)? }
+    let c = Copying.new(Options { moving, durable, workers: x.workers_for([i]) })
+    let r = match try c.between(x.from[x.things[i].from].path, x.source(i).dir, x.p.to, x.to) {
+        .Ok(e) => { let _ = c.ask(e, x.things[i].name, name, .Fail, .Keep); try c.run() }
+        .Err(f) => Result<(), Failure>.Err(Failure { fault: f, name: name.clone() })
+    }
+    let s = c.finish()
+    for b in move s.reached { x.nested.push(b) }
+    if r is .Ok(_) { if s.record.item(0).made != .Yes { r = .Err(Failure { fault: .SourceChanged, name: x.things[i].name.clone() }) } }
+    if r is .Err(f) {
+        s.record.close()
+        if x.things[i].replaced is .Some(_) { fail in_trash(f.fault) }
+        if f.fault == Fault.NoLinks || (f.fault == Fault.NotCopyable && f.name == x.things[i].name) { x.leave_out(i, x.things[i].s.kind); return }
+        fail copy_halt(f)
+    }
+    let staged = Staged { stage: s.tops[0].stage.clone(), mark: s.record.twin(0) }
+    x.things[i].now = join_path(x.p.to, name)
+    let d = x.publish_over(i, name, m, staged, s.record) catch { h => { s.record.close(); fail h } }
+    if (try at(x.to, name).stat()) is .Ok(now) { s.record.made(0, if staged.mark.facts == .Full { now.full() } else if staged.mark.facts == .None { now.bare() } else { now.mark() }) }
+    x.taken_over(s.record, [i], [0u32])
+    x.owe(move s.record, [i], [0u32], d, .None)
+}
+/// Makes a link beside what it replaces, and swaps them.
+priv fn Pasting.link_over(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark) needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    let stage = hidden(HIDDEN_COPY)
+    let e = Files.symlink(x.things[i].path, x.to, stage)
+    if e != 0 { fail not_replaced(name, creation_fault(e)) }
+    let s = at(x.to, stage).stat() catch { f => fail not_replaced(name, f) }
+    let d = x.publish_over(i, name, m, Staged { stage, mark: s.mark() }, Record { })?
+    x.quick(i, name)
+    if d is .Some(_) { x.bar()?; x.owed.push(Owing { things: [i], displaced: d }) }
+}
+
+/// Puts a finished stage in the place of what is there. The stage is gone if this fails.
+priv fn Pasting.publish_over(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark, staged: Staged, r: Record) -> Option<Displaced> needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    let out = try x.published(i, name, m, staged, r)
+    if out is .Err(_) { let _ = try wipe_ours(at(x.to, staged.stage), staged.mark) }
+    (move out)?
+}
+priv fn Pasting.published(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark, staged: Staged, r: Record) -> Option<Displaced> needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    let target = at(x.to, name)
+    let stage = at(x.to, staged.stage)
+    if Job.cancelled() && x.things[i].replaced is .None { fail Halt.Cancelled }
+    if x.things[i].replaced is .None {
+        let t = x.trash.take(target, join_path(x.p.to, name), .Some(m)) catch {
+            Fault.Unsupported => return .Some(x.displaced(i, name, m, staged, r)?)
+            f => fail not_replaced(name, f)
+        }
+        x.things[i].replaced = .Some(t)
+    }
+    publish(stage, target, staged.mark) catch { f => fail in_trash(f) }
+    .None
+}
+/// Without a trash: the original waits beside its replacement until that is on the disk.
+priv fn Pasting.displaced(mut x: Pasting, i: u64, name: Vec<u8>, m: Mark, staged: Staged, r: Record) -> Displaced needs { Files, Job, strata.sys.Sys } fails { Halt } {
+    let target = at(x.to, name)
+    let stage = at(x.to, staged.stage)
+    let folder = m.kind == .Folder
+    let how = match displacement(x.to, folder) catch { f => fail not_replaced(name, f) } { .Some(h) => h, .None => fail unsafe_here(name) }
+    // It was copied in the belief that the trash would take the original.
+    if x.trashes && x.p.how != .Move {
+        x.bar()?
+        sync_copies(r, x.mount, stage) catch { f => fail not_replaced(name, f) }
+    }
+    x.things[i].for_good = true
+    if how == .Exchange {
+        let now = target.stat() catch { _ => fail Halt.Text(fault_text(.Changed)) }
+        if !m.checked(now).unchanged(traits_of(x.to), now) { fail Halt.Text(fault_text(.Changed)) }
+        match exchange_through(stage, target, staged.mark) catch { f => fail not_replaced(name, f) } {
+            .Some(o) => return Displaced { place: o, name: name.clone(), mark: now.mark() }
+            .None => {
+                let can = can_set_aside(x.to, folder) catch { f => fail not_replaced(name, f) }
+                if !can { fail unsafe_here(name) }
+            }
+        }
+    }
+    let a = set_aside(target, m) catch { s => fail stuck_halt(name, s) }
+    if (try publish(stage, target, staged.mark)) is .Err(f) {
+        let kept = a.kept()
+        if (try put_back(a, x.to, name)) is .Err(_) { fail kept_aside(name, kept, f) }
+        fail not_replaced(name, f)
+    }
+    let mark = a.mark
+    Displaced { place: a.folder, name: a.name, mark }
+}
+/// Where the device takes files only one by one, those of a copy that is still under its hidden name.
+priv fn sync_copies(r: Record, m: Mount, stage: At) needs { Files, Job } fails { Fault } {
+    if !flushes_each(m, kernel()) { return }
+    for k in 0..r.items.len() {
+        let i = k.to_u32()
+        if r.item(i).made != .Yes || (r.item(i).kind != .File && r.item(i).kind != .Folder) { continue }
+        go_on()?
+        let below = if i == 0 { Vec.new() } else { r.path(i, 0, true) }
+        let path = if below.len() == 0 { stage.name.to_vec() } else { join_path(stage.name, below) }
+        let fd = Files.open(stage.dir, path, RDONLY | NONBLOCK | nofollow(), 0, 0)?
+        defer let_go(fd)
+        must(Files.sync(fd))?
+    }
+}
