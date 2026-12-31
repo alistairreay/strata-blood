@@ -30,6 +30,15 @@ State that a part needs from another is read (`app.shell.x`) or changed through 
 `docs/NEEDS.md` what you are missing, with a signature. What must happen outside of a pass goes to `app.todo`. Add variants to `Todo`,
 and fields to `App`, `Window` and `Tab`, as you need them: small commits of their own, landed at once.
 
+There can be several windows. `app.win` is the one that is spoken of: in `show`, `run` and what comes of a tab it is the right one,
+and `ui` speaks of the same one. The others are in `app.others`. So what a part remembers of one window (a text that is typed, a drag, a
+menu, how far something is scrolled, an open panel) must not be in its `State` but in a struct of the part in `Window`:
+`pub shell: strata.view.shell.Here = strata.view.shell.Here {}`, used as `app.win.shell.x`. `State` keeps what all windows share. In `take`
+`app.win` is just the last one that was shown: before telling something about a tab, call `app.turn_to_tab(mut ui, number)`, which
+answers false when the tab is gone; `App.take` turns back. After a change of settings, all windows' tabs are out of date, not only
+those of `app.win`: remember `app.version` in your struct in `Window`. `Todo.NewWindow` opens a window, `Todo.CloseWindow` closes this one,
+`Todo.Quit` all.
+
 Settings are in `app.saved.now` (`strata.desktop.Settings`). To change one, set it there and call `app.save(mut ui)`: it is written to
 the file in the background, and what depends on it is redone. What is kept per folder is in `app.folders.views`; call
 `app.folders.changed(now)` after a change. `app.version` goes up with every change of either, also when another program made it, so

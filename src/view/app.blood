@@ -20,8 +20,10 @@ pub struct Tab {
 pub struct Closed { pub at: strata.fs.Location, pub n: u64, pub mode: Mode }
 priv const CLOSED_KEPT: u64 = 20
 
+/// One window. What a part of the screen remembers of a window belongs in here, in a struct of that
+/// part's own: `app.win` is another one when another window is shown.
 pub struct Window {
-    /// The number of `strata.ui.Shell`.
+    /// The number of `strata.ui.Shell`; 0 while it isn't open.
     pub number: u32 = 0,
     pub tabs: Vec<Tab> = [],
     /// The tab that is shown.
@@ -30,6 +32,13 @@ pub struct Window {
     pub side: f64 = 202.0,
     /// Where tabs were that were closed, the last at the end.
     pub closed: Vec<Closed> = [],
+    /// Properties are to be shown of what another program asked for, as soon as it is selected.
+    priv describes: bool = false,
+    /// Who was told last that someone looks at it: the tab, whether the window had the keyboard,
+    /// the view, and the settings.
+    priv attended: (u64, bool, bool, u64) = nobody(),
+    /// The size that the user gave the window.
+    priv size: Option<(u32, u32)> = .None,
 }
 
 /// What a part wants done outside of itself. The loop does it after the pass, in this order.
@@ -40,8 +49,11 @@ pub enum Todo {
     NewTab { to: strata.fs.Location, behind: bool },
     CloseTab { number: u64 },
     NewWindow { to: strata.fs.Location },
+    /// Closes this window. The last one ends the program.
+    CloseWindow,
     /// A line at the bottom that goes away by itself.
     Say { text: str },
+    /// Closes all windows.
     Quit,
 }
 
@@ -64,11 +76,9 @@ pub struct App {
     pub win: Window = Window {},
     pub others: Vec<Window> = [],
     pub todo: Vec<Todo> = [],
-    pub quit: bool = false,
+    /// Windows to be opened.
+    pub asked: Vec<strata.launch.Asked> = [],
     priv last_tab: u64 = 0,
-    /// Who was told last that someone looks at it: the tab, whether the window had the keyboard,
-    /// the view, and the settings.
-    priv attended: (u64, bool, bool, u64) = nobody(),
     // The parts.
     pub shell: strata.view.shell.State,
     pub list: strata.view.files.State,
@@ -140,7 +150,7 @@ pub fn App.open_bare_tab(mut app: App, n: u64, mode: Mode) {
     app.win.tabs.insert(n, move t) catch { std.NotFound { .. } => () }
 }
 
-/// The last tab of a window takes the window with it.
+/// A window without tabs is closed by the loop: the last tab takes the window with it.
 pub fn App.close_tab(mut app: App, number: u64) needs { strata.sys.Sys } {
     for n in 0..app.win.tabs.len() {
         if app.win.tabs[n].number != number { continue }
@@ -151,7 +161,6 @@ pub fn App.close_tab(mut app: App, number: u64) needs { strata.sys.Sys } {
         app.win.at = strata.view.shell.after_close(app.win.at, n, app.win.tabs.len())
         app.win.tabs[n].feed.close(mut app.files)
         let _ = app.win.tabs.try_remove(n)
-        if app.win.tabs.is_empty() { app.quit = true }
         return
     }
 }
@@ -165,6 +174,105 @@ pub fn App.reopen_tab(mut app: App) -> bool {
     true
 }
 
+// ---- windows
+
+/// The size of a window when none was kept.
+priv const WIDE: u32 = 1200
+priv const HIGH: u32 = 760
+
+/// Makes room for another window, which is `app.win` then. It has no tabs yet.
+priv fn App.begin_window(mut app: App) {
+    let side = app.win.side
+    let had = std.mem.replace(mut app.win, Window { side })
+    if had.number != 0 || !had.tabs.is_empty() { app.others.push(move had) }
+}
+
+/// Turns to another window: `app.win` and the kit speak of that one until the next turn.
+pub fn App.turn_to(mut app: App, mut ui: strata.ui.Ui, number: u32) {
+    if app.win.number != number {
+        for i in 0..app.others.len() {
+            if app.others[i].number != number { continue }
+            std.mem.swap(mut app.win, mut app.others[i])
+            break
+        }
+    }
+    ui.enter(app.win.number)
+}
+/// Turns to the window that has a tab. False when no window has it any more.
+pub fn App.turn_to_tab(mut app: App, mut ui: strata.ui.Ui, tab: u64) -> bool {
+    for t in app.win.tabs { if t.number == tab { return true } }
+    let found: u32 = 0
+    for w in app.others { for t in w.tabs { if t.number == tab { found = w.number } } }
+    if found == 0 { return false }
+    app.turn_to(mut ui, found)
+    true
+}
+/// The numbers of all windows, the one that is shown first.
+pub fn App.windows(app: App) -> Vec<u32> {
+    let out: Vec<u32> = [app.win.number]
+    for w in app.others { out.push(w.number) }
+    out
+}
+
+/// Opens a window for what was asked, here or by another program. False when there can't be one.
+pub fn App.open_window(mut app: App, mut shell: strata.ui.Shell, move asked: strata.launch.Asked) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let strata.launch.Asked { opening, token } = move asked
+    app.begin_window()
+    // Folders are read while the window comes up.
+    let trouble: Option<str> = .None
+    match move opening {
+        .Plain | .Present => strata.view.shell.begin(mut app),
+        .Argument(at) => { app.open_bare_tab(0, .Columns); app.win.tabs[0].b.go_typed(at) },
+        .Reveal { folder, items, properties } => {
+            app.open_bare_tab(0, .Columns)
+            app.win.describes = properties && !items.is_empty()
+            let _ = app.win.tabs[0].b.reveal(folder, items, app.files.types)
+        },
+        .Unavailable(name) => { app.open_tab(app.home.clone()); trouble = .Some(strata.words.t1("The requested location is unavailable\n%{value1}", "value1", name)) },
+        .Unlock(volume) => { app.open_tab(app.home.clone()); strata.view.shell.unlock(mut app, volume) },
+    }
+    let (w, h) = app.saved.now.window_size ?? (WIDE, HIGH)
+    if w == 0 || h == 0 { w = WIDE; h = HIGH }
+    let number = shell.window(strata.ui.Spec { title: "Strata", app_id: strata.launch.NAME, token, w: w.to_f64(), h: h.to_f64() })
+    if number == 0 { app.win.tabs.clear(); return false }
+    app.win.number = number
+    shell.ui.enter(number)
+    if trouble is .Some(text) {
+        let line = text.find("\n") ?? text.len()
+        app.ask.tell(0, strata.view.ask.Trouble { title: text[0..line].clone(), text: std.text.trim(text[line..]).clone() })
+    }
+    shell.wake(number)
+    true
+}
+
+/// Whether the user made the window another size, in points; not what a tiling desktop gave it.
+priv fn App.note_size(mut app: App, ui: strata.ui.Ui) {
+    if !ui.window.floats() || ui.w < 1.0 || ui.h < 1.0 { return }
+    app.win.size = .Some((ui.w.round().to_u32(), ui.h.round().to_u32()))
+}
+
+/// Closes this window's tabs, and with them the window.
+priv fn App.close_window(mut app: App, mut ui: strata.ui.Ui) needs { strata.sys.Sys, std.sys.Threads } {
+    for n in 0..app.win.tabs.len() { app.win.tabs[n].feed.close(mut app.files) }
+    app.win.tabs.clear()
+    let .Some(size) = app.win.size else { return }
+    let (w, h) = app.saved.now.window_size ?? (WIDE, HIGH)
+    if size.0 != w || size.1 != h { app.saved.now.window_size = .Some(size); app.save(mut ui) }
+}
+
+/// Takes away the windows that have no tabs any more, and answers their numbers. Without any
+/// window left `app.win` has the number 0.
+pub fn App.gone(mut app: App) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in app.others { if w.tabs.is_empty() { out.push(w.number) } }
+    app.others.retain { w => !w.tabs.is_empty() }
+    if app.win.tabs.is_empty() && app.win.number != 0 {
+        out.push(app.win.number)
+        app.win = app.others.try_pop() ?? Window {}
+    }
+    out
+}
+
 // ---- a pass
 
 /// Folders that the system doesn't watch are looked at more often in the tab that is in front, and
@@ -173,8 +281,8 @@ priv fn App.attend(mut app: App, ui: strata.ui.Ui) {
     let front = app.win.tabs[app.win.at].number
     let one = !(app.win.tabs[app.win.at].mode is .Columns)
     let is_ = (front, ui.active(), one, app.version)
-    if is_.0 == app.attended.0 && is_.1 == app.attended.1 && is_.2 == app.attended.2 && is_.3 == app.attended.3 { return }
-    app.attended = is_
+    if is_.0 == app.win.attended.0 && is_.1 == app.win.attended.1 && is_.2 == app.win.attended.2 && is_.3 == app.win.attended.3 { return }
+    app.win.attended = is_
     for n in 0..app.win.tabs.len() {
         let presence: strata.fs.browser.Presence = if n != app.win.at { .Hidden } else if ui.active() { .Focused } else { .Visible }
         app.win.tabs[n].b.attend(ui.now, strata.fs.browser.Attention { presence, shares: app.saved.now.watch_network_folders, only_active: !(app.win.tabs[n].mode is .Columns) })
@@ -185,6 +293,7 @@ priv fn App.attend(mut app: App, ui: strata.ui.Ui) {
 pub fn App.show(mut app: App, mut ui: strata.ui.Ui) needs { strata.ui.Kit, std.sys.Threads } {
     if app.win.tabs.is_empty() { return }
     app.attend(ui)
+    app.note_size(ui)
     let all = strata.ui.box(0.0, 0.0, ui.w, ui.h)
     ui.fill(all, ui.look.bg_base)
     strata.view.shell.show(mut ui, mut app, mut all)
@@ -251,23 +360,23 @@ pub fn App.fds(app: App) -> Vec<i32> {
 pub fn App.due(app: App) -> i64 {
     let at = app.files.due()
     for t in app.win.tabs { at = std.num.min(at, t.b.due()) }
+    for w in app.others { for t in w.tabs { at = std.num.min(at, t.b.due()) } }
+    if !app.asked.is_empty() || !app.todo.is_empty() { at = 0 }
     for d in [strata.view.act.due(app), strata.view.peek.due(app), strata.view.shell.due(app), strata.view.ask.due(app), strata.view.find.due(app), strata.view.settings.due(app)] { at = std.num.min(at, d) }
     at
 }
 
 /// Takes what has come from everything that works in the background, and does what the last pass
-/// left to be done. Answers whether anything that is shown may have changed.
+/// left to be done. Answers whether anything that is shown may have changed, in any window. After it
+/// `app.win` is the window that it was before, if that is still there.
 pub fn App.take(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { strata.ui.Kit, strata.preview.Kernel, strata.remote.Glib, strata.remote.Calls, strata.ops.Calls, std.sys.Threads } {
     let changed = false
+    let here = app.win.number
     for e in move app.files.take(now) {
         changed = true
         strata.view.find.heard(mut app, e)
-        let rest: Option<strata.fs.Event> = .Some(e)
-        for n in 0..app.win.tabs.len() {
-            if rest is .None { break }
-            let one = std.mem.replace(mut rest, .None)
-            if move one is .Some(e) { rest = app.win.tabs[n].feed.hear(mut app.win.tabs[n].b, e, now, app.files.types) }
-        }
+        let rest = hear(mut app.win, e, now, app.files.types)
+        for i in 0..app.others.len() { if move rest is .Some(e) { rest = hear(mut app.others[i], e, now, app.files.types) } else { rest = .None; break } }
         let .Some(left) = move rest else { continue }
         if left is .Mounted { app.devices.mounts_changed(now) }
         if strata.view.shell.wants(app, left) { strata.view.shell.hear(mut ui, mut app, left); continue }
@@ -279,7 +388,29 @@ pub fn App.take(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { st
     if strata.view.ask.take(mut ui, mut app, now) { changed = true }
     if strata.view.find.take(mut ui, mut app, now) { changed = true }
     if strata.view.settings.take(mut ui, mut app, now) { changed = true }
-    for t in move std.mem.take(mut app.todo) { changed = true; app.carry_out(mut ui, t) }
+    if app.carry_all(mut ui) { changed = true }
+    for number in app.windows() {
+        app.turn_to(mut ui, number)
+        if app.take_tabs(mut ui, now) { changed = true }
+        if app.carry_all(mut ui) { changed = true }
+    }
+    app.turn_to(mut ui, here)
+    changed
+}
+
+/// The first tab that waits for an answer from the disk has it. Answers it if none does.
+priv fn hear(mut w: Window, move e: strata.fs.Event, now: i64, types: strata.fs.Types) -> Option<strata.fs.Event> needs { strata.sys.Sys } {
+    let rest: Option<strata.fs.Event> = .Some(e)
+    for n in 0..w.tabs.len() {
+        let one = std.mem.replace(mut rest, .None)
+        if move one is .Some(e) { rest = w.tabs[n].feed.hear(mut w.tabs[n].b, e, now, types) } else { break }
+    }
+    rest
+}
+
+/// What the tabs of the window that is turned to have to do and to say.
+priv fn App.take_tabs(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { strata.ui.Kit, strata.preview.Kernel, strata.remote.Glib, strata.remote.Calls, strata.ops.Calls, std.sys.Threads } {
+    let changed = false
     for n in 0..app.win.tabs.len() {
         if app.win.tabs[n].b.due() <= now { app.win.tabs[n].b.tick(now, app.files.types); changed = true }
         // Servers and pictures: whoever knows them answers to `Browser.answer`.
@@ -292,6 +423,27 @@ pub fn App.take(mut app: App, mut ui: strata.ui.Ui, now: i64) -> bool needs { st
             if !strata.view.files.heard(mut ui, mut app, e) && !strata.view.shell.went(mut ui, mut app, n, e) { strata.view.act.went(mut ui, mut app, n, e) }
         }
     }
+    if app.win.describes && !app.win.tabs.is_empty() {
+        let items = app.selected()
+        if !items.is_empty() { app.win.describes = false; strata.view.ask.properties(mut ui, mut app, items); changed = true }
+    }
+    changed
+}
+
+/// What is selected in the column that has the cursor, once it is read.
+priv fn App.selected(app: App) -> Vec<strata.view.act.Item> {
+    let b = app.win.tabs[app.win.at].b
+    if b.active >= b.columns.len() || b.columns[b.active].busy() || b.columns[b.active].sel.count() == 0 { return [] }
+    strata.view.act.items_of(b.columns[b.active], b.columns[b.active].targets())
+}
+
+/// Does what is to be done, for the window that is turned to; also what comes of that.
+priv fn App.carry_all(mut app: App, mut ui: strata.ui.Ui) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let changed = false
+    for _ in 0..8 {
+        if app.todo.is_empty() || app.win.tabs.is_empty() { break }
+        for t in move std.mem.take(mut app.todo) { changed = true; if !app.win.tabs.is_empty() { app.carry_out(mut ui, t) } }
+    }
     changed
 }
 
@@ -301,9 +453,14 @@ priv fn App.carry_out(mut app: App, mut ui: strata.ui.Ui, move t: Todo) needs { 
         .Go { to } => app.win.tabs[app.win.at].b.go_to(to),
         .NewTab { to, behind } => app.open_tab(to, behind),
         .CloseTab { number } => { if strata.view.shell.may_close(mut app, number) { app.close_tab(number) } },
-        // One window, until the kit has several.
-        .NewWindow { to } => app.open_tab(to),
+        .NewWindow { to } => app.asked.push(strata.launch.Asked { opening: .Argument(to) }),
         .Say { text } => ui.toast(text),
-        .Quit => { if strata.view.shell.may_close(mut app, 0) { app.quit = true } },
+        .CloseWindow => { if strata.view.shell.may_close_window(mut app) { app.close_window(mut ui) } },
+        .Quit => {
+            if !strata.view.shell.may_close(mut app, 0) { return }
+            let here = app.win.number
+            for number in app.windows() { app.turn_to(mut ui, number); app.close_window(mut ui) }
+            app.turn_to(mut ui, here)
+        },
     }
 }

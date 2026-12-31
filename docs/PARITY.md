@@ -51,6 +51,16 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [~] Tabs of the last time: places that are gone, servers that are asked for a password, what is saved. Tested, but not connected to the start of the program yet
 - [-] Reading each folder again when going back: a folder that is still open is kept as it is, since it is watched
 
+## Starting the program (src/launch, src/run.blood)
+
+- [x] The command line: files and folders (each in its own window), URIs, `--`, names that aren't UTF-8, `--version`, `--help`, `--gapplication-service`; messages as the original's
+- [x] One process for the session: a second start hands over its arguments, folder and activation token and ends with the answer; when that process is just ending, the start takes its place
+- [x] Other programs: `org.freedesktop.Application`, `org.gtk.Application`, and `org.freedesktop.FileManager1` (folders, items selected in their folder, their properties)
+- [~] Several windows: they open, close and share operations and devices; what a part of the screen remembers isn't apart for each window everywhere yet
+- [ ] `--unlock-volume`: it is read and checked, but no volume is unlocked yet
+- [-] Phones that KDE names `mtp:udi=…`: told as unavailable
+- [>] `--portal`
+
 ## File operations (src/ops)
 
 ## Remote places and devices (src/remote)
@@ -66,7 +76,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [-] Open With through the portal: only for Flatpak
 - [~] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs. Tested, but no menu or page uses them yet
 - [~] Document templates: listed, added and removed. Settings don't show them yet
-- [ ] udiskie setup, single instance, command line options
+- [ ] udiskie setup
 - [ ] Updates
 - [ ] File providers and integrations
 - [>] The settings of plugins and `--install-portal`; what the settings file has about plugins is kept as it is
