@@ -1,0 +1,414 @@
+/// TrueType outlines of variable fonts: the points of a glyph, moved to where the font's settings
+/// (its weight, mostly) put them. The bundled font is one such file for all weights, and drawing it
+/// here saves opening FreeType for it.
+namespace strata.ui.glyf
+
+priv fn u16_at(d: [u8], at: u64) -> u64 { if at + 1 < d.len() { d[at].to_u64() << 8 | d[at + 1].to_u64() } else { 0 } }
+priv fn u32_at(d: [u8], at: u64) -> u64 { u16_at(d, at) << 16 | u16_at(d, at + 2) }
+priv fn i16_at(d: [u8], at: u64) -> f64 { let v = u16_at(d, at).to_i64(); (if v >= 0x8000 { v - 0x10000 } else { v }).to_f64() }
+priv fn u8_at(d: [u8], at: u64) -> u64 { if at < d.len() { d[at].to_u64() } else { 0 } }
+priv fn i8_at(d: [u8], at: u64) -> f64 { let v = u8_at(d, at).to_i64(); (if v >= 128 { v - 256 } else { v }).to_f64() }
+/// 2 bits before the point, 14 behind it.
+priv fn f2_at(d: [u8], at: u64) -> f64 { i16_at(d, at) / 16384.0 }
+/// 16 and 16.
+priv fn f16_at(d: [u8], at: u64) -> f64 { i16_at(d, at) + u16_at(d, at + 2).to_f64() / 65536.0 }
+
+/// Gives a list that length.
+priv fn fit<T: std.Copy>(mut v: Vec<T>, n: u64, rest: T) {
+    v.truncate(n)
+    while v.len() < n { v.push(rest) }
+}
+
+/// Where the tables of a font are, and its settings as the tables count them: -1 to 1 on each axis.
+pub struct Variable {
+    priv glyf: u64 = 0,
+    priv loca: u64 = 0,
+    priv gvar: u64 = 0,
+    priv hmtx: u64 = 0,
+    priv metrics: u64 = 0,
+    priv long: bool = false,
+    pub glyphs: u64 = 0,
+    pub upem: f64 = 1000.0,
+    pub at: Vec<f64> = [],
+}
+
+/// Points of a glyph, in the font's units.
+pub struct Points {
+    priv x: Vec<f64> = [],
+    priv y: Vec<f64> = [],
+    priv on: Vec<bool> = [],
+    /// The point behind each contour's last.
+    priv ends: Vec<u64> = [],
+    // For what the settings change.
+    priv dx: Vec<f64> = [],
+    priv dy: Vec<f64> = [],
+    priv one_x: Vec<f64> = [],
+    priv one_y: Vec<f64> = [],
+    priv touched: Vec<bool> = [],
+    priv flags: Vec<u8> = [],
+}
+
+pub fn Points.new() -> Points { Points {} }
+
+/// Finds the tables. `axes` are the settings as the font's `fvar` has them (weights up to 900,
+/// say). `.None` when this is another kind of font.
+pub fn open(d: [u8], index: u32, axes: Vec<f64>) -> Option<Variable> {
+    let base: u64 = 0
+    if u32_at(d, 0) == 0x74746366 { base = u32_at(d, 12 + index.to_u64() * 4) }
+    let v = Variable {}
+    let fvar: u64 = 0
+    let avar: u64 = 0
+    for i in 0..u16_at(d, base + 4) {
+        let rec = base + 12 + i * 16
+        let at = u32_at(d, rec + 8)
+        match u32_at(d, rec) {
+            0x676c7966 => v.glyf = at,
+            0x6c6f6361 => v.loca = at,
+            0x67766172 => v.gvar = at,
+            0x686d7478 => v.hmtx = at,
+            0x68686561 => v.metrics = u16_at(d, at + 34),
+            0x68656164 => { v.upem = u16_at(d, at + 18).to_f64(); v.long = u16_at(d, at + 50) != 0 },
+            0x6d617870 => v.glyphs = u16_at(d, at + 4),
+            0x66766172 => fvar = at,
+            0x61766172 => avar = at,
+            _ => {},
+        }
+    }
+    if v.glyf == 0 || v.loca == 0 || v.hmtx == 0 || v.metrics == 0 || v.upem < 1.0 { return .None }
+    if fvar != 0 {
+        let from = fvar + u16_at(d, fvar + 4)
+        let map = avar + 8
+        for i in 0..u16_at(d, fvar + 8) {
+            let axis = from + i * u16_at(d, fvar + 10)
+            let (low, normal, high) = (f16_at(d, axis + 4), f16_at(d, axis + 8), f16_at(d, axis + 12))
+            let want = std.num.clamp(if i < axes.len() { axes[i] } else { normal }, low, high)
+            let t = if want < normal && normal > low { (want - normal) / (normal - low) } else if want > normal && high > normal { (want - normal) / (high - normal) } else { 0.0 }
+            if avar != 0 {
+                let n = u16_at(d, map)
+                let out = t
+                for k in 1..n {
+                    let (a, b) = (f2_at(d, map + 2 + (k - 1) * 4), f2_at(d, map + 2 + k * 4))
+                    if t < a || t > b || b <= a { continue }
+                    let (p, q) = (f2_at(d, map + 4 + (k - 1) * 4), f2_at(d, map + 4 + k * 4))
+                    out = p + (q - p) * (t - a) / (b - a)
+                }
+                t = out
+                map += 2 + n * 4
+            }
+            v.at.push(t)
+        }
+    }
+    .Some(v)
+}
+
+/// How far the pen goes on after a glyph, in ems.
+pub fn Variable.advance(v: Variable, d: [u8], gid: u32, mut p: Points) -> f64 {
+    let n = std.num.min(gid.to_u64(), v.metrics - 1)
+    let w = u16_at(d, v.hmtx + n * 4).to_f64()
+    if v.at.is_empty() || v.gvar == 0 { return w / v.upem }
+    // The four points behind those of a glyph are its edges; what moves them, moves the pen.
+    p.clear()
+    let before = v.load(d, gid, mut p, 0)
+    (w + before) / v.upem
+}
+
+priv fn Points.clear(mut p: Points) {
+    p.x.clear()
+    p.y.clear()
+    p.on.clear()
+    p.ends.clear()
+}
+
+/// The bytes a glyph has in the file: none for a space.
+priv fn Variable.place(v: Variable, d: [u8], gid: u64) -> (u64, u64) {
+    if gid >= v.glyphs { return (0, 0) }
+    if v.long { (u32_at(d, v.loca + gid * 4), u32_at(d, v.loca + gid * 4 + 4)) } else { (u16_at(d, v.loca + gid * 2) * 2, u16_at(d, v.loca + gid * 2 + 2) * 2) }
+}
+
+/// Appends a glyph's points. Answers how much wider the settings make it.
+priv fn Variable.load(v: Variable, d: [u8], gid: u32, mut p: Points, depth: u32) -> f64 {
+    let (from, to) = v.place(d, gid.to_u64())
+    let at = v.glyf + from
+    let first = p.x.len()
+    let first_end = p.ends.len()
+    let contours: i64 = if to <= from { 0 } else { i16_at(d, at).to_i64() }
+    if contours >= 0 {
+        if to > from { read_simple(d, at, contours.to_u64(), mut p) }
+        let points = p.x.len() - first
+        let wider = v.vary(d, gid, points, first, first_end, true, mut p)
+        for i in 0..points {
+            p.x[first + i] += p.dx[i]
+            p.y[first + i] += p.dy[i]
+        }
+        return wider
+    }
+    if depth > 5 { return 0.0 }
+    // Made of other glyphs. The settings move each of them as one point.
+    let parts: Vec<(u32, f64, f64, [f64; 4])> = []
+    let q = at + 10
+    while true {
+        let flags = u16_at(d, q)
+        let part = u16_at(d, q + 2).to_u32()
+        q += 4
+        let (dx, dy) = if flags & 1 != 0 { (i16_at(d, q), i16_at(d, q + 2)) } else { (i8_at(d, q), i8_at(d, q + 1)) }
+        q += if flags & 1 != 0 { 4 } else { 2 }
+        let m: [f64; 4] = [1.0, 0.0, 0.0, 1.0]
+        if flags & 8 != 0 { m[0] = f2_at(d, q); m[3] = m[0]; q += 2 }
+        else if flags & 0x40 != 0 { m[0] = f2_at(d, q); m[3] = f2_at(d, q + 2); q += 4 }
+        else if flags & 0x80 != 0 { for i in 0u64..4u64 { m[i] = f2_at(d, q + i * 2) }; q += 8 }
+        // Offsets that name points to put together, not distances, are too rare to matter.
+        parts.push((part, if flags & 2 != 0 { dx } else { 0.0 }, if flags & 2 != 0 { dy } else { 0.0 }, m))
+        if flags & 0x20 == 0 || parts.len() > 64 || q >= d.len() { break }
+    }
+    let wider = v.vary(d, gid, parts.len(), 0, 0, false, mut p)
+    let moves: Vec<(f64, f64)> = []
+    for i in 0..parts.len() { moves.push((p.dx[i], p.dy[i])) }
+    for i in 0..parts.len() {
+        let (part, dx, dy, m) = parts[i]
+        let start = p.x.len()
+        let _ = v.load(d, part, mut p, depth + 1)
+        for k in start..p.x.len() {
+            let (x, y) = (p.x[k], p.y[k])
+            p.x[k] = x * m[0] + y * m[2] + dx + moves[i].0
+            p.y[k] = x * m[1] + y * m[3] + dy + moves[i].1
+        }
+    }
+    wider
+}
+
+priv fn read_simple(d: [u8], at: u64, contours: u64, mut p: Points) {
+    let first = p.x.len()
+    let q = at + 10
+    let n: u64 = 0
+    for i in 0..contours {
+        n = u16_at(d, q + i * 2) + 1
+        p.ends.push(first + n)
+    }
+    if contours == 0 { return }
+    q += contours * 2
+    q += 2 + u16_at(d, q)
+    p.flags.clear()
+    while p.flags.len() < n && q < d.len() {
+        let f = d[q]
+        q += 1
+        p.flags.push(f)
+        if f & 8 != 0 {
+            for _ in 0..u8_at(d, q) { p.flags.push(f) }
+            q += 1
+        }
+    }
+    fit(mut p.flags, n, 0)
+    let v = 0.0
+    for i in 0..n {
+        let f = p.flags[i]
+        if f & 2 != 0 { let by = u8_at(d, q).to_f64(); v += if f & 16 != 0 { by } else { 0.0 - by }; q += 1 }
+        else if f & 16 == 0 { v += i16_at(d, q); q += 2 }
+        p.x.push(v)
+        p.on.push(f & 1 != 0)
+    }
+    v = 0.0
+    for i in 0..n {
+        let f = p.flags[i]
+        if f & 4 != 0 { let by = u8_at(d, q).to_f64(); v += if f & 32 != 0 { by } else { 0.0 - by }; q += 1 }
+        else if f & 32 == 0 { v += i16_at(d, q); q += 2 }
+        p.y.push(v)
+    }
+}
+
+/// Numbers of points: each is counted from the one before. Empty stands for all.
+priv fn numbers(d: [u8], mut at: u64, mut out: Vec<u64>) {
+    out.clear()
+    let n = u8_at(d, at)
+    at += 1
+    if n & 128 != 0 { n = (n & 127) << 8 | u8_at(d, at); at += 1 }
+    let v: u64 = 0
+    while out.len() < n && at < d.len() {
+        let run = u8_at(d, at)
+        at += 1
+        for _ in 0..(run & 127) + 1 {
+            if run & 128 != 0 { v += u16_at(d, at); at += 2 } else { v += u8_at(d, at); at += 1 }
+            if out.len() < n { out.push(v) }
+        }
+    }
+}
+
+priv fn deltas(d: [u8], mut at: u64, n: u64, mut out: Vec<f64>) {
+    out.clear()
+    while out.len() < n && at < d.len() {
+        let run = u8_at(d, at)
+        at += 1
+        for _ in 0..(run & 63) + 1 {
+            if run & 128 != 0 { out.push(0.0) }
+            else if run & 64 != 0 { out.push(i16_at(d, at)); at += 2 }
+            else { out.push(i8_at(d, at)); at += 1 }
+        }
+    }
+    fit(mut out, n, 0.0)
+}
+
+/// Adds up in `p.dx` and `p.dy` how the settings move each of `n` points, which begin at `first`.
+/// Points that a change does not name go along with those that it does. Answers how much further
+/// the right edge moves than the left one.
+priv fn Variable.vary(v: Variable, d: [u8], gid: u32, n: u64, first: u64, first_end: u64, outline: bool, mut p: Points) -> f64 {
+    let all = n + 4
+    p.dx.clear()
+    p.dy.clear()
+    fit(mut p.dx, all, 0.0)
+    fit(mut p.dy, all, 0.0)
+    let any = false
+    for a in v.at { if a != 0.0 { any = true } }
+    let g = v.gvar
+    if !any || g == 0 || gid.to_u64() >= u16_at(d, g + 12) { return 0.0 }
+    let axes = u16_at(d, g + 4)
+    let shared = g + u32_at(d, g + 8)
+    let id = gid.to_u64()
+    let (a, b) = if u16_at(d, g + 14) & 1 != 0 { (u32_at(d, g + 20 + id * 4), u32_at(d, g + 24 + id * 4)) } else { (u16_at(d, g + 20 + id * 2) * 2, u16_at(d, g + 22 + id * 2) * 2) }
+    if b <= a || axes != v.at.len() { return 0.0 }
+    let base = g + u32_at(d, g + 16) + a
+    let count = u16_at(d, base)
+    let data = base + u16_at(d, base + 2)
+    let common: Vec<u64> = []
+    if count & 0x8000 != 0 { numbers(d, mut data, mut common) }
+    let head = base + 4
+    let own: Vec<u64> = []
+    for _ in 0..count & 0xfff {
+        let bytes = u16_at(d, head)
+        let index = u16_at(d, head + 2)
+        head += 4
+        let peak = shared + (index & 0xfff) * axes * 2
+        if index & 0x8000 != 0 { peak = head; head += axes * 2 }
+        let start: u64 = 0
+        if index & 0x4000 != 0 { start = head; head += axes * 4 }
+        let k: f64 = 1.0
+        for i in 0..axes {
+            let top: f64 = f2_at(d, peak + i * 2)
+            let c: f64 = v.at[i]
+            if top == 0.0 || c == top { continue }
+            let from: f64 = if start != 0 { f2_at(d, start + i * 2) } else { std.num.min(top, 0.0) }
+            let to: f64 = if start != 0 { f2_at(d, start + axes * 2 + i * 2) } else { std.num.max(top, 0.0) }
+            if c <= from || c >= to { k = 0.0; break }
+            k *= if c < top { (c - from) / (top - from) } else { (to - c) / (to - top) }
+        }
+        let q = data
+        data += bytes
+        if k == 0.0 { continue }
+        if index & 0x2000 != 0 { numbers(d, mut q, mut own) } else { own.clear(); for x in common { own.push(x) } }
+        let some = if own.is_empty() { all } else { own.len() }
+        deltas(d, mut q, some, mut p.one_x)
+        deltas(d, mut q, some, mut p.one_y)
+        if own.is_empty() {
+            for i in 0..all { p.dx[i] += p.one_x[i] * k; p.dy[i] += p.one_y[i] * k }
+            continue
+        }
+        p.spread(own, all, k, first, first_end, outline)
+    }
+    p.dx[n + 1] - p.dx[n]
+}
+
+/// Adds a change that names only some points.
+priv fn Points.spread(mut p: Points, own: Vec<u64>, all: u64, k: f64, first: u64, first_end: u64, outline: bool) {
+    let x: Vec<f64> = Vec.filled(all, 0.0)
+    let y: Vec<f64> = Vec.filled(all, 0.0)
+    p.touched.clear()
+    fit(mut p.touched, all, false)
+    for i in 0..own.len() {
+        if own[i] >= all { continue }
+        x[own[i]] = p.one_x[i]
+        y[own[i]] = p.one_y[i]
+        p.touched[own[i]] = true
+    }
+    if outline {
+        let from = first
+        for e in first_end..p.ends.len() {
+            let to = p.ends[e]
+            follow(p.x, p.touched, mut x, from, to, first)
+            follow(p.y, p.touched, mut y, from, to, first)
+            from = to
+        }
+    }
+    for i in 0..all { p.dx[i] += x[i] * k; p.dy[i] += y[i] * k }
+}
+
+/// Moves the points of a contour that no one named, between the named ones before and after them.
+priv fn follow(at: Vec<f64>, touched: Vec<bool>, mut move_by: Vec<f64>, from: u64, to: u64, first: u64) {
+    let n = to - from
+    let start = to
+    for i in from..to { if touched[i - first] { start = i; break } }
+    if start == to || n < 2 { return }
+    let a = start
+    while true {
+        // The next named point, around the contour; the same one if it is alone.
+        let b = a
+        let gap: u64 = 0
+        while true {
+            b = if b + 1 == to { from } else { b + 1 }
+            if touched[b - first] { break }
+            gap += 1
+        }
+        let (pa, pb) = (at[a], at[b])
+        let (da, db) = (move_by[a - first], move_by[b - first])
+        let i = a
+        for _ in 0..gap {
+            i = if i + 1 == to { from } else { i + 1 }
+            let v = at[i]
+            let (low, high, dl, dh) = if pa <= pb { (pa, pb, da, db) } else { (pb, pa, db, da) }
+            move_by[i - first] = if low == high { if da == db { da } else { 0.0 } } else if v <= low { dl } else if v >= high { dh } else { dl + (dh - dl) * (v - low) / (high - low) }
+        }
+        a = b
+        if a == start { return }
+    }
+}
+
+/// Reads a glyph and answers its edges: left, bottom, right, top. `.None` for one without ink.
+pub fn Variable.read(v: Variable, d: [u8], gid: u32, mut p: Points) -> Option<(f64, f64, f64, f64)> {
+    p.clear()
+    let _ = v.load(d, gid, mut p, 0)
+    if p.x.is_empty() || p.ends.is_empty() { return .None }
+    let (l, b, r, t) = (p.x[0], p.y[0], p.x[0], p.y[0])
+    for i in 0..p.x.len() {
+        l = std.num.min(l, p.x[i])
+        r = std.num.max(r, p.x[i])
+        b = std.num.min(b, p.y[i])
+        t = std.num.max(t, p.y[i])
+    }
+    .Some((l, b, r, t))
+}
+
+/// Draws the glyph that was read.
+pub fn Points.draw(p: Points, mut o: strata.ui.raster.Outline) {
+    let from: u64 = 0
+    for end in p.ends {
+        let n = end - from
+        if n < 2 { from = end; continue }
+        // A contour may begin with a point that is off the line: then with the next, or halfway.
+        let start = from
+        let (sx, sy) = if p.on[from] { start = from + 1; (p.x[from], p.y[from]) } else if p.on[end - 1] { (p.x[end - 1], p.y[end - 1]) } else { ((p.x[from] + p.x[end - 1]) / 2.0, (p.y[from] + p.y[end - 1]) / 2.0) }
+        o.move_to(sx.to_f32(), sy.to_f32())
+        let bend: Option<(f64, f64)> = .None
+        for i in start..end {
+            let (x, y) = (p.x[i], p.y[i])
+            if p.on[i] {
+                if bend is .Some(c) { o.quad_to(c.0.to_f32(), c.1.to_f32(), x.to_f32(), y.to_f32()) } else { o.line_to(x.to_f32(), y.to_f32()) }
+                bend = .None
+            } else {
+                if bend is .Some(c) { o.quad_to(c.0.to_f32(), c.1.to_f32(), ((c.0 + x) / 2.0).to_f32(), ((c.1 + y) / 2.0).to_f32()) }
+                bend = .Some((x, y))
+            }
+        }
+        if bend is .Some(c) { o.quad_to(c.0.to_f32(), c.1.to_f32(), sx.to_f32(), sy.to_f32()) } else { o.line_to(sx.to_f32(), sy.to_f32()) }
+        from = end
+    }
+}
+
+/// Leans the glyph that was read to the right. Answers its new edges.
+pub fn Points.lean(mut p: Points, by: f64) -> (f64, f64, f64, f64) {
+    let (l, b, r, t) = (1.0e9f64, 1.0e9f64, -1.0e9f64, -1.0e9f64)
+    for i in 0..p.x.len() {
+        p.x[i] += p.y[i] * by
+        l = std.num.min(l, p.x[i])
+        r = std.num.max(r, p.x[i])
+        b = std.num.min(b, p.y[i])
+        t = std.num.max(t, p.y[i])
+    }
+    (l, b, r, t)
+}

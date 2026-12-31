@@ -1,0 +1,117 @@
+/// One's own settings of single parts of the look: "overrides.toml". A row that is wrong is
+/// reported and left out; the others apply.
+namespace strata.ui.overrides
+
+/// For which looks a row is.
+@derive(Copy, Eq)
+priv enum Scope { All, Light, Dark }
+
+/// A colour may be another token's, and thinner by a factor.
+struct Row { name: str, scope: Scope, kind: strata.ui.flat.Kind, color: u32 = 0, from: str = "", alpha: f64 = 1.0, sides: [f64; 4] = [0.0, 0.0, 0.0, 0.0], on: bool = false }
+
+pub struct Overrides { rows: Vec<Row> = [], pub errors: Vec<str> = [] }
+
+pub fn none() -> Overrides { Overrides {} }
+
+pub fn read(text: str) -> Overrides {
+    let out = Overrides {}
+    // It is asked which tokens there are.
+    let l = strata.ui.plain_look()
+    for e in strata.ui.flat.read(text) {
+        let scope: Scope = .All
+        let name = e.key.clone()
+        if name.starts_with("light.") { scope = .Light; name = name[6..name.len()].clone() }
+        else if name.starts_with("dark.") { scope = .Dark; name = name[5..name.len()].clone() }
+        let place = if scope == .Light { " (in [light])" } else if scope == .Dark { " (in [dark])" } else { "" }
+        if e.kind == .Broken { out.errors.push("line ${e.line}, column ${e.value_column}: ${e.text}$place"); continue }
+        let row = Row { name: name.clone(), scope, kind: e.kind }
+        let wrong = check(mut l, e, mut row)
+        if wrong.is_empty() { if !strata.ui.is_silent(name) { out.rows.push(move row) } } else {
+            let column = if wrong.starts_with("unknown") { e.column } else { e.value_column }
+            out.errors.push("line ${e.line}, column $column: $wrong$place")
+        }
+    }
+    out
+}
+
+priv fn what(kind: strata.ui.flat.Kind) -> str { match kind { .Text => "a string", .Number => "a number", .Flag => "a boolean", _ => "an array" } }
+
+/// Empty when a row is fine.
+priv fn check(mut l: strata.ui.Look, e: strata.ui.flat.Entry, mut row: Row) -> str {
+    let name = row.name
+    if name == "glow.on" { row.on = e.on; return if e.kind == .Flag { "" } else { "`$name` takes true or false, not ${what(e.kind)}" } }
+    if name == "sidebar.card.margin" || name == "pane.card.margin" || name == "header.card.margin" || name == "footer.card.margin" {
+        if e.kind != .Number && e.kind != .List { return "`$name` takes a length or `[top, right, bottom, left]`, not ${what(e.kind)}" }
+        if e.kind == .List && e.numbers.len() != 4 { return "`$name` takes four lengths: `[top, right, bottom, left]`" }
+        for i in 0u64..4u64 { row.sides[i] = e.numbers[if e.kind == .List { i } else { 0 }]; if row.sides[i] < 0.0 { return "`$name` takes a finite number of at least 0" } }
+        return ""
+    }
+    if l.color_named(name).is_some() || name.starts_with("color.") && strata.ui.is_silent(name) || name.starts_with("syntax.") && strata.ui.is_silent(name) {
+        if e.kind != .Text { return "`$name` takes a colour, not ${what(e.kind)}" }
+        let bad = "`$name` takes a colour, and \"${e.text}\" isn't one"
+        let s = e.text.trim()
+        if s.lower().starts_with("alpha(") && s.ends_with(")") {
+            let inner = s[6..s.len() - 1]
+            let d: [u8] = inner
+            let at = d.len()
+            while at > 0 && d[at - 1] != ',' { at -= 1 }
+            if at == 0 { return bad }
+            let n = inner[at..d.len()].trim()
+            let k = number(n)
+            if k < 0.0 || k > 1.0 { return bad }
+            row.alpha = k
+            s = inner[0..at - 1].trim()
+        }
+        if s.starts_with("@") {
+            let target = s[1..s.len()].clone()
+            if l.color_named(target).is_none() { return "`$name` refers to `@$target`, which isn't a colour token" }
+            row.from = target
+            return ""
+        }
+        let .Some(c) = strata.ui.color.parse(s) else { return bad }
+        row.color = strata.ui.color.fade(c, row.alpha)
+        return ""
+    }
+    if l.number_named(name).is_some() || strata.ui.is_silent(name) {
+        if e.kind != .Number { return "`$name` takes a number, not ${what(e.kind)}${if e.kind == .Text { ": write the number without quotes or units" } else { "" }}" }
+        let (low, high) = strata.ui.limits(name)
+        let v = e.numbers[0]
+        if v < low || v > high { return if high >= strata.ui.NO_LIMIT { "`$name` takes a finite number of at least ${low.to_i64()}" } else { "`$name` takes a number from ${low.to_i64()} to ${high.to_i64()}" } }
+        row.sides[0] = v
+        return ""
+    }
+    "unknown token `$name`"
+}
+
+/// Puts the rows into a look: those for all looks first, then those for its kind. What parts
+/// take from other tokens follows those, unless it is set itself.
+pub fn Overrides.apply(o: Overrides, mut l: strata.ui.Look) {
+    if !o.rows.is_empty() { o.pass(mut l, false) }
+    l.parts()
+    if !o.rows.is_empty() {
+        o.pass(mut l, false)
+        o.pass(mut l, true)
+    }
+}
+
+priv fn Overrides.pass(o: Overrides, mut l: strata.ui.Look, taken: bool) {
+    let own: Scope = if l.dark { .Dark } else { .Light }
+    for scope in [Scope.All, own] {
+        for r in o.rows {
+            if r.scope != scope || taken == r.from.is_empty() { continue }
+            match r.kind {
+                .Flag => l.glow = r.on,
+                .Text => {
+                    let c = if taken { strata.ui.color.fade(l.color_named(r.from) ?? 0, r.alpha) } else { r.color }
+                    let _ = l.color_named(r.name, .Some(c))
+                },
+                _ => if r.name.ends_with(".card.margin") {
+                    match r.name { "sidebar.card.margin" => l.sidebar_card.margin = r.sides, "pane.card.margin" => l.pane_card.margin = r.sides, "header.card.margin" => l.header_card.margin = r.sides, _ => l.footer_card.margin = r.sides }
+                } else { let _ = l.number_named(r.name, .Some(r.sides[0])) },
+            }
+        }
+    }
+    if l.text_base != l.ui.color { l.ink(l.text_base) }
+}
+
+priv fn number(s: str) -> f64 { std.num.parse_f64(s) catch { _ => -1.0 } }

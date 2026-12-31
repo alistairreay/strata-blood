@@ -1,0 +1,447 @@
+/// Pictures in the canvas: kept by a number, scaled once for each size they are shown in. And the
+/// soft things: shadows, gradients, and glass that blurs what lies under it.
+namespace strata.ui.canvas
+
+/// A picture's pixels, premultiplied, 0xAARRGGBB; empty for one that was dropped.
+struct Picture { w: i32, h: i32, pixels: Vec<u32>, solid: bool, turn: u32 }
+
+/// A picture as large as it is shown.
+struct Scaled { of: u32, turn: u32, w: i32, h: i32, pixels: Vec<u32>, used: u32 }
+
+pub struct Pictures {
+    all: Vec<Picture> = [],
+    free: Vec<u32> = [],
+    scaled: Vec<Scaled> = [],
+    turn: u32 = 0,
+    /// Counts passes, to know what was not shown for long.
+    pass: u32 = 0,
+    bytes: u64 = 0,
+    frost: Vec<u32> = [],
+    /// What `frost` was made of, and its size.
+    frost_of: u32 = 0,
+    frost_w: i32 = 0,
+    frost_h: i32 = 0,
+}
+
+pub fn Pictures.new() -> Pictures { Pictures {} }
+
+/// Bytes of scaled pictures that are kept although they are not on the screen.
+priv const SCALED_MAX: u64 = 12_000_000
+
+/// Takes a picture over and answers its number. `pixels` are premultiplied, 0xAARRGGBB, from the
+/// top left.
+pub fn Pictures.add(mut p: Pictures, w: i32, h: i32, move pixels: Vec<u32>) -> u32 {
+    let solid = true
+    for v in pixels { if v >> 24 != 255 { solid = false; break } }
+    p.turn += 1
+    let one = Picture { w, h, pixels: move pixels, solid, turn: p.turn }
+    if p.free.try_pop() is .Some(n) { p.all[n.to_u64()] = move one; return n }
+    p.all.push(move one)
+    (p.all.len() - 1).to_u32()
+}
+
+/// Puts new pixels in a picture's place: the next frame of a film, say.
+pub fn Pictures.replace(mut p: Pictures, id: u32, w: i32, h: i32, move pixels: Vec<u32>) {
+    if id.to_u64() >= p.all.len() { return }
+    p.turn += 1
+    let solid = true
+    for v in pixels { if v >> 24 != 255 { solid = false; break } }
+    p.all[id.to_u64()] = Picture { w, h, pixels: move pixels, solid, turn: p.turn }
+    p.unscale(id)
+}
+
+/// Forgets a picture; its number is free for another.
+pub fn Pictures.drop(mut p: Pictures, id: u32) {
+    let n = id.to_u64()
+    if n >= p.all.len() || p.all[n].w == 0 { return }
+    p.all[n] = Picture { w: 0, h: 0, pixels: [], solid: false, turn: 0 }
+    p.unscale(id)
+    p.free.push(id)
+}
+
+pub fn Pictures.size(p: Pictures, id: u32) -> (i32, i32) { if id.to_u64() < p.all.len() { (p.all[id.to_u64()].w, p.all[id.to_u64()].h) } else { (0, 0) } }
+
+priv fn Pictures.unscale(mut p: Pictures, id: u32) {
+    let i: u64 = 0
+    while i < p.scaled.len() {
+        if p.scaled[i].of == id { p.bytes -= p.scaled[i].pixels.len() * 4; let _ = p.scaled.try_remove(i) } else { i += 1 }
+    }
+}
+
+/// Drops scaled pictures that were not shown for the longest time, when there are too many.
+fn Pictures.tidy(mut p: Pictures) {
+    p.pass = p.pass.wrapping_add(1)
+    while p.bytes > SCALED_MAX {
+        let old: u64 = 0
+        for i in 1..p.scaled.len() { if p.scaled[i].used < p.scaled[old].used { old = i } }
+        if p.scaled.is_empty() || p.scaled[old].used + 2 >= p.pass { break }
+        p.bytes -= p.scaled[old].pixels.len() * 4
+        let _ = p.scaled.try_remove(old)
+    }
+}
+
+/// Where a picture in another size is kept; the picture itself when the size is its own.
+fn Pictures.in_size(mut p: Pictures, id: u32, w: i32, h: i32) -> u32 {
+    let from = p.all[id.to_u64()].w
+    if from == w && p.all[id.to_u64()].h == h { return OWN_SIZE }
+    for i in 0..p.scaled.len() {
+        if p.scaled[i].of == id && p.scaled[i].w == w && p.scaled[i].h == h { p.scaled[i].used = p.pass; return i.to_u32() }
+    }
+    let out = resize(p.all[id.to_u64()].pixels, from, p.all[id.to_u64()].h, w, h)
+    p.bytes += out.len() * 4
+    p.scaled.push(Scaled { of: id, turn: p.all[id.to_u64()].turn, w, h, pixels: move out, used: p.pass })
+    (p.scaled.len() - 1).to_u32()
+}
+priv const OWN_SIZE: u32 = 0xffff_ffff
+
+/// Another size of a picture: the average of what falls into each pixel when it gets smaller, and
+/// between the nearest four when it gets larger. One direction after the other.
+pub fn resize(src: Vec<u32>, w: i32, h: i32, to_w: i32, to_h: i32) -> Vec<u32> {
+    if w <= 0 || h <= 0 || to_w <= 0 || to_h <= 0 || src.len() < (w * h).to_u64() { return Vec.filled((std.num.max(to_w, 0) * std.num.max(to_h, 0)).to_u64(), 0) }
+    let across = weights(w, to_w)
+    let down = weights(h, to_h)
+    // Rows of the source, already as wide as the result, in 1/256 of a step; only those needed.
+    let wide = to_w.to_u64()
+    let out: Vec<u32> = Vec.with_capacity(wide * to_h.to_u64())
+    let rows: Vec<Vec<u32>> = []
+    let kept: Vec<i32> = []
+    let sums: Vec<u32> = Vec.filled(wide * 4, 0)
+    for y in 0..to_h.to_u64() {
+        let (first, from, to) = down.runs[y]
+        std.slice.fill(mut sums.view_of_mut(), 0x8000)
+        for k in from..to {
+            let line = first + (k - from).to_i32()
+            let at = kept.len()
+            for i in 0..kept.len() { if kept[i] == line { at = i } }
+            if at == kept.len() {
+                let start = (line * w).to_u64()
+                let row = narrow_row(src.view_of()[start..start + w.to_u64()], across)
+                // As many lines are kept as a pixel needs.
+                if kept.len() > (to - from) + 1 { let _ = kept.try_remove(0); let _ = rows.try_remove(0) }
+                kept.push(line)
+                rows.push(move row)
+                at = kept.len() - 1
+            }
+            let part = down.parts[k]
+            for x in 0..wide {
+                let p = rows[at][x]
+                sums[x * 4] += (p & 255) * part
+                sums[x * 4 + 1] += (p >> 8 & 255) * part
+                sums[x * 4 + 2] += (p >> 16 & 255) * part
+                sums[x * 4 + 3] += (p >> 24) * part
+            }
+        }
+        for x in 0..wide { out.push(sums[x * 4] >> 16 | (sums[x * 4 + 1] >> 16) << 8 | (sums[x * 4 + 2] >> 16) << 16 | (sums[x * 4 + 3] >> 16) << 24) }
+    }
+    out
+}
+
+/// For each pixel of the result: the first of the source, and where its shares in `parts` are,
+/// which add up to 65536.
+struct Weights { runs: Vec<(i32, u64, u64)>, parts: Vec<u32> }
+
+priv fn weights(n: i32, to: i32) -> Weights {
+    let out = Weights { runs: [], parts: [] }
+    let k = n.to_f64() / to.to_f64()
+    for i in 0..to {
+        let from = out.parts.len()
+        let shares: Vec<f64> = []
+        let first: i32 = 0
+        if k >= 1.0 {
+            let a = i.to_f64() * k
+            let b = a + k
+            first = a.floor().to_i32()
+            let last = std.num.min((b - 0.000001).floor().to_i32(), n - 1)
+            for j in first..last + 1 { shares.push((std.num.min(b, j.to_f64() + 1.0) - std.num.max(a, j.to_f64())) / k) }
+        } else {
+            let at = std.num.clamp((i.to_f64() + 0.5) * k - 0.5, 0.0, (n - 1).to_f64())
+            first = std.num.min(at.floor().to_i32(), std.num.max(n - 2, 0))
+            let t = at - first.to_f64()
+            shares.push(1.0 - t)
+            if n > 1 { shares.push(t) }
+        }
+        let left: u32 = 65536
+        for j in 0..shares.len() {
+            let v = if j + 1 == shares.len() { left } else { std.num.min((shares[j] * 65536.0 + 0.5).to_u32(), left) }
+            left -= v
+            out.parts.push(v)
+        }
+        out.runs.push((first, from, out.parts.len()))
+    }
+    out
+}
+
+priv fn narrow_row(src: [u32], w: Weights) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w.runs.len())
+    for (first, from, to) in w.runs {
+        let (b, g, r, a) = (0x8000u32, 0x8000u32, 0x8000u32, 0x8000u32)
+        for k in from..to {
+            let p = src[first.to_u64() + k - from]
+            let part = w.parts[k]
+            b += (p & 255) * part
+            g += (p >> 8 & 255) * part
+            r += (p >> 16 & 255) * part
+            a += (p >> 24) * part
+        }
+        out.push(b >> 16 | (g >> 16) << 8 | (r >> 16) << 16 | (a >> 16) << 24)
+    }
+    out
+}
+
+// ---- listing them
+
+/// A picture that fills a box, with round corners if `radius` says so.
+pub fn Canvas.picture(mut c: Canvas, b: strata.ui.Box, id: u32, radius: f64 = 0.0) {
+    if id.to_u64() >= c.pictures.all.len() || c.pictures.all[id.to_u64()].w == 0 { return }
+    let i = item(.Picture, c.area(b), 0xffffffff)
+    if i.area.empty() || i.area.and(c.clip).empty() { return }
+    i.from = id
+    i.radius = c.px(radius)
+    i.hash = stir(id, c.pictures.all[id.to_u64()].turn)
+    c.add(i)
+}
+
+/// The shadow of a box, `blur` wide, that lies `down` pixels lower than it. It is left out under
+/// the box itself.
+pub fn Canvas.shadow(mut c: Canvas, b: strata.ui.Box, color: u32, blur: f64, down: f64 = 0.0, radius: f64 = 0.0) {
+    let reach = blur * 1.5
+    let i = item(.Shadow, c.area(strata.ui.box(b.x - reach, b.y - reach + down, b.w + reach * 2.0, b.h + reach * 2.0)), color)
+    i.line = std.num.max(c.px(blur), 1)
+    i.radius = c.px(radius)
+    i.from = std.num.max(c.px(down), 0).to_u32()
+    i.hash = i.from
+    c.add(i)
+}
+
+/// From one colour to another, from the left to the right or from the top to the bottom.
+pub fn Canvas.gradient(mut c: Canvas, b: strata.ui.Box, from: u32, to: u32, down: bool = false, radius: f64 = 0.0) {
+    let i = item(.Gradient, c.area(b), from)
+    i.second = to
+    i.radius = c.px(radius)
+    i.line = if down { 1 } else { 0 }
+    c.add(i)
+}
+
+/// Blurs what was listed so far in a box. Something half clear is then drawn over it.
+pub fn Canvas.frost(mut c: Canvas, b: strata.ui.Box, blur: f64, radius: f64 = 0.0) {
+    let i = item(.Frost, c.area(b), 0xffffffff)
+    i.radius = c.px(radius)
+    i.line = std.num.max(c.px(blur), 1)
+    let seen = i.area.and(c.clip)
+    if seen.empty() { return }
+    // It looks different when anything around it does.
+    let reach = i.line * 2
+    let near = Area { x0: seen.x0 - reach, y0: seen.y0 - reach, x1: seen.x1 + reach, y1: seen.y1 + reach }
+    for list in c.below { for one in list { if !one.seen.and(near).empty() { i.hash = stir(i.hash, one.hash) } } }
+    for one in c.items { if !one.seen.and(near).empty() { i.hash = stir(i.hash, one.hash) } }
+    i.from = i.hash
+    c.add(i)
+}
+
+// ---- painting them
+
+fn Canvas.paint_picture(mut c: Canvas, top: i32, r: Area, i: Item) {
+    let (w, h) = (i.area.x1 - i.area.x0, i.area.y1 - i.area.y0)
+    let id = i.from.to_u64()
+    if id >= c.pictures.all.len() || c.pictures.all[id].w == 0 { return }
+    let n = c.pictures.in_size(i.from, w, h)
+    let solid = c.pictures.all[id].solid && i.color >> 24 == 255
+    let alpha = i.color >> 24
+    let radius = std.num.min(i.radius, std.num.min(w, h) / 2)
+    let src = if n == OWN_SIZE { c.pictures.all[id].pixels.view_of() } else { c.pictures.scaled[n.to_u64()].pixels.view_of() }
+    for y in r.y0..r.y1 {
+        let from = ((y - i.area.y0) * w + r.x0 - i.area.x0).to_u64()
+        let to = ((y - top) * c.w + r.x0).to_u64()
+        let wide = (r.x1 - r.x0).to_u64()
+        let dy = std.num.min(y - i.area.y0, i.area.y1 - 1 - y)
+        if solid && dy >= radius {
+            let row = c.band.slice_mut(to, to + wide)
+            let _ = std.slice.copy_from(mut row, src[from..from + wide])
+            continue
+        }
+        for x in 0..wide {
+            let p = src[from + x]
+            let cover = if dy < radius { let at = r.x0 + x.to_i32(); (corner(std.num.min(at - i.area.x0, i.area.x1 - 1 - at), dy, radius) * 256.0 + 0.5).to_u32() } else { 256u32 }
+            let part = weight(alpha) * cover >> 8
+            c.band[to + x] = under(c.band[to + x], p, part)
+        }
+    }
+}
+
+/// `p` with a premultiplied pixel over it, of which `part` of 256 is there.
+@inline
+priv fn under(p: u32, s: u32, part: u32) -> u32 {
+    let rb = (s & 0xff00ff) * part >> 8 & 0xff00ff
+    let ag = (s >> 8 & 0xff00ff) * part >> 8 & 0xff00ff
+    let k = 256 - weight(ag >> 16)
+    let x = ((p & 0xff00ff) * k >> 8 & 0xff00ff) + rb
+    let y = ((p >> 8 & 0xff00ff) * k >> 8 & 0xff00ff) + ag
+    x | y << 8
+}
+
+/// How much of a blurred edge has passed at `x`, from 0 far before it to 1 far behind.
+priv fn soft(x: f64) -> f64 {
+    // The integral of the bell curve, within a thousandth.
+    let a = x.abs()
+    let t = 1.0 / (1.0 + 0.47047 * a * 0.70710678)
+    let e = 0.5 * t * (0.3480242 - 0.0958798 * t + 0.7478556 * t * t) * (0.0 - a * a * 0.5).exp()
+    if x < 0.0 { e } else { 1.0 - e }
+}
+
+priv fn shade(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item) {
+    let reach = i.line.to_f64() * 1.5
+    let sigma = std.num.max(i.line.to_f64() / 2.0, 0.5)
+    // The box that casts it.
+    let (x0, x1) = (i.area.x0.to_f64() + reach, i.area.x1.to_f64() - reach)
+    let (y0, y1) = (i.area.y0.to_f64() + reach, i.area.y1.to_f64() - reach)
+    let down = i.from.to_i32()
+    let own = Area { x0: x0.round().to_i32() + i.radius, y0: y0.round().to_i32() - down + i.radius, x1: x1.round().to_i32() - i.radius, y1: y1.round().to_i32() - down - i.radius }
+    let across: Vec<f64> = Vec.with_capacity((r.x1 - r.x0).to_u64())
+    for x in r.x0..r.x1 {
+        let at = x.to_f64() + 0.5
+        across.push(soft((at - x0) / sigma) - soft((at - x1) / sigma))
+    }
+    let rb = i.color & 0xff00ff
+    let g = green(i.color)
+    let full = (i.color >> 24).to_f64() * 257.0 / 256.0
+    for y in r.y0..r.y1 {
+        let at = y.to_f64() + 0.5
+        let k = (soft((at - y0) / sigma) - soft((at - y1) / sigma)) * full
+        let from = ((y - top) * stride).to_u64()
+        let within = y >= own.y0 && y < own.y1
+        for x in r.x0..r.x1 {
+            if within && x >= own.x0 && x < own.x1 { continue }
+            let n = from + x.to_u64()
+            let a = (across[(x - r.x0).to_u64()] * k + 0.5).to_u32()
+            if a != 0 { band[n] = over(band[n], rb, g, a) }
+        }
+    }
+}
+
+priv fn slope(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item) {
+    let b = i.area
+    let down = i.line == 1
+    let n = std.num.max(if down { b.y1 - b.y0 } else { b.x1 - b.x0 }, 1).to_f64()
+    let radius = std.num.min(i.radius, std.num.min(b.x1 - b.x0, b.y1 - b.y0) / 2)
+    // Between two premultiplied colours, so that a clear one adds nothing of its own.
+    let ends: [[f64; 4]; 2] = [parts_of(i.color), parts_of(i.second)]
+    for y in r.y0..r.y1 {
+        let dy = std.num.min(y - b.y0, b.y1 - 1 - y)
+        for x in r.x0..r.x1 {
+            let t = ((if down { y - b.y0 } else { x - b.x0 }).to_f64() + 0.5) / n
+            // Half a step of noise, or the steps between the colours would show.
+            let noise = (((x * 7 + y * 13) & 15).to_f64() - 7.5) / 16.0
+            let p: u32 = 0
+            for k in 0u32..4u32 {
+                let v = ends[0][k.to_u64()] + (ends[1][k.to_u64()] - ends[0][k.to_u64()]) * t
+                p |= std.num.clamp(v + 0.5 + noise * (if k == 3 { 0.0 } else { 1.0 }), 0.0, 255.0).to_u32() << (k * 8)
+            }
+            let cover = if dy < radius { (corner(std.num.min(x - b.x0, b.x1 - 1 - x), dy, radius) * 256.0 + 0.5).to_u32() } else { 256u32 }
+            let at = ((y - top) * stride + x).to_u64()
+            band[at] = under(band[at], p, cover)
+        }
+    }
+}
+
+/// Blue, green, red and alpha, premultiplied.
+priv fn parts_of(c: u32) -> [f64; 4] {
+    let a = (c >> 24).to_f64()
+    [(c & 255).to_f64() * a / 255.0, (c >> 8 & 255).to_f64() * a / 255.0, (c >> 16 & 255).to_f64() * a / 255.0, a]
+}
+
+/// What lies under a pane of glass is painted once, much smaller, and blurred there; a blur has no
+/// detail to lose.
+priv const COARSE: i32 = 4
+
+fn Canvas.paint_frost(mut c: Canvas, top: i32, r: Area, i: Item) {
+    let w = (i.area.x1 - i.area.x0 + COARSE - 1) / COARSE + 1
+    let h = (i.area.y1 - i.area.y0 + COARSE - 1) / COARSE + 1
+    if c.pictures.frost_of != i.from || c.pictures.frost_w != w || c.pictures.frost_h != h {
+        c.pictures.frost_of = i.from
+        c.pictures.frost_w = w
+        c.pictures.frost_h = h
+        c.pictures.frost = c.glimpse(i, w, h)
+    }
+    let radius = std.num.min(i.radius, std.num.min(i.area.x1 - i.area.x0, i.area.y1 - i.area.y0) / 2)
+    for y in r.y0..r.y1 {
+        let dy = std.num.min(y - i.area.y0, i.area.y1 - 1 - y)
+        let v = (y - i.area.y0).to_u64()
+        let row = v / COARSE.to_u64() * w.to_u64()
+        let ty = (v % COARSE.to_u64()).to_u32() * 64
+        let next = if v / COARSE.to_u64() + 1 < h.to_u64() { row + w.to_u64() } else { row }
+        for x in r.x0..r.x1 {
+            let u = (x - i.area.x0).to_u64()
+            let n = u / COARSE.to_u64()
+            let m = std.num.min(n + 1, w.to_u64() - 1)
+            let tx = (u % COARSE.to_u64()).to_u32() * 64
+            let p = between(between(c.pictures.frost[row + n], c.pictures.frost[row + m], tx), between(c.pictures.frost[next + n], c.pictures.frost[next + m], tx), ty)
+            let cover = if dy < radius { (corner(std.num.min(x - i.area.x0, i.area.x1 - 1 - x), dy, radius) * 256.0 + 0.5).to_u32() } else { 256u32 }
+            let at = ((y - top) * c.w + x).to_u64()
+            c.band[at] = between(c.band[at], p, cover)
+        }
+    }
+}
+
+@inline
+priv fn between(a: u32, b: u32, t: u32) -> u32 {
+    let k = 256 - t
+    ((a & 0xff00ff) * k + (b & 0xff00ff) * t >> 8 & 0xff00ff) | ((a >> 8 & 0xff00ff) * k + (b >> 8 & 0xff00ff) * t & 0xff00ff00)
+}
+
+/// The blurred picture of what is listed before an item, a pixel for each `COARSE` by `COARSE`.
+priv fn Canvas.glimpse(mut c: Canvas, i: Item, w: i32, h: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    // The list of what lies below, for `paint`.
+    let all = std.mem.take(mut c.items)
+    let n: u64 = 0
+    while n < all.len() && !(all[n].kind == .Frost && all[n].from == i.from && all[n].hash == i.hash) { n += 1 }
+    let some: Vec<Item> = Vec.with_capacity(n)
+    for k in 0..n { if all[k].kind != .Frost { some.push(all[k]) } }
+    c.items = move some
+    let keep = std.mem.take(mut c.band)
+    c.band = Vec.filled(c.w.to_u64() * COARSE.to_u64(), 0)
+    for y in 0..h {
+        let y0 = std.num.clamp(i.area.y0 + y * COARSE, 0, c.h - 1)
+        let a = Area { x0: std.num.max(i.area.x0, 0), y0, x1: std.num.min(i.area.x1, c.w), y1: std.num.min(y0 + COARSE, c.h) }
+        if !a.empty() { c.paint(a) }
+        for x in 0..w {
+            let sum: [u32; 4] = [0, 0, 0, 0]
+            for sy in 0..COARSE {
+                for sx in 0..COARSE {
+                    let px = std.num.clamp(i.area.x0 + x * COARSE + sx, a.x0, a.x1 - 1)
+                    let p = c.band[(std.num.min(sy, a.y1 - a.y0 - 1) * c.w + px).to_u64()]
+                    for k in 0u32..4u32 { sum[k.to_u64()] += p >> (k * 8) & 255 }
+                }
+            }
+            let v: u32 = 0
+            for k in 0u32..4u32 { v |= (sum[k.to_u64()] + 8) / 16 << (k * 8) }
+            out.push(v)
+        }
+    }
+    c.band = move keep
+    c.items = move all
+    // Three times the average of a run is close to a bell curve.
+    let reach = std.num.max(i.line / COARSE, 1)
+    for _ in 0..3 { average(mut out, w, h, reach, 1); average(mut out, h, w, reach, w) }
+    out
+}
+
+/// Replaces each pixel by the average of its neighbours in a line of `n`, `step` apart.
+priv fn average(mut p: Vec<u32>, n: i32, lines: i32, reach: i32, step: i32) {
+    let row: Vec<u32> = Vec.filled(n.to_u64(), 0)
+    let count = (reach * 2 + 1).to_u32()
+    for l in 0..lines {
+        let from = (if step == 1 { l * n } else { l }).to_u64()
+        for i in 0..n.to_u64() { row[i] = p[from + i * step.to_u64()] }
+        let sum: [u32; 4] = [0, 0, 0, 0]
+        for i in 0 - reach..reach + 1 { let v = row[std.num.clamp(i, 0, n - 1).to_u64()]; for k in 0u32..4u32 { sum[k.to_u64()] += v >> (k * 8) & 255 } }
+        for i in 0..n {
+            let v: u32 = 0
+            for k in 0u32..4u32 { v |= sum[k.to_u64()] / count << (k * 8) }
+            p[from + i.to_u64() * step.to_u64()] = v
+            let gone = row[std.num.clamp(i - reach, 0, n - 1).to_u64()]
+            let new = row[std.num.clamp(i + reach + 1, 0, n - 1).to_u64()]
+            for k in 0u32..4u32 { sum[k.to_u64()] = sum[k.to_u64()] + (new >> (k * 8) & 255) - (gone >> (k * 8) & 255) }
+        }
+    }
+}

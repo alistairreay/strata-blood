@@ -1,0 +1,181 @@
+/// Reads the kind of TOML that people write by hand for themes: tables, dotted keys, strings,
+/// numbers, truth and lists of numbers, one setting a line. A line that is wrong costs only itself.
+namespace strata.ui.flat
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Number, Flag, List, Broken }
+
+/// One setting. `key` has the names of the tables it is in, joined by dots. `table` counts
+/// `[[tables]]`. For `Broken`, `text` says what is wrong.
+pub struct Entry {
+    pub key: str,
+    pub table: u32,
+    pub kind: Kind,
+    pub text: str = "",
+    pub numbers: Vec<f64> = [],
+    pub on: bool = false,
+    pub line: u32,
+    /// Where its name begins, and its value, in characters from 1.
+    pub column: u32,
+    pub value_column: u32,
+}
+
+priv fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+priv fn skip(d: [u8], mut at: u64) { while at < d.len() && blank(d[at]) { at += 1 } }
+
+pub fn read(s: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let d: [u8] = s
+    let prefix = ""
+    let table: u32 = 0
+    let lost = false
+    let line: u32 = 0
+    let from: u64 = 0
+    while from < d.len() {
+        let to = from
+        while to < d.len() && d[to] != '\n' { to += 1 }
+        line += 1
+        let l = d[from..to]
+        from = to + 1
+        let at: u64 = 0
+        if line == 1 && l.len() >= 3 && l[0] == 0xef { at = 3 }
+        skip(l, mut at)
+        if at >= l.len() || l[at] == '#' { continue }
+        let column = place(l, at)
+        let e = Entry { key: "", table, kind: .Broken, line, column, value_column: column }
+        if l[at] == '[' {
+            let double = at + 1 < l.len() && l[at + 1] == '['
+            at += if double { 2 } else { 1 }
+            let name = path(l, mut at)
+            let end = at + (if double { 2 } else { 1 })
+            // What stands under a table no one can name belongs nowhere.
+            lost = name.is_empty() || end > l.len() || l[at] != ']' || !rest_is_empty(l, end)
+            if lost { e.text = "unclosed table, expected `]`"; out.push(move e); continue }
+            prefix = "$name."
+            if double { table += 1 }
+            continue
+        }
+        let name = path(l, mut at)
+        if name.is_empty() || at >= l.len() || l[at] != '=' {
+            e.text = if name.is_empty() { "a key was expected" } else { "key with no value, expected `=`" }
+            out.push(move e)
+            continue
+        }
+        if lost { continue }
+        e.key = "$prefix$name"
+        at += 1
+        skip(l, mut at)
+        e.value_column = place(l, at)
+        value(l, at, mut e)
+        out.push(move e)
+    }
+    out
+}
+
+/// The column of a byte.
+priv fn place(l: [u8], at: u64) -> u32 {
+    let n: u32 = 1
+    for i in 0..at { if l[i] & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+/// A dotted name; empty when there is none. Leaves `at` behind it and the blanks after it.
+priv fn path(l: [u8], mut at: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    while true {
+        skip(l, mut at)
+        let from = at
+        if at < l.len() && (l[at] == '"' || l[at] == '\'') {
+            let quote = l[at]
+            at += 1
+            while at < l.len() && l[at] != quote { out.push_byte(l[at]); at += 1 }
+            if at < l.len() { at += 1 }
+        } else {
+            while at < l.len() && (l[at] >= 'a' && l[at] <= 'z' || l[at] >= 'A' && l[at] <= 'Z' || l[at] >= '0' && l[at] <= '9' || l[at] == '_' || l[at] == '-') { out.push_byte(l[at]); at += 1 }
+        }
+        if at == from { return "" }
+        skip(l, mut at)
+        if at >= l.len() || l[at] != '.' { return std.text.from_utf8_lossy(out.view_of()) }
+        out.push_byte('.')
+        at += 1
+    }
+    ""
+}
+
+priv fn rest_is_empty(l: [u8], from: u64) -> bool {
+    let at = from
+    skip(l, mut at)
+    at >= l.len() || l[at] == '#'
+}
+
+priv fn value(l: [u8], from: u64, mut e: Entry) {
+    let at = from
+    if at >= l.len() || l[at] == '#' { e.text = "a value was expected"; return }
+    let c = l[at]
+    if c == '"' || c == '\'' {
+        if at + 2 < l.len() && l[at + 1] == c && l[at + 2] == c { e.text = "a text of several lines has no place here"; return }
+        let out = std.bytes.Bytes.new()
+        at += 1
+        while at < l.len() && l[at] != c {
+            if c == '"' && l[at] == '\\' && at + 1 < l.len() {
+                at += 1
+                match l[at] {
+                    'n' => out.push_byte(10),
+                    't' => out.push_byte(9),
+                    'u' => {
+                        let cp: u32 = 0
+                        for i in at + 1..std.num.min(at + 5, l.len()) { cp = cp << 4 | digit(l[i]) }
+                        out.push_bytes(strata.ui.character(cp))
+                        at = std.num.min(at + 4, l.len() - 1)
+                    },
+                    _ => out.push_byte(l[at]),
+                }
+            } else { out.push_byte(l[at]) }
+            at += 1
+        }
+        if at >= l.len() { e.text = "unclosed text, expected a quote"; return }
+        if !rest_is_empty(l, at + 1) { e.text = "nothing may follow a value on its line"; return }
+        e.kind = .Text
+        e.text = std.text.from_utf8_lossy(out.view_of())
+        return
+    }
+    if c == '[' {
+        at += 1
+        while true {
+            skip(l, mut at)
+            if at < l.len() && l[at] == ']' { break }
+            let .Some(n) = number(l, mut at) else { e.text = "a list of numbers was expected"; return }
+            e.numbers.push(n)
+            skip(l, mut at)
+            if at < l.len() && l[at] == ',' { at += 1 } else if at >= l.len() || l[at] != ']' { e.text = "unclosed array, expected `]`"; return }
+        }
+        if !rest_is_empty(l, at + 1) { e.text = "nothing may follow a value on its line"; return }
+        e.kind = .List
+        return
+    }
+    for (word, on) in [("true", true), ("false", false)] {
+        let w: [u8] = word
+        if at + w.len() <= l.len() && l[at..at + w.len()] == w && rest_is_empty(l, at + w.len()) { e.kind = .Flag; e.on = on; return }
+    }
+    if number(l, mut at) is .Some(n) { if rest_is_empty(l, at) { e.kind = .Number; e.numbers.push(n); return } }
+    e.text = "text must be quoted, and other values be a number, true or false"
+}
+
+priv fn digit(c: u8) -> u32 { if c >= '0' && c <= '9' { c.to_u32() - 48 } else if c >= 'a' && c <= 'f' { c.to_u32() - 87 } else if c >= 'A' && c <= 'F' { c.to_u32() - 55 } else { 0 } }
+
+priv fn number(l: [u8], mut at: u64) -> Option<f64> {
+    let minus = at < l.len() && l[at] == '-'
+    if at < l.len() && (l[at] == '-' || l[at] == '+') { at += 1 }
+    let v: f64 = 0.0
+    let any = false
+    let part: f64 = 0.0
+    while at < l.len() {
+        let c = l[at]
+        if c >= '0' && c <= '9' {
+            any = true
+            if part == 0.0 { v = v * 10.0 + (c - 48).to_f64() } else { v += (c - 48).to_f64() * part; part /= 10.0 }
+        } else if c == '.' && part == 0.0 && any { part = 0.1 } else if c != '_' { break }
+        at += 1
+    }
+    if any { .Some(if minus { 0.0 - v } else { v }) } else { .None }
+}

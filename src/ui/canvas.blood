@@ -11,16 +11,6 @@ pub const TILE_H: i32 = 24
 /// More changed areas than this are given as one.
 priv const MANY: u64 = 8
 
-/// A rectangle in the interface's own pixels.
-@derive(Copy)
-pub struct Box { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
-
-pub fn box(x: f64, y: f64, w: f64, h: f64) -> Box { Box { x, y, w, h } }
-pub fn Box.right(b: Box) -> f64 { b.x + b.w }
-pub fn Box.bottom(b: Box) -> f64 { b.y + b.h }
-pub fn Box.inset(b: Box, by: f64) -> Box { Box { x: b.x + by, y: b.y + by, w: b.w - 2.0 * by, h: b.h - 2.0 * by } }
-pub fn Box.has(b: Box, x: f64, y: f64) -> bool { x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h }
-
 /// A rectangle in device pixels; x1 and y1 are outside.
 @derive(Copy)
 pub struct Area { pub x0: i32, pub y0: i32, pub x1: i32, pub y1: i32 }
@@ -31,7 +21,7 @@ pub fn Area.and(a: Area, b: Area) -> Area {
 pub fn Area.empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
 
 @derive(Copy, Eq)
-pub enum Kind { Fill, Frame, Glyphs, Lines }
+pub enum Kind { Fill, Frame, Glyphs, Lines, Shadow, Gradient, Picture, Frost, Effect }
 
 @derive(Copy)
 pub struct Item {
@@ -47,17 +37,12 @@ pub struct Item {
     from: u32,
     to: u32,
     hash: u32,
+    /// The other colour of a gradient.
+    second: u32 = 0,
 }
 
 @derive(Copy)
 struct Glyph { mask: u32, x: i32, y: i32 }
-
-@derive(Copy)
-pub struct Style { pub size: f64, pub color: u32, pub bold: bool = false, pub spacing: f64 = 0.0 }
-
-@derive(Copy, Eq)
-/// `Start` is the side the text begins on: the right one for Arabic.
-pub enum Align { Start, Left, Center, Right }
 
 pub struct Canvas {
     /// Size in device pixels.
@@ -69,6 +54,13 @@ pub struct Canvas {
     pub alpha: f64 = 1.0,
     pub clip: Area = Area { x0: 0, y0: 0, x1: 0, y1: 0 },
     items: Vec<Item> = [],
+    /// Lists of what lies below the layer that is being listed, and those above that are done, with
+    /// how high each is.
+    below: Vec<Vec<Item>> = [],
+    above: Vec<(u32, Vec<Item>)> = [],
+    pictures: strata.ui.canvas.Pictures = strata.ui.canvas.Pictures.new(),
+    /// The window shows what lies behind it where nothing opaque is drawn.
+    pub clear: bool = false,
     glyphs: Vec<Glyph> = [],
     points: Vec<f64> = [],
     hashes: Vec<u32> = [],
@@ -78,15 +70,17 @@ pub struct Canvas {
     cover: std.bytes.Bytes = std.bytes.Bytes.new(),
     // Text.
     fonts: Vec<Font> = [],
-    ascii: Vec<Option<Char>> = [],
+    slots: Vec<Slot> = [],
     chars: Map<u64, Char> = Map.new(),
     index: Map<u64, u32> = Map.new(),
     masks: Vec<strata.ui.raster.Mask> = [],
     atlas: std.bytes.Bytes = std.bytes.Bytes.new(),
-    /// Texts that were shaped, by what they say, for normal and for bold.
+    /// Texts that were shaped, by their font and what they say.
     layouts: Vec<Layout> = [],
     known: Map<str, u32> = Map.new(),
-    known_bold: Map<str, u32> = Map.new(),
+    /// How wide texts are that were measured lately, by their hash.
+    widths: Map<u64, f64> = Map.new(),
+    points_of: strata.ui.glyf.Points = strata.ui.glyf.Points.new(),
     engine: strata.ui.shaping.Engine = strata.ui.shaping.Engine.new(),
     steps: Vec<Step> = [],
     /// The fallback font of each block of characters.
@@ -94,6 +88,7 @@ pub struct Canvas {
     /// How often fontconfig was asked for a font.
     asked: u32 = 0,
     outline: strata.ui.raster.Outline = strata.ui.raster.Outline.new(),
+    pen: strata.ui.icons.Pen = strata.ui.icons.Pen.new(),
     scratch: text.font.Scratch = text.font.Scratch.new(),
     /// Counts the times the atlas was emptied: masks have other numbers after that.
     generation: u32 = 1,
@@ -113,16 +108,10 @@ pub fn Canvas.new() -> Canvas { Canvas {} }
 
 /// Starts a new frame.
 pub fn Canvas.begin(mut c: Canvas, w: i32, h: i32, scale: f64) {
-    if c.atlas.len().to_f64() > ATLAS_MAX * std.num.max(scale * scale, 1.0) {
-        c.atlas.clear()
-        c.masks.clear()
-        c.index.clear()
-        c.generation += 1
-    }
+    if c.atlas.len().to_f64() > ATLAS_MAX * std.num.max(scale * scale, 1.0) { c.forget() }
     if c.layouts.len() > 600 {
         c.layouts.clear()
         c.known.clear()
-        c.known_bold.clear()
     }
     c.w = w
     c.h = h
@@ -130,38 +119,70 @@ pub fn Canvas.begin(mut c: Canvas, w: i32, h: i32, scale: f64) {
     c.alpha = 1.0
     c.clip = Area { x0: 0, y0: 0, x1: w, y1: h }
     c.items.clear()
+    c.below.clear()
+    c.above.clear()
     c.glyphs.clear()
     c.points.clear()
+}
+
+/// Drops all drawn glyphs and icons.
+fn Canvas.forget(mut c: Canvas) {
+    c.atlas.clear()
+    c.masks.clear()
+    c.index.clear()
+    c.generation += 1
+}
+
+/// What is listed until `lower` lies over everything outside of it, and over layers of a smaller
+/// `order`. Its clip is the whole window.
+pub fn Canvas.raise(mut c: Canvas) {
+    let now = std.mem.take(mut c.items)
+    c.below.push(move now)
+}
+pub fn Canvas.lower(mut c: Canvas, order: u32) {
+    let done = std.mem.take(mut c.items)
+    c.above.push((order, move done))
+    c.items = c.below.try_pop() ?? []
+}
+/// Puts the layers on top of each other. Call it when all is listed.
+pub fn Canvas.finish(mut c: Canvas) {
+    while c.above.len() > 0 {
+        let low: u64 = 0
+        for i in 1..c.above.len() { if c.above[i].0 < c.above[low].0 { low = i } }
+        let (_, more) = c.above.try_remove(low) ?? (0, [])
+        for i in more { c.items.push(i) }
+    }
 }
 
 @inline
 fn Canvas.px(c: Canvas, v: f64) -> i32 { (v * c.scale + 0.5).floor().to_i32() }
 
-priv fn Canvas.area(c: Canvas, b: Box) -> Area {
+fn Canvas.area(c: Canvas, b: strata.ui.Box) -> Area {
     Area { x0: c.px(b.x), y0: c.px(b.y), x1: c.px(b.x + b.w), y1: c.px(b.y + b.h) }
 }
 
 /// Narrows the clip and answers the one before, to put back.
-pub fn Canvas.clip_to(mut c: Canvas, b: Box) -> Area {
+pub fn Canvas.clip_to(mut c: Canvas, b: strata.ui.Box) -> Area {
     let old = c.clip
     c.clip = c.area(b).and(old)
     old
 }
 
 /// What a box shows inside the clip, in interface pixels.
-pub fn Canvas.visible(c: Canvas, b: Box) -> Box {
+pub fn Canvas.visible(c: Canvas, b: strata.ui.Box) -> strata.ui.Box {
     let a = c.area(b).and(c.clip)
-    Box { x: a.x0.to_f64() / c.scale, y: a.y0.to_f64() / c.scale, w: std.num.max(a.x1 - a.x0, 0).to_f64() / c.scale, h: std.num.max(a.y1 - a.y0, 0).to_f64() / c.scale }
+    strata.ui.Box { x: a.x0.to_f64() / c.scale, y: a.y0.to_f64() / c.scale, w: std.num.max(a.x1 - a.x0, 0).to_f64() / c.scale, h: std.num.max(a.y1 - a.y0, 0).to_f64() / c.scale }
 }
 
 fn Canvas.add(mut c: Canvas, i: Item) {
     let alpha = c.alpha
-    let color = if alpha < 1.0 { strata.ui.theme.with_alpha(i.color, (i.color >> 24).to_f64() / 255.0 * alpha) } else { i.color }
+    let color = if alpha < 1.0 { strata.ui.color.fade(i.color, alpha) } else { i.color }
     let seen = i.area.and(c.clip)
-    if color >> 24 == 0 || seen.empty() { return }
-    let h = stir(i.hash ^ (match i.kind { .Fill => 1u32, .Frame => 2u32, .Glyphs => 3u32, .Lines => 4u32 }), color)
+    if color >> 24 == 0 && i.second >> 24 == 0 || seen.empty() { return }
+    let h = stir(i.hash ^ (match i.kind { .Fill => 1u32, .Frame => 2u32, .Glyphs => 3u32, .Lines => 4u32, .Shadow => 5u32, .Gradient => 6u32, .Picture => 7u32, .Frost => 8u32, .Effect => 9u32 }), color)
     for v in [i.area.x0, i.area.y0, i.area.x1, i.area.y1, seen.x0, seen.y0, seen.x1, seen.y1, i.radius, i.line] { h = stir(h, bits(v)) }
     let item = i
+    if i.second != 0 { h = stir(h, i.second); if alpha < 1.0 { item.second = strata.ui.color.fade(i.second, alpha); h = stir(h, item.second) } }
     item.color = color
     item.seen = seen
     item.hash = h
@@ -175,14 +196,14 @@ fn item(kind: Kind, area: Area, color: u32) -> Item {
     Item { kind, area, seen: area, color, radius: 0, line: 0, from: 0, to: 0, hash: 0 }
 }
 
-pub fn Canvas.fill(mut c: Canvas, b: Box, color: u32, radius: f64 = 0.0) {
+pub fn Canvas.fill(mut c: Canvas, b: strata.ui.Box, color: u32, radius: f64 = 0.0) {
     let i = item(.Fill, c.area(b), color)
     i.radius = c.px(radius)
     c.add(i)
 }
 
 /// An outline inside the box's edges.
-pub fn Canvas.frame(mut c: Canvas, b: Box, color: u32, radius: f64 = 0.0, line: f64 = 1.0) {
+pub fn Canvas.frame(mut c: Canvas, b: strata.ui.Box, color: u32, radius: f64 = 0.0, line: f64 = 1.0) {
     let i = item(.Frame, c.area(b), color)
     i.radius = c.px(radius)
     i.line = std.num.max(c.px(line), 1)
@@ -190,7 +211,7 @@ pub fn Canvas.frame(mut c: Canvas, b: Box, color: u32, radius: f64 = 0.0, line: 
 }
 
 /// A line through points (x, y, x, y, ...) in interface pixels.
-pub fn Canvas.lines(mut c: Canvas, b: Box, points: Vec<f64>, color: u32, width: f64) {
+pub fn Canvas.lines(mut c: Canvas, b: strata.ui.Box, points: Vec<f64>, color: u32, width: f64) {
     let i = item(.Lines, c.area(b), color)
     i.from = c.points.len().to_u32()
     let h: u32 = 0
@@ -205,22 +226,17 @@ pub fn Canvas.lines(mut c: Canvas, b: Box, points: Vec<f64>, color: u32, width: 
     c.add(i)
 }
 
-/// A line icon in a square at (x, y).
-pub fn Canvas.icon(mut c: Canvas, x: f64, y: f64, size: f64, icon: strata.ui.icons.Icon, color: u32) {
-    let d = icon.path()
-    if d.is_empty() { return }
-    let px = std.num.max(c.px(size), 1)
-    let key = 1u64 << 63 | icon.number().to_u64() << 32 | px.to_u64()
+/// An icon in a square at (x, y), by its name (see data/interface-icons). `color` tints it, unless
+/// it is to have colours of its own; those it has, `color` only fades.
+pub fn Canvas.icon(mut c: Canvas, x: f64, y: f64, size: f64, name: str, color: u32, colors: strata.ui.icons.Colors = .Tint) needs { strata.ui.Kit } {
+    let px = std.num.min(std.num.max(c.px(size), 1), 1023)
+    let key = 1u64 << 63 | strata.ui.icons.hash(name).to_u64() << 32 | (match colors { .Tint => 0u64, .Dark => 1024u64, .Light => 2048u64 }) | px.to_u64()
     let mask: u32 = 0
-    if c.index.lookup(key) is .Some(m) {
-        mask = m
-    } else {
-        let start = c.atlas.len().to_u32()
-        strata.ui.raster.stroke_icon(d, px, 2.0, mut c.atlas)
-        mask = c.masks.len().to_u32()
-        c.masks.push(strata.ui.raster.Mask { start, w: px, h: px, left: 0, top: 0 })
+    if c.index.lookup(key) is .Some(m) { mask = m } else {
+        mask = c.draw_icon(strata.ui.icons.hash(name), px, colors)
         let _ = c.index.insert(key, mask)
     }
+    if mask == NO_MASK { return }
     let g = Glyph { mask, x: c.px(x), y: c.px(y) }
     let i = item(.Glyphs, Area { x0: g.x, y0: g.y, x1: g.x + px, y1: g.y + px }, color)
     i.from = c.glyphs.len().to_u32()
@@ -229,10 +245,29 @@ pub fn Canvas.icon(mut c: Canvas, x: f64, y: f64, size: f64, icon: strata.ui.ico
     c.glyphs.push(g)
     c.add(i)
 }
+priv const NO_MASK: u32 = 0xffff_ffff
 
-/// A line icon in the middle of a box.
-pub fn Canvas.icon_in(mut c: Canvas, b: Box, size: f64, icon: strata.ui.icons.Icon, color: u32) {
-    c.icon(b.x + ((b.w - size) / 2.0).round(), b.y + ((b.h - size) / 2.0).round(), size, icon, color)
+priv fn Canvas.draw_icon(mut c: Canvas, h: u32, px: i32, colors: strata.ui.icons.Colors) -> u32 needs { strata.ui.Kit } {
+    let .Some(place) = strata.sys.pack.find(strata.ui.icons.FILE) else { return NO_MASK }
+    let map = std.os.mmap_ro(place.path) catch { std.os.Errno { .. } => return NO_MASK }
+    let d = map.view_of()
+    let out = NO_MASK
+    if place.from + place.len <= d.len() {
+        let all = d[place.from..place.from + place.len]
+        if strata.ui.icons.find(all, h) is .Some(from) {
+            let start = c.atlas.len().to_u32()
+            let color = strata.ui.icons.draw(all, from, px, colors, mut c.pen, mut c.outline, mut c.atlas)
+            out = c.masks.len().to_u32()
+            c.masks.push(strata.ui.raster.Mask { start, w: px, h: px, left: 0, top: 0, color })
+        }
+    }
+    map.close() catch { std.os.Errno { .. } => {} }
+    out
+}
+
+/// An icon in the middle of a box.
+pub fn Canvas.icon_in(mut c: Canvas, b: strata.ui.Box, size: f64, name: str, color: u32, colors: strata.ui.icons.Colors = .Tint) needs { strata.ui.Kit } {
+    c.icon(b.x + ((b.w - size) / 2.0).round(), b.y + ((b.h - size) / 2.0).round(), size, name, color, colors)
 }
 
 // ---- painting
@@ -341,8 +376,10 @@ pub fn Canvas.first_seen(c: Canvas, a: Area) -> u64 {
 }
 
 /// Paints one part of a band of tiles into `band`, whose first row is `a.y0`.
-priv fn Canvas.paint(mut c: Canvas, a: Area) {
-    for n in c.first_seen(a)..c.items.len() {
+fn Canvas.paint(mut c: Canvas, a: Area) {
+    let first = c.first_seen(a)
+    if c.clear && (first >= c.items.len() || !c.items[first].hides(a)) { fill_plain(mut c.band, c.w, a.y0, a, 0) }
+    for n in first..c.items.len() {
         let i = c.items[n]
         let r = i.seen.and(a)
         if r.empty() { continue }
@@ -361,18 +398,26 @@ priv fn Canvas.paint(mut c: Canvas, a: Area) {
                 }
             },
             .Lines => c.paint_lines(a.y0, r, i),
+            .Shadow => shade(mut c.band, c.w, a.y0, r, i),
+            .Gradient => slope(mut c.band, c.w, a.y0, r, i),
+            .Picture => c.paint_picture(a.y0, r, i),
+            .Frost => c.paint_frost(a.y0, r, i),
+            .Effect => {},
         }
     }
 }
 
-/// `p` with a colour over it; a is 0 to 256.
+/// `p`, premultiplied, with a colour over it: its red and blue, its green under 0xff0000 for how
+/// opaque it is, and how much of it, `a`, from 0 to 256. An opaque pixel stays opaque.
 @inline
-priv fn over(p: u32, rb: u32, g: u32, a: u32) -> u32 {
+priv fn over(p: u32, rb: u32, ag: u32, a: u32) -> u32 {
     let k = 256 - a
     let x = ((p & 0xff00ff) * k + rb * a + 0x800080) >> 8 & 0xff00ff
-    let y = ((p & 0x00ff00) >> 8) * k + g * a + 0x80 & 0xff00
-    0xff000000 | x | y
+    let y = (p >> 8 & 0xff00ff) * k + ag * a + 0x800080 & 0xff00ff00
+    x | y
 }
+@inline
+priv fn green(color: u32) -> u32 { color >> 8 & 0xff | 0xff0000 }
 
 @inline
 priv fn weight(alpha: u32) -> u32 { alpha + (alpha >> 7) }
@@ -380,7 +425,7 @@ priv fn weight(alpha: u32) -> u32 { alpha + (alpha >> 7) }
 priv fn fill(mut band: Vec<u32>, stride: i32, top: i32, r: Area, color: u32) {
     let a = weight(color >> 24)
     let rb = color & 0xff00ff
-    let g = color >> 8 & 0xff
+    let g = green(color)
     for y in r.y0..r.y1 {
         let from = ((y - top) * stride + r.x0).to_u64()
         let row = band.slice_mut(from, from + (r.x1 - r.x0).to_u64())
@@ -389,6 +434,15 @@ priv fn fill(mut band: Vec<u32>, stride: i32, top: i32, r: Area, color: u32) {
         } else {
             for i in 0..row.len() { row[i] = over(row[i], rb, g, a) }
         }
+    }
+}
+
+/// Sets pixels, whatever was there.
+priv fn fill_plain(mut band: Vec<u32>, stride: i32, top: i32, r: Area, color: u32) {
+    for y in r.y0..r.y1 {
+        let from = ((y - top) * stride + r.x0).to_u64()
+        let row = band.slice_mut(from, from + (r.x1 - r.x0).to_u64())
+        std.slice.fill(mut row, color)
     }
 }
 
@@ -404,7 +458,7 @@ priv fn corner(x: i32, y: i32, radius: i32) -> f64 {
 priv fn round(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item, hollow: bool) {
     let b = i.area
     let rb = i.color & 0xff00ff
-    let g = i.color >> 8 & 0xff
+    let g = green(i.color)
     let radius = std.num.min(i.radius, std.num.min(b.x1 - b.x0, b.y1 - b.y0) / 2)
     let edge = std.num.max(radius, i.line)
     let full = (i.color >> 24).to_f64()
@@ -437,7 +491,7 @@ priv fn round(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item, hollo
 priv fn stamp(mut band: Vec<u32>, stride: i32, top: i32, r: Area, mask: [u8], mw: i32, mx: i32, my: i32, color: u32) {
     let full = weight(color >> 24)
     let rb = color & 0xff00ff
-    let g = color >> 8 & 0xff
+    let g = green(color)
     let n = (r.x1 - r.x0).to_u64()
     for y in r.y0..r.y1 {
         let from = ((y - my) * mw + r.x0 - mx).to_u64()
@@ -461,8 +515,8 @@ priv fn picture(mut band: Vec<u32>, stride: i32, top: i32, r: Area, src: [u8], m
             if a == 0 { continue }
             let at = ((y - top) * stride + x).to_u64()
             let p = band[at]
-            let out: u32 = 0xff000000
-            for i in 0u32..3u32 {
+            let out: u32 = 0
+            for i in 0u32..4u32 {
                 let v = (src[from + i.to_u64()].to_u32() * full + (p >> (i * 8) & 255) * (256 - a) + 128) >> 8
                 out |= std.num.min(v, 255) << (i * 8)
             }
