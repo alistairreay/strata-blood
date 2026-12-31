@@ -1,0 +1,127 @@
+namespace strata.desktop.portal
+
+/// Takes what comes until there is something new, or three seconds have passed.
+priv fn news(mut s: Service, most: i64 = 3000) -> Vec<News> needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + most
+    while strata.sys.now_ms() < end {
+        let got = s.take(strata.sys.now_ms())
+        if !got.is_empty() { return got }
+        let _ = strata.sys.wait(s.bus.fd, 5, s.bus.events())
+    }
+    []
+}
+priv fn shown(mut s: Service) -> Option<Request> needs { strata.sys.Sys, std.sys.Threads } { for n in move news(mut s) { if move n is .Show(r) { return .Some(r) } }; .None }
+priv fn open(mut b: strata.bus.Bus, handle: str, folder: [u8]) -> u32 needs { strata.sys.Sys } {
+    let o = asking("/org/freedesktop/portal/desktop/request/$handle", "Pick", { mut o => if !folder.is_empty() { o.entry("current_folder", "ay"); o.bytes(folder, true) } })
+    let n = b.call(BACKEND, OBJECT, CHOOSER, "OpenFile", "osssa{sv}", o)
+    b.flush()
+    n
+}
+priv fn reply(mut b: strata.bus.Bus, n: u32) -> strata.bus.Message needs { strata.sys.Sys } { b.reply(n) ?? strata.bus.Message { kind: 0 } }
+priv fn response(m: strata.bus.Message) -> i64 { if m.kind != strata.bus.ANSWER { return -1 }; let at: u64 = 0; strata.bus.number(m.body, mut at).to_i64() }
+
+test "a program asks, the user chooses, and the answer comes back" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Threads.Live, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-portal")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let .Some(stage) = strata.bus.Stage.start(dir.path()) else { std.r#test.TempDir.close_quiet(move dir); return }
+        let started = Service.start(stage.address, strata.sys.now_ms())
+        let .Ok(s) = move started else { stage.stop(); std.r#test.TempDir.close_quiet(move dir); assert false; return }
+        s.state = std.bytes.of_str("${dir.path()}/state")
+        // Only one can be the file chooser.
+        let second = Service.start(stage.address, 0)
+        assert second is .Err(_)
+        match move second { .Ok(x) => x.close(), .Err(_) => {} }
+
+        let b = stage.join()
+        let version = b.call(BACKEND, OBJECT, "org.freedesktop.DBus.Properties", "Get", "ss", { let o = strata.bus.Body.new(); o.text(CHOOSER); o.text("version"); o })
+        b.flush()
+        let _ = news(mut s, 60)
+        let v = reply(mut b, version)
+        let at: u64 = 0
+        assert strata.bus.value(v.body, mut at).number() == 4.0
+
+        // Chosen.
+        let n = open(mut b, "a/1", std.bytes.of_str(dir.path()))
+        let r = shown(mut s) ?? Request { kind: .Save { name: .None } }
+        assert r.folder == std.bytes.of_str(dir.path()) && r.title == "Pick" && s.is_open(r.id)
+        s.answer(r.id, Chosen { paths: [strata.desktop.join_str(r.folder, "x")] }, 0)
+        assert response(reply(mut b, n)) == 0 && !s.is_open(r.id)
+        // The next one begins there, without a wish of the program's.
+        for _ in 0..200 { if !read_folders(s.state).apps.is_empty() { break }; strata.fs.nap(5) }
+        let again = open(mut b, "a/2", [])
+        let r2 = shown(mut s) ?? Request { kind: .Save { name: .None } }
+        assert r2.folder == std.bytes.of_str(dir.path()) && r2.id != r.id
+        // The same request twice.
+        let twice = open(mut b, "a/2", [])
+        let _ = news(mut s, 60)
+        assert reply(mut b, twice).error_text() == "file chooser request token is already active"
+        // Taken back by the user.
+        s.cancel(r2.id, 0)
+        assert response(reply(mut b, again)) == 1
+
+        // Taken back by the program. Another program can't do that.
+        let third = open(mut b, "a/3", [])
+        let r3 = shown(mut s) ?? Request { kind: .Save { name: .None } }
+        let other = stage.join()
+        let foreign = other.call(BACKEND, r3.handle, REQUEST, "Close", "", strata.bus.Body.new())
+        other.flush()
+        assert news(mut s, 60).is_empty() && reply(mut other, foreign).kind == strata.bus.ERROR && s.is_open(r3.id)
+        let close = b.call(BACKEND, r3.handle, REQUEST, "Close", "", strata.bus.Body.new())
+        b.flush()
+        let gone = news(mut s)
+        assert gone.len() == 1 && gone[0] is .Gone(_) && !s.is_open(r3.id)
+        assert response(reply(mut b, third)) == 1
+        assert !(reply(mut b, close).kind == strata.bus.ERROR)
+
+        // As many as there can be, and one more.
+        for i in 0..16u64 { let _ = open(mut other, "b/$i", []) }
+        let count: u64 = 0
+        while count < 16 { let got = news(mut s); if got.is_empty() { break }; count += got.len() }
+        assert count == 16
+        let much = open(mut b, "b/16", [])
+        let _ = news(mut s, 60)
+        assert reply(mut b, much).error_text() == "too many active file chooser requests"
+        // Who asked for them is gone.
+        other.close()
+        while count > 0 { let got = news(mut s); if got.is_empty() { break }; count -= got.len() }
+        assert count == 0 && s.open.is_empty()
+
+        // It ends when nobody has asked for a while, but not before.
+        let now = strata.sys.now_ms()
+        s.idle = now
+        assert !s.rests(now + IDLE - 1) && s.rests(now + IDLE)
+        b.close()
+        s.close()
+        stage.stop()
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}
+
+test "a file to save over is where it is, unless something is wrong with it" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let dir = try { std.r#test.TempDir.with_prefix("strata-portal-start")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let top = std.bytes.of_str(dir.path())
+        let (cur, last, state) = (strata.desktop.join_str(top, "cur"), strata.desktop.join_str(top, "last"), strata.desktop.join_str(top, "state"))
+        strata.desktop.make_folders(cur)
+        strata.desktop.make_folders(last)
+        note_folder(state, "app", last)
+        let raw = strata.desktop.join(cur, b"n\xff")
+        let fd = strata.desktop.new_file(raw)
+        let _ = strata.sys.Sys.close(fd)
+        for name in [b"n\xff".to_vec(), std.bytes.of_str("packing list 格式(2).xls"), b"m\xfe".to_vec()] {
+            let p = prepare(state, Request { app: "app", kind: .Save { name: .None }, file: strata.desktop.join(cur, name), hint: last.clone() })
+            assert (p.folder ?? []) == cur && (p.name ?? []) == name
+        }
+        for bad in [cur.clone(), strata.desktop.join_str(cur, "missing/new.txt"), std.bytes.of_str("relative/missing.txt")] {
+            let p = prepare(state, Request { app: "app", kind: .Save { name: .None }, file: bad.clone(), hint: [] })
+            assert (p.folder ?? []) == last && p.name is .None
+        }
+        // The wish of the program, where it can be had.
+        for (hint, want) in [(cur.clone(), cur.clone()), (strata.desktop.join_str(cur, "missing"), last.clone()), (std.bytes.of_str("relative"), last.clone()), ([], last.clone())] {
+            let p = prepare(state, Request { app: "app", kind: .Open { folders: false, several: false }, hint: hint.clone() })
+            assert (p.folder ?? []) == want
+        }
+        assert prepare(state, Request { app: "other", kind: .Open { folders: false, several: false } }).folder is .None
+        std.r#test.TempDir.close_quiet(move dir)
+    } }
+}

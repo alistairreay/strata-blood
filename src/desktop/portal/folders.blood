@@ -1,0 +1,106 @@
+/// The folder that each program's files were last chosen from, and the last of all. The original keeps the same file.
+namespace strata.desktop.portal
+
+const FOLDERS_FILE: str = "chooser-last-folders.toml"
+priv const MOST_APPS: u64 = 128
+priv const MOST_APP_ID: u64 = 256
+
+@derive(Eq)
+struct Folders {
+    /// Of whatever program.
+    last: Option<Vec<u8>> = .None,
+    /// By application id, the one that was used last first.
+    apps: Vec<(str, Vec<u8>)> = [],
+}
+
+/// The id as it is kept. Programs that aren't in a sandbox may have none, and share one that is empty.
+/// None for what can't be an id.
+fn app_key(app: str) -> Option<str> {
+    let s = app.trim()
+    if s.is_empty() { return if app.is_empty() { .Some("") } else { .None } }
+    if s.len() > MOST_APP_ID { return .None }
+    let d: [u8] = s
+    for c in d { if c < 32 || c == 127 { return .None } }
+    .Some(s.clone())
+}
+
+fn Folders.record(mut f: Folders, app: str, folder: [u8]) {
+    if app_key(app) is .Some(key) {
+        f.apps.retain(|a| a.0 != key)
+        let all: Vec<(str, Vec<u8>)> = [(key, folder.to_vec())]
+        for a in f.apps { if all.len() < MOST_APPS { all.push((a.0.clone(), a.1.clone())) } }
+        f.apps = all
+    }
+    f.last = .Some(folder.to_vec())
+}
+/// Where to begin, the best place first: a program's own wish comes before where it was the last time, but not
+/// before where all programs were.
+fn Folders.candidates(f: Folders, app: str, shared: bool, hint: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if !hint.is_empty() { out.push(hint.to_vec()) }
+    if shared {
+        if f.last is .Some(p) { let all: Vec<Vec<u8>> = [p.clone()]; all.append_move(out); return all }
+        return out
+    }
+    if app_key(app) is .Some(key) { for a in f.apps { if a.0 == key { out.push(a.1.clone()) } } }
+    out
+}
+
+fn folders_in(text: str) -> Folders {
+    let f = Folders {}
+    let t = strata.desktop.toml.parse(text) catch { strata.desktop.toml.Malformed { .. } => return f }
+    if t.int_of("version") != .Some(1) { return f }
+    if t.str_of("global") is .Some(uri) { f.last = strata.fs.path_of_uri(uri) }
+    let .Some(.List(list)) = t.get("apps") else { return f }
+    for one in list {
+        let .Table(a) = one else { continue }
+        let key = app_key(a.str_of("app_id") ?? "") ?? continue
+        let folder = strata.fs.path_of_uri(a.str_of("uri") ?? "") ?? continue
+        if f.apps.len() < MOST_APPS && !f.apps.any(|x| x.0 == key) { f.apps.push((key, folder)) }
+    }
+    f
+}
+fn Folders.text(f: Folders) -> str {
+    let t = strata.desktop.toml.Table.new()
+    t.set_int("version", 1)
+    if f.last is .Some(p) { t.set_str("global", strata.fs.file_uri(p)) }
+    let list: Vec<strata.desktop.toml.Value> = []
+    for (app, folder) in f.apps {
+        let a = strata.desktop.toml.Table.new()
+        a.set_str("app_id", app)
+        a.set_str("uri", strata.fs.file_uri(folder))
+        list.push(.Table(a))
+    }
+    t.set("apps", .List(list))
+    t.write(false)
+}
+
+fn read_folders(state: [u8]) -> Folders needs { strata.sys.Sys } {
+    let text = strata.desktop.read_text(strata.desktop.join_str(state, FOLDERS_FILE)) catch { strata.desktop.Refused { .. } => return Folders {} }
+    if text is .Some(s) { folders_in(s) } else { Folders {} }
+}
+/// Notes where a program's files came from. Not for the main thread.
+fn note_folder(state: [u8], app: str, folder: [u8]) needs { strata.sys.Sys } {
+    strata.desktop.make_folders(state)
+    // Two choosers may close at the same time.
+    let lock = strata.desktop.lock_folder(state, 2000)
+    let f = read_folders(state)
+    f.record(app, folder)
+    let _ = strata.desktop.write_file(strata.desktop.join_str(state, FOLDERS_FILE), std.bytes.of_str(f.text()), .Refuse) catch { strata.desktop.Refused { .. } => .None }
+    if lock >= 0 { let _ = strata.sys.Sys.close(lock) }
+}
+
+/// The folder to note for what was chosen: a folder that was asked for and chosen alone, or the one that the first
+/// file is in. None for downloads, which are gone in a day, and for what is on an encrypted volume that is `secret`:
+/// the note is kept outside of it.
+fn folder_to_note(kind: Kind, paths: Vec<Vec<u8>>, secret: Vec<Vec<u8>>) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if paths.is_empty() { return .None }
+    let first = paths[0].view_of()
+    let one = if kind is .Open { folders, .. } { folders && paths.len() == 1 } else { false }
+    let folder = if one { first.to_vec() } else { strata.desktop.parent(first) }
+    if folder.is_empty() || folder[0] != '/' { return .None }
+    let downloads = strata.desktop.join_str(temporary(), DOWNLOADS)
+    if folder.view_of().starts_with(downloads) { return .None }
+    for s in secret { if strata.preview.below(folder, s) { return .None } }
+    .Some(folder)
+}

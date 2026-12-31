@@ -1,0 +1,169 @@
+/// How large a chooser opens, and what Hyprland says for that: it floats windows of other programs' without asking for
+/// their size, and puts them where they fit in, unless it is told to keep them in the middle.
+namespace strata.desktop.portal
+
+const LEAST: (i32, i32) = (640, 460)
+priv const MOST: (i32, i32) = (1000, 680)
+priv const USUAL: (i32, i32) = (920, 580)
+/// Each question may take this many milliseconds.
+priv const HYPRLAND_WAIT: i64 = 100
+priv const MOST_REPLY: u64 = 1_048_576
+
+priv fn is_size(s: Option<(i32, i32)>) -> Option<(i32, i32)> { if s is .Some(v) { if v.0 > 0 && v.1 > 0 { return .Some(v) } }; .None }
+
+/// The size that fits a screen or a window of that size.
+fn size_within(room: (i32, i32)) -> (i32, i32) {
+    let (w, h) = room
+    (std.num.clamp(std.num.min((w.to_i64() * 80 / 100).to_i32(), w - 120), std.num.min(LEAST.0, w), MOST.0), std.num.clamp(std.num.min((h.to_i64() * 78 / 100).to_i32(), h - 100), std.num.min(LEAST.1, h), MOST.1))
+}
+/// The size that a chooser opens with: what the user made of the last one, else what fits the screen and the window
+/// that asks.
+pub fn first_size(saved: Option<(i32, i32)>, screen: Option<(i32, i32)>, parent: Option<(i32, i32)>) -> (i32, i32) {
+    let on = is_size(screen)
+    if saved is .Some(s) {
+        let (most_w, most_h) = on ?? (std.i32.MAX, std.i32.MAX)
+        return (std.num.clamp(s.0, std.num.min(LEAST.0, most_w), most_w), std.num.clamp(s.1, std.num.min(LEAST.1, most_h), most_h))
+    }
+    let of = is_size(parent)
+    if on is .Some(a) { if of is .Some(b) { return size_within((std.num.min(a.0, b.0), std.num.min(a.1, b.1))) }; return size_within(a) }
+    if of is .Some(b) { size_within(b) } else { USUAL }
+}
+
+// ---- Hyprland
+
+/// Where the Hyprland of this session takes questions; "" without one.
+fn hyprland() -> str needs { strata.sys.Sys } { hyprland_socket(strata.sys.env("XDG_RUNTIME_DIR"), strata.sys.env("HYPRLAND_INSTANCE_SIGNATURE")) }
+fn hyprland_socket(run: str, signature: str) -> str {
+    if signature.is_empty() || !run.starts_with("/") { return "" }
+    let d: [u8] = signature
+    for c in d { if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' { return "" } }
+    "$run/hypr/$signature/.socket.sock"
+}
+
+/// All of the answer, unless it is too long or takes too long.
+priv fn ask_hyprland(socket: str, question: str, most: u64 = MOST_REPLY) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let fd = strata.sys.connect(socket)
+    if fd < 0 { return .None }
+    let until = strata.sys.now_ms() + HYPRLAND_WAIT
+    let out: Vec<u8> = []
+    let part: [u8; 4096] = [0; 4096]
+    let whole = strata.sys.post(fd, question) == question.len().to_i64()
+    while whole {
+        let n = strata.sys.get(fd, mut part)
+        if n == 0 { break }
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n == -(strata.sys.EAGAIN.to_i64()) {
+            let left = until - strata.sys.now_ms()
+            if left <= 0 || !strata.sys.wait(fd, left.to_i32(), strata.sys.POLLIN) { whole = false }
+            continue
+        }
+        if n < 0 || out.len() + n.to_u64() > most { whole = false; break }
+        out.push_bytes(part[0..n.to_u64()])
+    }
+    let _ = strata.sys.Sys.close(fd)
+    if whole { .Some(out) } else { .None }
+}
+
+/// Has choosers open in the middle. How that is said differs between Hyprland's two kinds of settings.
+fn center_choosers(socket: str) -> bool needs { strata.sys.Sys } {
+    let class = "^${std.text.replace(APP_ID, ".", "[.]")}$$"
+    let old = "keyword windowrule[strata-file-chooser-center]:match:class $class"
+    let first = ask_hyprland(socket, "/eval hl.window_rule({name='strata-file-chooser-center',match={class='$class'},center=true})", 8192) ?? return false
+    let said = std.text.from_utf8_lossy(first).trim()
+    if said == "ok" { return true }
+    if said != "unknown request" && said != "eval is only supported with the lua config manager" { return false }
+    let second = ask_hyprland(socket, "/$old", 8192) ?? return false
+    if !second.view_of().eq(b"ok") { return false }
+    let third = ask_hyprland(socket, "[[BATCH]] $old;keyword windowrule[strata-file-chooser-center]:center on", 8192) ?? return false
+    let parts = std.text.from_utf8_lossy(third).split("\n\n\n")
+    parts.len() == 2 && parts[0].trim() == "ok" && parts[1].trim() == "ok"
+}
+
+/// The size of the only window of a program; none when it has several, or none that is on the screen.
+fn window_size(d: [u8], app: str) -> Option<(i32, i32)> {
+    if app.is_empty() { return .None }
+    let found = windows_in(d, app) catch { std.json.Bad { .. } => return .None }
+    if found.len() != 1 { return .None }
+    is_size(found[0])
+}
+/// Those of the program; None for one that isn't shown.
+priv fn windows_in(d: [u8], app: str) -> Vec<Option<(i32, i32)>> fails { std.json.Bad } {
+    let out: Vec<Option<(i32, i32)>> = []
+    let list = std.json.Cursor.new(d)
+    while strata.desktop.json_item(mut list)? is .Some(w) {
+        let class = strata.desktop.json_text(strata.desktop.json_at(w, "class")?)?
+        let first = strata.desktop.json_text(strata.desktop.json_at(w, "initialClass")?)?
+        let (mapped, hidden) = (flag(strata.desktop.json_at(w, "mapped")?)?, flag(strata.desktop.json_at(w, "hidden")?)?)
+        let size = numbers(strata.desktop.json_at(w, "size")?, 2)?
+        if std.text.eq_ignore_ascii_case(class, app) || std.text.eq_ignore_ascii_case(first, app) { out.push(if mapped && !hidden { .Some((size[0], size[1])) } else { .None }) }
+    }
+    out
+}
+
+/// The room on the screen that has the focus, without panels.
+fn screen_size(d: [u8]) -> Option<(i32, i32)> {
+    let found = screens_in(d) catch { std.json.Bad { .. } => return .None }
+    if found.len() == 1 { found[0] } else { .None }
+}
+priv fn screens_in(d: [u8]) -> Vec<Option<(i32, i32)>> fails { std.json.Bad } {
+    let out: Vec<Option<(i32, i32)>> = []
+    let list = std.json.Cursor.new(d)
+    while strata.desktop.json_item(mut list)? is .Some(m) {
+        let (w, h) = (number(strata.desktop.json_at(m, "width")?)?, number(strata.desktop.json_at(m, "height")?)?)
+        let factor = std.text.from_utf8_lossy(strata.desktop.json_raw(strata.desktop.json_at(m, "scale")?)?)
+        let scale = std.num.parse_f64(factor) catch { std.Malformed { .. } => 0.0 }
+        let focused = flag(strata.desktop.json_at(m, "focused")?)?
+        // Older versions don't say these.
+        let turned = false
+        let disabled = false
+        let taken: Vec<i32> = [0, 0, 0, 0]
+        let rest = m
+        while strata.desktop.json_field(mut rest)? is .Some(f) {
+            match strata.desktop.json_name(f)? {
+                "transform" => turned = number(f.value)? % 2 != 0,
+                "disabled" => disabled = flag(f.value)?,
+                "reserved" => taken = numbers(f.value, 4)?,
+                _ => {},
+            }
+        }
+        if !focused || disabled { continue }
+        let (lw, lh) = if turned { (logical(h, scale), logical(w, scale)) } else { (logical(w, scale), logical(h, scale)) }
+        let fits = lw > 0 && lh > 0
+        for t in taken { if t < 0 || t > 100_000 { fits = false } }
+        out.push(if fits { is_size(.Some((lw - taken[0] - taken[2], lh - taken[1] - taken[3]))) } else { .None })
+    }
+    out
+}
+priv fn logical(v: i32, scale: f64) -> i32 { if v <= 0 || !(scale > 0.01 && scale < 1000.0) { 0 } else { std.num.min((v.to_f64() / scale).round(), 1_000_000.0).to_i32() } }
+priv fn unfit() -> std.json.Bad { std.json.Bad { at: 0, expected: "", found: .End } }
+priv fn flag(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let raw = strata.desktop.json_raw(c)?
+    if !raw.eq(b"true") && !raw.eq(b"false") { fail unfit() }
+    raw.eq(b"true")
+}
+/// A whole number; anything else is refused by the reader.
+priv fn number(c: std.json.Cursor) -> i32 fails { std.json.Bad } {
+    let raw = strata.desktop.json_raw(c)?
+    let below = raw.len() > 1 && raw[0] == '-'
+    let n = std.num.min(strata.desktop.json_number(std.json.Cursor.new(if below { raw[1..raw.len()] } else { raw }))?, 2_000_000_000).to_i32()
+    if below { -n } else { n }
+}
+priv fn numbers(c: std.json.Cursor, n: u64) -> Vec<i32> fails { std.json.Bad } {
+    let out: Vec<i32> = []
+    let list = c
+    while strata.desktop.json_item(mut list)? is .Some(v) { out.push(number(v)?) }
+    if out.len() != n { fail unfit() }
+    out
+}
+
+/// What Hyprland knows of the screen and of the window that asks.
+struct Known { screen: Option<(i32, i32)> = .None, parent: Option<(i32, i32)> = .None }
+fn ask_place(app: str, parent: str) -> Known needs { strata.sys.Sys } {
+    let socket = hyprland()
+    if socket.is_empty() { return Known {} }
+    let k = Known {}
+    if parent.starts_with("wayland:") && !app.is_empty() { if ask_hyprland(socket, "j/clients") is .Some(d) { k.parent = window_size(d, app) } }
+    if ask_hyprland(socket, "j/monitors") is .Some(d) { k.screen = screen_size(d) }
+    let _ = center_choosers(socket)
+    k
+}

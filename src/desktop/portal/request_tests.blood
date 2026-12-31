@@ -1,0 +1,154 @@
+namespace strata.desktop.portal
+
+priv const HANDLE: str = "/org/freedesktop/portal/desktop/request/1_42/t1"
+
+/// The arguments of a call, with options that `fill` writes.
+priv fn question(handle: str, title: str, fill: (mut strata.bus.Body) -> ()) -> Vec<u8> { asking(handle, title, fill).view().to_vec() }
+fn asking(handle: str, title: str, fill: (mut strata.bus.Body) -> ()) -> strata.bus.Body {
+    let o = strata.bus.Body.new()
+    o.text(handle)
+    o.text("org.example.App")
+    o.text("wayland:abc")
+    o.text(title)
+    let all = o.open(8)
+    fill(mut o)
+    o.close(all)
+    o
+}
+priv fn put_filter(mut o: strata.bus.Body, name: str, rules: [(u32, str)]) {
+    o.align(8)
+    o.text(name)
+    let list = o.open(8)
+    for (kind, rule) in rules { o.align(8); o.number(kind); o.text(rule) }
+    o.close(list)
+}
+priv fn put_choice(mut o: strata.bus.Body, id: str, options: u64, value: str) {
+    o.align(8)
+    o.text(id)
+    o.text("Label")
+    let list = o.open(8)
+    for i in 0..options { o.align(8); o.text("o$i"); o.text("O") }
+    o.close(list)
+    o.text(value)
+}
+priv fn why(method: str, fill: (mut strata.bus.Body) -> ()) -> str needs { strata.sys.Sys } {
+    match try read(method, question(HANDLE, "Pick", fill)) { .Ok(_) => "", .Err(w) => w.why }
+}
+
+priv fn refuses(d: [u8]) -> bool needs { strata.sys.Sys } { let r = try read("OpenFile", d); r is .Err(_) }
+
+test "a request to open files, with all that can be asked for" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let plain = read("OpenFile", question(HANDLE, " ", { mut _o => }))?
+        assert plain.app == "org.example.App" && plain.parent == "wayland:abc" && plain.handle == HANDLE
+        assert plain.title == "Open Files" && plain.accept == "Open" && plain.modal
+        assert plain.kind == .Open { folders: false, several: false }
+
+        let r = read("OpenFile", question(HANDLE, "Pick", { mut o =>
+            o.entry("accept_label", "s")
+            o.text("Attach")
+            o.entry("modal", "b")
+            o.flag(false)
+            o.entry("multiple", "b")
+            o.flag(true)
+            o.entry("directory", "b")
+            o.flag(true)
+            o.entry("something_new", "a{sv}")
+            o.close(o.open(8))
+            o.entry("filters", "a(sa(us))")
+            let list = o.open(8)
+            put_filter(mut o, "Images", [(0, "*.png"), (1, "image/jpeg")])
+            put_filter(mut o, "Text", [(0, "*.txt")])
+            o.close(list)
+            o.entry("current_filter", "(sa(us))")
+            put_filter(mut o, "Text", [(0, "*.txt")])
+            o.entry("choices", "a(ssa(ss)s)")
+            let some = o.open(8)
+            put_choice(mut o, "readonly", 0, "true")
+            put_choice(mut o, "encoding", 2, "o1")
+            o.close(some)
+            o.entry("current_folder", "ay")
+            o.bytes(b"/tmp/n\xff", true)
+            o.entry("current_name", "s")
+            o.text("only for saving")
+        }))?
+        assert r.title == "Pick" && r.accept == "Attach" && !r.modal
+        assert r.kind == .Open { folders: true, several: true }
+        assert r.filters.len() == 2 && r.filters[0].rules == [(0, "*.png"), (1, "image/jpeg")]
+        assert r.filter == .Some(Filter { name: "Text", rules: [(0, "*.txt")] })
+        assert r.choices.len() == 2 && r.choices[0].options.is_empty() && r.choices[1].options == [("o0", "O"), ("o1", "O")] && r.choices[1].value == "o1"
+        assert r.hint == b"/tmp/n\xff".to_vec()
+    } }
+}
+
+test "requests to save" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let one = read("SaveFile", question(HANDLE, "", { mut o => o.entry("current_name", "s"); o.text("report.txt"); o.entry("current_folder", "ay"); o.bytes(b"/srv") }))?
+        assert one.title == "Save File" && one.accept == "Save" && one.kind == .Save { name: .Some(std.bytes.of_str("report.txt")) } && one.hint == b"/srv".to_vec()
+        // A name that leads elsewhere is none.
+        let two = read("SaveFile", question(HANDLE, "", { mut o => o.entry("current_name", "s"); o.text("../report.txt") }))?
+        assert two.kind == .Save { name: .None }
+        let three = read("SaveFile", question(HANDLE, "", { mut o => o.entry("current_name", "s"); o.text("ign.txt"); o.entry("current_file", "ay"); o.bytes(b"/srv/m\xfe", true) }))?
+        assert three.kind == .Save { name: .None } && three.file == b"/srv/m\xfe".to_vec()
+        let all = read("SaveFiles", question(HANDLE, "", { mut o => o.entry("files", "aay"); let list = o.open(4); o.bytes(b"b.txt", true); o.bytes(b"a\xff", true); o.close(list) }))?
+        assert all.title == "Save Files" && all.kind == .SaveAll { names: [b"b.txt".to_vec(), b"a\xff".to_vec()] }
+    } }
+}
+
+test "what can't be asked for" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let long = std.text.repeat("x", 4097)
+        assert refuses(question("/org/freedesktop/portal/desktop", "Pick", { mut _o => }))
+        assert refuses(question(HANDLE, long, { mut _o => }))
+        assert refuses(question(HANDLE, "a\0b", { mut _o => }))
+        assert why("OpenFile", { mut o => o.entry("modal", "s"); o.text("yes") }) == "invalid modal type"
+        assert why("OpenFile", { mut o => o.entry("accept_label", "s"); o.text(long) }) != ""
+        assert why("OpenFile", { mut o => o.entry("current_folder", "s"); o.text("/tmp") }) == "invalid current_folder type"
+        assert why("OpenFile", { mut o => o.entry("current_folder", "ay"); o.bytes(b"/tmp\0/x", true) }) != ""
+        assert why("OpenFile", { mut o => o.entry("current_folder", "ay"); o.bytes(long, true) }) != ""
+        assert why("SaveFile", { mut o => o.entry("current_name", "s"); o.text(std.text.repeat("x", 256)) }) != ""
+        // An array without a filter in it.
+        assert why("OpenFile", { mut o => o.entry("current_filter", "a(sa(us))"); o.close(o.open(8)) }) == "invalid current_filter type"
+        for (kind, rule, fine) in [(2u32, "x", false), (0, "*a*b*c*", false), (0, "*a**.txt", true), (0, "*a*a*a*z", false), (0, std.text.repeat("a", 257), false), (1, "a*b*c*d", true)] {
+            assert (why("OpenFile", { mut o => o.entry("filters", "a(sa(us))"); let list = o.open(8); put_filter(mut o, "F", [(kind, rule.clone())]); o.close(list) }) == "") == fine
+        }
+        for (number, options, fine) in [(16u64, 0u64, true), (17, 0, false), (1, 32, true), (1, 33, false), (4, 32, true), (5, 32, false)] {
+            assert (why("OpenFile", { mut o => o.entry("choices", "a(ssa(ss)s)"); let list = o.open(8); for i in 0..number { put_choice(mut o, "c$i", options, "") }; o.close(list) }) == "") == fine
+        }
+        for name in ["", "../escape", "a\0b", "."] {
+            assert why("SaveFiles", { mut o => o.entry("files", "aay"); let list = o.open(4); o.bytes(name); o.close(list) }) != ""
+        }
+        for (number, fine) in [(0u64, false), (256, true), (257, false)] {
+            assert (why("SaveFiles", { mut o => o.entry("files", "aay"); let list = o.open(4); for i in 0..number { o.bytes("n$i", true) }; o.close(list) }) == "") == fine
+        }
+        // Many filters are fine, and so are many rules.
+        assert why("OpenFile", { mut o => o.entry("filters", "a(sa(us))"); let list = o.open(8); for i in 0..256u64 { put_filter(mut o, "F$i", [(1, "application/x-$i")]) }; o.close(list) }) == ""
+    } }
+}
+
+test "the answer" {
+    let none = write_none(1)
+    let at: u64 = 0
+    assert strata.bus.number(none.view(), mut at) == 1 && strata.bus.items(none.view(), mut at, '{') == at
+
+    let f = Filter { name: "Text", rules: [(0, "*.txt"), (1, "text/plain")] }
+    let all = write(Chosen { paths: [b"/tmp/a b\xff".to_vec()], choices: [("encoding", "utf8")], filter: .Some(f.clone()), writable: .Some(false) })
+    let d = all.view()
+    at = 0
+    assert strata.bus.number(d, mut at) == 0
+    let end = strata.bus.items(d, mut at, '{')
+    let keys: Vec<str> = []
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let sig = strata.bus.signature(d, mut at)
+        keys.push("$key $sig")
+        match key {
+            "uris" => { assert strata.bus.texts(d, mut at) == ["file:///tmp/a%20b%FF"] },
+            "current_filter" => { assert rest_of(d, at)? == f; strata.bus.skip(sig, d, mut at) },
+            "writable" => { assert !strata.bus.flag(d, mut at) },
+            _ => strata.bus.skip(sig, d, mut at),
+        }
+    }
+    assert keys == ["uris as", "choices a(ss)", "current_filter (sa(us))", "writable b"] && at == d.len()
+}

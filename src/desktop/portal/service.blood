@@ -1,0 +1,349 @@
+/// The service on the session's bus. xdg-desktop-portal calls it, and it says what has to be shown:
+///
+///     for n in service.take(now) { match n { .Show(r) => …, .Gone(id) => … } }
+///     service.answer(id, Chosen { … })
+///
+/// The bus starts the program when a chooser is wanted, and `rests` ends it two minutes after the last one.
+namespace strata.desktop.portal
+
+const OBJECT: str = "/org/freedesktop/portal/desktop"
+const CHOOSER: str = "org.freedesktop.impl.portal.FileChooser"
+const REQUEST: str = "org.freedesktop.impl.portal.Request"
+priv const INVALID: str = "org.freedesktop.portal.Error.InvalidArgument"
+priv const FAILED: str = "org.freedesktop.portal.Error.Failed"
+priv const CLOSING: str = "file chooser backend is shutting down"
+const MOST_OPEN: u64 = 16
+/// Milliseconds: until a disk that doesn't answer isn't waited for any more, and until the program ends.
+priv const DISK_WAIT: i64 = 3000
+const IDLE: i64 = 120_000
+/// How often it is looked whether the program was replaced.
+priv const LOOK: i64 = 10_000
+
+pub enum News {
+    /// Show a chooser.
+    Show(Request),
+    /// Nobody waits for this one any more.
+    Gone(u64),
+}
+
+priv struct Open {
+    id: u64,
+    call: strata.bus.Message,
+    /// Until it is shown.
+    waits: Option<Request>,
+    until: i64,
+    kind: Kind,
+    app: str,
+    state: Vec<u8>,
+}
+
+priv struct Post {
+    /// Where to begin and how large, for a request.
+    ready: Vec<(u64, Prepared)> = [],
+    left: Vec<std.sys.Thread<()>>,
+}
+struct Prepared { folder: Option<Vec<u8>> = .None, name: Option<Vec<u8>> = .None, saved: Option<(i32, i32)> = .None, known: Known = Known {} }
+priv enum Task { Sweep, Prepare { id: u64, r: Request }, Note { app: str, kind: Kind, paths: Vec<Vec<u8>> } }
+priv linear struct Carry { mail: std.sync.Shared<std.sync.Mutex<Post>>, ready: i32, state: Vec<u8>, task: Task }
+
+pub linear struct Service {
+    priv bus: strata.bus.Bus,
+    priv objects: Vec<strata.bus.Object>,
+    /// Calls that came while the name was asked for.
+    priv early: Vec<strata.bus.Message> = [],
+    priv open: Vec<Open> = [],
+    priv last: u64 = 0,
+    /// Readable when a thread has something.
+    priv fd: i32,
+    priv mail: std.sync.Shared<std.sync.Mutex<Post>>,
+    priv threads: Vec<std.sys.Thread<()>>,
+    /// Since when nothing is open.
+    priv idle: i64,
+    priv looked: i64,
+    /// What was started, to see when another program is there instead.
+    priv own: (u64, u64),
+    priv state: Vec<u8>,
+    /// The name is gone, or the bus.
+    pub lost: bool = false,
+}
+
+/// Takes the name. The text says why it can't be had.
+pub fn Service.start(address: str, now: i64) -> Result<Service, str> needs { strata.sys.Sys, std.sys.Threads } {
+    let bus = strata.bus.Bus.connect(address)
+    if !bus.connected() { return .Err("there is no session bus") }
+    let asked = bus.own(BACKEND, strata.bus.DONT_QUEUE, 5000)
+    let first: Vec<strata.bus.Message> = []
+    let got = owned(mut bus, asked, mut first)
+    if got != .Owner {
+        bus.close()
+        return .Err(if got == .Taken { "$BACKEND runs already" } else { "the session bus did not answer" })
+    }
+    let s = Service { bus, objects: [desk()], fd: bell(), mail: std.sync.Shared.new_mutex(Post { left: Vec.new_linear() }), threads: Vec.new_linear(), idle: now, looked: now, own: program(), state: strata.desktop.state_dir() }
+    for m in move first { s.early.push(m) }
+    let _ = s.give(.Sweep)
+    .Ok(move s)
+}
+/// Waits for the bus's answer to `own`. Calls that come before it are kept in `other`.
+priv fn owned(mut bus: strata.bus.Bus, asked: u32, mut other: Vec<strata.bus.Message>) -> strata.bus.Owning needs { strata.sys.Sys } {
+    while bus.connected() {
+        bus.flush()
+        let answer: Option<strata.bus.Message> = .None
+        for m in move bus.receive() { if m.reply_to == asked { answer = .Some(m) } else { other.push(m) } }
+        if answer is .Some(m) { return if m.kind == strata.bus.ANSWER { strata.bus.owning(m) } else { .Queued } }
+        let _ = strata.sys.wait(bus.fd, std.num.clamp(bus.due() - strata.sys.now_ms(), 0, 1000).to_i32(), bus.events())
+    }
+    .Queued
+}
+/// The file that runs, and what is at its place now: (0, 0) when it was deleted.
+priv fn program() -> (u64, u64) needs { strata.sys.Sys } { number_of("/proc/self/exe") }
+priv fn number_of(path: [u8]) -> (u64, u64) needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0 { (s.dev(), s.ino) } else { (0, 0) }
+}
+
+priv fn desk() -> strata.bus.Object {
+    let start = "handle o, app_id s, parent_window s, title s, options a{sv}"
+    let end = "response u, results a{sv}"
+    let version = strata.bus.Body.new()
+    version.number(VERSION)
+    let methods: Vec<strata.bus.Method> = []
+    for name in ["OpenFile", "SaveFile", "SaveFiles"] { methods.push(strata.bus.Method { name: name.clone(), input: start.clone(), output: end.clone() }) }
+    strata.bus.Object { path: OBJECT, interfaces: [strata.bus.Interface { name: CHOOSER, methods, properties: [strata.bus.Property.new("version", "u", version)] }] }
+}
+
+pub fn Service.fds(s: Service) -> Vec<i32> { if s.bus.connected() { [s.bus.fd, s.fd] } else { [s.fd] } }
+pub fn Service.events(s: Service) -> i16 { s.bus.events() }
+pub fn Service.due(s: Service) -> i64 {
+    if !s.early.is_empty() { return 0 }
+    let at = std.num.min(s.bus.due(), if s.open.is_empty() { std.num.min(s.idle + IDLE, s.looked + LOOK) } else { std.i64.MAX })
+    for o in s.open { if o.waits is .Some(_) { at = std.num.min(at, o.until) } }
+    at
+}
+
+pub fn Service.take(mut s: Service, now: i64) -> Vec<News> needs { strata.sys.Sys, std.sys.Threads } {
+    let out: Vec<News> = []
+    let b: [u8; 8] = [0; 8]
+    if strata.sys.get(s.fd, mut b) > 0 { s.sweep() }
+    for m in move std.mem.take(mut s.early) { s.hear(m, now, mut out) }
+    for m in move s.bus.receive() { s.hear(m, now, mut out) }
+    let ready: Vec<(u64, Prepared)> = std.sync.Shared.with_mutex(s.mail, { mut m => std.mem.take(mut m.ready) })
+    for (id, p) in move ready { s.show(id, p, mut out) }
+    for i in 0..s.open.len() { if s.open[i].waits is .Some(_) { if now >= s.open[i].until { let id = s.open[i].id; s.show(id, Prepared {}, mut out) } } }
+    s.bus.flush()
+    if !s.bus.connected() {
+        s.lost = true
+        for o in s.open { out.push(.Gone(o.id)) }
+        s.open = []
+    }
+    out
+}
+
+priv fn Service.show(mut s: Service, id: u64, move p: Prepared, mut out: Vec<News>) needs { strata.sys.Sys } {
+    for i in 0..s.open.len() {
+        if s.open[i].id != id { continue }
+        let .Some(r) = std.mem.replace(mut s.open[i].waits, .None) else { return }
+        r.folder = p.folder ?? usual_folder()
+        if p.name is .Some(n) { r.kind = .Save { name: .Some(n) } }
+        r.saved = p.saved
+        r.screen = p.known.screen
+        r.beside = p.known.parent
+        out.push(.Show(r))
+        return
+    }
+}
+/// Downloads, or the home folder.
+priv fn usual_folder() -> Vec<u8> needs { strata.sys.Sys } { strata.fs.user_dir("DOWNLOAD") ?? strata.fs.home() }
+
+priv fn Service.hear(mut s: Service, m: strata.bus.Message, now: i64, mut out: Vec<News>) needs { strata.sys.Sys, std.sys.Threads } {
+    if strata.bus.name_moved(m) is .Some((name, false)) { if name == BACKEND { s.lost = true }; return }
+    if strata.bus.owner_changed(m) is .Some(c) {
+        // Who asked is gone.
+        if c.new.is_empty() {
+            let gone: Vec<u64> = []
+            for o in s.open { if o.call.sender == c.name { gone.push(o.id) } }
+            for id in gone { s.forget(id, now); out.push(.Gone(id)) }
+        }
+        return
+    }
+    if m.kind != strata.bus.CALL { return }
+    for fd in m.fds { let _ = strata.sys.Sys.close(fd) }
+    if s.bus.serve(m, s.objects) { return }
+    if m.member == "Close" {
+        for i in 0..s.open.len() {
+            if handle_of(s.open[i]) != m.path { continue }
+            if s.open[i].call.sender != m.sender { s.bus.fail(m, "org.freedesktop.DBus.Error.AccessDenied", "Another program asked for this"); return }
+            let id = s.open[i].id
+            s.cancel(id, now)
+            s.bus.answer(m, "", strata.bus.Body.new())
+            out.push(.Gone(id))
+            return
+        }
+        s.bus.refuse(m)
+        return
+    }
+    let r = read(m.member, m.body) catch { Wrong { why } => { s.bus.fail(m, INVALID, why); return } }
+    if s.lost { s.bus.fail(m, FAILED, CLOSING); return }
+    if s.open.any(|o| handle_of(o) == r.handle) { s.bus.fail(m, INVALID, "file chooser request token is already active"); return }
+    if s.open.len() >= MOST_OPEN { s.bus.fail(m, FAILED, "too many active file chooser requests"); return }
+    s.last += 1
+    r.id = s.last
+    let call = m.clone()
+    call.path = r.handle.clone()
+    call.body = []
+    if !s.open.any(|o| o.call.sender == m.sender) { s.bus.watch(m.sender) }
+    s.objects.push(strata.bus.Object { path: r.handle.clone(), interfaces: [strata.bus.Interface { name: REQUEST, methods: [strata.bus.Method { name: "Close" }] }] })
+    s.open.push(Open { id: r.id, call, waits: .Some(r.clone()), until: now + DISK_WAIT, kind: r.kind.clone(), app: r.app.clone(), state: [] })
+    if !s.give(.Prepare { id: r.id, r: r.clone() }) { s.show(r.id, Prepared {}, mut out) }
+}
+/// The call that is kept has the path of the request.
+priv fn handle_of(o: Open) -> str { o.call.path.clone() }
+
+/// What the user chose. The folder is noted for the next time.
+pub fn Service.answer(mut s: Service, id: u64, c: Chosen, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let o = s.forget(id, now) ?? return
+    s.bus.answer(o.call, "ua{sv}", write(c))
+    s.bus.flush()
+    let _ = s.give(.Note { app: o.app.clone(), kind: o.kind.clone(), paths: c.paths.clone() })
+}
+/// The user chose nothing.
+pub fn Service.cancel(mut s: Service, id: u64, now: i64) needs { strata.sys.Sys } {
+    let o = s.forget(id, now) ?? return
+    s.bus.answer(o.call, "ua{sv}", write_none(1))
+    s.bus.flush()
+}
+/// It ended in some other way.
+pub fn Service.fail(mut s: Service, id: u64, why: str, now: i64) needs { strata.sys.Sys } {
+    let o = s.forget(id, now) ?? return
+    s.bus.fail(o.call, FAILED, why)
+    s.bus.flush()
+}
+priv fn Service.forget(mut s: Service, id: u64, now: i64) -> Option<Open> {
+    for i in 0..s.open.len() {
+        if s.open[i].id != id { continue }
+        let o = s.open.try_remove(i) ?? return .None
+        s.objects.retain(|x| x.path != o.call.path)
+        if !s.open.any(|x| x.call.sender == o.call.sender) { s.bus.unlisten("sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='${o.call.sender}'") }
+        s.idle = now
+        return .Some(o)
+    }
+    .None
+}
+pub fn Service.is_open(s: Service, id: u64) -> bool { s.open.any(|o| o.id == id) }
+
+/// Whether the program can end: nothing was asked for in a while, or another version of it is there, which the bus
+/// will start the next time. A call that comes at the last moment is still served.
+pub fn Service.rests(mut s: Service, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if s.lost { return true }
+    if !s.open.is_empty() { return false }
+    if now < s.idle + IDLE {
+        if now < s.looked + LOOK { return false }
+        s.looked = now
+        if s.own == (0, 0) || number_of(strata.desktop.updates.own_program()) == s.own { return false }
+    }
+    s.bus.disown(BACKEND)
+    // What was sent to the name before that is here when the bus answers.
+    let asked = s.bus.has_owner(BACKEND, 1000)
+    let late: Vec<strata.bus.Message> = []
+    let _ = owned(mut s.bus, asked, mut late)
+    if !late.any(|m| m.kind == strata.bus.CALL) { return true }
+    // Back again.
+    let again = s.bus.own(BACKEND, strata.bus.DONT_QUEUE, 5000)
+    s.idle = now
+    if owned(mut s.bus, again, mut late) != .Owner { s.lost = true }
+    late.retain(|m| m.kind == strata.bus.CALL)
+    s.early = late
+    s.lost
+}
+
+/// Ends what is open, and waits a moment for what is still being written.
+pub fn Service.close(move s: Service) needs { strata.sys.Sys } {
+    let Service { bus, mail, threads, open, early, .. } = move s
+    for o in open { bus.fail(o.call, FAILED, CLOSING) }
+    for m in early { if m.kind == strata.bus.CALL { bus.fail(m, FAILED, CLOSING) } }
+    bus.flush()
+    bus.close()
+    let end = strata.sys.now_ms() + 1000
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        while !t.is_finished() && strata.sys.now_ms() < end { strata.fs.nap(2) }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    let_go(move mail)
+}
+priv fn let_go(move mail: std.sync.Shared<std.sync.Mutex<Post>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m => let Post { left, .. } = move m; strata.sys.join_left(move left) })
+}
+
+/// Threads that are done.
+priv fn Service.sweep(mut s: Service) needs { strata.sys.Sys } {
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !s.threads.is_empty_linear() {
+        let t = s.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut s.threads, move still)
+    old.drain_with({ move t => t.join() })
+}
+priv fn Service.give(mut s: Service, move task: Task) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let h = Carry { mail: s.mail.share(), ready: s.fd, state: s.state.clone(), task }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("portal"), stack_bytes: .Some(524288) }, { move h => attend(move h) }) {
+        .Ok(t) => { s.threads.push_linear(move t); true },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Carry { mail, .. } = move arg
+            let_go(move mail)
+            false
+        },
+    }
+}
+
+/// The thread.
+priv fn attend(move h: Carry) needs { strata.sys.Sys } {
+    let Carry { mail, ready, state, task } = move h
+    match move task {
+        .Sweep => sweep(),
+        .Prepare { id, r } => {
+            let p = prepare(state, r)
+            std.sync.Shared.with_mutex(mail, { mut m => m.ready.push((id, p.clone())) })
+        },
+        .Note { app, kind, paths } => {
+            let secret = strata.fs.Mounts.read().encrypted(strata.fs.home())
+            if folder_to_note(kind, paths, secret) is .Some(folder) { note_folder(state, app, folder) }
+        },
+    }
+    ring(ready)
+    let_go(move mail)
+}
+priv fn prepare(state: [u8], r: Request) -> Prepared needs { strata.sys.Sys } {
+    let p = Prepared { known: ask_place(r.app, r.parent) }
+    // Read anew each time: the settings are changed in another process.
+    let shared = false
+    let text = strata.desktop.read_text(strata.desktop.settings_path()) catch { strata.desktop.Refused { .. } => .None }
+    if text is .Some(s) {
+        let read = try strata.desktop.toml.parse(s)
+        if read is .Ok(t) {
+            shared = t.bool_of("shared_chooser_folder") ?? false
+            if t.get("chooser_size") is .Some(.List(l)) { if l.len() == 2 { if l[0] is .Int(w) { if l[1] is .Int(h) { if w > 0 && h > 0 && w < 100_000 && h < 100_000 { p.saved = .Some((w.to_i32(), h.to_i32())) } } } } }
+        }
+    }
+    if !r.file.is_empty() {
+        // The file itself, unless it is something else by now.
+        let (folder, name) = (strata.desktop.parent(r.file), strata.fs.base_name(r.file).to_vec())
+        let kind = strata.desktop.kind_at(r.file)
+        if r.file[0] == '/' && is_safe_name(name) && (kind == strata.desktop.IS_FILE || kind == -strata.sys.ENOENT) && can_list(folder) {
+            p.folder = .Some(folder)
+            p.name = .Some(name)
+            return p
+        }
+    }
+    for c in read_folders(state).candidates(r.app, shared, r.hint) { if can_list(c) { p.folder = .Some(c.clone()); break } }
+    p
+}
+priv fn can_list(folder: [u8]) -> bool needs { strata.sys.Sys } {
+    if folder.is_empty() || folder[0] != '/' { return false }
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return false }
+    let _ = strata.sys.Sys.close(fd)
+    true
+}

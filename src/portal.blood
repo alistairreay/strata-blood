@@ -1,0 +1,88 @@
+/// The program as the file chooser of other programs: it has no windows but choosers, and ends when none was wanted
+/// for a while. `strata.desktop.portal` talks with the desktop's portal, `strata.view.choose` has the windows.
+namespace strata
+
+/// A chooser of another program.
+priv struct Asked { id: u64, choice: u64, opens: bool, filters: Vec<strata.desktop.portal.Filter> }
+
+/// Runs until nobody needs it any more.
+pub fn serve(address: str) -> u8 needs { strata.ui.Kit, strata.ui.gpu.Gl, strata.preview.Kernel, strata.remote.Glib, strata.remote.Calls, strata.ops.Calls, std.sys.Threads } {
+    let started = strata.desktop.portal.Service.start(address, strata.sys.now_ms())
+    let service = match move started { .Ok(s) => s, .Err(why) => { let _ = strata.sys.put(2, "strata: $why\n"); return 1 } }
+    let app = strata.view.App.new()
+    app.serves = true
+    let shell = new_shell(mut app)
+    let open: Vec<Asked> = []
+    let polls: Vec<strata.sys.PollFd> = []
+    while !shell.lost() {
+        let now = strata.sys.now_ms()
+        for n in move service.take(now) {
+            match move n {
+                .Show(r) => {
+                    // The settings may have been changed in a window of the program, which is another process.
+                    app.saved.reload(mut app.writer)
+                    let (q, filters) = question(r)
+                    let opens = r.kind is .Open { .. }
+                    open.push(Asked { id: r.id, choice: app.choose.ask(q), opens, filters })
+                },
+                .Gone(id) => { for a in open { if a.id == id { app.choose.drop(a.choice) } }; open.retain(|a| a.id != id) },
+            }
+        }
+        strata.view.choose.open(mut app, mut shell)
+        pass(mut app, mut shell, now)
+        let left: Vec<Asked> = []
+        for a in move std.mem.take(mut open) {
+            if move app.choose.answer(a.choice) is .Some(answer) {
+                match move answer {
+                    .Chosen(c) => service.answer(a.id, chosen(a, c), now),
+                    .Cancelled => service.cancel(a.id, now),
+                    .Failed(why) => { let _ = strata.sys.put(2, "strata: $why\n"); service.fail(a.id, why, now) },
+                }
+            } else { left.push(a) }
+        }
+        open = left
+        if app.win.number == 0 && open.is_empty() && service.rests(now) { break }
+        let at = service.due()
+        wait(mut app, mut shell, mut polls, service.fds(), service.events(), at, now)
+    }
+    if shell.lost() { let _ = strata.sys.put(2, "strata: ${shell.trouble()}\n") }
+    service.close()
+    app.close()
+    0
+}
+
+/// What the chooser is asked for, and the filters by the numbers that it answers with.
+priv fn question(r: strata.desktop.portal.Request) -> (strata.view.choose.Request, Vec<strata.desktop.portal.Filter>) needs { strata.sys.Sys } {
+    let kind: strata.view.choose.Kind = match r.kind {
+        .Open { folders, several } => .Open { folders, several },
+        .Save { name } => .Save { name: name.clone() ?? [] },
+        .SaveAll { names } => .SaveAll { names: names.clone() },
+    }
+    let filters = r.filters.clone()
+    let at: Option<u64> = .None
+    if r.filter is .Some(f) {
+        for i in 0..filters.len() { if at is .None && filters[i] == f { at = .Some(i) } }
+        if at is .None { filters.push(f.clone()); at = .Some(filters.len() - 1) }
+    }
+    let shown: Vec<strata.view.choose.Filter> = []
+    for f in filters {
+        let rules: Vec<strata.view.choose.Rule> = []
+        for (kind, rule) in f.rules { rules.push(if kind == 0 { .Pattern(rule.clone()) } else { .Mime(rule.clone()) }) }
+        shown.push(strata.view.choose.Filter { label: f.name.clone(), rules })
+    }
+    let choices: Vec<strata.view.choose.Choice> = []
+    for c in r.choices { choices.push(strata.view.choose.Choice { id: c.id.clone(), label: c.label.clone(), options: c.options.clone(), chosen: c.value.clone() }) }
+    let (w, h) = strata.desktop.portal.first_size(r.saved, r.screen, r.beside)
+    let q = strata.view.choose.Request {
+        kind, title: r.title.clone(), button: r.accept.clone(), start: .Some(strata.fs.Location.local(r.folder)), filters: shown, filter: at, choices,
+        app_id: r.app.clone(), parent: r.parent.clone(), modal: r.modal, w, h,
+    }
+    (q, filters)
+}
+priv fn chosen(a: Asked, c: strata.view.choose.Chosen) -> strata.desktop.portal.Chosen {
+    let paths: Vec<Vec<u8>> = []
+    for l in c.places { if !l.remote { paths.push(l.text.clone()) } }
+    let filter: Option<strata.desktop.portal.Filter> = .None
+    if c.filter is .Some(n) { if n < a.filters.len() { filter = .Some(a.filters[n].clone()) } }
+    strata.desktop.portal.Chosen { paths, choices: c.choices.clone(), filter, writable: if a.opens { .Some(c.writable) } else { .None } }
+}
