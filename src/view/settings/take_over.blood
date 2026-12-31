@@ -1,0 +1,131 @@
+/// The rows of the page General about what of the desktop Strata can take over and give back: files
+/// and folders of other programs, and the passwords of encrypted drives.
+namespace strata.view.settings
+
+@derive(Copy, Eq)
+enum Part { Files, Drives }
+
+/// How much of a part is Strata's.
+struct Standing {
+    /// There is something to set up here.
+    available: bool = true,
+    /// What it is about, and whether each comes to Strata.
+    lines: Vec<(str, bool)> = [],
+    complete: bool = false,
+    /// There is something to undo.
+    has_installation: bool = false,
+}
+/// What was heard of a part, for all windows.
+struct TakeOver {
+    is_known: bool = false,
+    standing: Standing = Standing { available: false },
+    /// The question that is open, 0 without one, and whether it changes something: to be on or off.
+    asked: u32 = 0,
+    sets: Option<bool> = .None,
+    says: str = "",
+    is_bad: bool = false,
+}
+/// What a thread has to say of it, after setting it if that was asked. `then` is what the user has to
+/// do for it to count, if anything.
+struct Taken { standing: Option<Standing>, why: str = "", then: str = "" }
+
+priv fn standing_of(part: Part) -> Standing needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    match part {
+        .Drives => {
+            let s = strata.desktop.udiskie_status()?
+            Standing { available: s.available, lines: [("Unlock encrypted volumes", s.configured)], complete: s.configured, has_installation: s.has_installation }
+        },
+        .Files => {
+            let s = strata.desktop.portal.setup.status()?
+            let lines: Vec<(str, bool)> = [("Open and Save dialogs", s.chooser), ("Opening folders", s.folders), ("Reveal in File Manager", s.reveals)]
+            if s.keys is .Some(k) { lines.push(("Keyboard shortcuts", k)) }
+            Standing { lines, complete: s.is_complete(), has_installation: s.has_installation }
+        },
+    }
+}
+priv fn set_part(part: Part, on: bool) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    match part {
+        .Drives => if strata.desktop.set_udiskie(on)? { strata.desktop.udiskie.RESTART } else { "" },
+        .Files => if strata.desktop.portal.setup.change(on)? { strata.desktop.portal.setup.RESTART } else { "" },
+    }
+}
+fn take_over(part: Part, set: Option<bool>) -> Taken needs { strata.sys.Sys } {
+    let out = Taken { standing: .None }
+    if set is .Some(on) { out.then = set_part(part, on) catch { strata.desktop.Refused { why } => { out.why = why; "" } } }
+    let had = !out.why.is_empty()
+    let got: Option<Standing> = .Some(standing_of(part) catch { strata.desktop.Refused { why } => {
+        if !had { out.why = strata.words.t1("Integration status unavailable: %{error}", "error", why) }
+        return out
+    } })
+    out.standing = got
+    out
+}
+
+fn part(app: strata.view.App, p: Part) -> TakeOver { if p == .Files { app.settings.files.clone() } else { app.settings.drives.clone() } }
+fn ask_part(mut app: strata.view.App, p: Part, set: Option<bool>) needs { strata.sys.Sys, std.sys.Threads } {
+    if part(app, p).asked != 0 { return }
+    let n = app.settings.hands.ask(.TakeOver { part: p, set })
+    if p == .Files { app.settings.files.ask(n, set) } else { app.settings.drives.ask(n, set) }
+}
+fn TakeOver.ask(mut u: TakeOver, n: u32, set: Option<bool>) {
+    u.asked = n
+    if n != 0 && set.is_some() { u.sets = set; u.says = "" }
+}
+fn TakeOver.hear(mut u: TakeOver, id: u32, move got: Taken) needs { strata.sys.Sys } {
+    if id != u.asked { return }
+    let was_set = u.sets.is_some()
+    u.asked = 0
+    u.sets = .None
+    u.is_known = got.standing.is_some()
+    if got.standing is .Some(s) { u.standing = s } else { u.standing.complete = false; u.standing.has_installation = false }
+    // A question by itself takes only its own trouble away.
+    if !got.why.is_empty() { u.says = got.why; u.is_bad = true } else if !got.then.is_empty() { u.says = strata.words.t(got.then); u.is_bad = false } else if was_set || u.is_bad { u.says = "" }
+}
+
+fn take_over_row(mut ui: strata.ui.Ui, mut app: strata.view.App, f: Fit, p: Part, i: u64, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = row_id(i)
+    let u = part(app, p)
+    let l = ui.look
+    let step = 3.0
+    if u.is_known {
+        b.y += step
+        for n in 0..u.standing.lines.len() {
+            let (key, on) = u.standing.lines[n]
+            let name = strata.words.t(key)
+            let line = strata.ui.box(b.x, b.y + if n == 0 { 7.0 } else { 4.0 }, b.w, std.num.max(plain(ui).line.ceil(), l.px(16.0)))
+            let state = strata.words.t(if on { "Configured" } else { "Not configured" })
+            ui.say(id.with("state").at(n), .Label, strata.words.tf("%{name}: %{status}", [("name", name.clone()), ("status", state)]), line)
+            ui.icon(line.cut_left(l.px(16.0), 8.0), if on { "check" } else { "x" }, l.icon_accent, l.px(16.0))
+            let _ = ui.label(line, name, plain(ui))
+            b.y = line.bottom()
+        }
+        b.y += 7.0
+    }
+    if !u.says.is_empty() {
+        b.y += step + 6.0
+        b.y += ui.paragraph(b, u.says, if u.is_bad { faint(ui).in_color(l.danger.fg) } else { faint(ui) })
+    }
+    b.y += step
+    // One change at a time, whichever part it is of.
+    let busy = u.asked != 0 || app.settings.files.sets.is_some() || app.settings.drives.sets.is_some()
+    let (take, taking) = if p == .Files { ("Complete setup", "Completing setup…") } else { ("Use Strata", "Using Strata…") }
+    let presses: Vec<(str, bool)> = []
+    if u.is_known && u.standing.has_installation { presses.push((strata.words.t(if u.sets == .Some(false) { "Restoring defaults…" } else { "Restore default" }), false)) }
+    if !u.is_known || !u.standing.complete { presses.push((strata.words.t(if u.sets == .Some(true) { taking } else if !u.is_known && !u.is_bad { "Checking status…" } else { take }), true)) }
+    if presses.is_empty() { return }
+    let high = form_high(ui)
+    let row = strata.ui.box(b.x, b.y, b.w, high)
+    for n in 0..presses.len() {
+        // The last stands at the end; in a small window each has a line.
+        let (text, on) = if f.small { presses[n].clone() } else { presses[presses.len() - 1 - n].clone() }
+        let at = if f.small { row } else { row.cut_right(button_width(mut ui, text), 8.0) }
+        if button(mut ui, id.with(if on { "use" } else { "restore" }), at, text, enabled: u.is_known && !busy) {
+            // The button is gone when it is done.
+            ui.focus(nav_id(app.win.settings.dialog.page), ui.by_keys())
+            ask_part(mut app, p, .Some(on))
+            ui.again()
+        }
+        if f.small && n + 1 < presses.len() { row.y += high + 8.0 }
+    }
+    b.y = row.bottom()
+}
