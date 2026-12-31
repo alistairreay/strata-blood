@@ -21,9 +21,10 @@ struct Tool { id: str, icon: str, tip: str, on: bool = false, enabled: bool = tr
 @derive(Copy, Eq)
 enum Place { Front, Before, After }
 
-/// What was found by the bar for searching: how many, and which of them is shown, from 0.
+/// What was found by the bar for searching: how many, which of them is shown, from 0, whether that is only a part of
+/// what there may be, and whether it goes on.
 @derive(Copy)
-struct Hits { total: u64 = 0, at: Option<u64> = .None, partial: bool = false }
+struct Hits { total: u64 = 0, at: Option<u64> = .None, partial: bool = false, busy: bool = false }
 
 /// The settings that previews begin with.
 @derive(Copy)
@@ -38,6 +39,7 @@ fn Panel.begin(mut s: Panel, mut helper: strata.preview.Previews, it: Shown, pat
         strata.view.ask.wipe(mut word)
         return
     }
+    if s.is_pdf() { s.job = helper.ask(path, strata.preview.Request { kind: .Pages, ext: "pdf" }); return }
     // What is on a server is shown as it is written: the pictures that belong to it aren't here.
     let log = !it.path.is_empty() && strata.preview.doc.is_log(it.name)
     let page = strata.preview.doc.written(it.name) is .Some(how) && (how is .Rich || (s.as_page ?? with.pages) && !it.path.is_empty())
@@ -47,6 +49,8 @@ fn Panel.begin(mut s: Panel, mut helper: strata.preview.Previews, it: Shown, pat
         flags: if log { strata.preview.FROM_END } else if page { strata.preview.AS_PAGE } else { 0 },
     })
 }
+
+fn Panel.is_pdf(s: Panel) -> bool { s.pdf || s.shown is .Some(it) && strata.preview.extension(it.name) == "pdf" }
 
 /// Shows what is below the header.
 fn draw(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
@@ -62,6 +66,7 @@ fn draw(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: str
         .Picture => picture(mut ui, mut app, id, b),
         .Text => text(mut ui, mut app, id, b),
         .Document => document(mut ui, mut app, id, b),
+        .Pages => pages(mut ui, mut app, id, b),
         .Members => show_tree(mut ui, mut app, id, b),
         .Locked => show_lock(mut ui, mut app, id, b),
         .Card => card(mut ui, mut app, id, b),
@@ -70,7 +75,8 @@ fn draw(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: str
             let lists = app.win.peek.panel.lists()
             let file = if app.win.peek.panel.shown is .Some(it) { !it.e.is_folder() && !lists } else { false }
             let trouble = app.peek.helper.trouble()
-            if message(mut ui, id, b, strata.words.t("Preview unavailable"), if lists { archive_reason(why, trouble) } else { reason(why, trouble) }, file) { open_shown(mut ui, mut app) }
+            let text = if lists { archive_reason(why, trouble) } else if why == .NoProgram && app.win.peek.panel.is_pdf() { strata.words.t1("Install %{package} or your distribution's equivalent.", "package", "poppler-glib") } else { reason(why, trouble) }
+            if message(mut ui, id, b, strata.words.t("Preview unavailable"), text, file) { open_shown(mut ui, mut app) }
         },
     }
 }
@@ -118,6 +124,7 @@ fn Panel.has_two_views(s: Panel) -> bool {
 fn Panel.hits(s: Panel) -> Option<Hits> {
     match s.body {
         .Text if !s.sheets.is_empty() && !s.sheets[0].doc.text.is_empty() => .Some(Hits { total: s.sheets[0].found.len(), at: s.sheets[0].at_match, partial: s.sheets[0].doc.clipped }),
+        .Pages if !s.papers.is_empty() => { let v: view strata.view.pdf.Viewer = s.papers[0]; .Some(Hits { total: v.hits.len(), at: v.at, partial: v.partial, busy: v.is_busy() }) },
         .Document if !s.documents.is_empty() => .Some(Hits { total: s.documents[0].found.len(), at: s.documents[0].at_match }),
         _ => .None,
     }
@@ -127,16 +134,17 @@ fn Panel.find(mut s: Panel, ui: strata.ui.Ui, words: str) {
     match s.body {
         .Text => { let from = s.sheets[0].top(ui, s.id()); s.sheets[0].find(words, from) },
         .Document => s.documents[0].find(words),
+        .Pages => s.papers[0].find(words),
         _ => {},
     }
 }
 /// The next one is shown, or the one before.
 fn Panel.find_step(mut s: Panel, forward: bool) {
-    match s.body { .Text => s.sheets[0].find_step(forward), .Document => s.documents[0].find_step(forward), _ => {} }
+    match s.body { .Text => s.sheets[0].find_step(forward), .Document => s.documents[0].find_step(forward), .Pages => s.papers[0].find_step(forward), _ => {} }
 }
 /// The bar was closed.
 fn Panel.find_end(mut s: Panel) {
-    match s.body { .Text => s.sheets[0].find_end(), .Document => s.documents[0].find_end(), _ => {} }
+    match s.body { .Text => s.sheets[0].find_end(), .Document => s.documents[0].find_end(), .Pages => s.papers[0].find_end(), _ => {} }
 }
 
 // ---- keys
@@ -150,11 +158,12 @@ fn command(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
     let id = app.win.peek.panel.id()
     match c {
         .ScrollPreviewDown | .ScrollPreviewUp => {
-            if !(app.win.peek.panel.body is .Text | .Document) { return false }
+            if !(app.win.peek.panel.body is .Text | .Document | .Pages) { return false }
             let (x, y) = ui.scroll_offset(id)
             ui.scroll_to(id, x, y + (if c is .ScrollPreviewDown { 1.0 } else { -1.0 }) * 40.0, true)
             true
         },
+        .PdfZoomReset if app.win.peek.panel.papers.len() > 0 => { if !inside { return false }; let _ = app.win.peek.panel.papers[0].reset(); ui.again(); true },
         .PdfZoomReset => { if !inside || app.win.peek.panel.eyes.is_empty() || !app.win.peek.panel.eyes[0].reset() { return false }; ui.again(); true },
         .MediaPlayPause => play(mut ui, mut app),
         _ => false,
@@ -168,6 +177,7 @@ fn Panel.shut(mut s: Panel, mut all: strata.ui.canvas.Pictures) needs { strata.s
     while s.eyes.try_pop() is .Some(e) { let eye = e; eye.close(mut all) }
     s.sheets.clear()
     s.documents.clear()
+    while s.papers.try_pop() is .Some(v) { let one = v; one.close(mut all) }
     s.trees.clear()
 }
 

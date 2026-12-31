@@ -1,0 +1,579 @@
+/// PDF files in the preview: all pages one below the other, as wide as the panel or up to four times that, with their
+/// text to select and to search.
+///
+/// The helper has the document open and draws what is asked for, one thing after another: the pages in sight, then
+/// their letters, then sharper strips where a page is shown larger than its picture, then the page that comes next, and
+/// last the texts of all pages while something is searched for. What went out of sight meanwhile is called off. Until a
+/// picture for a new size has come, the one there is gets stretched.
+///
+/// It counts in pixels of the screen, so that a page's picture is shown pixel by pixel; `scale` of them are a point.
+namespace strata.view.pdf
+
+/// Above each page and beside it, in points.
+const GAP: f64 = 6.0
+/// Pages don't get wider than this by themselves.
+const WIDEST: f64 = 1280.0
+/// So many times as large as fits.
+const LEVEL_MOST: f64 = 4.0
+priv const STEPS: [f64; 6] = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0]
+/// The size of a letter where the first page has none.
+priv const LETTER: (f64, f64) = (612.0, 792.0)
+/// How long a size or a place rests before pictures are made for it.
+const REST: i64 = 150
+/// Before this nobody is told that a page is waited for.
+priv const PATIENCE: i64 = 120
+/// An arrow key.
+priv const ARROW: f64 = 40.0
+/// All pages together aren't higher than this, in pixels.
+priv const HEIGHT_MOST: f64 = 1.0e9
+/// The text of a document that is searched, in bytes, and how many matches are kept.
+const TEXT_MOST: u64 = 16_777_216
+const HITS_MOST: u64 = 200_000
+/// How long a stretch of searching takes from a pass, in ms.
+priv const SLICE: i64 = 4
+/// So many pages keep their letters.
+priv const LAYERS: u64 = 24
+
+/// What is there of a page.
+struct Held {
+    page: u32,
+    /// Its picture, in bands, and how large that is.
+    ids: Vec<u32> = [],
+    w: u32 = 0,
+    h: u32 = 0,
+    /// More of it comes; it can't be drawn; it is from before the file was changed.
+    draft: bool = false,
+    failed: bool = false,
+    old: bool = false,
+    layer: Option<Layer> = .None,
+    /// Since when it is in sight.
+    since: i64 = 0,
+}
+/// A part of a page that is shown larger than its picture: at `x`, `y` of the page `wide` pixels wide.
+struct Strip { page: u32, wide: u32, x: u32, y: u32, w: u32, h: u32, ids: Vec<u32> }
+@derive(Copy, Eq, Show)
+pub struct Hit { pub page: u32, pub from: u32, pub to: u32 }
+/// A place on a page, in parts of its sides.
+@derive(Copy)
+struct Spot { page: u32, across: f64, down: f64 }
+/// A spot that stays where it is while it is zoomed: until when, and where that scrolled to.
+@derive(Copy)
+struct Fixed { spot: Spot, until: i64, x: f64, y: f64 }
+@derive(Copy, Eq)
+enum Grip { None, Select, Pan }
+
+pub struct Viewer {
+    /// The number of the open document, 0 when the helper has it no longer.
+    pub book: u64,
+    pub count: u32,
+    /// Width and height of the pages in points, as far as they are known.
+    sizes: Vec<(f64, f64)>,
+    pub level: f64 = 1.0,
+    held: Vec<Held> = [],
+    strips: Vec<Strip> = [],
+
+    // Where the pages are, in pixels: `tops` has the gap over each page, and the end.
+    tops: Vec<f64> = [],
+    wide: u32 = 0,
+    scale: f64 = 1.0,
+    /// The sizes aren't those that `tops` was made of any more.
+    stale: bool = false,
+    /// How large the place is, in points.
+    room_w: f64 = 0.0,
+    room_h: f64 = 0.0,
+    /// How far it is scrolled, in points.
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    /// The pages in sight, the one in the middle, and whether it goes down.
+    first: u32 = 0,
+    end: u32 = 0,
+    current: u32 = 0,
+    forward: bool = true,
+    /// Where a jump led to: that is the current page, although its end may keep another in the middle.
+    jumped: Option<(u32, f64)> = .None,
+    fixed: Option<Fixed> = .None,
+    /// What comes to the middle in the next pass.
+    reveal: Option<Spot> = .None,
+    /// Until when the size is new, and until when the place is.
+    settles: i64 = 0,
+    rests: i64 = 0,
+
+    marked: Marked = Marked {},
+    grip: Grip = .None,
+
+    // Searching: the words as they are compared, what was found, and the texts of the pages from the first on.
+    letters: Vec<u32> = [],
+    pub hits: Vec<Hit> = [],
+    pub at: Option<u64> = .None,
+    /// The match was shown without knowing where on its page it is.
+    vague: bool = false,
+    texts: Vec<Vec<u8>> = [],
+    text_bytes: u64 = 0,
+    texts_done: bool = false,
+    searched: u64 = 0,
+    pub partial: bool = false,
+
+    /// What the helper does now, since when, and what for.
+    job: u64 = 0,
+    wish: strata.preview.Wish = .Stop,
+    asked: i64 = 0,
+    /// Bytes for the pictures of pages, and how wide they are at most.
+    budget: u64,
+    widest: u32,
+    /// The number of the page in the bar while it is written.
+    number: str = "",
+    writes: bool = false,
+}
+
+/// What the panel has to do after `show`.
+@derive(Copy, Eq)
+pub enum Did { Nothing, Leave, Menu { x: f64, y: f64 } }
+
+/// `memory` is what the machine has, in bytes.
+pub fn Viewer.new(b: strata.preview.Book, memory: u64) -> Viewer {
+    // Where there is little, a page is drawn smaller first, and strips make it sharp.
+    let widest = if memory < 2_147_483_648 { 1024 } else { strata.preview.PAGE_WIDEST }
+    Viewer { book: b.id, count: b.count, sizes: b.sizes.clone(), budget: std.num.clamp(memory / 40, 25_165_824, 100_663_296), widest }
+}
+
+/// The file was changed and is open again: what is shown stays until the new pages come.
+pub fn Viewer.renew(mut v: Viewer, b: strata.preview.Book) {
+    v.book = b.id
+    v.job = 0
+    v.count = b.count
+    v.sizes = b.sizes.clone()
+    v.stale = true
+    for i in 0..v.held.len() { v.held[i].old = true; v.held[i].failed = false; v.held[i].layer = .None }
+    v.marked = Marked {}
+    v.texts.clear()
+    v.text_bytes = 0
+    v.texts_done = false
+    v.begin_search()
+}
+
+/// Gives its pictures back. The book is closed with `rest`.
+pub fn Viewer.close(mut v: Viewer, mut all: strata.ui.canvas.Pictures) {
+    for h in v.held { for id in h.ids { all.drop(id) } }
+    for s in v.strips { for id in s.ids { all.drop(id) } }
+    v.held.clear()
+    v.strips.clear()
+}
+/// Closes the document. What was drawn is still shown.
+pub fn Viewer.rest(mut v: Viewer, mut helper: strata.preview.Previews) needs { strata.sys.Sys, strata.preview.Kernel } {
+    if v.job != 0 { helper.cancel(v.job); v.job = 0 }
+    if v.book != 0 { helper.close_book(v.book); v.book = 0 }
+}
+
+// ---- where the pages are
+
+fn Viewer.size(v: Viewer, page: u32) -> (f64, f64) {
+    let i = page.to_u64()
+    if i < v.sizes.len() && v.sizes[i].0 > 0.0 { return v.sizes[i] }
+    if !v.sizes.is_empty() && v.sizes[0].0 > 0.0 { v.sizes[0] } else { LETTER }
+}
+fn Viewer.gap(v: Viewer) -> f64 { (GAP * v.scale).round() }
+fn Viewer.top(v: Viewer, page: u32) -> f64 { v.tops[page.to_u64()] + v.gap() }
+fn Viewer.high(v: Viewer, page: u32) -> f64 { std.num.max(v.tops[page.to_u64() + 1] - v.top(page), 1.0) }
+/// The width of all, and where the pages begin in it.
+fn Viewer.all_wide(v: Viewer) -> f64 { std.num.max(v.wide.to_f64() + 2.0 * v.gap(), (v.room_w * v.scale).round()) }
+fn Viewer.left(v: Viewer) -> f64 { ((v.all_wide() - v.wide.to_f64()) / 2.0).floor() }
+
+/// Puts the pages in their places for a panel of `w` by `h` points. Answers whether they are others than before.
+fn Viewer.lay_out(mut v: Viewer, w: f64, h: f64, scale: f64) -> bool {
+    let wide = std.num.max(((std.num.max(std.num.min(w, WIDEST) - 2.0 * GAP, 1.0) * v.level).round() * scale).round(), 1.0).to_u32()
+    let same = wide == v.wide && scale == v.scale && !v.stale && !v.tops.is_empty()
+    v.room_w = w
+    v.room_h = h
+    if same { return false }
+    v.wide = wide
+    v.scale = scale
+    v.stale = false
+    v.tops.clear()
+    v.tops.reserve(v.count.to_u64() + 1)
+    let (y, gap, most): (f64, f64, f64) = (0.0, v.gap(), HEIGHT_MOST / v.count.to_f64())
+    for i in 0..v.count {
+        v.tops.push(y)
+        let (pw, ph) = v.size(i)
+        y += gap + std.num.clamp((ph * (wide.to_f64() / pw) + 0.001).floor(), 1.0, most)
+    }
+    v.tops.push(y)
+    true
+}
+
+/// The page at a height, with the gap over it.
+fn Viewer.page_at(v: Viewer, y: f64) -> u32 {
+    let (lo, hi) = (0u64, v.count.to_u64())
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if v.tops[mid] <= y { lo = mid } else { hi = mid } }
+    lo.to_u32()
+}
+/// What lies at a place of the panel, and how it is scrolled when a spot lies there.
+fn Viewer.spot(v: Viewer, x: f64, y: f64) -> Spot {
+    let (px, py) = ((v.x + x) * v.scale, (v.y + y) * v.scale)
+    let page = v.page_at(py)
+    Spot { page, across: (px - v.left()) / v.wide.to_f64(), down: (py - v.top(page)) / v.high(page) }
+}
+fn Viewer.scroll_for(v: Viewer, s: Spot, x: f64, y: f64) -> (f64, f64) {
+    ((v.left() + s.across * v.wide.to_f64()) / v.scale - x, (v.top(s.page) + s.down * v.high(s.page)) / v.scale - y)
+}
+
+// ---- zooming and going about
+
+fn Viewer.zoom(mut v: Viewer, level: f64) -> bool {
+    let to = std.num.clamp(level, 1.0, LEVEL_MOST)
+    if (to - v.level).abs() < 0.0001 { return false }
+    v.level = to
+    true
+}
+/// As wide as fits again.
+pub fn Viewer.reset(mut v: Viewer) -> bool { v.zoom(1.0) }
+fn Viewer.step(mut v: Viewer, up: bool) {
+    let to = v.level
+    if up { for s in STEPS { if s > to * 1.001 { to = s; break } } } else { for s in STEPS { if s < v.level * 0.999 { to = s } } }
+    let _ = v.zoom(to)
+}
+
+/// To a page, the first is 0: its upper edge at that of the panel, or in the middle if there is room around it.
+pub fn Viewer.jump(mut v: Viewer, page: u32) {
+    let to = std.num.min(page, v.count - 1)
+    let down = if v.tops.is_empty() { 0.0 } else { std.num.clamp((v.room_h * v.scale / 2.0 - v.gap()) / v.high(to), 0.0, 0.5) }
+    v.current = to
+    v.reveal = .Some(Spot { page: to, across: 0.5, down })
+    v.jumped = .Some((to, -1.0))
+}
+
+// ---- what is there of the pages
+
+fn Viewer.find_held(v: Viewer, page: u32) -> Option<u64> { for i in 0..v.held.len() { if v.held[i].page == page { return .Some(i) } }; .None }
+fn Viewer.hold(mut v: Viewer, page: u32, now: i64 = 0) -> u64 {
+    if v.find_held(page) is .Some(i) { return i }
+    v.held.push(Held { page, since: now })
+    v.held.len() - 1
+}
+fn Viewer.layer(v: Viewer, page: u32) -> Option<u64> { if v.find_held(page) is .Some(i) && v.held[i].layer.is_some() { .Some(i) } else { .None } }
+fn Viewer.in_sight(v: Viewer, page: u32) -> bool { page >= v.first && page < v.end }
+/// How far a page is from those in sight.
+fn Viewer.far(v: Viewer, page: u32) -> u32 { if page < v.first { v.first - page } else if page >= v.end { page + 1 - v.end } else { 0 } }
+
+/// How wide the picture of a page should be.
+fn Viewer.wants(v: Viewer, page: u32) -> u32 { let (w, h) = v.size(page); strata.preview.page_pixels(w, h, std.num.min(v.wide, v.widest)).0 }
+/// Whether it needs one. A little too small will do, and so will half as much again.
+fn Viewer.lacks(v: Viewer, page: u32, settled: bool) -> bool {
+    let .Some(i) = v.find_held(page) else { return true }
+    let h: view Held = v.held[i]
+    if h.failed { return false }
+    if h.w == 0 || h.old || h.draft { return true }
+    let (have, want) = (h.w.to_f64(), v.wants(page).to_f64())
+    settled && (have < want * 0.98 || have > want * 1.5)
+}
+
+/// The part of a page in sight, in its pixels: left, top, right, bottom.
+fn Viewer.part(v: Viewer, page: u32) -> (f64, f64, f64, f64) {
+    let (x, y) = (v.x * v.scale - v.left(), v.y * v.scale - v.top(page))
+    (std.num.clamp(x, 0.0, v.wide.to_f64()), std.num.clamp(y, 0.0, v.high(page)), std.num.clamp(x + v.room_w * v.scale, 0.0, v.wide.to_f64()), std.num.clamp(y + v.room_h * v.scale, 0.0, v.high(page)))
+}
+/// The strip that is missed most on a page, if its picture is too small.
+fn Viewer.strip(v: Viewer, page: u32) -> Option<strata.preview.Wish> {
+    let .Some(i) = v.find_held(page) else { return .None }
+    if v.held[i].failed || v.held[i].w == 0 || v.held[i].draft || v.held[i].old || v.held[i].w.to_f64() * 1.05 > v.wide.to_f64() { return .None }
+    let (x0, y0, x1, y1) = v.part(page)
+    // One that is squeezed because it is so high has no strips.
+    let (w, h) = v.size(page)
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 || v.high(page) != strata.preview.page_high(w, h, v.wide).to_f64() { return .None }
+    // What is there already is cut off, from above and from below.
+    for _ in 0..v.strips.len() { for s in v.strips {
+        if s.page != page || s.wide != v.wide || s.x.to_f64() > x0 || (s.x + s.w).to_f64() < x1 { continue }
+        if s.y.to_f64() <= y0 && (s.y + s.h).to_f64() > y0 { y0 = (s.y + s.h).to_f64() }
+        if s.y.to_f64() < y1 && (s.y + s.h).to_f64() >= y1 { y1 = s.y.to_f64() }
+    } }
+    if y1 - y0 < 1.0 { return .None }
+    // A little more to the sides, and as much below as comes into sight next.
+    let more = if v.level > 1.0 { ((x1 - x0) / 5.0).floor() } else { 0.0 }
+    x0 = std.num.max(x0 - more, 0.0).floor()
+    x1 = std.num.min((x1 + more).ceil(), v.wide.to_f64())
+    let most = (strata.preview.PAGE_PIXELS.to_f64() / (x1 - x0)).floor()
+    let least = std.num.min((v.room_h * v.scale * 0.6).floor(), most)
+    y0 = y0.floor()
+    if y1 - y0 < least { if v.forward { y1 = y0 + least } else { y0 = std.num.max(y1 - least, 0.0).floor() } }
+    y1 = std.num.min(std.num.min(y1.ceil(), y0 + most), v.high(page))
+    .Some(.Part { page, wide: v.wide, x: x0.to_u32(), y: y0.to_u32(), w: (x1 - x0).to_u32(), h: (y1 - y0).to_u32() })
+}
+
+/// What to ask the helper for now.
+fn Viewer.next(v: Viewer, now: i64) -> Option<strata.preview.Wish> {
+    if v.end <= v.first { return .None }
+    let settled = now >= v.settles
+    let seen = v.end - v.first
+    // From the middle to the edges.
+    let near: Vec<u32> = []
+    for d in 0..seen + 1 { if v.in_sight(v.current + d) { near.push(v.current + d) }; if d > 0 && v.current >= d && v.in_sight(v.current - d) { near.push(v.current - d) } }
+    for p in near { if v.lacks(p, settled) { return .Some(.Draw { page: p, wide: v.wants(p) }) } }
+    for p in near { if v.find_held(p) is .Some(i) && v.held[i].layer.is_none() && !v.held[i].failed { return .Some(.Letters { page: p }) } }
+    if now >= v.rests && settled { for p in near { if v.strip(p) is .Some(w) { return .Some(w) } } }
+    let after: Option<u32> = if v.forward && v.end < v.count { .Some(v.end) } else if !v.forward && v.first > 0 { .Some(v.first - 1) } else { .None }
+    if after is .Some(p) { if v.lacks(p, settled) { return .Some(.Draw { page: p, wide: v.wants(p) }) } }
+    if !v.letters.is_empty() && !v.texts_done { return .Some(.Texts { page: v.texts.len().to_u32() }) }
+    .None
+}
+/// Whether what was asked for is still of use.
+fn Viewer.is_wanted(v: Viewer, now: i64) -> bool {
+    match v.wish {
+        .Draw { page, .. } => v.far(page) <= 1,
+        .Letters { page } => v.far(page) <= 1,
+        .Part { page, wide, x, y, w, h } => {
+            let (x0, y0, x1, y1) = v.part(page)
+            wide == v.wide && v.in_sight(page) && x.to_f64() <= x0 && (x + w).to_f64() >= x1 && y.to_f64() < y1 && (y + h).to_f64() > y0
+        },
+        // Pages in sight don't wait for one that takes long.
+        .Texts { .. } => { if v.letters.is_empty() { return false }; now - v.asked < 300 || !(for p in v.first..v.end { if v.lacks(p, true) { break true } } else { false }) },
+        .Stop => false,
+    }
+}
+
+/// After each pass, and whenever something came: asks for what is needed and searches on. Answers whether something is
+/// shown that wasn't.
+pub fn Viewer.go_on(mut v: Viewer, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let changed = v.search_on()
+    if v.settles != 0 && now >= v.settles { v.settles = 0 }
+    if v.rests != 0 && now >= v.rests { v.rests = 0 }
+    v.tidy(mut all)
+    if v.book == 0 { return changed }
+    if v.job != 0 {
+        if v.is_wanted(now) { return changed }
+        helper.cancel(v.job)
+        v.job = 0
+    }
+    if v.next(now) is .Some(w) {
+        v.job = helper.leaf(v.book, w)
+        v.wish = w
+        v.asked = now
+    }
+    changed
+}
+/// When it wants to be called at the latest.
+pub fn Viewer.due(v: Viewer) -> i64 {
+    if v.searched < v.texts.len() && !v.letters.is_empty() { return 0 }
+    let at = std.i64.MAX
+    if v.book != 0 { for t in [v.settles, v.rests] { if t != 0 { at = std.num.min(at, t) } } }
+    at
+}
+pub fn Viewer.asks(v: Viewer, id: u64) -> bool { id != 0 && (id == v.book || id == v.job) }
+
+/// Lets go of what is far away: first strips, then pictures by their distance, then letters. Those in sight stay, and
+/// so do their neighbours and what is selected.
+fn Viewer.tidy(mut v: Viewer, mut all: strata.ui.canvas.Pictures) {
+    let i: u64 = 0
+    while i < v.strips.len() {
+        let s: view Strip = v.strips[i]
+        let y = v.tops[std.num.min(s.page, v.count - 1).to_u64()] + s.y.to_f64()
+        let (from, to, reach) = (v.y * v.scale, (v.y + v.room_h) * v.scale, v.room_h * v.scale / 2.0)
+        if s.page < v.count && s.wide == v.wide && y < to + reach && y + s.h.to_f64() > from - reach { i += 1; continue }
+        // While it is zoomed they are of the wrong size, but better than nothing.
+        if s.page < v.count && s.wide != v.wide && v.settles != 0 { i += 1; continue }
+        for id in s.ids { all.drop(id) }
+        let _ = v.strips.try_remove(i)
+    }
+    while true {
+        let bytes: u64 = 0
+        let layers: u64 = 0
+        let (worst, worst_layer): (Option<u64>, Option<u64>) = (.None, .None)
+        for i in 0..v.held.len() {
+            let h: view Held = v.held[i]
+            let far = v.far(h.page)
+            if !h.ids.is_empty() { bytes += h.w.to_u64() * h.h.to_u64() * 4; if far > 1 && (worst is .None || far > v.far(v.held[worst ?? 0].page)) { worst = .Some(i) } }
+            if h.layer.is_some() { layers += 1; if far > 1 && v.marked.on(h.page) is .None && (worst_layer is .None || far > v.far(v.held[worst_layer ?? 0].page)) { worst_layer = .Some(i) } }
+        }
+        if bytes > v.budget && worst is .Some(i) { for id in v.held[i].ids { all.drop(id) }; v.held[i].ids.clear(); v.held[i].w = 0; v.held[i].h = 0; continue }
+        if layers > LAYERS && worst_layer is .Some(i) { v.held[i].layer = .None; continue }
+        break
+    }
+    // One that failed is tried again when it comes back.
+    let (first, end) = (v.first, v.end)
+    v.held.retain { h => h.page + 1 >= first && h.page <= end || !h.ids.is_empty() || h.layer.is_some() }
+    for i in 0..v.held.len() { if v.held[i].failed && !v.in_sight(v.held[i].page) { v.held[i].failed = false } }
+}
+
+/// Something came for `job`. Answers whether the helper seems to have lost the document.
+pub fn Viewer.land(mut v: Viewer, mut all: strata.ui.canvas.Pictures, now: i64, move answer: strata.preview.Answer) -> bool {
+    let wish = v.wish
+    match move answer {
+        .Leaf(.Draft(d)) => { if wish is .Draw { page, .. } { v.put(mut all, now, page, d, true) }; return false },
+        .Leaf(.Drawn(d)) => match wish { .Part { page, wide, x, y, .. } => v.put_strip(mut all, page, wide, x, y, d), .Draw { page, .. } => v.put(mut all, now, page, d, false), _ => {} },
+        .Leaf(.Letters(l)) => {
+            let i = v.hold(wish.page(), now)
+            let (w, h) = v.size(wish.page())
+            v.held[i].layer = .Some(Layer.new(l, w, h))
+            v.know(wish.page())
+        },
+        .Leaf(.Texts { from, texts }) => if from.to_u64() == v.texts.len() { v.take_texts(texts) },
+        .Failed(why) => {
+            match wish {
+                .Draw { page, .. } => { let i = v.hold(page, now); v.held[i].failed = v.held[i].w == 0 || v.held[i].old; v.held[i].draft = false },
+                // As if it had no text.
+                .Letters { page } => { let i = v.hold(page, now); v.held[i].layer = .Some(Layer.new(strata.preview.Letters {}, 1.0, 1.0)) },
+                .Part { page, .. } => { if v.find_held(page) is .Some(i) { v.held[i].failed = true } },
+                .Texts { .. } => { v.partial = true; v.take_texts([""]) },
+                .Stop => {},
+            }
+            v.job = 0
+            return why == .Crashed
+        },
+        _ => {},
+    }
+    v.job = 0
+    false
+}
+
+fn Viewer.put(mut v: Viewer, mut all: strata.ui.canvas.Pictures, now: i64, page: u32, move d: strata.preview.Drawing, draft: bool) {
+    if page >= v.count { return }
+    let i = v.hold(page, now)
+    // What is there whole is better than half of another.
+    if draft && v.held[i].w != 0 && !v.held[i].draft { return }
+    let k = page.to_u64()
+    if v.size(page) != (d.wide, d.high) {
+        while v.sizes.len() <= k { v.sizes.push((0.0, 0.0)) }
+        v.sizes[k] = (d.wide, d.high)
+        v.stale = true
+    }
+    for id in v.held[i].ids { all.drop(id) }
+    v.held[i].ids.clear()
+    v.held[i].w = d.w
+    v.held[i].h = d.h
+    v.held[i].draft = draft
+    v.held[i].old = false
+    v.held[i].failed = false
+    for id in add_bands(mut all, d) { v.held[i].ids.push(id) }
+}
+fn Viewer.put_strip(mut v: Viewer, mut all: strata.ui.canvas.Pictures, page: u32, wide: u32, x: u32, y: u32, move d: strata.preview.Drawing) {
+    v.strips.push(Strip { page, wide, x, y, w: d.w, h: d.h, ids: add_bands(mut all, d) })
+}
+priv fn add_bands(mut all: strata.ui.canvas.Pictures, move d: strata.preview.Drawing) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let strata.preview.Drawing { w, bands, .. } = move d
+    for b in move bands { let rows = b.len() / w.to_u64(); out.push(all.add_as(w.to_i32(), rows.to_i32(), b, true)) }
+    out
+}
+
+// ---- searching
+
+/// How many were found, which of them is shown, and whether it is still searched.
+pub fn Viewer.is_busy(v: Viewer) -> bool { !v.letters.is_empty() && (v.searched < v.texts.len() || !v.texts_done) }
+
+fn Viewer.begin_search(mut v: Viewer) {
+    v.hits.clear()
+    v.at = .None
+    v.searched = 0
+    v.partial = v.texts_done && v.texts.len() < v.count.to_u64()
+}
+pub fn Viewer.find(mut v: Viewer, words: str) {
+    v.letters = strata.fs.browser.search_letters(words)
+    v.marked = Marked {}
+    v.reveal = .None
+    v.begin_search()
+}
+pub fn Viewer.find_step(mut v: Viewer, forward: bool) {
+    let n = v.hits.len()
+    if n == 0 { return }
+    v.at = .Some(match v.at { .None => 0, .Some(i) => if forward { (i + 1) % n } else { (i + n - 1) % n } })
+    v.show_hit()
+}
+/// The match that was shown stays selected.
+pub fn Viewer.find_end(mut v: Viewer) {
+    v.letters.clear()
+    v.begin_search()
+    v.reveal = .None
+}
+
+fn Viewer.take_texts(mut v: Viewer, texts: Vec<str>) {
+    for t in texts { v.text_bytes += t.len(); v.texts.push(std.bytes.of_str(t)) }
+    if v.texts.len() >= v.count.to_u64() { v.texts_done = true }
+    if v.text_bytes > TEXT_MOST && !v.texts_done { v.texts_done = true; v.partial = true }
+}
+
+/// Searches a few pages. Answers whether more was found.
+fn Viewer.search_on(mut v: Viewer) -> bool needs { strata.sys.Sys } {
+    if v.letters.is_empty() || v.searched >= v.texts.len() { return false }
+    let until = strata.sys.now_ms() + SLICE
+    let some: Vec<(u32, u32)> = []
+    let had = v.hits.len()
+    while v.searched < v.texts.len() && strata.sys.now_ms() < until {
+        some.clear()
+        find_in(v.texts[v.searched], v.letters, mut some)
+        for (a, b) in some { v.hits.push(Hit { page: v.searched.to_u32(), from: a, to: b }) }
+        v.searched += 1
+        if v.hits.len() > HITS_MOST { v.partial = true; v.searched = v.texts.len(); v.texts_done = true }
+    }
+    if v.at is .None && !v.hits.is_empty() { v.at = .Some(0); v.show_hit() }
+    v.hits.len() != had || !v.is_busy()
+}
+
+/// Selects the match and brings it to the middle: as well as is known where it is.
+fn Viewer.show_hit(mut v: Viewer) {
+    let .Some(i) = v.at else { return }
+    let h = v.hits[i]
+    v.marked = Marked { anchor: .Some((h.page, h.from.to_u64())), all: [(h.page, h.from.to_u64(), h.to.to_u64())] }
+    let spot = Spot { page: h.page, across: 0.5, down: 0.0 }
+    v.vague = true
+    if v.layer(h.page) is .Some(k) && v.held[k].layer is .Some(l) {
+        v.vague = false
+        let all = l.boxes(h.from.to_u64(), h.to.to_u64())
+        if !all.is_empty() { spot.across = (all[0].x + all[0].w / 2.0) / l.wide; spot.down = (all[0].y + all[0].h / 2.0) / l.high }
+    }
+    v.reveal = .Some(spot)
+}
+/// The letters of a page have come.
+fn Viewer.know(mut v: Viewer, page: u32) {
+    if v.vague && v.at is .Some(i) && v.hits[i].page == page { v.show_hit(); return }
+    if v.marked.on(page) is .Some((_, to)) && v.layer(page) is .Some(k) && v.held[k].layer is .Some(l) && to > l.len() { v.marked.all.retain { m => m.0 != page } }
+}
+/// The first match on a page.
+fn Viewer.hits_from(v: Viewer, page: u32) -> u64 {
+    let (lo, hi) = (0u64, v.hits.len())
+    while lo < hi { let mid = (lo + hi) / 2; if v.hits[mid].page >= page { hi = mid } else { lo = mid + 1 } }
+    lo
+}
+
+// ---- selecting
+
+pub fn Viewer.has_marked(v: Viewer) -> bool { !v.marked.all.is_empty() }
+pub fn Viewer.selected(v: Viewer) -> str {
+    let out = ""
+    for (page, from, to) in v.marked.all {
+        let .Some(i) = v.layer(page) else { continue }
+        let .Some(l) = v.held[i].layer else { continue }
+        if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+        out.push(l.text(from, to))
+    }
+    out
+}
+/// All text that is there: of the pages in sight and those around them.
+pub fn Viewer.select_all(mut v: Viewer) {
+    v.marked.all.clear()
+    for h in v.held { if h.layer is .Some(l) && l.len() > 0 { v.marked.all.push((h.page, 0, l.len())) } }
+    v.marked.all.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// The text at a place of the panel: which of `held`, and the character. `near` for the closest there is.
+fn Viewer.text_at(v: Viewer, x: f64, y: f64, near: bool) -> Option<(u64, u64)> {
+    let (px, py) = ((v.x + x) * v.scale - v.left(), (v.y + y) * v.scale)
+    let best: Option<(u64, u64)> = .None
+    let least = 1.0e18
+    for i in 0..v.held.len() {
+        let page = v.held[i].page
+        if !v.in_sight(page) { continue }
+        let .Some(l) = v.held[i].layer else { continue }
+        if l.len() == 0 { continue }
+        let k = l.wide / v.wide.to_f64()
+        let (lx, ly) = (px * k, (py - v.top(page)) / v.high(page) * l.high)
+        let (cx, cy) = (std.num.clamp(lx, 0.0, l.wide), std.num.clamp(ly, 0.0, l.high))
+        let d = (cx - lx) * (cx - lx) + (cy - ly) * (cy - ly)
+        if !near { if d == 0.0 && l.has(lx, ly) { return .Some((i, l.caret(lx, ly))) } }
+        else if d < least { least = d; best = .Some((i, l.caret(cx, cy))) }
+    }
+    best
+}
+fn Viewer.press_text(mut v: Viewer, i: u64, caret: u64, by: u32) {
+    let .Some(l) = v.held[i].layer else { return }
+    let (a, b) = l.around(caret, by)
+    let page = v.held[i].page
+    v.marked = Marked { anchor: .Some((page, a)), by, all: if a < b { [(page, a, b)] } else { [] } }
+}

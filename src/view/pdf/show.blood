@@ -1,0 +1,249 @@
+/// The pages on the screen, what is done with them, and the bar with the number of the page.
+namespace strata.view.pdf
+
+/// Declares the document in `b`. `id` has the focus while it is read with the keys.
+pub fn Viewer.show(mut v: Viewer, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box) -> Did needs { strata.ui.Kit } {
+    if b.w < 1.0 || b.h < 1.0 { return .Nothing }
+    let did: Did = .Nothing
+    let first = v.tops.is_empty()
+    // Where it is on the way to; `v.x` and `v.y` are what was drawn.
+    let (to_x, to_y) = ui.scroll_offset(id)
+    // The same number as what scrolls: the wheel is for both, and with Ctrl for this one first.
+    let t = ui.area(id, b, strata.ui.SCROLLS | strata.ui.TRACKS)
+    let _ = ui.focusable(id)
+
+    // Zooming: with the wheel around the middle, with fingers around the point between them.
+    let level = v.level
+    let (fx, fy) = (b.w / 2.0, b.h / 2.0)
+    if ui.pinch() != 1.0 && ui.over(b) { let (x, y) = ui.pointer(); fx = x - b.x; fy = y - b.y; let _ = v.zoom(v.level * ui.pinch()) }
+    if ui.mods() & strata.ui.CTRL != 0 { let (_, turn) = ui.wheel(id); if turn != 0.0 { let _ = v.zoom(v.level * (0.0 - turn * 0.14).exp()) } }
+    if ui.has_focus(id) { did = v.keys(mut ui, id) }
+    if t.finger && t.clicked && t.count == 2 {
+        // As wide as fits, or twice that where the finger is.
+        fx = t.x - b.x
+        fy = t.y - b.y
+        v.fixed = .None
+        let _ = if v.level > 1.0 { v.reset() } else { v.zoom(2.0) }
+    }
+
+    // What the eye is on stays where it is, whatever size the pages get.
+    let spot: Option<Spot> = if first { .None } else if v.fixed is .Some(f) && ui.now < f.until && (f.x - v.x).abs() < 1.0 && (f.y - v.y).abs() < 1.0 { .Some(f.spot) } else { .Some(v.spot(fx, fy)) }
+    let zoomed = level != v.level
+    if v.lay_out(b.w, b.h, ui.c.scale) {
+        if !first { v.settles = ui.now + REST }
+        if spot is .Some(s) && v.reveal is .None { v.go(mut ui, id, s, fx, fy, if zoomed { ui.now + 400 } else { 0 }) }
+    }
+    if v.reveal is .Some(s) { v.reveal = .None; v.go(mut ui, id, s, b.w / 2.0, b.h / 2.0, 0); if v.jumped is .Some((p, _)) { v.jumped = .Some((p, v.y)) } }
+
+    // The pointer drags the view, or selects where there is text.
+    if t.pressed && !t.finger {
+        ui.focus(id)
+        let at = v.text_at(t.x - b.x, t.y - b.y, false)
+        if at is .Some((i, caret)) {
+            v.grip = .Select
+            if ui.mods() & strata.ui.SHIFT != 0 && v.marked.anchor.is_some() { v.marked.by = 1; let page = v.held[i].page; v.marked.reach(v.held, page, caret) }
+            else { v.press_text(i, caret, std.num.clamp(t.count, 1, 3)) }
+        } else { v.grip = .Pan; v.marked = Marked {} }
+    } else if t.dragging && v.grip == .Pan {
+        ui.keep_scroll(id, to_x - t.dx, to_y - t.dy)
+    } else if t.dragging && v.grip == .Select {
+        if v.text_at(t.x - b.x, t.y - b.y, true) is .Some((i, caret)) { let page = v.held[i].page; v.marked.reach(v.held, page, caret) }
+        // Past the edge the pages come along.
+        if t.y < b.y || t.y > b.bottom() { ui.keep_scroll(id, to_x, to_y + std.num.clamp((if t.y < b.y { t.y - b.y } else { t.y - b.bottom() }) * 0.4, -40.0, 40.0)); ui.again_in(16.0) }
+    }
+    if t.finger && t.clicked && t.count == 1 { ui.focus(id); v.marked = Marked {} }
+    if t.right {
+        ui.focus(id)
+        // A finger that stays on a word means it.
+        if t.finger { if v.text_at(t.x - b.x, t.y - b.y, false) is .Some((i, caret)) { v.press_text(i, caret, 2) } }
+        did = .Menu { x: t.x, y: t.y }
+    }
+    if !t.down { v.grip = .None }
+
+    ui.fill(b, ui.look.bg_base)
+    let k = v.scale
+    let s = ui.scroll(id, b, v.all_wide() / k, std.num.max(v.tops[v.count.to_u64()] / k, b.h))
+    if s.y != v.y || s.x != v.x || v.rests == 0 && first { v.rests = ui.now + REST }
+    if s.y != v.y { v.forward = s.y > v.y }
+    v.x = s.x
+    v.y = s.y
+    v.first = v.page_at(v.y * k)
+    v.end = v.page_at((v.y + b.h) * k - 1.0) + 1
+    v.current = v.page_at((v.y + b.h / 2.0) * k)
+    if v.jumped is .Some((p, y)) { if (y - v.y).abs() < 1.0 && v.in_sight(p) { v.current = p } else { v.jumped = .None } }
+    if t.hovered { ui.cursor(if v.grip == .Pan { .Grabbing } else if v.grip == .Select || v.text_at(t.x - b.x, t.y - b.y, false).is_some() { .Text } else { .Grab }) }
+    for page in v.first..v.end { v.draw(mut ui, id, s, page) }
+    ui.scroll_end(s)
+    if ui.ring(id) { ui.frame(b, ui.look.border_focus, 0.0, 2.0) }
+    if ui.listened {
+        let zoom = strata.words.integer((v.level * 100.0).round().to_u64())
+        ui.say(id, .Group, strata.words.t("PDF document"), b, 0, strata.words.tf("Page %{page} of %{pages}, %{zoom}%", [("page", strata.words.integer(v.current.to_u64() + 1)), ("pages", strata.words.integer(v.count.to_u64())), ("zoom", zoom)]))
+    }
+    if v.count > 1 { v.bar(mut ui, id, b) }
+    did
+}
+
+/// Scrolls so that a spot lies at a place of the panel.
+priv fn Viewer.go(mut v: Viewer, mut ui: strata.ui.Ui, id: strata.ui.Id, s: Spot, x: f64, y: f64, until: i64) {
+    let (to_x, to_y) = v.scroll_for(s, x, y)
+    let most = std.num.max(v.tops[v.count.to_u64()] / v.scale - v.room_h, 0.0)
+    v.x = std.num.clamp(to_x, 0.0, std.num.max(v.all_wide() / v.scale - v.room_w, 0.0))
+    v.y = std.num.clamp(to_y, 0.0, most)
+    ui.keep_scroll(id, v.x, v.y)
+    v.fixed = if until > 0 { .Some(Fixed { spot: s, until, x: v.x, y: v.y }) } else { .None }
+    v.rests = ui.now + REST
+}
+
+priv fn Viewer.draw(mut v: Viewer, mut ui: strata.ui.Ui, id: strata.ui.Id, s: strata.ui.View, page: u32) needs { strata.ui.Kit } {
+    let k = v.scale
+    let (left, top, high) = (v.left(), v.top(page), v.high(page))
+    let b = s.at(left / k, top / k, v.wide.to_f64() / k, high / k)
+    let i = v.hold(page, ui.now)
+    let line = 1.0 / k * std.num.max(k.floor(), 1.0)
+    ui.frame(b.inset(0.0 - line), ui.look.border_muted, 0.0, line)
+    let (w, h) = (v.held[i].w, v.held[i].h)
+    if w == 0 || v.held[i].draft { ui.fill(b, strata.ui.color.opaque(ui.look.layer_01)) }
+    // Bands begin where the last one ended, to the pixel.
+    let row: u32 = 0
+    for n in v.held[i].ids {
+        let below = std.num.min(row + strata.preview.BAND, h)
+        let (y0, y1) = ((row.to_f64() * high / h.to_f64()).round(), (below.to_f64() * high / h.to_f64()).round())
+        let band = s.at(left / k, (top + y0) / k, v.wide.to_f64() / k, (y1 - y0) / k)
+        if ui.sees(band) { ui.stretch(band, n) }
+        row = below
+    }
+    for p in v.strips {
+        if p.page != page { continue }
+        let zoom = v.wide.to_f64() / p.wide.to_f64()
+        let row: u32 = 0
+        for n in p.ids {
+            let below = std.num.min(row + strata.preview.BAND, p.h)
+            let (y0, y1) = (((p.y + row).to_f64() * zoom).round(), ((p.y + below).to_f64() * zoom).round())
+            let (x0, x1) = ((p.x.to_f64() * zoom).round(), ((p.x + p.w).to_f64() * zoom).round())
+            let band = s.at((left + x0) / k, (top + y0) / k, (x1 - x0) / k, (y1 - y0) / k)
+            if ui.sees(band) { ui.stretch(band, n) }
+            row = below
+        }
+    }
+    let failed = v.held[i].failed
+    if w == 0 && !failed {
+        let late = v.held[i].since + PATIENCE - ui.now
+        if late > 0 { ui.again_in(late.to_f64()) } else { ui.spinner(b, ui.look.icon_lg) }
+    }
+    if v.held[i].layer is .Some(l) {
+        let zoom = b.w / l.wide
+        let marked = v.marked.on(page)
+        let shown: Option<Hit> = if v.at is .Some(n) { .Some(v.hits[n]) } else { .None }
+        let n = v.hits_from(page)
+        while n < v.hits.len() && v.hits[n].page == page {
+            let one = v.hits[n]
+            n += 1
+            // The one that is selected isn't filled twice.
+            if marked is .Some((x, y)) && x == one.from.to_u64() && y == one.to.to_u64() { continue }
+            for r in l.boxes(one.from.to_u64(), one.to.to_u64()) { mark(mut ui, b, r, zoom, strata.ui.color.fade(ui.look.fill_highlight, 0.35), 0) }
+        }
+        if marked is .Some((from, to)) {
+            let edge = if shown is .Some(x) && x.page == page && x.from.to_u64() == from && x.to.to_u64() == to { strata.ui.color.fade(ui.look.border_focus, 0.85) } else { 0 }
+            for r in l.boxes(from, to) { mark(mut ui, b, r, zoom, strata.ui.color.fade(ui.look.code.selection, 0.3), edge) }
+        }
+    }
+    if ui.listened {
+        let me = id.at(page.to_u64())
+        let name = strata.words.tf("Page %{page} of %{pages}", [("page", strata.words.integer(page.to_u64() + 1)), ("pages", strata.words.integer(v.count.to_u64()))])
+        ui.say(me, .Group, name, b, 0, if failed { strata.words.t("Unable to render this PDF page") } else if w == 0 { strata.words.t("Loading page") } else { "" })
+        if v.held[i].layer is .Some(l) { if l.len() > 0 { ui.say(me.with("text"), .Label, l.text(0, l.len()), b) } }
+    }
+}
+
+/// A band over some letters, a little larger than they are.
+priv fn mark(mut ui: strata.ui.Ui, page: strata.ui.Box, r: strata.ui.Box, zoom: f64, fill: u32, edge: u32) {
+    let pad = r.h * zoom * 0.06
+    let b = strata.ui.box(page.x + r.x * zoom - pad, page.y + r.y * zoom - pad, r.w * zoom + 2.0 * pad, r.h * zoom + 2.0 * pad)
+    if !ui.sees(b) { return }
+    let radius = std.num.min(r.h * zoom * 0.16, 3.0)
+    ui.fill(b, fill, radius)
+    if edge != 0 { ui.frame(b.inset(-1.0), edge, radius + 1.0, 1.0) }
+}
+
+priv fn Viewer.keys(mut v: Viewer, mut ui: strata.ui.Ui, id: strata.ui.Id) -> Did needs { strata.ui.Kit } {
+    if ui.own_key(id, "Ctrl+A") { v.select_all() }
+    if v.has_marked() && ui.own_key(id, "Ctrl+C") { ui.copy_text(v.selected()) }
+    if ui.own_key(id, "plus|equal|KP_Add") { v.step(true) }
+    if ui.own_key(id, "minus|KP_Subtract") { v.step(false) }
+    if ui.own_key(id, "Menu|Shift+F10") { let (x, y) = ui.pointer(); return .Menu { x, y } }
+    if v.tops.is_empty() { return .Nothing }
+    let (had_x, had_y) = ui.scroll_offset(id)
+    let (x, y) = (had_x, had_y)
+    let most = std.num.max(v.all_wide() / v.scale - v.room_w, 0.0)
+    if ui.own_key(id, "Up") { y -= ARROW }
+    if ui.own_key(id, "Down") { y += ARROW }
+    if ui.own_key(id, "Page_Up") { y -= v.room_h * 0.9 }
+    if ui.own_key(id, "Page_Down") { y += v.room_h * 0.9 }
+    if ui.own_key(id, "Home|Ctrl+Home") { y = 0.0 }
+    if ui.own_key(id, "End|Ctrl+End") { y = v.tops[v.count.to_u64()] / v.scale }
+    if x < most - 0.5 && ui.own_key(id, "Right") { x = std.num.min(x + ARROW, most) }
+    if ui.own_key(id, "Left") { if x > 0.5 { x = std.num.max(x - ARROW, 0.0) } else { return .Leave } }
+    if x != had_x || y != had_y { ui.scroll_to(id, x, std.num.clamp(y, 0.0, std.num.max(v.tops[v.count.to_u64()] / v.scale - v.room_h, 0.0)), true) }
+    .Nothing
+}
+
+// ---- the bar with the number of the page
+
+fn field_of(id: strata.ui.Id) -> strata.ui.Id { id.with("number") }
+/// Whether the keyboard is in the bar.
+pub fn has_keys(ui: strata.ui.Ui, id: strata.ui.Id) -> bool { ui.has_focus(field_of(id)) || ui.has_focus(id.with("back")) || ui.has_focus(id.with("next")) }
+
+priv fn Viewer.bar(mut v: Viewer, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let l: view strata.ui.Look = ui.look
+    let (xs, xxs, st, high, radius, raised, edge) = (l.xs, l.xxs, l.ui_compact.in_color(l.text_muted), if l.touch { l.target } else { 26.0 }, l.round(12.0), strata.ui.color.opaque(l.surface_raised), l.border_base)
+    // "Page %{input} / %{pages}": what stands before the number and behind it.
+    let words = strata.words.tf("Page %{input} / %{pages}", [("input", "\n"), ("pages", strata.words.integer(v.count.to_u64()))])
+    let cut = words.find("\n") ?? 0
+    let (before, after) = (words[0..cut].trim(), words[std.num.min(cut + 1, words.len())..].trim())
+    let digits = "${v.count}".len()
+    let room = std.num.max(ui.text_width("88888"[0..std.num.min(digits, 5)], st).ceil() + 3.0 * xs, if ui.look.touch { high } else { 24.0 + 2.0 * xs })
+    let (w0, w1) = (ui.text_width(before, st).ceil(), ui.text_width(after, st).ceil())
+    let wide = 2.0 * high + room + w0 + w1 + 6.0 * xs
+    let p = strata.ui.box((b.x + (b.w - wide) / 2.0).round(), b.bottom() - ui.look.md - high - 2.0 * xxs, wide, high + 2.0 * xxs)
+    if p.w > b.w { return }
+    // What is done here isn't meant for the pages below.
+    let _ = ui.area(id.with("bar"), p, strata.ui.SCROLLS | strata.ui.DRAGS)
+    ui.shadow(p, 16.0, 4.0, radius)
+    ui.fill(p, raised, radius)
+    ui.frame(p, edge, radius, 1.0)
+    let row = p.inset(xxs).trim(left: xs - xxs, right: xs - xxs)
+    let go: Option<u32> = .None
+    let accent = ui.look.icon_accent
+    if ui.icon_button(id.with("back"), row.cut_left(high, xs), "chevron-left", strata.words.t("Previous page"), enabled: v.current > 0, size: ui.look.icon_sm, color: accent) { go = .Some(v.current - 1) }
+    if w0 > 0.0 { let _ = ui.label(row.cut_left(w0, xs), before, st) }
+    let box = row.cut_left(room, xs)
+    if ui.icon_button(id.with("next"), row.cut_right(high, xs), "chevron-right", strata.words.t("Next page"), enabled: v.current + 1 < v.count, size: ui.look.icon_sm, color: accent) { go = .Some(v.current + 1) }
+    let _ = ui.label(row, after, st)
+
+    let field = field_of(id)
+    let on = ui.has_focus(field)
+    let r = ui.look.round(6.0)
+    ui.fill(box, ui.look.fill_muted, r)
+    ui.frame(box, if on { ui.look.border_focus } else { ui.look.border_strong }, r, if on { 2.0 } else { 1.0 })
+    if !v.writes { v.number = "${v.current + 1}" }
+    let e = ui.field(field, box, mut v.number, strata.words.t("Go to page"), bare: true, centered: true, pad: xs, style: .Some(ui.look.ui_compact.in_color(ui.look.text_base)), most: 9)
+    if e.gained { ui.select_all(field) }
+    v.writes = e.focused
+    if e.submitted || e.cancelled {
+        ui.take_key()
+        if e.submitted { if page_of(v.number) is .Some(n) { go = .Some(n) } }
+        v.writes = false
+        ui.focus(id)
+        ui.again()
+    }
+    if go is .Some(n) { v.jump(n); ui.again() }
+}
+
+/// What was written as a page, which begin at 1: "0" is the first one, and what is too large the last.
+fn page_of(s: str) -> Option<u32> {
+    let n: u64 = 0
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    for c in t.chars() { let d: u32 = c; if d < '0' || d > '9' { return .None }; n = std.num.min(n * 10 + (d - '0').to_u64(), 1_000_000) }
+    .Some(n.saturating_sub(1).to_u32())
+}

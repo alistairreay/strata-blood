@@ -44,6 +44,8 @@ enum Body {
     Text,
     /// Markdown and the like as a formatted page.
     Document,
+    /// A PDF file.
+    Pages,
     /// What is in an archive, and the question for the password of one.
     Members,
     Locked,
@@ -111,6 +113,9 @@ struct Panel {
     eyes: Vec<Eye> = [],
     sheets: Vec<Sheet> = [],
     documents: Vec<strata.view.doc.Page> = [],
+    papers: Vec<strata.view.pdf.Viewer> = [],
+    /// It was found to be a PDF file, whatever its name says.
+    pdf: bool = false,
     trees: Vec<Tree> = [],
     films: Vec<strata.preview.Film> = [],
     logs: Vec<strata.preview.Log> = [],
@@ -166,6 +171,7 @@ fn Panel.cancel(mut s: Panel, mut helper: strata.preview.Previews) needs { strat
     s.way = .None
     while s.films.try_pop() is .Some(f) { let film = f; helper.close(mut film) }
     while s.logs.try_pop() is .Some(l) { let log = l; log.end() }
+    for i in 0..s.papers.len() { s.papers[i].rest(mut helper) }
 }
 
 /// Shows this one, now.
@@ -175,6 +181,7 @@ fn Panel.show(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         s.clear_body(mut helper, mut all)
         s.serial += 1
         s.as_page = .None
+        s.pdf = false
         s.seek = Seek { last: s.seek.last.clone() }
     }
     s.next = .None
@@ -315,7 +322,7 @@ priv fn mark_of(t: strata.view.Tab, was: Mark) -> Mark {
 }
 
 /// Whether an answer of the helper is for this panel.
-fn Panel.asked(s: Panel, id: u64) -> bool { id != 0 && (id == s.job || id == s.sharp || id == s.film || (s.logs.len() > 0 && s.logs[0].asks(id))) }
+fn Panel.asked(s: Panel, id: u64) -> bool { id != 0 && (id == s.job || id == s.sharp || id == s.film || (s.papers.len() > 0 && s.papers[0].asks(id)) || (s.logs.len() > 0 && s.logs[0].asks(id))) }
 
 /// What came from the helper for the panel.
 fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures, now: i64, move e: strata.preview.Event, wrap: bool) needs { strata.sys.Sys, strata.preview.Kernel } {
@@ -339,6 +346,15 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
             .Fresh => { s.sheets[0].renew(); s.sheets[0].to_end = true; return },
         }
     }
+    if id != s.job && s.papers.len() > 0 && s.papers[0].asks(id) {
+        if id == s.papers[0].book {
+            // An operation wants the file: it is let go of, and opened again when that is done.
+            s.papers[0].rest(mut helper)
+            s.again = now + s.pause
+            s.pause = std.num.min(s.pause * 2, AGAIN_MOST)
+        } else if s.papers[0].land(mut all, now, answer) && now - s.since > 10_000 { s.load(mut helper, now) }
+        return
+    }
     if id != s.job || id == 0 { return }
     s.job = 0
     if s.way == .Some(.Start) && s.is_cut() && (answer is .Picture(_) || answer is .Failed(.Damaged)) {
@@ -347,7 +363,17 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         s.way = .Some(.Any)
         return
     }
+    if !(answer is .Book(_)) && !(answer is .Failed(.Changing | .Cancelled | .IsPages)) { s.drop_papers(mut helper, mut all) }
     match move answer {
+        .Book(b) => {
+            while s.eyes.try_pop() is .Some(x) { let eye = x; eye.close(mut all) }
+            s.sheets.clear()
+            s.documents.clear()
+            if s.papers.is_empty() { s.papers.push(strata.view.pdf.Viewer.new(b, strata.sys.Sys.sysconf(85).to_u64() * strata.sys.Sys.sysconf(30).to_u64())) }
+            else { s.papers[0].rest(mut helper); s.papers[0].renew(b) }
+            s.body = .Pages
+            s.resume()
+        },
         .Picture(p) => {
             s.sheets.clear()
             s.documents.clear()
@@ -380,9 +406,11 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         .Failed(why) => match why {
             .Cancelled => {},
             // An operation has it. It is looked for again, less and less often.
+            // Its name didn't say what it is.
+            .IsPages => { s.pdf = true; s.wanted = true },
             .Changing => { s.again = now + s.pause; s.pause = std.num.min(s.pause * 2, AGAIN_MOST); if s.body == .Loading { s.body = .Card } },
             .Nothing | .Unsupported if !s.lists() => { s.clear_body(mut helper, mut all); s.body = .Card },
-            .Locked | .WrongPassword => {
+            .Locked | .WrongPassword if s.lists() => {
                 let (bare, enter) = (s.lock.bare, s.lock.enter)
                 s.clear_body(mut helper, mut all)
                 s.lock = Lock { wrong: why == .WrongPassword, bare, enter }
@@ -403,6 +431,12 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
         _ => { s.body = .Card },
     }
 }
+
+fn Panel.drop_papers(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel } {
+    while s.papers.try_pop() is .Some(v) { let one = v; one.rest(mut helper); one.close(mut all) }
+}
+/// Where the file is on this machine, "" while it isn't.
+fn Panel.file(s: Panel) -> Vec<u8> { if s.shown is .Some(it) && !it.path.is_empty() { it.path.clone() } else { s.copy.clone() } }
 
 /// The same file has come again, or the other view of it: the bar for searching goes on.
 priv fn Panel.resume(mut s: Panel) { if s.seek.on { s.seek.fresh = true } }
@@ -439,7 +473,7 @@ fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, mut away: Away, 
     let width = std.num.clamp(w * s.scale, 16.0, 4096.0).to_u32()
     let height = std.num.clamp(h * s.scale, 16.0, 4096.0).to_u32()
     let ext = strata.preview.extension(it.name)
-    let path = if it.path.is_empty() { s.copy.clone() } else { it.path.clone() }
+    let path = s.file()
     if s.wanted {
         s.wanted = false
         if path.is_empty() {

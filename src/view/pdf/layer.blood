@@ -1,0 +1,170 @@
+/// The characters of a page and where they are: what lies under the pointer, words, lines, and what of them is selected.
+namespace strata.view.pdf
+
+/// In points of the page.
+struct Layer {
+    chars: Vec<u32>,
+    /// Of each character left, top, right and bottom, in 65535ths of the page's sides.
+    places: Vec<u16>,
+    lines: Vec<Line> = [],
+    wide: f64,
+    high: f64,
+}
+/// Its characters, the line break included, and where its ink begins and ends.
+@derive(Copy, Eq, Show)
+struct Line { top: f64, bottom: f64, from: u64, to: u64 }
+
+fn Layer.new(l: strata.preview.Letters, wide: f64, high: f64) -> Layer {
+    let s = Layer { chars: [], places: l.places.clone(), wide, high }
+    for c in l.text.chars() { let n: u32 = c; s.chars.push(n) }
+    let from: u64 = 0
+    for i in 0..s.chars.len() { if s.chars[i] == 10 { s.add_line(from, i + 1); from = i + 1 } }
+    if from < s.chars.len() { s.add_line(from, s.chars.len()) }
+    s
+}
+fn Layer.len(s: Layer) -> u64 { s.chars.len() }
+
+priv fn Layer.add_line(mut s: Layer, from: u64, to: u64) {
+    let (top, bottom): (f64, f64) = (1.0e9, -1.0)
+    for i in from..to { if s.ink(i) is .Some(r) { top = std.num.min(top, r.y); bottom = std.num.max(bottom, r.bottom()) } }
+    if top > bottom {
+        // An empty one lies below the one before it, and is as high.
+        top = 0.0
+        bottom = 0.0
+        if s.lines.len() > 0 { let l = s.lines[s.lines.len() - 1]; top = l.bottom; bottom = l.bottom + l.bottom - l.top }
+    }
+    s.lines.push(Line { top, bottom, from, to })
+}
+/// Where a character is, if it has any ink.
+priv fn Layer.ink(s: Layer, i: u64) -> Option<strata.ui.Box> {
+    let p = i * 4
+    if p + 4 > s.places.len() || s.places[p] >= s.places[p + 2] || s.places[p + 1] >= s.places[p + 3] { return .None }
+    let (kx, ky) = (s.wide / 65535.0, s.high / 65535.0)
+    let (x, y) = (s.places[p].to_f64() * kx, s.places[p + 1].to_f64() * ky)
+    .Some(strata.ui.box(x, y, s.places[p + 2].to_f64() * kx - x, s.places[p + 3].to_f64() * ky - y))
+}
+/// From where to where there is ink among these.
+priv fn Layer.ink_of(s: Layer, from: u64, to: u64) -> Option<(f64, f64)> {
+    let (a, b): (f64, f64) = (1.0e9, -1.0e9)
+    for i in from..to { if s.ink(i) is .Some(r) { a = std.num.min(a, r.x); b = std.num.max(b, r.right()) } }
+    if a <= b { .Some((a, b)) } else { .None }
+}
+
+/// Whether there is text at a place, or close to it.
+fn Layer.has(s: Layer, x: f64, y: f64) -> bool {
+    s.lines.any { l =>
+        let h = std.num.max(l.bottom - l.top, 1.0)
+        if y < l.top - h * 0.5 || y > l.bottom + h * 0.5 { return false }
+        s.ink_of(l.from, l.to) is .Some((a, b)) && x >= a - h && x <= b + h
+    }
+}
+
+/// The character before which the cursor stands when it is put there: in the line that is nearest.
+fn Layer.caret(s: Layer, x: f64, y: f64) -> u64 {
+    if s.lines.is_empty() { return s.len() }
+    let best = s.lines[0]
+    let least: f64 = 1.0e18
+    for l in s.lines { let d = if y < l.top { l.top - y } else { std.num.max(y - l.bottom, 0.0) }; if d < least { best = l; least = d } }
+    for i in best.from..best.to { if s.ink(i) is .Some(r) { if x < r.x + r.w / 2.0 { return i } } }
+    s.end_of(best)
+}
+priv fn Layer.end_of(s: Layer, l: Line) -> u64 { if l.to > l.from && s.chars[l.to - 1] == 10 { l.to - 1 } else { l.to } }
+
+priv fn Layer.blank(s: Layer, i: u64) -> bool { i >= s.chars.len() || s.chars[i] <= 32 || s.chars[i] == 0xa0 || s.chars[i] == 0x3000 || s.chars[i] >= 0x2000 && s.chars[i] <= 0x200a || s.chars[i] == 0x2028 || s.chars[i] == 0x202f }
+/// What is between two blanks around a character; nothing on a blank.
+fn Layer.word(s: Layer, i: u64) -> (u64, u64) {
+    let (a, b) = (std.num.min(i, s.len()), std.num.min(i, s.len()))
+    if s.blank(a) { return (a, a) }
+    while a > 0 && !s.blank(a - 1) { a -= 1 }
+    while !s.blank(b) { b += 1 }
+    (a, b)
+}
+/// The line around a character, without its end.
+fn Layer.line(s: Layer, i: u64) -> (u64, u64) {
+    if s.lines.is_empty() { return (0, 0) }
+    for l in s.lines { if i < l.to { return (l.from, s.end_of(l)) } }
+    let l = s.lines[s.lines.len() - 1]
+    (l.from, s.end_of(l))
+}
+
+/// The boxes that cover a stretch of characters, one for each line.
+fn Layer.boxes(s: Layer, from: u64, to: u64) -> Vec<strata.ui.Box> {
+    let out: Vec<strata.ui.Box> = []
+    for l in s.lines {
+        let (a, b) = (std.num.max(from, l.from), std.num.min(to, l.to))
+        if a >= b { continue }
+        let .Some((x0, x1)) = s.ink_of(a, b) else { continue }
+        // Without a letter that reaches below the line, the box ends there.
+        let high = l.bottom - l.top
+        out.push(strata.ui.box(x0, l.top, x1 - x0, if s.hangs(a, b) { high } else { high * 0.82 }))
+    }
+    out
+}
+priv fn Layer.hangs(s: Layer, from: u64, to: u64) -> bool {
+    for i in from..to { match s.chars[i] { 'g' | 'j' | 'p' | 'q' | 'y' | 'Q' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '_' => return true, c => if c > 127 { return true } } }
+    false
+}
+
+fn Layer.text(s: Layer, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..std.num.min(to, s.len()) { out.push_char(std.text.Char.check(s.chars[i]) ?? ' ') }
+    out
+}
+
+/// Where `letters`, as `search_letters` makes them, are in a text of UTF-8: `out` gets the numbers of the characters.
+fn find_in(d: [u8], letters: Vec<u32>, mut out: Vec<(u32, u32)>) {
+    if letters.is_empty() { return }
+    let first = letters[0]
+    let quick = first < 0x80
+    let low = (first & 0xff).to_u8()
+    let high = if low >= 'a' && low <= 'z' { low - 32 } else { low }
+    let (at, n): (u64, u32) = (0, 0)
+    while at < d.len() {
+        let b = d[at]
+        // Most places are ruled out by their first byte. Letters outside of ASCII may fold into it.
+        if quick && b < 0x80 && b != low && b != high { at += 1; n += 1; continue }
+        let i = at
+        let k: u64 = 0
+        while k < letters.len() && i < d.len() { if strata.fs.browser.search_letter(next_of(d, mut i)) != letters[k] { break }; k += 1 }
+        if k == letters.len() { out.push((n, n + k.to_u32())); at = i; n += k.to_u32() }
+        else { let _ = next_of(d, mut at); n += 1 }
+    }
+}
+/// The character at `at`, which moves past it.
+@inline
+priv fn next_of(d: [u8], mut at: u64) -> u32 {
+    let b = d[at].to_u32()
+    at += 1
+    if b < 0x80 { return b }
+    let more: u64 = if b >= 0xf0 { 3 } else if b >= 0xe0 { 2 } else { 1 }
+    let v = if more == 3 { b & 7 } else if more == 2 { b & 15 } else { b & 31 }
+    for _ in 0..more { if at < d.len() { v = v << 6 | (d[at] & 63).to_u32(); at += 1 } }
+    v
+}
+
+/// What is selected: of each page a stretch of characters, in the order of the pages, none of them empty.
+struct Marked {
+    /// Where it began: a page and a character. Nothing after the view was dragged.
+    anchor: Option<(u32, u64)> = .None,
+    /// By characters, words or lines: how often was clicked.
+    by: u32 = 1,
+    all: Vec<(u32, u64, u64)> = [],
+}
+
+fn Layer.around(s: Layer, i: u64, by: u32) -> (u64, u64) { if by <= 1 { (i, i) } else if by == 2 { s.word(i) } else { s.line(i) } }
+
+/// From the anchor to a character of another page or the same. Pages whose characters aren't known are left out.
+fn Marked.reach(mut m: Marked, layers: Vec<Held>, page: u32, caret: u64) {
+    let .Some((a, i)) = m.anchor else { return }
+    let (first, first_at, last, last_at) = if a < page || a == page && i <= caret { (a, i, page, caret) } else { (page, caret, a, i) }
+    m.all.clear()
+    for h in layers {
+        if h.page < first || h.page > last { continue }
+        let .Some(l) = h.layer else { continue }
+        let from = if h.page == first { l.around(first_at, m.by).0 } else { 0 }
+        let to = std.num.min(if h.page == last { l.around(last_at, m.by).1 } else { l.len() }, l.len())
+        if from < to { m.all.push((h.page, from, to)) }
+    }
+    m.all.sort_by { a, b => a.0.cmp(b.0) }
+}
+fn Marked.on(m: Marked, page: u32) -> Option<(u64, u64)> { for s in m.all { if s.0 == page { return .Some((s.1, s.2)) } }; .None }
