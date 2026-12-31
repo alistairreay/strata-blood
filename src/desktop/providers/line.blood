@@ -1,0 +1,231 @@
+/// The conversation with one provider. It is started when there is something to ask, is asked one
+/// thing at a time, and is ended when it says something wrong or nothing for too long. Its input and
+/// output are one socket, which is read and written here without ever waiting; what has to wait, to
+/// start and to end it, is for a thread of `Providers`.
+namespace strata.desktop.providers
+
+/// For an answer.
+priv const DEADLINE: i64 = 8_000
+/// For it to read on when it doesn't take all of a request at once.
+priv const STALL: i64 = 250
+/// Until one that failed is started again. It doubles when it fails over and over with nothing right
+/// in between, unless the user waits for it.
+const REST: i64 = 2_000
+priv const MOST_REST: i64 = 64_000
+priv const REFRESHES: u64 = 16
+priv const ACTIVATIONS: u64 = 8
+
+@derive(Copy, Eq)
+enum State { Off, Starting, On }
+
+enum Heard {
+    Answer { ask: Ask, reply: Reply },
+    /// Something has changed.
+    Event(Reply),
+    /// It is gone: what it never got, and what it may have got.
+    Offline { unsent: Vec<Ask>, in_flight: Option<Ask> },
+}
+
+struct Line {
+    /// The provider's id, for complaints.
+    name: str,
+    deadline: i64 = DEADLINE,
+    state: State = .Off,
+    pid: i32 = 0,
+    fd: i32 = -1,
+    refresh: Vec<Ask> = [],
+    activate: Vec<Ask> = [],
+    /// What it is being asked.
+    asked: Option<Ask> = .None,
+    /// What of the request isn't sent yet, and when it last took some.
+    priv out: Vec<u8> = [],
+    priv sent: u64 = 0,
+    priv since: i64 = 0,
+    priv got: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// So much of `got` has no end of a line.
+    priv looked: u64 = 0,
+    /// It counts its states, and says so every time from the first on.
+    priv counts: bool = false,
+    priv revision: Option<u64> = .None,
+    priv failed: i64 = 0,
+    priv failures: u32 = 0,
+    priv complained: i64 = std.i64.MIN,
+    /// Whether the poll is told that there is more to send.
+    priv is_full: bool = false,
+    /// Processes that have to be ended.
+    ended: Vec<i32> = [],
+}
+
+/// False when it has too much to do already, or can't be asked this.
+fn Line.put(mut l: Line, move a: Ask) -> bool {
+    if !a.is_valid() { return false }
+    if a.what is .Activate { .. } { if l.activate.len() >= ACTIVATIONS { return false }; l.activate.push(a) }
+    else { if l.refresh.len() >= REFRESHES { return false }; l.refresh.push(a) }
+    true
+}
+fn Line.is_free(l: Line) -> bool { l.asked.is_none() && l.out.is_empty() && l.refresh.is_empty() && l.activate.is_empty() }
+fn Line.has_room(l: Line) -> bool { l.refresh.len() < REFRESHES }
+/// All that it still has to answer.
+fn Line.each(l: Line, visit: |Ask| -> ()) {
+    if l.asked is .Some(a) { visit(a) }
+    for a in l.activate { visit(a) }
+    for a in l.refresh { visit(a) }
+}
+/// What the user chose goes first.
+priv fn Line.next(mut l: Line) -> Option<Ask> {
+    if !l.activate.is_empty() { return .Some(l.activate.remove(0) catch { _ => return .None }) }
+    if !l.refresh.is_empty() { return .Some(l.refresh.remove(0) catch { _ => return .None }) }
+    .None
+}
+
+priv fn Line.rests_until(l: Line) -> i64 {
+    if l.failures == 0 { return std.i64.MIN }
+    let is_awaited = !l.activate.is_empty() || l.refresh.any(|a| a.what is .Menu)
+    l.failed + (if is_awaited { REST } else { std.num.min(REST << std.num.min(l.failures.to_i64() - 1, 10), MOST_REST) })
+}
+/// Whether it is to be started now; then `started` has to be called.
+fn Line.starts(mut l: Line, now: i64) -> bool {
+    if l.state != State.Off || now < l.rests_until() { return false }
+    l.asked = l.next()
+    if l.asked.is_none() { return false }
+    l.state = .Starting
+    true
+}
+/// It runs, or doesn't when `pid` is below 1. `fd` belongs to the line from here on.
+fn Line.started(mut l: Line, pid: i32, fd: i32, now: i64, poll: i32) -> Option<Heard> needs { strata.sys.Sys } {
+    if pid <= 0 { return .Some(l.fail("spawn failure", now)) }
+    l.state = .On
+    l.pid = pid
+    l.fd = fd
+    let _ = strata.sys.Sys.epoll_ctl(poll, 1, fd, interest(false)) catch { std.os.Errno { .. } => 0i32 }
+    l.is_full = false
+    l.send(now)
+    .None
+}
+/// A `struct epoll_event`; where its data is differs, and nobody looks at it.
+priv fn interest(full: bool) -> [u8; 16] { let d: [u8; 16] = [0; 16]; d[0] = if full { 5 } else { 1 }; d }
+
+priv fn Line.send(mut l: Line, now: i64) {
+    if l.asked is .Some(a) { l.out = a.line() }
+    l.sent = 0
+    l.since = now
+}
+
+/// Goes on as far as it can. The rest is there for the next time: nobody else has to wait for one
+/// that talks without end.
+fn Line.advance(mut l: Line, icons: Vec<Picture>, now: i64, poll: i32) -> Vec<Heard> needs { strata.sys.Sys } {
+    let out: Vec<Heard> = []
+    for _ in 0..8 {
+        if l.state != State.On { return out }
+        if l.asked.is_none() && l.out.is_empty() { l.asked = l.next(); if l.asked.is_some() { l.send(now) } }
+        while !l.out.is_empty() {
+            let n = strata.sys.post(l.fd, l.out.view_of()[l.sent..l.out.len()])
+            if n == -(strata.sys.EINTR.to_i64()) { continue }
+            if n == -(strata.sys.EAGAIN.to_i64()) { break }
+            if n < 0 { out.push(l.fail("transport failure", now)); return out }
+            l.sent += n.to_u64()
+            l.since = now
+            if l.sent == l.out.len() { l.out = [] }
+        }
+        let at = l.got.len()
+        l.got.resize(at + 8192, 0)
+        let n = strata.sys.get(l.fd, mut l.got.slice_mut(at, at + 8192))
+        l.got.resize(at + std.num.max(n, 0).to_u64(), 0)
+        if n == 0 { out.push(l.fail("provider closed", now)); return out }
+        if n < 0 {
+            if n == -(strata.sys.EINTR.to_i64()) { continue }
+            if n != -(strata.sys.EAGAIN.to_i64()) { out.push(l.fail("transport failure", now)); return out }
+            break
+        }
+        if l.listen(icons, now, mut out) is .Some(why) { out.push(l.fail(why, now)); return out }
+    }
+    if now >= l.due() { out.push(l.fail(if l.out.is_empty() { "request timeout" } else { "transport failure" }, now)); return out }
+    if l.is_full == l.out.is_empty() {
+        l.is_full = !l.is_full
+        let _ = strata.sys.Sys.epoll_ctl(poll, 3, l.fd, interest(l.is_full)) catch { std.os.Errno { .. } => 0i32 }
+    }
+    out
+}
+
+/// Takes the whole lines that came. Answers what is wrong with one of them.
+priv fn Line.listen(mut l: Line, icons: Vec<Picture>, now: i64, mut out: Vec<Heard>) -> Option<str> {
+    let from: u64 = 0
+    let wrong: Option<str> = .None
+    while wrong.is_none() {
+        let end = std.bytes.find_byte(l.got.view_of(), l.looked, l.got.len(), '\n')
+        if end >= l.got.len() { l.looked = l.got.len(); break }
+        if end - from > MOST_LINE { return .Some("frame limit") }
+        let r = read_reply(l.got.view_of()[from..end], icons) ?? return .Some("invalid response")
+        from = end + 1
+        l.looked = from
+        wrong = l.hear(r, now, mut out)
+    }
+    if from > 0 {
+        let rest = std.bytes.Bytes.with_capacity(l.got.len() - from)
+        rest.push_bytes(l.got.view_of()[from..l.got.len()])
+        l.got = rest
+        l.looked -= from
+    }
+    if wrong.is_none() && l.got.len() > MOST_LINE { .Some("frame limit") } else { wrong }
+}
+priv fn Line.hear(mut l: Line, move r: Reply, now: i64, mut out: Vec<Heard>) -> Option<str> {
+    if r.is_event {
+        if l.counts && r.revision.is_none() { return .Some("invalid revision ordering") }
+        if (r.revision ?? std.u64.MAX) < (l.revision ?? 0) { return .Some("invalid revision ordering") }
+        l.counts = l.counts || r.revision.is_some()
+        l.revision = r.revision
+        out.push(.Event(r))
+        return .None
+    }
+    let a = (l.asked ?? return .None).clone()
+    if r.id != .Some(a.id) { return .None }
+    let is_activation = a.what is .Activate { .. }
+    if !r.answers(a) || (l.counts && !is_activation && r.error.is_none() && r.revision.is_none()) { return .Some("invalid method response") }
+    l.counts = l.counts || r.revision.is_some()
+    l.asked = .None
+    l.failures = 0
+    out.push(.Answer { ask: a, reply: r })
+    .None
+}
+
+/// It is of no use any more. What it was to be asked is given back: whoever wants to know asks again,
+/// and an action must never be done twice.
+priv fn Line.fail(mut l: Line, why: str, now: i64) -> Heard needs { strata.sys.Sys } {
+    if l.complained == std.i64.MIN || now - l.complained >= 10_000 {
+        l.complained = now
+        let _ = strata.sys.put(2, "Strata provider ${l.name} unavailable: $why\n")
+    }
+    let unsent: Vec<Ask> = l.activate.clone()
+    unsent.append_cloned(l.refresh)
+    let in_flight: Option<Ask> = .None
+    if l.asked is .Some(a) { if l.state == State.On { in_flight = .Some(a.clone()) } else { unsent.push(a.clone()) } }
+    l.end()
+    l.failures += 1
+    l.failed = now
+    .Offline { unsent, in_flight }
+}
+/// Ends it, whatever it is doing. One that is being started is ended when it `started`.
+fn Line.end(mut l: Line) needs { strata.sys.Sys } {
+    if l.fd >= 0 { let _ = strata.sys.Sys.close(l.fd) }
+    if l.pid > 0 { l.ended.push(l.pid) }
+    l.fd = -1
+    l.pid = 0
+    l.state = .Off
+    l.refresh.clear()
+    l.activate.clear()
+    l.asked = .None
+    l.out = []
+    l.got = std.bytes.Bytes.new()
+    l.looked = 0
+    l.counts = false
+    l.revision = .None
+}
+
+/// When `advance` or `starts` has something to do although nothing was heard.
+fn Line.due(l: Line) -> i64 {
+    match l.state {
+        .Starting => std.i64.MAX,
+        .Off => if l.activate.is_empty() && l.refresh.is_empty() { std.i64.MAX } else { std.num.max(l.rests_until(), 0) },
+        .On => if !l.out.is_empty() { l.since + STALL + 1 } else if l.asked.is_some() { l.since + l.deadline + 1 } else { std.i64.MAX },
+    }
+}

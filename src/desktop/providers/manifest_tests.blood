@@ -1,0 +1,90 @@
+namespace strata.desktop.providers
+
+fn t_mode(path: str, mode: u32) needs { strata.sys.Sys } { assert (strata.sys.Sys.fchmodat(strata.sys.AT_FDCWD, "$path\0", mode, 0) catch { std.os.Errno { .. } => -1i32 }) == 0 }
+/// Writes a file, and its folder if it isn't there, that nobody else can change.
+fn t_put(path: str, d: [u8], mode: u32 = 0o600) needs { strata.sys.Sys } {
+    let at = std.bytes.of_str(path)
+    let _ = strata.desktop.new_folder(strata.desktop.parent(at))
+    let _ = strata.desktop.unlink(at)
+    let fd = strata.desktop.new_file(at)
+    assert fd >= 0 && strata.desktop.put_all(fd, d) == 0
+    let _ = strata.sys.Sys.close(fd)
+    t_mode(path, mode)
+}
+fn t_png(w: u8 = 16) -> Vec<u8> { let d = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x10\0\0\0\x10\x08\x06\0\0\0".to_vec(); d[19] = w; d }
+fn t_root(name: str) -> str needs { strata.sys.Sys } { let at = strata.desktop.test_dir(name); t_mode(at, 0o700); at }
+
+test "a provider is loaded when its manifest and its files are right and nobody else can change them" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let root = t_root("providers-found")
+        let at = "$root/example/provider.json"
+        t_put("$root/example/logo.png", t_png())
+        t_put("$root/example/wide.png", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\x01\0\0\0\x10")
+        let cloud = std.text.repeat("☁", 21)
+        for (m, good) in [
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{}}"##, true),
+            (r##" {"version":1,"id":"example","command":["/bin/sh","-c","true"],"later":[1,{"a":null}],"category":"space"} "##, true),
+            ("{\"version\":1,\"id\":\"example\",\"command\":[\"/bin/sh\"],\"name\":\"$cloud\"}", true),
+            ("{\"version\":1,\"id\":\"example\",\"command\":[\"/bin/sh\"],\"name\":\"$cloud☁\"}", false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":""}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":" "}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":"A\u001bB"}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":"A\u0085B"}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":12}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"name":null,"icon":null,"category":null}"##, true),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"logo":"logo.png"},"icon":"logo"}"##, true),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"logo":"logo.png"},"icon":"missing"}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"logo":"logo.png"},"icon":"logo.png"}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"logo":"wide.png"}}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"logo":"../example/logo.png"}}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":{"lo go":"logo.png"}}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"],"icons":null}"##, false),
+            (r##"{"version":1,"id":"example","command":["sh"]}"##, false),
+            (r##"{"version":1,"id":"example","command":["/no/such/program"]}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin"]}"##, false),
+            (r##"{"version":1,"id":"example","command":[]}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh","\u0000"]}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh","1","2","3","4","5","6","7","8","9","10","11","12","13","14","15","16"]}"##, false),
+            (r##"{"version":2,"id":"example","command":["/bin/sh"]}"##, false),
+            (r##"{"version":1,"id":"other","command":["/bin/sh"]}"##, false),
+            (r##"{"version":1,"id":"example","id":"example","command":["/bin/sh"]}"##, false),
+            (r##"{"version":1,"id":"example","command":["/bin/sh"]} {}"##, false),
+            (r##"{"version":1,"id":"example"}"##, false),
+            (r##"[]"##, false),
+        ] {
+            t_put(at, std.bytes.of_str(m))
+            let found = discover(std.bytes.of_str(root))
+            assert (found.len() == 1) == good
+            if good { assert found[0].id == "example" && !found[0].name.is_empty() }
+        }
+        t_put(at, r##"{"version":1,"id":"example","name":"Example Cloud","command":["/bin/sh","-c","x y"],"icons":{"logo":"logo.png"},"icon":"logo","category":"version-control"}"##)
+        let r = (load(std.bytes.of_str("$root/example"))).get()?
+        assert r.name == "Example Cloud" && r.command.len() == 3 && r.command[2] == "x y" && r.category == .Some(Category.VersionControl) && r.icon == .Some("logo")
+        assert (r.picture("logo") ?? "").to_vec() == t_png() && r.picture("x") is .None
+
+        // Who else could change it.
+        for (path, bad, good) in [(at.clone(), 0o666u32, 0o600u32), (at.clone(), 0o620, 0o644), ("$root/example/logo.png", 0o602, 0o600), ("$root/example", 0o777, 0o755), (root.clone(), 0o770, 0o700)] {
+            t_mode(path, bad)
+            assert discover(std.bytes.of_str(root)).is_empty()
+            t_mode(path, good)
+            assert discover(std.bytes.of_str(root)).len() == 1
+        }
+        // Turned off.
+        t_put("$root/example/disabled", b"")
+        assert discover(std.bytes.of_str(root)).is_empty() && load(std.bytes.of_str("$root/example")) is .Some(_)
+        let _ = strata.desktop.unlink(std.bytes.of_str("$root/example/disabled"))
+        // Links.
+        t_put("$root/other.json", std.bytes.of_str(strata.desktop.text_at(at)))
+        let _ = strata.desktop.unlink(std.bytes.of_str(at))
+        strata.desktop.link("$root/other.json", at)
+        assert discover(std.bytes.of_str(root)).is_empty()
+        // A large one.
+        t_put(at, std.bytes.of_str("{\"version\":1,\"id\":\"example\",\"command\":[\"/bin/sh\"],\"x\":\"${std.text.repeat("y", 16_384)}\"}"))
+        assert discover(std.bytes.of_str(root)).is_empty() && discover(std.bytes.of_str("$root/nowhere")).is_empty()
+        // Eight of them at most, by name.
+        for i in 0..10 { t_put("$root/p$i/provider.json", std.bytes.of_str("{\"version\":1,\"id\":\"p$i\",\"command\":[\"/bin/sh\"]}")) }
+        let all = discover(std.bytes.of_str(root))
+        assert all.len() == 8 && all[0].id == "p0" && all[7].id == "p7"
+        strata.desktop.clear(root)
+    }
+}

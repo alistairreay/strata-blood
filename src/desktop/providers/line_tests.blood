@@ -1,0 +1,185 @@
+namespace strata.desktop.providers
+
+/// A line that runs, and the provider's end of its socket. There is no process.
+priv fn t_line(first: Ask, now: i64 = 0) -> (Line, i32) needs { strata.sys.Sys } {
+    let l = Line { name: "test" }
+    assert l.put(first.clone()) && l.starts(now)
+    let far = l.t_begin(now)
+    (l, far)
+}
+priv fn Line.t_begin(mut l: Line, now: i64) -> i32 needs { strata.sys.Sys } {
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.socketpair(1, 1 | strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK, 0, mut ends) catch { std.os.Errno { .. } => -1i32 }
+    assert l.started(std.i32.MAX, ends.first, now, -1) is .None
+    ends.second
+}
+priv fn t_say(far: i32, s: str) needs { strata.sys.Sys } { assert strata.sys.post(far, std.bytes.of_str(s)) == s.len().to_i64() }
+/// What the provider was sent, all at once.
+priv fn t_heard(far: i32) -> str needs { strata.sys.Sys } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        let at = out.len()
+        out.resize(at + 65536, 0)
+        let n = strata.sys.get(far, mut out.slice_mut(at, at + 65536))
+        out.resize(at + std.num.max(n, 0).to_u64(), 0)
+        if n <= 0 { break }
+    }
+    std.text.from_utf8_lossy(out)
+}
+priv fn Line.t_go(mut l: Line, now: i64) -> Vec<Heard> needs { strata.sys.Sys } { l.advance([Picture { id: "ok", png: [] }], now, -1) }
+/// The ids of answers, "event", and "gone" with what was in flight, "|", and what was never sent.
+priv fn t_ids(list: Vec<Heard>) -> str {
+    let out: Vec<str> = []
+    for h in list {
+        match h {
+            .Answer { ask, .. } => out.push("${ask.id}"),
+            .Event(_) => out.push("event"),
+            .Offline { unsent, in_flight } => { out.push("gone"); if in_flight is .Some(a) { out.push("${a.id}") }; out.push("|"); for a in unsent { out.push("${a.id}") } },
+        }
+    }
+    std.text.join(out, " ")
+}
+priv fn t_done(id: u64) -> str { "{\"version\":1,\"id\":$id,\"message\":\"Ok\"}\n" }
+priv fn t_marks(id: u64) -> str { "{\"version\":1,\"id\":$id,\"decorations\":[]}\n" }
+
+test "a provider is asked one thing at a time, and what the user chose goes first" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let (l, far) = t_line(t_ask(.Query))
+        assert l.t_go(0).is_empty() && t_heard(far).contains("\"id\":1,\"method\":\"query\"")
+        for id in 2..=17 { assert l.put(t_ask(.Query, id)) }
+        assert !l.put(t_ask(.Query, 18)) && !l.has_room() && !l.is_free()
+        assert l.put(t_ask(t_keep(), 99))
+        assert l.t_go(1).is_empty() && t_heard(far) == ""
+        let order: Vec<u64> = [1, 99, 2, 3]
+        for i in 0..3 {
+            t_say(far, if order[i] == 99 { t_done(99) } else { t_marks(order[i]) })
+            assert t_ids(l.t_go(2)) == "${order[i]}"
+            assert t_heard(far).contains("\"id\":${order[i + 1]},")
+        }
+        // Answers to what wasn't asked are nothing, and events come between.
+        t_say(far, "${t_marks(77)}{\"version\":1,\"event\":\"invalidate\"}\n${t_marks(3)}")
+        assert t_ids(l.t_go(3)) == "event 3"
+        l.end()
+        assert l.ended == [std.i32.MAX] && l.is_free()
+        let _ = strata.sys.Sys.close(far)
+    }
+}
+
+test "answers may come in any pieces, and up to a limit" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let (l, far) = t_line(t_ask(.Query))
+        let text = t_marks(1)
+        for i in 0..text.len() {
+            t_say(far, text[i..i + 1])
+            assert t_ids(l.t_go(1)) == (if i + 1 == text.len() { "1" } else { "" })
+        }
+        // An event of the largest size there may be, and then one byte more.
+        for (more, ids) in [(0u64, "event"), (1u64, "gone |")] {
+            let head = "{\"version\":1,\"event\":\"invalidate\",\"x\":\""
+            let line = "$head${std.text.repeat("y", MOST_LINE - head.len() - 2 + more)}\"}\n"
+            let at: u64 = 0
+            let got: Vec<Heard> = []
+            while at < line.len() && l.state == State.On {
+                let n = strata.sys.post(far, std.bytes.of_str(line).view_of()[at..line.len()])
+                if n > 0 { at += n.to_u64() }
+                got.append_move(l.t_go(1))
+            }
+            while got.is_empty() { got.append_move(l.t_go(1)) }
+            assert t_ids(got) == ids
+        }
+        let _ = strata.sys.Sys.close(far)
+    }
+}
+
+test "a provider that says something wrong or nothing is ended, and nothing is done twice" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        // What it said, and how the conversation goes on.
+        for (said, ids) in [
+            ("nonsense\n", "gone 5 | 6 7"),
+            ("{\"version\":1,\"id\":5,\"decorations\":[]}\n", "gone 5 | 6 7"),
+            ("{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n{\"version\":1,\"event\":\"invalidate\",\"revision\":3}\n", "event gone 5 | 6 7"),
+            ("{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n{\"version\":1,\"event\":\"invalidate\"}\n", "event gone 5 | 6 7"),
+            ("{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n", "event event"),
+            ("{\"version\":1,\"event\":\"invalidate\"}\n{\"version\":1,\"event\":\"invalidate\",\"revision\":1}\n", "event event"),
+            ("{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n{\"version\":1,\"id\":5,\"message\":\"Ok\"}\n", "event 5"),
+        ] {
+            let (l, far) = t_line(t_ask(t_keep(), 5))
+            assert l.put(t_ask(t_keep(), 6)) && l.put(t_ask(.Query, 7))
+            t_say(far, said)
+            assert t_ids(l.t_go(1)) == ids
+            assert (l.state == State.Off) == ids.contains("gone")
+            l.end()
+            let _ = strata.sys.Sys.close(far)
+        }
+        // One that counts has to do so in its answers to questions.
+        let (l, far) = t_line(t_ask(.Query))
+        t_say(far, "{\"version\":1,\"event\":\"invalidate\",\"revision\":4}\n${t_marks(1)}")
+        assert t_ids(l.t_go(1)) == "event gone 1 |"
+        let _ = strata.sys.Sys.close(far)
+
+        let (l, far) = t_line(t_ask(t_keep(), 5), 100)
+        assert l.t_go(100).is_empty() && l.due() == 8_101 && l.t_go(8_100).is_empty() && t_ids(l.t_go(8_101)) == "gone 5 |"
+        // Nothing is left to do, so it isn't started again.
+        assert l.due() == std.i64.MAX && !l.starts(100_000) && l.ended == [std.i32.MAX]
+        let _ = strata.sys.Sys.close(far)
+        // It closed its end.
+        let (l, far) = t_line(t_ask(.Query))
+        let _ = strata.sys.Sys.close(far)
+        assert t_ids(l.t_go(1)) == "gone 1 |"
+        // It can't be started.
+        let l = Line { name: "test" }
+        assert l.put(t_ask(t_keep(), 5)) && l.put(t_ask(.Menu, 6)) && l.starts(0) && !l.starts(0) && l.due() == std.i64.MAX
+        let h = l.started(-2, -1, 0, -1)
+        if h is .Some(x) { assert t_ids([x.clone()]) == "gone | 6 5" } else { assert false }
+        assert l.ended.is_empty()
+    }
+}
+
+test "a provider that keeps failing is left alone for longer each time, unless the user waits" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let l = Line { name: "test" }
+        let now: i64 = 0
+        for rest in [2_000i64, 4_000, 8_000, 16_000, 32_000, 64_000, 64_000] {
+            assert l.put(t_ask(.Query)) && l.starts(now)
+            let _ = l.started(0, -1, now, -1)
+            assert l.put(t_ask(.Query)) && l.due() == now + rest && !l.starts(now + rest - 1)
+            assert l.put(t_ask(.Menu, 2)) && l.due() == now + 2_000
+            l.refresh.clear()
+            now += rest
+        }
+        // Something right makes up for all of it.
+        assert l.put(t_ask(.Query)) && l.starts(now)
+        let far = l.t_begin(now)
+        t_say(far, t_marks(1))
+        assert t_ids(l.t_go(now)) == "1"
+        let _ = strata.sys.Sys.close(far)
+        assert t_ids(l.t_go(now)) == "gone |" && l.put(t_ask(.Query)) && l.due() == now + 2_000
+    }
+}
+
+test "a request that is larger than the socket is sent as the provider reads" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let paths: Vec<str> = []
+        for i in 0..200 { paths.push("/$i-${std.text.repeat("\u{1}", 800)}") }
+        let ask = t_ask(.Query, 1, paths)
+        let whole = std.text.from_utf8_lossy(ask.line())
+        let (l, far) = t_line(ask)
+        assert whole.len() > 900_000 && l.t_go(0).is_empty() && l.due() == 251
+        let got = ""
+        let now: i64 = 0
+        while got.len() < whole.len() {
+            got.push(t_heard(far))
+            now += 200
+            assert l.t_go(now).is_empty()
+        }
+        // The deadline counts from when it had read all.
+        assert got == whole && l.due() > now + 7_700 && l.due() <= now + 8_001
+        t_say(far, t_marks(1))
+        assert t_ids(l.t_go(now)) == "1" && l.due() == std.i64.MAX
+        let _ = strata.sys.Sys.close(far)
+        // One that reads no more.
+        let (l, far) = t_line(ask)
+        assert l.t_go(0).is_empty() && l.t_go(250).is_empty() && t_ids(l.t_go(251)) == "gone 1 |"
+        let _ = strata.sys.Sys.close(far)
+    }
+}

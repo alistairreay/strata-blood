@@ -1,0 +1,610 @@
+/// All file providers as one part of the program: what they have said of the files that are shown and
+/// for the menu that is open, and what is to be asked next. A provider is started by the first
+/// question, and there is a question only while files are shown or a menu is open.
+namespace strata.desktop.providers
+
+/// For so long an answer isn't asked for again unless the provider says that something changed.
+const TTL: i64 = 5_000
+/// For so long it is shown while a newer one isn't there.
+const MOST_AGE: i64 = 15_000
+/// Between two questions about what is shown, when the provider has enough to do.
+const PACE: i64 = 100
+priv const MOST_MARKS: u64 = 2048
+priv const MOST_MENUS: u64 = 32
+priv const MOST_VISIBLE: u64 = 1024
+/// A menu isn't drawn for at most so long while a provider was asked and has said nothing yet, so that
+/// its rows don't push the others about.
+pub const MENU_WAIT: i64 = 80
+
+/// What a menu is about: files, or the empty space of a folder.
+@derive(Eq)
+pub struct Key { pub paths: Vec<str>, pub background: bool = false }
+/// None for what providers can't be asked about: too much, or names that aren't UTF-8.
+pub fn Key.of(paths: Vec<Vec<u8>>, background: bool = false) -> Option<Key> {
+    if paths.is_empty() || paths.len() > MOST_PATHS || (background && paths.len() > 1) { return .None }
+    let out: Vec<str> = []
+    for p in paths { out.push(path_text(p)?) }
+    if fits(out) { .Some(Key { paths: out, background }) } else { .None }
+}
+
+/// What a provider adds to a menu.
+@derive(Eq)
+pub struct Group {
+    /// For `activate` and `picture`.
+    pub provider: u64,
+    pub id: str,
+    pub name: str,
+    /// Its picture; without one, its category gives an icon.
+    pub icon: Option<str>,
+    pub category: Option<Category>,
+    pub actions: Vec<Action>,
+}
+/// Where its actions go: the first into a section with its name, the others below "Send to…", in a
+/// submenu with its name or, if the third says so, as the one row that they are.
+pub fn Group.parts(g: Group, has_send_to: bool) -> (Vec<Action>, Vec<Action>, bool) {
+    let (here, there): (Vec<Action>, Vec<Action>) = ([], [])
+    for a in g.actions { if has_send_to && a.placement != Placement.Section { there.push(a.clone()) } else { here.push(a.clone()) } }
+    let is_one = there.len() == 1 && there[0].placement == Placement.SendToEntry && there[0].children.is_empty()
+    (here, there, is_one)
+}
+
+/// The mark on a file, and what all providers say of it.
+@derive(Eq)
+pub struct Badge { pub provider: u64, pub icon: str, pub description: str }
+
+/// What the user is told of an action.
+@derive(Eq, Show)
+pub enum Effect {
+    /// With the title "File availability" and "Reported by the file provider" above it.
+    Dialog(str),
+    /// For four seconds.
+    Notice { heading: str, message: str },
+}
+pub const NOTICE_TIME: i64 = 4_000
+
+/// The last word on one file.
+@derive(Eq)
+priv struct Mark { path: str, at: i64, generation: u64, badge: Option<str> = .None, description: str = "", priority: u64 = 0 }
+priv struct Kept { key: Key, at: i64, generation: u64, actions: Vec<Action> }
+
+struct Provider {
+    number: u64,
+    what: Registration,
+    line: Line,
+    /// By path.
+    priv marks: Vec<Mark> = [],
+    priv menus: Vec<Kept> = [],
+    fresh: Freshness = Freshness {},
+    /// Something that is shown may lack an answer.
+    priv is_behind: bool = true,
+    /// Something else is shown than when it was asked last.
+    priv is_elsewhere: bool = true,
+    priv asked_at: i64 = -1_000_000,
+    priv menu_at: i64 = -1_000_000,
+    /// When the first answer about what is shown gets old.
+    priv stale_at: i64 = std.i64.MAX,
+    priv busy_at: i64 = std.i64.MIN,
+}
+fn Provider.new(number: u64, move what: Registration) -> Provider { Provider { number, line: Line { name: what.id.clone() }, what } }
+
+priv fn Provider.place(v: Provider, path: str) -> (u64, bool) {
+    let (from, to): (u64, u64) = (0, v.marks.len())
+    while from < to {
+        let mid = (from + to) / 2
+        match std.bytes.cmp(v.marks[mid].path, path) { .Less => from = mid + 1, .Greater => to = mid, .Equal => return (mid, true) }
+    }
+    (from, false)
+}
+fn Provider.mark(v: Provider, path: str, now: i64) -> Option<Mark> {
+    let (at, there) = v.place(path)
+    if there && now - v.marks[at].at < MOST_AGE { .Some(v.marks[at].clone()) } else { .None }
+}
+fn Provider.menu(v: Provider, key: Key) -> Option<u64> { for i in 0..v.menus.len() { if v.menus[i].key == key { return .Some(i) } }; .None }
+
+/// Answers whether something looks different now.
+fn Provider.keep_marks(mut v: Provider, paths: Vec<str>, generation: u64, said: Vec<Decoration>, now: i64) -> bool {
+    let changed = false
+    for p in paths {
+        let new = Mark { path: p.clone(), at: now, generation }
+        for d in said { if d.path == p { new.badge = d.badge.clone(); new.description = d.description.clone(); new.priority = d.priority } }
+        let (at, there) = v.place(p)
+        let (badge, description, priority): (Option<str>, str, u64) = (.None, "", 0)
+        if there && now - v.marks[at].at < MOST_AGE { badge = v.marks[at].badge.clone(); description = v.marks[at].description.clone(); priority = v.marks[at].priority }
+        // Only what has a badge is shown.
+        if (new.badge.is_some() || badge.is_some()) && (new.badge != badge || new.description != description || new.priority != priority) { changed = true }
+        if there { v.marks[at] = new } else { v.marks.insert(at, new) catch { std.NotFound => {} } }
+    }
+    if v.marks.len() > MOST_MARKS {
+        let times: Vec<i64> = []
+        for m in v.marks { times.push(m.at) }
+        times.sort()
+        let least = times[v.marks.len() - MOST_MARKS]
+        v.marks.retain(|m| m.at >= least)
+        // Many of the same moment.
+        if v.marks.len() > MOST_MARKS { v.marks.retain(|m| m.at > least || paths.contains(m.path)) }
+    }
+    changed
+}
+fn Provider.keep_menu(mut v: Provider, key: Key, generation: u64, actions: Vec<Action>, now: i64) -> bool {
+    let new = Kept { key: key.clone(), at: now, generation, actions: actions.clone() }
+    if v.menu(key) is .Some(i) {
+        let changed = now - v.menus[i].at >= MOST_AGE || v.menus[i].actions != actions
+        v.menus[i] = new
+        return changed
+    }
+    if v.menus.len() >= MOST_MENUS {
+        let oldest: u64 = 0
+        for i in 1..v.menus.len() { if v.menus[i].at < v.menus[oldest].at { oldest = i } }
+        let _ = v.menus.remove(oldest) catch { _ => return false }
+    }
+    v.menus.push(new)
+    true
+}
+
+/// Hears it out, and asks what isn't known. Answers whether something looks different now.
+fn Provider.turn(mut v: Provider, visible: Vec<str>, open: Option<Key>, mut last: u64, now: i64, poll: i32, mut told: Vec<(u64, Effect)>, mut acted: Vec<str>) -> bool needs { strata.sys.Sys } {
+    let changed = false
+    for _ in 0..2 {
+        for h in v.line.advance(v.what.icons, now, poll) { if v.settle(h, now, mut told, mut acted) { changed = true } }
+        v.ask(visible, open, mut last, now)
+        // What there is to ask is asked at once when it runs and has nothing else to do.
+        if v.line.state != State.On || v.line.asked.is_some() || v.line.is_free() { break }
+    }
+    changed
+}
+fn Provider.settle(mut v: Provider, h: Heard, now: i64, mut told: Vec<(u64, Effect)>, mut acted: Vec<str>) -> bool needs { strata.sys.Sys } {
+    v.is_behind = true
+    match h {
+        .Event(r) => { v.fresh.invalidate(r.paths, r.revision); false },
+        .Answer { ask, reply } => {
+            let is_new = reply.error.is_some() || v.fresh.accepts(ask.paths, reply.revision)
+            let generation = if reply.revision.is_some() { v.fresh.generation } else { ask.generation }
+            match ask.what {
+                .Query => is_new && v.keep_marks(ask.paths, generation, reply.decorations ?? [], now),
+                .Menu => is_new && v.keep_menu(Key { paths: ask.paths.clone(), background: ask.background }, generation, reply.actions ?? [], now),
+                .Activate { owner, .. } => {
+                    if effect_of(v.what, reply) is .Some(e) { told.push((owner, e)) }
+                    v.fresh.invalidate(.None, .None)
+                    acted.push(v.what.id.clone())
+                    false
+                },
+            }
+        },
+        .Offline { unsent, in_flight } => {
+            let changed = v.marks.any(|m| m.badge.is_some()) || !v.menus.is_empty()
+            v.fresh = Freshness {}
+            v.marks = []
+            v.menus = []
+            for a in unsent { if a.what is .Activate { owner, .. } { told.push((owner, .Dialog(is_gone(v.what.id, true)))) } }
+            if in_flight is .Some(a) { if a.what is .Activate { owner, .. } { told.push((owner, .Dialog(is_gone(v.what.id, false)))) } }
+            changed
+        },
+    }
+}
+
+priv fn Provider.put(mut v: Provider, move a: Ask, now: i64) -> bool needs { strata.sys.Sys } {
+    if v.line.put(a) { return true }
+    if v.busy_at == std.i64.MIN || now - v.busy_at >= 10_000 {
+        v.busy_at = now
+        let _ = strata.sys.put(2, "Strata provider ${v.what.id}: host queue full or closed; request not sent\n")
+    }
+    false
+}
+priv fn Provider.is_asked_menu(v: Provider, key: Key) -> bool {
+    let found = false
+    v.line.each({ a => if a.what is .Menu && a.background == key.background && a.paths == key.paths { found = true } })
+    found
+}
+priv fn Provider.ask(mut v: Provider, visible: Vec<str>, open: Option<Key>, mut last: u64, now: i64) needs { strata.sys.Sys } {
+    if open is .Some(key) {
+        if v.menu_due(key) <= now {
+            v.menu_at = now
+            last += 1
+            let _ = v.put(Ask { id: last, paths: key.paths.clone(), background: key.background, what: .Menu, generation: v.fresh.generation }, now)
+        }
+    }
+    if v.look_due() > now { return }
+    v.is_behind = false
+    v.is_elsewhere = false
+    v.stale_at = std.i64.MAX
+    // While it doesn't run, only what is shown now is of interest.
+    if v.line.state == State.Off { v.line.refresh.retain(|a| !(a.what is .Query)) }
+    let asked: Vec<str> = []
+    v.line.each({ a => if a.what is .Query { asked.append_cloned(a.paths) } })
+    asked.sort()
+    let missing: Vec<(i64, str)> = []
+    for p in visible {
+        let (at, there) = v.place(p)
+        if there && now - v.marks[at].at < TTL && v.fresh.is_current(p, v.marks[at].generation) {
+            v.stale_at = std.num.min(v.stale_at, v.marks[at].at + TTL)
+            continue
+        }
+        if is_among(p, asked) { continue }
+        missing.push((if there { v.marks[at].at } else { std.i64.MIN }, p.clone()))
+    }
+    if missing.is_empty() { return }
+    // What was never known goes first.
+    missing.sort_by(|a, b| a.0.cmp(b.0).then(a.1.cmp(b.1)))
+    let paths: Vec<str> = []
+    for m in missing { if paths.is_empty() || paths[paths.len() - 1] != m.1 { paths.push(m.1.clone()) } }
+    let n = batch(paths)
+    if n < paths.len() { v.is_behind = true; paths.truncate(n) }
+    v.asked_at = now
+    last += 1
+    if !v.put(Ask { id: last, paths, what: .Query, generation: v.fresh.generation }, now) { v.is_behind = true }
+}
+/// Whether it is in a sorted list.
+priv fn is_among(s: str, list: Vec<str>) -> bool {
+    let (from, to): (u64, u64) = (0, list.len())
+    while from < to {
+        let mid = (from + to) / 2
+        match std.bytes.cmp(list[mid], s) { .Less => from = mid + 1, .Greater => to = mid, .Equal => return true }
+    }
+    false
+}
+/// When to look for files without an answer.
+priv fn Provider.look_due(v: Provider) -> i64 {
+    // One that was asked too much already is asked again when it has answered something.
+    if !v.line.has_room() { return std.i64.MAX }
+    if v.is_elsewhere && v.line.is_free() { return 0 }
+    if v.is_behind || v.is_elsewhere { return std.num.max(v.asked_at + PACE, 0) }
+    std.num.max(v.stale_at, v.asked_at + PACE)
+}
+priv fn Provider.menu_due(v: Provider, key: Key) -> i64 {
+    if v.is_asked_menu(key) || !v.line.has_room() { return std.i64.MAX }
+    let i = v.menu(key) ?? return 0
+    let fresh = key.paths.all(|p| v.fresh.is_current(p, v.menus[i].generation))
+    std.num.max(if fresh { v.menus[i].at + TTL } else { 0 }, v.menu_at + PACE)
+}
+priv fn Provider.due(v: Provider, open: Option<Key>, sees: bool) -> i64 {
+    let at = std.num.min(v.line.due(), if sees { v.look_due() } else { std.i64.MAX })
+    if open is .Some(key) { std.num.min(at, v.menu_due(key)) } else { at }
+}
+
+// ---- the part
+
+priv enum Work { Find { turn: u64, root: Vec<u8> }, Start { number: u64, argv: Vec<Vec<u8>> }, Reap(Vec<i32>) }
+priv enum News { Found { turn: u64, list: Vec<Registration> }, Started { number: u64, pid: i32, fd: i32 } }
+priv linear struct Mail {
+    news: Vec<News> = [],
+    /// Nobody will hear of what is started from now on.
+    closed: bool = false,
+    left: Vec<std.sys.Thread<()>>,
+}
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, work: Work }
+
+pub linear struct Providers {
+    /// Readable when there is something to `take`.
+    pub fd: i32,
+    /// Another number whenever badges or menus may look different.
+    pub version: u64 = 0,
+    priv ready: i32,
+    priv root: Vec<u8>,
+    /// Which search for registrations counts; 0 before the first.
+    priv turn: u64 = 0,
+    priv is_known: bool = false,
+    all: Vec<Provider> = [],
+    /// Those from before a reload that still owe an answer to an action.
+    leaving: Vec<Provider> = [],
+    priv visible: Vec<str> = [],
+    priv open: Option<Key> = .None,
+    /// What the open menu was last given.
+    priv offered: Vec<Group> = [],
+    priv told: Vec<(u64, Effect)> = [],
+    priv last: u64 = 0,
+    /// Ended, and not collected yet.
+    dying: Vec<i32> = [],
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv threads: Vec<std.sys.Thread<()>>,
+}
+
+/// `root` is the folder with the registrations. Nothing happens before the first `look` or `menu`.
+pub fn Providers.new(root: [u8]) -> Providers needs { strata.sys.Sys } {
+    let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let fd = strata.sys.Sys.epoll_create1(strata.sys.O_CLOEXEC) catch { std.os.Errno { .. } => -1i32 }
+    let input: [u8; 16] = [0; 16]
+    input[0] = 1
+    let _ = strata.sys.Sys.epoll_ctl(fd, 1, ready, input) catch { std.os.Errno { .. } => 0i32 }
+    Providers { fd, ready, root: root.to_vec(), mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), threads: Vec.new_linear() }
+}
+pub fn Providers.here() -> Providers needs { strata.sys.Sys } { Providers.new(providers_folder()) }
+
+/// There are none, so `look` needs no list of what is shown.
+pub fn Providers.is_idle(p: Providers) -> bool { p.is_known && p.all.is_empty() }
+
+/// What the windows show now, with one that is hidden left out: `path_text` gives a name as it has to be.
+pub fn Providers.look(mut p: Providers, visible: Vec<str>, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    p.begin()
+    if visible == p.visible { return }
+    p.visible = visible.clone()
+    p.visible.truncate(MOST_VISIBLE)
+    for i in 0..p.all.len() { p.all[i].is_elsewhere = true }
+    p.work(now)
+}
+priv fn Providers.begin(mut p: Providers) needs { strata.sys.Sys, std.sys.Threads } {
+    if p.turn > 0 { return }
+    p.turn = 1
+    p.is_known = !p.give(.Find { turn: 1, root: p.root.clone() })
+}
+
+/// The mark of the provider that says it matters most, and what all of them say.
+pub fn Providers.badge(p: Providers, path: str, now: i64) -> Option<Badge> {
+    let marks: Vec<(u64, Mark)> = []
+    for i in 0..p.all.len() { if p.all[i].mark(path, now) is .Some(m) { if m.badge.is_some() { marks.push((i, m)) } } }
+    if marks.is_empty() { return .None }
+    marks.sort_by(|a, b| b.1.priority.cmp(a.1.priority).then(p.all[a.0].what.id.cmp(p.all[b.0].what.id)))
+    let text = ""
+    for m in marks { text.push("${if text.is_empty() { "" } else { "; " }}${p.all[m.0].what.id}: ${m.1.description}") }
+    .Some(Badge { provider: p.all[marks[0].0].number, icon: (marks[0].1.badge ?? "").clone(), description: text })
+}
+/// A PNG. The numbers of providers are never used twice, so what was made of it can be kept by them.
+pub fn Providers.picture(p: Providers, provider: u64, id: str) -> Option<[u8]> from { p } {
+    for i in 0..p.all.len() { if p.all[i].number == provider { return p.all[i].what.picture(id) } }
+    .None
+}
+
+/// What the providers have for a menu, which counts as open until `menu_closed`. Call it again when
+/// `version` has changed.
+pub fn Providers.menu(mut p: Providers, key: Key, now: i64) -> Vec<Group> needs { strata.sys.Sys, std.sys.Threads } {
+    p.begin()
+    if p.open != .Some(key.clone()) { p.open = .Some(key.clone()); p.work(now) }
+    let out: Vec<Group> = []
+    for v in p.all {
+        let i = v.menu(key) ?? continue
+        if now - v.menus[i].at >= MOST_AGE || v.menus[i].actions.is_empty() { continue }
+        out.push(Group { provider: v.number, id: v.what.id.clone(), name: v.what.name.clone(), icon: v.what.icon.clone(), category: v.what.category, actions: v.menus[i].actions.clone() })
+    }
+    p.offered = out.clone()
+    out
+}
+pub fn Providers.menu_closed(mut p: Providers) { p.open = .None; p.offered = [] }
+/// Whether a provider was asked about the open menu and has never said anything: see `MENU_WAIT`.
+pub fn Providers.is_awaited(p: Providers, now: i64) -> bool {
+    let key = p.open ?? return false
+    p.all.any(|v| {
+        if v.menu(key) is .Some(i) { if now - v.menus[i].at < MOST_AGE { return false } }
+        v.is_asked_menu(key)
+    })
+}
+/// The user chose an action of the open menu; `owner` gets told what came of it. The menu counts as
+/// closed. False when it isn't offered any more.
+pub fn Providers.activate(mut p: Providers, owner: u64, provider: u64, action: str, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let key = (p.open ?? return false).clone()
+    let chosen: Option<Action> = .None
+    for g in p.offered { if g.provider == provider { chosen = leaf(g.actions, action) } }
+    p.menu_closed()
+    let a = chosen ?? return false
+    for i in 0..p.all.len() {
+        if p.all[i].number != provider { continue }
+        p.last += 1
+        let ask = Ask { id: p.last, paths: key.paths.clone(), background: key.background, what: .Activate { owner, action: a.id.clone(), context: a.context.clone() } }
+        if !p.all[i].put(ask, now) { p.told.push((owner, .Dialog(strata.words.t1("%{provider}: The file provider is busy or unavailable. This action was not sent.", "provider", p.all[i].what.id)))) }
+        p.work(now)
+        return true
+    }
+    false
+}
+priv fn leaf(list: Vec<Action>, id: str) -> Option<Action> {
+    for a in list {
+        if a.children.is_empty() { if a.id == id { return .Some(a.clone()) } }
+        else if leaf(a.children, id) is .Some(x) { return .Some(x) }
+    }
+    .None
+}
+
+/// Looks for registrations again and ends the providers that run. Those that still owe an answer to an
+/// action give it first.
+pub fn Providers.reload(mut p: Providers, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    p.turn += 1
+    let old = std.mem.take(mut p.all)
+    for v in move old {
+        let v = v
+        v.line.refresh.clear()
+        if v.owes() { p.leaving.push(v); continue }
+        v.line.end()
+        p.dying.append_cloned(v.line.ended)
+    }
+    p.offered = []
+    p.version += 1
+    p.is_known = !p.give(.Find { turn: p.turn, root: p.root.clone() })
+    p.work(now)
+}
+priv fn Provider.owes(v: Provider) -> bool {
+    let yes = false
+    v.line.each({ a => if a.what is .Activate { .. } { yes = true } })
+    yes
+}
+
+pub fn Providers.due(p: Providers) -> i64 {
+    if !p.told.is_empty() { return 0 }
+    let at = std.i64.MAX
+    for v in p.all { at = std.num.min(at, v.due(p.open, !p.visible.is_empty())) }
+    for v in p.leaving { at = std.num.min(at, v.line.due()) }
+    at
+}
+/// What came of actions, for the windows that asked.
+pub fn Providers.take(mut p: Providers, now: i64) -> Vec<(u64, Effect)> needs { strata.sys.Sys, std.sys.Threads } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(p.ready, mut b)
+    let news: Vec<News> = std.sync.Shared.with_mutex(p.mail, { mut m => std.mem.take(mut m.news) })
+    for n in news {
+        match n {
+            .Found { turn, list } => {
+                if turn != p.turn { continue }
+                p.is_known = true
+                for r in list { p.last += 1; p.all.push(Provider.new(p.last, r.clone())) }
+                p.version += 1
+            },
+            .Started { number, pid, fd } => if !p.place(number, pid, fd, now) {
+                if pid > 0 { p.dying.push(pid) }
+                if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+            },
+        }
+    }
+    p.work(now)
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !p.threads.is_empty_linear() {
+        let t = p.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut p.threads, move still)
+    old.drain_with({ move t => t.join() })
+    std.mem.take(mut p.told)
+}
+/// Gives a process that was started to the one it was started for. False when that is gone.
+priv fn Providers.place(mut p: Providers, number: u64, pid: i32, fd: i32, now: i64) -> bool needs { strata.sys.Sys } {
+    let acted: Vec<str> = []
+    for i in 0..p.all.len() {
+        if p.all[i].number != number || p.all[i].line.state != State.Starting { continue }
+        if p.all[i].line.started(pid, fd, now, p.fd) is .Some(h) { if p.all[i].settle(h, now, mut p.told, mut acted) { p.version += 1 } }
+        return true
+    }
+    for i in 0..p.leaving.len() {
+        if p.leaving[i].number != number || p.leaving[i].line.state != State.Starting { continue }
+        if p.leaving[i].line.started(pid, fd, now, p.fd) is .Some(h) { let _ = p.leaving[i].settle(h, now, mut p.told, mut acted) }
+        return true
+    }
+    false
+}
+
+/// Everything that can be done now.
+priv fn Providers.work(mut p: Providers, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    let acted: Vec<str> = []
+    let none: Vec<str> = []
+    for i in 0..p.leaving.len() { let _ = p.leaving[i].turn(none, .None, mut p.last, now, p.fd, mut p.told, mut acted) }
+    // What one from before the reload did, the new one has to be asked about.
+    for i in 0..p.all.len() { if acted.contains(p.all[i].what.id) { p.all[i].fresh.invalidate(.None, .None); p.all[i].is_behind = true } }
+    for i in 0..p.all.len() { if p.all[i].turn(p.visible, p.open, mut p.last, now, p.fd, mut p.told, mut acted) { p.version += 1 } }
+    for i in 0..p.leaving.len() { if !p.leaving[i].owes() { p.leaving[i].line.end() } }
+    let starts: Vec<(u64, Vec<str>)> = []
+    for i in 0..p.all.len() {
+        if p.all[i].line.starts(now) { starts.push((p.all[i].number, p.all[i].what.command.clone())) }
+        p.dying.append_move(std.mem.take(mut p.all[i].line.ended))
+    }
+    for i in 0..p.leaving.len() {
+        if p.leaving[i].line.starts(now) { starts.push((p.leaving[i].number, p.leaving[i].what.command.clone())) }
+        p.dying.append_move(std.mem.take(mut p.leaving[i].line.ended))
+    }
+    p.leaving.retain(|v| v.owes())
+    for s in starts {
+        let argv: Vec<Vec<u8>> = []
+        for a in s.1 { argv.push(std.bytes.of_str(a)) }
+        if !p.give(.Start { number: s.0, argv }) { let _ = p.place(s.0, -1, -1, now) }
+    }
+    if p.dying.is_empty() { return }
+    for pid in p.dying { stop(pid) }
+    if p.give(.Reap(p.dying.clone())) { p.dying.clear() }
+}
+/// Each is the first of a session, so its group goes with it.
+priv fn stop(pid: i32) needs { strata.sys.Sys } { let _ = strata.sys.Sys.kill(-pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+
+/// Ends all of them, and waits for that at most `most` milliseconds.
+pub fn Providers.close(move p: Providers, most: i64 = 1000) needs { strata.sys.Sys, std.sys.Threads } {
+    let until = strata.sys.now_ms() + most
+    let p = move p
+    for i in 0..p.all.len() { p.all[i].line.end(); p.dying.append_cloned(p.all[i].line.ended) }
+    for i in 0..p.leaving.len() { p.leaving[i].line.end(); p.dying.append_cloned(p.leaving[i].line.ended) }
+    let news: Vec<News> = std.sync.Shared.with_mutex(p.mail, { mut m => m.closed = true; std.mem.take(mut m.news) })
+    for n in news { if n is .Started { pid, fd, .. } { if pid > 0 { p.dying.push(pid) }; if fd >= 0 { let _ = strata.sys.Sys.close(fd) } } }
+    for pid in p.dying { stop(pid) }
+    while !p.dying.is_empty() {
+        p.dying.retain(|pid| { let status = std.sys.SpawnStatus { value: 0 }; strata.sys.Sys.waitpid(pid, mut status, 1) == 0 })
+        if p.dying.is_empty() || strata.sys.now_ms() >= until { break }
+        strata.fs.nap(2)
+    }
+    let Providers { mail, threads, fd, .. } = move p
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        while !t.is_finished() && strata.sys.now_ms() < until { strata.fs.nap(2) }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    let _ = strata.sys.Sys.close(fd)
+    release(move mail)
+}
+
+/// False when no thread could be had.
+priv fn Providers.give(mut p: Providers, move work: Work) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let h = Hand { mail: p.mail.share(), ready: p.ready, work }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("provider"), stack_bytes: .Some(524288) }, { move h => serve(move h) }) {
+        .Ok(t) => { p.threads.push_linear(move t); true },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            release(move mail)
+            false
+        },
+    }
+}
+priv fn release(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m =>
+        let Mail { left, .. } = move m
+        strata.sys.join_left(move left)
+    })
+}
+/// The thread.
+priv fn serve(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, work } = move h
+    let wakes = false
+    match move work {
+        .Find { turn, root } => {
+            let list = discover(root)
+            std.sync.Shared.with_mutex(mail, { mut m => m.news.push(.Found { turn, list: list.clone() }) })
+            wakes = true
+        },
+        .Start { number, argv } => {
+            let (pid, fd) = start(argv)
+            let is_late = std.sync.Shared.with_mutex(mail, { mut m => if !m.closed { m.news.push(.Started { number, pid, fd }) }; m.closed })
+            wakes = !is_late
+            if is_late {
+                if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+                if pid > 0 { stop(pid); collect(pid) }
+            }
+        },
+        .Reap(pids) => for pid in pids { collect(pid) },
+    }
+    if wakes {
+        let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+        let _ = strata.sys.put(ready, one)
+    }
+    release(move mail)
+}
+priv fn collect(pid: i32) needs { strata.sys.Sys } { let status = std.sys.SpawnStatus { value: 0 }; let _ = strata.sys.Sys.waitpid(pid, mut status, 0) }
+/// A process and this end of its socket.
+priv fn start(argv: Vec<Vec<u8>>) -> (i32, i32) needs { strata.sys.Sys } {
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.socketpair(1, 1 | strata.sys.O_CLOEXEC, 0, mut ends) catch { std.os.Errno { .. } => return (-1, -1) }
+    let pid = strata.sys.launch.talking(argv, "/", ends.second)
+    let _ = strata.sys.Sys.close(ends.second)
+    // The other end waits as programs expect.
+    let _ = strata.sys.Sys.fcntl(ends.first, 4, 2 | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => 0i32 }
+    if pid <= 0 { let _ = strata.sys.Sys.close(ends.first); return (pid, -1) }
+    (pid, ends.first)
+}
+
+// ---- in words
+
+fn effect_of(what: Registration, r: Reply) -> Option<Effect> needs { strata.sys.Sys } {
+    match r.shown() {
+        .Silent => .None,
+        .Notice => .Some(.Notice { heading: what.name.clone(), message: r.message.clone() }),
+        .Dialog => .Some(.Dialog(summary(what.id, r))),
+    }
+}
+fn summary(provider: str, r: Reply) -> str needs { strata.sys.Sys } {
+    let message = r.message.clone()
+    if r.outcome is .Some(o) {
+        let status = strata.words.t(match o.status { .Accepted => "Accepted", .Rejected => "Rejected", .Partial => "Partially accepted", .Unknown => "Outcome unknown" })
+        if o.accepted is .Some(n) {
+            let all = o.total ?? 0
+            status = strata.words.t3(if o.status == Status.Unknown { "%{status} (at least %{accepted}/%{total} accepted)" } else { "%{status} (%{accepted}/%{total})" }, "status", status, "accepted", "$n", "total", "$all")
+        }
+        if o.job is .Some(j) { status = "$status\n${strata.words.t1("Job: %{job}", "job", j)}" }
+        message = "$status\n\n$message"
+    }
+    if message.is_empty() { return strata.words.t1("%{provider}: The provider did not report an outcome.", "provider", provider) }
+    strata.words.t2("%{provider}: %{message}", "provider", provider, "message", message)
+}
+fn is_gone(provider: str, unsent: bool) -> str needs { strata.sys.Sys } {
+    strata.words.t1(if unsent { "%{provider}: The provider disconnected before this action was sent." } else { "%{provider}: The provider disconnected. The action may already have been accepted; check its state before retrying." }, "provider", provider)
+}

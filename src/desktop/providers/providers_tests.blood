@@ -1,0 +1,244 @@
+namespace strata.desktop.providers
+
+/// Answers queries with the third argument for every path and menus with the first, and writes down what
+/// it is asked. An activation waits until there is a file with the fourth argument's name.
+priv const SCRIPT: str = r##"
+set -f
+while IFS= read -r l; do
+id=${l#*'"id":'}; id=${id%%,*}
+printf '%s\n' "$l" >> "$2"
+case $l in
+*'"method":"query"'*) p=${l#*'"paths":['}; p=${p%%]*}; o=; IFS=,; for x in $p; do o="$o${o:+,}{\"path\":$x,$3}"; done; unset IFS
+printf '{"version":1,"id":%s,"decorations":[%s]}\n' "$id" "$o";;
+*'"method":"menu"'*) printf '{"version":1,"id":%s,"actions":%s}\n' "$id" "$1";;
+*'"action":"die"'*) while [ ! -e "$2.die" ]; do sleep 0.02; done; exit;;
+*) while [ -n "$4" ] && [ ! -e "$4" ]; do sleep 0.02; done
+printf '{"version":1,"id":%s,"outcome":{"status":"accepted"},"feedback":"notice","message":"ok"}\n' "$id";;
+esac
+done"##
+
+priv fn t_provider(root: str, id: str, name: str, command: Vec<str>) needs { strata.sys.Sys } {
+    t_put("$root/$id/ok.png", t_png())
+    let list: Vec<str> = []
+    for c in command { list.push(std.json.encode(c)) }
+    t_put("$root/$id/provider.json", std.bytes.of_str("{\"version\":1,\"id\":\"$id\",\"name\":\"$name\",\"category\":\"cloud\",\"icon\":\"ok\",\"icons\":{\"ok\":\"ok.png\"},\"command\":[${std.text.join(list, ",")}]}"))
+}
+priv fn t_shell(actions: str, log: str, mark: str, until: str = "") -> Vec<str> { ["/bin/sh", "-c", SCRIPT, "provider", actions.clone(), log.clone(), mark.clone(), until.clone()] }
+/// Waits for something to happen, for a moment at most.
+priv fn Providers.t_turn(mut p: Providers) -> Vec<(u64, Effect)> needs { strata.sys.Sys, std.sys.Threads } {
+    let now = strata.sys.now_ms()
+    let ms = std.num.min(std.num.max(p.due() - now, 0), 20)
+    if ms > 0 { let _ = strata.sys.wait(p.fd, ms.to_i32(), 1) }
+    p.take(strata.sys.now_ms())
+}
+priv fn Providers.t_effect(mut p: Providers) -> (u64, Effect) needs { strata.sys.Sys, std.sys.Threads } {
+    for _ in 0..1000 { for e in p.t_turn() { return e.clone() } }
+    (0, .Dialog("nothing"))
+}
+priv fn Providers.t_menu(mut p: Providers, key: Key, id: str) -> Vec<Group> needs { strata.sys.Sys, std.sys.Threads } {
+    for _ in 0..1000 {
+        let g = p.menu(key, strata.sys.now_ms())
+        if g.any(|x| x.id == id) { return g }
+        let _ = p.t_turn()
+    }
+    []
+}
+priv fn t_lines(path: str, with: str) -> u64 needs { strata.sys.Sys } { let n: u64 = 0; for l in strata.desktop.text_at(path).split("\n") { if l.contains(with) { n += 1 } }; n }
+priv fn is_alive(pid: i32) -> bool needs { strata.sys.Sys } { (strata.sys.Sys.kill(pid, 0) catch { std.os.Errno { .. } => -1i32 }) == 0 }
+
+test "the most important mark is shown with what all providers say, and nobody is asked twice" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let root = t_root("providers-badges")
+        let (one, two) = ("$root/one.log", "$root/two.log")
+        t_provider(root, "example", "Example", t_shell("[]", one, r##""badge":"ok","description":"Offline""##))
+        t_provider(root, "beta", "Beta", t_shell("[]", two, r##""badge":"ok","description":"Synced","priority":2"##))
+        let p = Providers.new(std.bytes.of_str(root))
+        assert !p.is_idle() && p.due() == std.i64.MAX
+        p.look(["/work/a", "/work/b"], strata.sys.now_ms())
+        let badge: Option<Badge> = .None
+        for _ in 0..1000 {
+            let _ = p.t_turn()
+            badge = p.badge("/work/b", strata.sys.now_ms())
+            if badge is .Some(b) { if b.description.contains(";") { break } }
+        }
+        let (d, icon, by) = if badge is .Some(b) { (b.description.clone(), b.icon.clone(), b.provider) } else { ("", "", 0u64) }
+        assert d == "beta: Synced; example: Offline" && icon == "ok"
+        assert (p.picture(by, icon) ?? "").to_vec() == t_png() && p.picture(99, icon) is .None && p.badge("/work/c", strata.sys.now_ms()) is .None
+        let v = p.version
+        let until = strata.sys.now_ms() + 300
+        while strata.sys.now_ms() < until { let _ = p.t_turn() }
+        assert t_lines(one, "query") == 1 && t_lines(two, r##"["/work/a","/work/b"]"##) == 1 && p.version == v
+        // Its next question is when these answers get old.
+        assert p.due() > strata.sys.now_ms() + 1_000 && p.due() <= strata.sys.now_ms() + TTL
+        // Only what is new is asked.
+        p.look(["/work/b", "/work/c"], strata.sys.now_ms())
+        for _ in 0..1000 { let _ = p.t_turn(); if p.badge("/work/c", strata.sys.now_ms()) is .Some(b) { if b.description == d { break } } }
+        assert t_lines(one, "query") == 2 && t_lines(one, r##""paths":["/work/c"]"##) == 1 && p.version > v
+        // Nothing is asked for a window that isn't seen.
+        p.look([], strata.sys.now_ms())
+        assert p.due() == std.i64.MAX
+        let pids: Vec<i32> = [p.all[0].line.pid, p.all[1].line.pid]
+        assert pids.all(|x| x > 0 && is_alive(x))
+        p.close()
+        assert !pids.any(|x| is_alive(x))
+        strata.desktop.clear(root)
+
+        let p = Providers.new(std.bytes.of_str("$root/nowhere"))
+        p.look(["/work/a"], strata.sys.now_ms())
+        for _ in 0..1000 { if p.is_idle() { break }; let _ = p.t_turn() }
+        assert p.is_idle() && p.due() == std.i64.MAX
+        p.close()
+    }
+}
+
+test "menus show what the providers of now have, and an action goes to the one that offered it" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let root = t_root("providers-menus")
+        let log = "$root/log"
+        t_provider(root, "oldcloud", "Old Cloud", t_shell(r##"[{"id":"old-act","label":"Old","icon":"ok","context":"c1"}]"##, log, r##""badge":null"##))
+        let p = Providers.new(std.bytes.of_str(root))
+        let key = Key { paths: ["/work/a"] }
+        assert p.menu(key, strata.sys.now_ms()).is_empty()
+        let old = p.t_menu(key, "oldcloud")
+        assert !p.is_awaited(strata.sys.now_ms()) && old.len() == 1 && old[0].name == "Old Cloud" && old[0].icon == .Some("ok") && old[0].category == .Some(Category.Cloud) && old[0].actions[0].icon == .Some("ok")
+        // Another menu is another question.
+        assert p.menu(Key { paths: ["/work"], background: true }, strata.sys.now_ms()).is_empty() == p.is_awaited(strata.sys.now_ms())
+        let _ = p.t_menu(Key { paths: ["/work"], background: true }, "oldcloud")
+        assert t_lines(log, r##""background":true"##) == 1 && !p.menu(key, strata.sys.now_ms()).is_empty()
+
+        let was = p.all[0].line.pid
+        assert strata.desktop.remove_tree(std.bytes.of_str("$root/oldcloud")) == 0
+        let v = p.version
+        p.reload(strata.sys.now_ms())
+        assert p.version > v && p.menu(key, strata.sys.now_ms()).is_empty() && !p.activate(7, old[0].provider, "old-act", strata.sys.now_ms())
+        for _ in 0..1000 { if p.is_idle() && !is_alive(was) { break }; let _ = p.t_turn() }
+        assert p.is_idle() && !is_alive(was)
+
+        t_provider(root, "newcloud", "New", t_shell(r##"[{"id":"more","label":"More","children":[{"id":"new-act","label":"New","context":"c2"},{"id":"die","label":"Die"}]}]"##, log, r##""badge":null"##))
+        p.reload(strata.sys.now_ms())
+        let g = p.t_menu(key, "newcloud")
+        assert g.len() == 1 && !p.activate(7, g[0].provider, "more", strata.sys.now_ms())
+        // That closed the menu.
+        assert !p.activate(7, g[0].provider, "new-act", strata.sys.now_ms())
+        let g = p.t_menu(key, "newcloud")
+        assert p.activate(7, g[0].provider, "new-act", strata.sys.now_ms()) && p.t_effect() == (7, Effect.Notice { heading: "New", message: "ok" })
+        assert t_lines(log, r##""action":"new-act","context":"c2"}"##) == 1
+
+        // Menus that are closed aren't asked about after a reload.
+        let asked = t_lines(log, "menu")
+        p.reload(strata.sys.now_ms())
+        for _ in 0..1000 { if !p.all.is_empty() { break }; let _ = p.t_turn() }
+        for _ in 0..5 { let _ = p.t_turn() }
+        assert p.all.len() == 1 && p.all[0].line.pid == 0 && t_lines(log, "menu") == asked
+
+        // One that ends on what it was told to do, with more to do after that.
+        let g = p.t_menu(key, "newcloud")
+        assert p.activate(8, g[0].provider, "die", strata.sys.now_ms())
+        assert p.menu(key, strata.sys.now_ms()).len() == 1
+        assert p.activate(9, g[0].provider, "new-act", strata.sys.now_ms())
+        strata.desktop.put_text("$log.die", "")
+        let told: Vec<(u64, Effect)> = []
+        for _ in 0..1000 { told.append_move(p.t_turn()); if told.len() > 1 { break } }
+        let texts: [str; 2] = ["newcloud: The provider disconnected before this action was sent.", "newcloud: The provider disconnected. The action may already have been accepted; check its state before retrying."]
+        assert told == [(9, Effect.Dialog(texts[0].clone())), (8, Effect.Dialog(texts[1].clone()))]
+        assert t_lines(log, "new-act") == 1
+        p.close()
+        strata.desktop.clear(root)
+    }
+}
+
+test "a reload waits for the outcome of actions, and what they changed is asked again" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let root = t_root("providers-reload")
+        let (log, gate) = ("$root/log", "$root/gate")
+        t_provider(root, "cloud", "Cloud", t_shell(r##"[{"id":"keep","label":"Keep"}]"##, log, r##""badge":"ok""##, gate))
+        let p = Providers.new(std.bytes.of_str(root))
+        let key = Key { paths: ["/work/a"] }
+        let g = p.t_menu(key, "cloud")
+        assert p.activate(7, g[0].provider, "keep", strata.sys.now_ms())
+        let pid = p.all[0].line.pid
+        p.reload(strata.sys.now_ms())
+        assert p.all.is_empty() && p.leaving.len() == 1 && is_alive(pid)
+        p.look(["/work/a"], strata.sys.now_ms())
+        for _ in 0..1000 { let _ = p.t_turn(); if p.badge("/work/a", strata.sys.now_ms()) is .Some(_) { break } }
+        assert t_lines(log, "query") == 1 && p.all[0].line.pid != pid && p.leaving.len() == 1
+        strata.desktop.put_text(gate, "")
+        assert p.t_effect() == (7, Effect.Notice { heading: "Cloud", message: "ok" })
+        for _ in 0..1000 { if t_lines(log, "query") == 2 && !is_alive(pid) { break }; let _ = p.t_turn() }
+        assert t_lines(log, "query") == 2 && !is_alive(pid) && p.leaving.is_empty()
+        p.close()
+        strata.desktop.clear(root)
+    }
+}
+
+test "a menu waits only for a provider that has never answered" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let root = t_root("providers-silent")
+        t_provider(root, "only", "Only", ["/bin/sleep", "600"])
+        let p = Providers.new(std.bytes.of_str(root))
+        let key = Key { paths: ["/work/a"] }
+        let _ = p.menu(key, strata.sys.now_ms())
+        assert !p.is_awaited(strata.sys.now_ms())
+        for _ in 0..1000 { if !p.all.is_empty() { if p.all[0].line.pid > 0 { break } }; let _ = p.t_turn() }
+        assert p.is_awaited(strata.sys.now_ms()) && p.menu(key, strata.sys.now_ms()).is_empty()
+        p.menu_closed()
+        assert !p.is_awaited(strata.sys.now_ms())
+        let pid = p.all[0].line.pid
+        let before = strata.sys.now_ms()
+        p.close()
+        assert !is_alive(pid) && strata.sys.now_ms() - before < 900
+        strata.desktop.clear(root)
+    }
+}
+
+test "what providers say of actions is told in the user's language" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let what = Registration { id: "ex", name: "Ex", icon: .None, command: [], icons: [], category: .None }
+        for (more, says) in [
+            (r##""message":"One pin ok","feedback":"notice","outcome":{"status":"partial","accepted":1,"total":2,"job":"job-17"}"##, "ex: Partially accepted (1/2)\nJob: job-17\n\nOne pin ok"),
+            (r##""message":"Hm","outcome":{"status":"unknown","accepted":1,"total":2}"##, "ex: Outcome unknown (at least 1/2 accepted)\n\nHm"),
+            (r##""message":"No","outcome":{"status":"rejected"},"feedback":"none""##, "ex: Rejected\n\nNo"),
+            (r##""message":"Plain""##, "ex: Plain"),
+            (r##""message":"""##, "ex: The provider did not report an outcome."),
+        ] {
+            let r = read_reply(std.bytes.of_str("{\"version\":1,\"id\":4,$more}"), []) ?? Reply {}
+            assert effect_of(what, r) == .Some(Effect.Dialog(says.clone()))
+        }
+        let r = Reply { message: "One pin ok", feedback: .Some(.Notice), outcome: .Some(Outcome { status: .Accepted }) }
+        assert effect_of(what, r) == .Some(Effect.Notice { heading: "Ex", message: "One pin ok" })
+        r.feedback = .Some(.Silent)
+        assert effect_of(what, r) is .None
+        // Every text is in the catalogs.
+        for key in ["%{provider}: The file provider is busy or unavailable. This action was not sent.", "%{provider}: The provider disconnected before this action was sent.", "%{provider}: The provider disconnected. The action may already have been accepted; check its state before retrying.", "%{provider}: The provider did not report an outcome.", "%{status} (at least %{accepted}/%{total} accepted)", "Job: %{job}", "Partially accepted", "Outcome unknown", "Accepted", "Rejected"] { assert strata.words.known(key) }
+    }
+}
+
+test "actions go into a section of their own or below Send to" {
+    let g = Group { provider: 1, id: "x", name: "X", icon: .None, category: .None, actions: [Action { id: "a", label: "A" }, Action { id: "b", label: "B", placement: .SendToEntry }] }
+    let (here, there, is_one) = g.parts(true)
+    assert here.len() == 1 && here[0].id == "a" && there.len() == 1 && there[0].id == "b" && is_one
+    let (here, there, is_one) = g.parts(false)
+    assert here.len() == 2 && there.is_empty() && !is_one
+    g.actions.push(Action { id: "c", label: "C", placement: .SendTo })
+    let (_, there, is_one) = g.parts(true)
+    assert there.len() == 2 && !is_one
+    g.actions = [Action { id: "b", label: "B", placement: .SendToEntry, children: [Action { id: "d", label: "D" }] }]
+    let (_, there, is_one) = g.parts(true)
+    assert there.len() == 1 && !is_one
+}
+
+test "what is known of files is kept for the newest of them" {
+    let v = Provider.new(1, Registration { id: "x", name: "X", icon: .None, command: [], icons: [], category: .None })
+    let said: Vec<Decoration> = [Decoration { path: "/0/1", badge: .Some("ok"), description: "Here" }, Decoration { path: "/not/asked", badge: .Some("ok") }]
+    for round in 0..12 {
+        let paths: Vec<str> = []
+        for i in 0..200 { paths.push("/$round/$i") }
+        assert v.keep_marks(paths, 0, said, round.to_i64()) == (round == 0)
+    }
+    assert v.marks.len() <= 2048 && v.mark("/0/1", 12) is .None && v.mark("/11/199", 12) is .Some(_) && v.mark("/not/asked", 12) is .None
+    // The same again changes nothing; something else, nothing any more, and one that is old do.
+    let one: Vec<str> = ["/0/1"]
+    assert v.keep_marks(one, 0, said, 20) && !v.keep_marks(one, 0, said, 30) && v.keep_marks(one, 0, [], 40) && !v.keep_marks(one, 0, [], 50) && v.keep_marks(one, 0, said, 60) && v.keep_marks(one, 0, said, 60 + MOST_AGE)
+    for i in 0..40 { let _ = v.keep_menu(Key { paths: ["/$i"] }, 0, [], i.to_i64()) }
+    assert v.menus.len() == 32 && v.menu(Key { paths: ["/7"] }) is .None && v.menu(Key { paths: ["/8"] }) is .Some(_)
+}

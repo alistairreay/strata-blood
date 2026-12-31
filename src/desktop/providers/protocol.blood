@@ -1,0 +1,262 @@
+/// What is said between Strata and a provider: a JSON object a line, in both directions.
+namespace strata.desktop.providers
+
+const MOST_LINE: u64 = 1_048_576
+/// Room for the rest of a request, with the longest context in its longest spelling.
+priv const MOST_SELECTION: u64 = MOST_LINE - 16_384
+
+@derive(Eq)
+enum What { Query, Menu, Activate { owner: u64, action: str, context: Option<str> } }
+/// Something a provider is asked, until it has answered.
+@derive(Eq)
+struct Ask {
+    id: u64 = 0,
+    paths: Vec<str>,
+    /// The menu of a folder's empty space, not of the folder as an item.
+    background: bool = false,
+    what: What,
+    /// What is known to have changed until it was asked.
+    generation: u64 = 0,
+}
+
+/// What a path takes in a request.
+priv fn size_in_line(path: str) -> u64 {
+    let n: u64 = 3
+    let d: [u8] = path
+    for c in d { n += if c == '"' || c == '\\' || c == '\n' || c == '\r' || c == '\t' || c == 8 || c == 12 { 2 } else if c < 32 { 6 } else { 1 } }
+    n
+}
+fn fits(paths: Vec<str>) -> bool { let n: u64 = 0; for p in paths { n += size_in_line(p) }; n < MOST_SELECTION }
+/// How many of them one query can be about.
+fn batch(paths: Vec<str>) -> u64 {
+    let size: u64 = 0
+    for i in 0..std.num.min(paths.len(), MOST_PATHS) {
+        size += size_in_line(paths[i])
+        if size >= MOST_SELECTION { return i }
+    }
+    std.num.min(paths.len(), MOST_PATHS)
+}
+/// A path as providers get it; none for a name that isn't UTF-8.
+pub fn path_text(path: [u8]) -> Option<str> {
+    if !path.is_valid_utf8() { return .None }
+    let s = std.text.from_utf8_lossy(path)
+    if is_native(s) { .Some(s) } else { .None }
+}
+priv fn is_native(path: str) -> bool { path.len() <= 16_384 && path.starts_with("/") && !path.contains("\0") }
+
+fn Ask.is_valid(a: Ask) -> bool {
+    if a.paths.is_empty() || a.paths.len() > MOST_PATHS || !a.paths.all(|p| is_native(p)) || (a.background && a.paths.len() != 1) || !fits(a.paths) { return false }
+    if a.what is .Activate { action, context, .. } { return is_slug(action) && (context ?? "").len() <= 2048 }
+    true
+}
+fn Ask.line(a: Ask) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let method = match a.what { .Query => "query", .Menu => "menu", .Activate { .. } => "activate" }
+    out.push_bytes("{\"version\":1,\"id\":${a.id},\"method\":\"$method\",\"paths\":[")
+    for i in 0..a.paths.len() { if i > 0 { out.push(',') }; out.push_bytes(std.json.encode(a.paths[i])) }
+    out.push_bytes("],\"background\":${a.background}")
+    if a.what is .Activate { action, context, .. } {
+        out.push_bytes(",\"action\":${std.json.encode(action)}")
+        if context is .Some(c) { out.push_bytes(",\"context\":${std.json.encode(c)}") }
+    }
+    out.push_bytes("}\n")
+    out
+}
+
+/// What a provider says of a file.
+@derive(Eq)
+pub struct Decoration { pub path: str, pub badge: Option<str> = .None, pub description: str = "", pub priority: u64 = 0 }
+/// Where an action is offered. What later versions may add goes to the provider's section.
+@derive(Copy, Eq)
+pub enum Placement { Section, SendTo, SendToEntry }
+@derive(Eq)
+pub struct Action {
+    pub id: str,
+    pub label: str,
+    pub icon: Option<str> = .None,
+    /// What the provider gets back when it is chosen.
+    pub context: Option<str> = .None,
+    /// One that has any opens them and can't be chosen itself.
+    pub children: Vec<Action> = [],
+    pub placement: Placement = .Section,
+}
+@derive(Copy, Eq)
+enum Status { Accepted, Rejected, Partial, Unknown }
+@derive(Copy, Eq)
+enum Feedback { Dialog, Notice, Silent }
+@derive(Eq)
+struct Outcome { status: Status = .Unknown, accepted: Option<u64> = .None, total: Option<u64> = .None, job: Option<str> = .None }
+@derive(Eq)
+struct Reply {
+    id: Option<u64> = .None,
+    /// It isn't an answer: something has changed.
+    is_event: bool = false,
+    paths: Option<Vec<str>> = .None,
+    revision: Option<u64> = .None,
+    decorations: Option<Vec<Decoration>> = .None,
+    actions: Option<Vec<Action>> = .None,
+    message: str = "",
+    outcome: Option<Outcome> = .None,
+    feedback: Option<Feedback> = .None,
+    error: Option<str> = .None,
+}
+
+/// How to show what came of an action. What went wrong, or may have, always gets the dialog.
+fn Reply.shown(r: Reply) -> Feedback {
+    let f = r.feedback ?? return .Dialog
+    let o = r.outcome ?? return .Dialog
+    if r.error.is_none() && o.status == Status.Accepted { f } else { .Dialog }
+}
+/// Whether it answers what was asked.
+fn Reply.answers(r: Reply, a: Ask) -> bool {
+    let no_decorations = r.decorations is .None || (r.decorations ?? []).is_empty()
+    let no_actions = r.actions is .None || (r.actions ?? []).is_empty()
+    if r.error.is_some() { return r.decorations is .None && r.actions is .None && r.outcome is .None && r.feedback is .None }
+    match a.what {
+        .Query => r.decorations.is_some() && no_actions && r.outcome is .None && r.feedback is .None,
+        .Menu => r.actions.is_some() && no_decorations && r.outcome is .None && r.feedback is .None,
+        .Activate { .. } => {
+            let total = if r.outcome is .Some(o) { o.total ?? a.paths.len() } else { a.paths.len() }
+            !r.message.is_empty() && no_decorations && no_actions && total == a.paths.len()
+        },
+    }
+}
+
+/// A line of a provider whose pictures these are; `.None` when anything about it is wrong.
+fn read_reply(d: [u8], icons: Vec<Picture>) -> Option<Reply> {
+    let r = reply_of(d) catch { std.json.Bad { .. } => return .None }
+    if r.id.is_some() == r.is_event || r.message.len() > 16_384 || has_control(r.message, "\n\r\t") { return .None }
+    if r.error is .Some(e) { if !is_slug(e) { return .None } }
+    if r.outcome is .Some(o) { if !o.is_valid() { return .None } }
+    if r.decorations is .Some(list) {
+        if list.len() > MOST_PATHS { return .None }
+        for x in list {
+            if !is_native(x.path) || x.description.len() > 512 || has_control(x.description, "\n\r\t") || x.priority > 2 { return .None }
+            if x.badge is .Some(b) { if !icons.any(|p| p.id == b) { return .None } }
+        }
+    }
+    if r.actions is .Some(list) {
+        let ids: Vec<str> = []
+        if !are_valid(list, 1, mut ids, icons) { return .None }
+    }
+    if r.paths is .Some(list) { if list.is_empty() || list.len() > MOST_PATHS || !list.all(|p| is_native(p)) || !r.is_event { return .None } }
+    if r.is_event && (r.decorations.is_some() || r.actions.is_some() || r.outcome.is_some() || r.feedback.is_some() || r.error.is_some() || !r.message.is_empty()) { return .None }
+    .Some(r)
+}
+priv fn Outcome.is_valid(o: Outcome) -> bool {
+    if o.job is .Some(j) { if j.is_empty() || j.len() > 128 || has_control(j) { return false } }
+    if o.accepted.is_some() != o.total.is_some() { return false }
+    let n = o.accepted ?? return true
+    let all = o.total ?? return true
+    if all == 0 || all > MOST_PATHS || n > all { return false }
+    match o.status { .Accepted => n == all, .Rejected => n == 0, .Partial => n > 0 && n < all, .Unknown => true }
+}
+priv fn are_valid(list: Vec<Action>, depth: u64, mut ids: Vec<str>, icons: Vec<Picture>) -> bool {
+    if depth > 4 { return false }
+    for a in list {
+        if ids.len() == 64 || !is_slug(a.id) || ids.contains(a.id) || a.label.is_empty() || a.label.len() > 128 || has_control(a.label) { return false }
+        ids.push(a.id.clone())
+        if a.icon is .Some(i) { if !icons.any(|p| p.id == i) { return false } }
+        if a.context is .Some(c) { if c.is_empty() || c.len() > 2048 || !a.children.is_empty() { return false } }
+        if !a.children.is_empty() && !are_valid(a.children, depth + 1, mut ids, icons) { return false }
+    }
+    true
+}
+
+// ---- reading. Fields that aren't known are left alone; null is as good as nothing where nothing may be.
+
+priv fn reply_of(d: [u8]) -> Reply fails { std.json.Bad } {
+    if !d.is_valid_utf8() { fail unfit() }
+    let r = Reply {}
+    let version: u64 = 0
+    let seen: u64 = 0
+    let c = std.json.Cursor.new(d)
+    while c.next_field()? is .Some(f) {
+        let i = once(f, ["version", "id", "event", "paths", "revision", "decorations", "actions", "message", "outcome", "feedback", "error"], mut seen)? ?? continue
+        if i != 0 && i != 7 && f.value.kind()? is .Null { continue }
+        match i {
+            0 => version = f.value.as_u64()?,
+            1 => r.id = .Some(f.value.as_u64()?),
+            2 => { if f.value.as_str()? != "invalidate" { fail unfit() }; r.is_event = true },
+            3 => r.paths = .Some(strings(f.value)?),
+            4 => r.revision = .Some(f.value.as_u64()?),
+            5 => {
+                let out: Vec<Decoration> = []
+                let list = f.value
+                while list.next_elem()? is .Some(x) { out.push(decoration_of(x)?) }
+                r.decorations = .Some(out)
+            },
+            6 => r.actions = .Some(actions_of(f.value, 1)?),
+            7 => r.message = f.value.as_str()?,
+            8 => r.outcome = .Some(outcome_of(f.value)?),
+            9 => r.feedback = .Some(match f.value.as_str()? { "notice" => .Notice, "none" => .Silent, _ => .Dialog }),
+            _ => r.error = .Some(f.value.as_str()?),
+        }
+    }
+    finished(d, c)?
+    if version != 1 { fail unfit() }
+    r
+}
+priv fn strings(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { out.push(x.as_str()?) }
+    out
+}
+priv fn decoration_of(c: std.json.Cursor) -> Decoration fails { std.json.Bad } {
+    let out = Decoration { path: "" }
+    let seen: u64 = 0
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let i = once(f, ["path", "badge", "description", "priority"], mut seen)? ?? continue
+        match i {
+            0 => out.path = f.value.as_str()?,
+            1 => if !(f.value.kind()? is .Null) { out.badge = .Some(f.value.as_str()?) },
+            2 => out.description = f.value.as_str()?,
+            _ => out.priority = f.value.as_u64()?,
+        }
+    }
+    out
+}
+/// More of them than are allowed, or deeper ones, are refused before they take memory.
+priv fn actions_of(c: std.json.Cursor, depth: u64) -> Vec<Action> fails { std.json.Bad } {
+    let out: Vec<Action> = []
+    let list = c
+    while list.next_elem()? is .Some(x) { if out.len() == 64 || depth > 4 { fail unfit() }; out.push(action_of(x, depth)?) }
+    out
+}
+priv fn action_of(c: std.json.Cursor, depth: u64) -> Action fails { std.json.Bad } {
+    let out = Action { id: "", label: "" }
+    let seen: u64 = 0
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let i = once(f, ["id", "label", "icon", "context", "children", "placement"], mut seen)? ?? continue
+        if i > 1 && f.value.kind()? is .Null { continue }
+        match i {
+            0 => out.id = f.value.as_str()?,
+            1 => out.label = f.value.as_str()?,
+            2 => out.icon = .Some(f.value.as_str()?),
+            3 => out.context = .Some(f.value.as_str()?),
+            4 => { out.children = actions_of(f.value, depth + 1)?; if out.children.is_empty() { fail unfit() } },
+            _ => out.placement = match f.value.as_str()? { "send-to" => .SendTo, "send-to-entry" => .SendToEntry, _ => .Section },
+        }
+    }
+    out
+}
+priv fn outcome_of(c: std.json.Cursor) -> Outcome fails { std.json.Bad } {
+    let out = Outcome {}
+    let seen: u64 = 0
+    let all = c
+    while all.next_field()? is .Some(f) {
+        let i = once(f, ["status", "accepted", "total", "job"], mut seen)? ?? continue
+        if i > 0 && f.value.kind()? is .Null { continue }
+        match i {
+            0 => out.status = match f.value.as_str()? { "accepted" => .Accepted, "rejected" => .Rejected, "partial" => .Partial, "unknown" => .Unknown, _ => fail unfit() },
+            1 => out.accepted = .Some(f.value.as_u64()?),
+            2 => out.total = .Some(f.value.as_u64()?),
+            _ => out.job = .Some(f.value.as_str()?),
+        }
+    }
+    if seen & 1 == 0 { fail unfit() }
+    out
+}

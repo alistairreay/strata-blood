@@ -1,0 +1,222 @@
+namespace strata.desktop.providers
+
+priv const EXAMPLE: str = r##"schema_version = 1
+id = "example"
+name = "Example Cloud"
+description = "Share links and pins for Example Cloud."
+category = "cloud"
+maintainer = "octocat"
+runtime = "sh"
+entry = "provider.sh"
+icon = "logo"
+[icons]
+logo = "logo.png"
+[[requirements]]
+command = "example-daemon"
+packages = { pacman = "example", apt = "example-client" }
+[[requirements]]
+module = "gi"
+"##
+/// The files of an integration, without the one named third and with those of `more`.
+fn t_files(manifest: str = EXAMPLE, more: Vec<(str, str)> = [], without: str = "") -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = [(CATALOG_FILE, std.bytes.of_str(manifest)), ("provider.sh", b"#!/bin/sh\ncat\n".to_vec()), ("messages.json", b"{}".to_vec()), ("logo.png", t_png())]
+    out.retain(|f| f.0 != without && !more.any(|m| m.0 == f.0))
+    for m in more { out.push((m.0.clone(), std.bytes.of_str(m.1))) }
+    out
+}
+priv fn t_entry(files: Vec<(str, Vec<u8>)>, id: str = "example") -> Entry { entry_of(id, files.clone()) catch { strata.desktop.Refused { why } => { assert why == ""; Entry { id: "" } } } }
+priv fn t_why(files: Vec<(str, Vec<u8>)>, id: str = "example") -> str { let _ = entry_of(id, files.clone()) catch { strata.desktop.Refused { why } => return why }; "" }
+priv fn Entry.t_install(e: Entry, root: str) -> str needs { strata.sys.Sys } { let _ = e.install(std.bytes.of_str(root)) catch { strata.desktop.Refused { why } => return why }; "" }
+priv fn t_remove(root: str, id: str) -> str needs { strata.sys.Sys } { try { remove(std.bytes.of_str(root), id)?; "" } catch { strata.desktop.Refused { why } => why } }
+priv fn t_enable(root: str, id: str, on: bool) -> str needs { strata.sys.Sys } { try { set_enabled(std.bytes.of_str(root), id, on)?; "" } catch { strata.desktop.Refused { why } => why } }
+priv fn t_read_why(folder: str) -> str needs { strata.sys.Sys } { let _ = read_integration(std.bytes.of_str(folder)) catch { strata.desktop.Refused { why } => return why }; "" }
+priv fn t_spread(folder: str, files: Vec<(str, Vec<u8>)>) needs { strata.sys.Sys } { for f in files { t_put("$folder/${f.0}", f.1) } }
+
+test "an integration is refused for whatever is wrong about it" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let e = t_entry(t_files())
+        assert e.name() == "Example Cloud" && e.category == Category.Cloud && (e.picture() ?? "").to_vec() == t_png() && e.supported && e.version is .None
+        let labels: Vec<str> = []
+        for r in e.needed() { labels.push(r.label()) }
+        assert labels == ["sh", "example-daemon", "gi"]
+        assert e.requirements[0].advice(.Some(strata.desktop.Packages.Apt)) == .Some("sudo apt install example-client") && e.requirements[0].advice(.Some(strata.desktop.Packages.Dnf)) is .None && e.requirements[0].advice(.None) is .None
+        // As the original counts it: what that has installed is not an update.
+        assert e.hash == "836e5dd153f897b5d99f276698d984a2e5ce120e63edb61d459e218e3b421196"
+        assert t_entry(t_files(EXAMPLE, [("messages.json", "{\"en\":{}}")])).hash != e.hash
+
+        assert t_why([]) == "catalog.toml is missing" && t_why(t_files(), "other").contains("does not match the directory") && t_why(t_files(), "Bad Id") == "directory name must be a slug"
+        for (from, to, want) in [
+            ("maintainer = \"octocat\"", "maintainer = \"\"", "GitHub username"), ("\"octocat\"", "\"octo_cat\"", "GitHub username"),
+            ("category = \"cloud\"", "category = \"games\"", "catalog.toml: unknown variant `games`"),
+            ("entry = \"provider.sh\"", "entry = \"missing.sh\"", "entry \"missing.sh\" is not among the files"),
+            ("icon = \"logo\"", "icon = \"badge\"", "not declared"),
+            ("module = \"gi\"", "module = \"gi\"\ncommand = \"x\"", "exactly one command or module"), ("module = \"gi\"", "", "exactly one command or module"),
+            ("module = \"gi\"", "module = \"gi.repo\"", "top-level module name"), ("module = \"gi\"", "module = \"gi\"\nalternatives = [\"x\"]", "alternatives belong to a command requirement"),
+            ("module = \"gi\"", "module = \"gi\"\nurl = \"x\"", "unknown field `url`"),
+            ("command = \"example-daemon\"", "command = \"example-daemon\"\nalternatives = [\"bin/example\"]", "executable basename"),
+            ("pacman = \"example\"", "pacman = \"-rf\"", "invalid package name"), ("pacman = \"example\"", "brew = \"x\"", "unknown package manager"),
+            ("runtime = \"sh\"", "runtime = \"/usr/bin/sh\"", "interpreter basename"),
+            ("name = \"Example Cloud\"", "name = \"\"", "name must be plain text"), ("name = \"Example Cloud\"", "name = \"a\\u0007\"", "name must be plain text"),
+            ("name = \"Example Cloud\"\n", "", "missing field `name`"), ("name = \"Example Cloud\"", "name = 5", "invalid type"),
+            ("schema_version = 1", "schema_version = 2", "unsupported schema_version 2"), ("schema_version = 1", "schema_version = -1", "catalog.toml: "),
+            ("schema_version = 1", "schema_version =", "TOML parse error"),
+            ("schema_version", "version = \"1.2\"\nschema_version", "version must be"), ("schema_version", "version = \"v1.2.0\"\nschema_version", "version must be"),
+            ("schema_version", "min_strata = \"soon\"\nschema_version", "min_strata must be"), ("schema_version", "min_strata = \"1.6.0-nightly.20261201\"\nschema_version", "min_strata must be"),
+            ("schema_version", "protocol = 0\nschema_version", "protocol starts at 1"), ("schema_version", "sandbox = true\nschema_version", "unknown field `sandbox`"),
+        ] { let why = t_why(t_files(EXAMPLE.replace(from, to))); if !why.contains(want) { assert "$from -> $to: $why" == want } }
+        for reserved in ["provider.json", "catalog-install.json", "disabled"] { assert t_why(t_files(EXAMPLE, [(reserved.clone(), "{}")])) == "$reserved is written by Strata at install time" }
+        for name in ["a b", ".hidden", "x/y", "../x", "locales/de.txt", "locales/../de.json", "locales/d_e.json", std.text.repeat("x", 65)] { assert t_why(t_files(EXAMPLE, [(name.clone(), "{}")])).contains("invalid filename") }
+        assert t_why(t_files(EXAMPLE, [("logo.png", "not a png")])).contains("bundled PNG") && t_why(t_files(EXAMPLE, [("big", std.text.repeat("x", MOST_FILE + 1))])) == "big exceeds 1048576 bytes"
+        let many: Vec<(str, str)> = []
+        for i in 0..28 { many.push(("f$i", "")) }
+        assert t_why(t_files(EXAMPLE, many)) == ""
+        many.push(("g", ""))
+        assert t_why(t_files(EXAMPLE, many)) == "at most 32 files"
+
+        let e = t_entry(t_files(EXAMPLE.replace("schema_version", "version = \"1.2.0\"\nprotocol = 1\nmin_strata = \"1.0.0\"\nschema_version")))
+        assert e.version == .Some("1.2.0") && e.supported
+    }
+}
+
+priv fn t_version(s: str) -> Option<strata.desktop.updates.Version> { strata.desktop.updates.Version.parse(s) }
+
+test "an integration needs a Strata that is new enough" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        assert is_supported(1, .None, t_version("1.5.0")) && is_supported(1, t_version("1.6.0"), t_version("1.6.0")) && !is_supported(1, t_version("1.6.0"), t_version("1.5.0")) && !is_supported(1, t_version("1.6.0"), t_version("1.6.0-beta.1"))
+        assert !is_supported(2, .None, t_version("1.6.0")) && is_supported(1, t_version("1.6.0"), .None) && !is_supported(2, .None, .None)
+
+        // It is shown, and what is unknown about it is no mistake; but it isn't installed.
+        let newer = t_entry(t_files(EXAMPLE.replace("schema_version", "protocol = 2\nsandbox = true\nschema_version")))
+        let above = t_root("integrations-newer")
+        let root = "$above/strata/providers"
+        assert !newer.supported && newer.t_install(root).contains("newer version of Strata") && newer.state(std.bytes.of_str(root)) == Installed.No
+        assert t_entry(t_files()).t_install(root) == "" && newer.state(std.bytes.of_str(root)) == Installed.Yes { update: false, modified: false }
+        strata.desktop.clear(above)
+    }
+}
+
+test "installing, updating, turning off and removing" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let above = t_root("integrations-install")
+        let root = "$above/strata/providers"
+        let at = std.bytes.of_str(root)
+        let e = t_entry(t_files())
+        assert e.state(at) == Installed.No && e.t_install(root) == "" && e.state(at) == Installed.Yes { update: false, modified: false }
+        for (path, mode) in [(root.clone(), 0o700u32), ("$root/example", 0o700), ("$root/example/provider.sh", 0o600), ("$root/example/provider.json", 0o600)] {
+            let s = strata.sys.Stat.empty()
+            assert strata.sys.stat(strata.sys.AT_FDCWD, std.bytes.of_str(path), 0, mut s) == 0 && s.mode.to_u32() & 0o777 == mode
+        }
+        let found = discover(at)
+        assert found.len() == 1 && found[0].id == "example" && found[0].name == "Example Cloud" && found[0].command.len() == 2 && found[0].command[0].ends_with("/sh") && found[0].command[1] == "$root/example/provider.sh" && found[0].category == .Some(Category.Cloud) && found[0].picture("logo") is .Some(_)
+
+        t_put("$root/example/messages.json", b"{\"edited\":true}")
+        assert e.state(at) == Installed.Yes { update: false, modified: true }
+        let next = t_entry(t_files(EXAMPLE, [("strings.json", "{}")], "messages.json"))
+        assert next.state(at) == Installed.Yes { update: true, modified: true } && next.t_install(root) == "" && next.state(at) == Installed.Yes { update: false, modified: false }
+        assert strata.desktop.text_at("$root/example/messages.json") == "missing" && strata.desktop.text_at("$root/example/strings.json") == "{}"
+
+        let _ = strata.desktop.unlink(std.bytes.of_str("$root/example/catalog-install.json"))
+        assert next.state(at) == Installed.ByHand && strangers(at, [e.clone()]).is_empty()
+        let s = strangers(at, [])
+        assert s.len() == 1 && s[0].id == "example" && s[0].name == "Example Cloud" && s[0].png == .Some(t_png()) && s[0].enabled
+        // One that is off stays off.
+        assert t_enable(root, "example", false) == "" && next.t_install(root) == "" && !is_enabled(at, "example") && discover(at).is_empty() && !strangers(at, [])[0].enabled
+        assert t_enable(root, "example", false) == "" && t_enable(root, "example", true) == "" && t_enable(root, "example", true) == "" && is_enabled(at, "example") && discover(at).len() == 1
+        assert t_enable(root, "../example", false).contains("not a provider id") && t_enable(root, "other", false).contains("not installed")
+        assert t_remove(root, "example") == "" && next.state(at) == Installed.No && t_remove(root, "../example").contains("not a provider id") && t_remove(root, "example").contains("is not installed")
+
+        t_mode(root, 0o777)
+        assert e.t_install(root).contains("writable by other users")
+        t_mode(root, 0o700)
+        // What isn't an installed one: a file, and links.
+        t_put("$above/tf", b"f")
+        t_put("$above/td/provider.json", b"{\"version\":1,\"id\":\"linkdir\",\"name\":\"L\",\"command\":[\"/bin/sh\"]}")
+        t_put("$root/strayfile", b"x")
+        strata.desktop.link("$above/td", "$root/linkdir")
+        strata.desktop.link("$above/missing", "$root/dangling")
+        assert strangers(at, []).is_empty()
+        for stray in ["strayfile", "linkdir", "dangling"] { assert t_enable(root, stray, false).contains("not installed") }
+        t_put("$root/example", b"file")
+        assert e.t_install(root).contains("not a folder") && t_remove(root, "example") == ""
+        for target in ["$above/tf", "$above/td"] {
+            strata.desktop.link(target, "$root/example")
+            assert e.t_install(root).contains("symbolic link") && t_remove(root, "example") == "" && strata.desktop.kind_at(std.bytes.of_str(target)) >= 0
+        }
+        // Nor is anything written through a link in its folder.
+        assert e.t_install(root) == "" && strata.desktop.unlink(std.bytes.of_str("$root/example/provider.sh")) == 0
+        strata.desktop.link("$above/tf", "$root/example/provider.sh")
+        assert e.t_install(root).contains("symbolic link") && strata.desktop.text_at("$above/tf") == "f"
+        e.runtime = "no-such-interp-xyz"
+        assert e.t_install(root) == "no-such-interp-xyz is not installed in a system directory"
+        strata.desktop.clear(above)
+    }
+}
+
+test "an integration brings its own translations" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let e = t_entry(t_files(EXAMPLE, [("locales/en.json", r##"{"Example Cloud": "Example"}"##), ("locales/de.json", r##"{"Example Cloud": "Beispiel-Cloud"}"##), ("locales/pt-BR.json", r##"{"Example Cloud": "Nuvem"}"##)]))
+        assert e.word("de", "Example Cloud") == .Some("Beispiel-Cloud") && e.word("fr", "Example Cloud") == .Some("Example") && e.word("pt-PT", "Example Cloud") == .Some("Nuvem") && e.word("de", "other") is .None
+        assert e.name() == "Example" && e.description() == "Share links and pins for Example Cloud."
+        let long = "{\"Example Cloud\": \"${std.text.repeat("x", 300)}\"}"
+        for (json, want) in [("{", "locales/de.json"), ("[]", "locales/de.json"), ("{\"a\":1}", "locales/de.json"), (r##"{"Example Cloud": ""}"##, "the name must be"), (long, "the name must be")] {
+            assert t_why(t_files(EXAMPLE, [("locales/de.json", json.clone())])).contains(want)
+        }
+
+        let above = t_root("integrations-locales")
+        let (root, source) = ("$above/strata/providers", "$above/example")
+        let two = t_entry(t_files(EXAMPLE, [("locales/de.json", "{}"), ("locales/fr.json", "{}")]))
+        t_spread(source, two.files)
+        assert read_integration(std.bytes.of_str(source))? == two
+        assert two.t_install(root) == "" && two.state(std.bytes.of_str(root)) == Installed.Yes { update: false, modified: false }
+        let one = t_entry(t_files(EXAMPLE, [("locales/de.json", "{}")]))
+        assert one.t_install(root) == "" && strata.desktop.names_in("$root/example/locales") == ["de.json"]
+        assert t_entry(t_files()).t_install(root) == "" && strata.desktop.kind_at(std.bytes.of_str("$root/example/locales")) == -strata.sys.ENOENT
+        assert strata.desktop.remove_tree(std.bytes.of_str("$source/locales")) == 0
+        strata.desktop.link(above, "$source/locales")
+        assert t_read_why(source) == "locales is not a regular file"
+        strata.desktop.clear(above)
+    }
+}
+
+test "integrations are read from folders, whoever made these" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let above = t_root("integrations-read")
+        let at = "$above/example"
+        t_spread(at, t_files())
+        t_put("$at/README.md", b"# Example")
+        t_put("$at/.hidden", b"x")
+        t_put("$at/tests/test_provider.py", b"")
+        assert t_read_why(at) == "" && t_read_why("$at/") == ""
+        t_put("$at/provider.json", b"{}")
+        assert t_read_why(at) == "provider.json is written by Strata at install time" && strata.desktop.unlink(std.bytes.of_str("$at/provider.json")) == 0
+        t_put("$at/big.bin", std.bytes.of_str(std.text.repeat("x", MOST_FILE + 1)))
+        assert t_read_why(at) == "big.bin exceeds 1048576 bytes" && strata.desktop.unlink(std.bytes.of_str("$at/big.bin")) == 0
+
+        for skip in ["_template", ".git", "broken"] { t_put("$above/$skip/catalog.toml", b"junk") }
+        let all = integrations_in(std.bytes.of_str(above))
+        assert all.len() == 1 && all[0] == t_entry(t_files()) && integrations_in(std.bytes.of_str("$above/missing")).is_empty()
+
+        t_put("$above/outside.toml", b"secret =")
+        assert strata.desktop.unlink(std.bytes.of_str("$at/catalog.toml")) == 0
+        strata.desktop.link("$above/outside.toml", "$at/catalog.toml")
+        assert t_read_why(at) == "catalog.toml is not a regular file"
+        strata.desktop.clear(above)
+    }
+}
+
+test "what an integration needs is looked for in the system, and modules by its interpreter" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let e = t_entry(t_files())
+        e.requirements = [Requirement { command: .Some("missing-cmd") }, Requirement { command: .Some("missing-cmd"), alternatives: ["also-missing", "sh"] }]
+        let n = e.needs()
+        assert n.len() == 3 && n[0].0.label() == "sh" && n[0].1 && !n[1].1 && n[2].1
+        // The interpreter isn't named twice.
+        e.requirements.push(Requirement { command: .Some("sh"), alternatives: ["dash"] })
+        assert e.needs().len() == 3
+        if strata.desktop.trusted("python3") is .None { return }
+        e.runtime = "python3"
+        e.requirements = [Requirement { module: .Some("no_such_mod_xyz") }, Requirement { module: .Some("json") }]
+        let n = e.needs()
+        assert n.len() == 3 && n[0].1 && !n[1].1 && n[2].1
+    }
+}

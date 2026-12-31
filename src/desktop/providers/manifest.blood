@@ -1,0 +1,197 @@
+/// File providers: programs that know the state of files of a cloud or a phone, mark them, and add
+/// to their menus. How they talk is the original's docs/file-providers.md, so what was written for it
+/// works here. In this file: how they are registered, a folder each in ~/.config/strata/providers.
+namespace strata.desktop.providers
+
+/// The most files that one request is about.
+pub const MOST_PATHS: u64 = 200
+const MOST_MANIFEST: u64 = 16_384
+const MOST_ICON: u64 = 65_536
+const MANIFEST: str = "provider.json"
+/// An empty file beside the manifest that keeps a provider from being loaded.
+const DISABLED: str = "disabled"
+
+@derive(Copy, Eq)
+pub enum Category { Cloud, Devices, VersionControl, Other }
+pub const CATEGORIES: [Category; 4] = [.Cloud, .Devices, .VersionControl, .Other]
+/// As manifests spell it.
+pub fn Category.id(c: Category) -> str { match c { .Cloud => "cloud", .Devices => "devices", .VersionControl => "version-control", .Other => "other" } }
+pub fn Category.of(id: str) -> Option<Category> { for c in CATEGORIES { if c.id() == id { return .Some(c) } }; .None }
+/// The key of its name.
+pub fn Category.label(c: Category) -> str { match c { .Cloud => "Cloud", .Devices => "Devices", .VersionControl => "Version control", .Other => "Other" } }
+
+/// Artwork of a provider: a PNG of at most 256 by 256.
+@derive(Eq)
+pub struct Picture { pub id: str, pub png: Vec<u8> }
+
+@derive(Eq)
+pub struct Registration {
+    pub id: str,
+    pub name: str,
+    /// The picture that stands for the provider.
+    pub icon: Option<str> = .None,
+    pub command: Vec<str>,
+    pub icons: Vec<Picture> = [],
+    pub category: Option<Category> = .None,
+}
+pub fn Registration.picture(r: Registration, id: str) -> Option<[u8]> from { r } {
+    for p in r.icons { if p.id == id { return .Some(p.png.view_of()) } }
+    .None
+}
+
+/// ~/.config/strata/providers
+pub fn providers_folder() -> Vec<u8> needs { strata.sys.Sys } { strata.desktop.join_str(strata.desktop.config_dir(), "providers") }
+
+pub fn is_slug(s: str) -> bool {
+    let d: [u8] = s
+    !d.is_empty() && d.len() <= 64 && d.all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-')
+}
+/// Whether there is a control character in it, other than the ones in `but`.
+fn has_control(s: str, but: str = "") -> bool {
+    let d: [u8] = s
+    let fine: [u8] = but
+    for i in 0..d.len() {
+        if (d[i] < 32 && !fine.any(|c| c == d[i])) || d[i] == 127 { return true }
+        // U+0080 to U+009F
+        if d[i] == 0xc2 && i + 1 < d.len() && d[i + 1] < 0xa0 { return true }
+    }
+    false
+}
+fn is_plain(s: str, most: u64) -> bool { !s.trim().is_empty() && s.len() <= most && !has_control(s) }
+
+pub fn is_picture(d: [u8]) -> bool {
+    if d.len() < 24 || d.len() > MOST_ICON || !d.starts_with(b"\x89PNG\r\n\x1a\n") { return false }
+    let (w, h) = (big(d, 16), big(d, 20))
+    w >= 1 && w <= 256 && h >= 1 && h <= 256
+}
+priv fn big(d: [u8], at: u64) -> u32 { d[at].to_u32() << 24 | d[at + 1].to_u32() << 16 | d[at + 2].to_u32() << 8 | d[at + 3].to_u32() }
+
+/// Whether nobody but this user and root can have changed it. A link never is trusted.
+priv fn is_trusted(s: strata.sys.Stat, kind: u32) -> bool needs { strata.sys.Sys } {
+    let mode = s.mode.to_u32()
+    mode & 0o170000 == kind && (s.uid == strata.sys.Sys.getuid() || s.uid == 0) && mode & 0o022 == 0
+}
+priv fn trusted_at(path: [u8], kind: u32) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 && is_trusted(s, kind)
+}
+priv const FOLDER: u32 = 0o040000
+priv const FILE: u32 = 0o100000
+
+/// What a file has, if it is a regular one, no link, and not larger than `most`.
+fn read_most(path: [u8], most: u64, trusted: bool = false) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    // Something that isn't a file may never be opened, or never end.
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_nofollow() | strata.sys.O_NONBLOCK)
+    if fd < 0 { return .None }
+    let s = strata.sys.Stat.empty()
+    let good = strata.sys.stat_c(fd, "\0", strata.sys.AT_EMPTY_PATH, mut s) == 0 && s.mode.to_u32() & 0o170000 == FILE && s.size <= most && (!trusted || is_trusted(s, FILE))
+    let out = std.bytes.Bytes.new()
+    while good && out.len() <= most {
+        let at = out.len()
+        let more = std.num.min(std.num.max(s.size, at) - at, most - at) + 1
+        out.resize(at + more, 0)
+        let n = strata.sys.get(fd, mut out.slice_mut(at, at + more))
+        out.resize(at + std.num.max(n, 0).to_u64(), 0)
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n < 0 { good = false }
+        if n <= 0 { break }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    if good && out.len() <= most { .Some(out.view_of().to_vec()) } else { .None }
+}
+
+/// The provider in a folder, when all of it is right and nobody else can have changed it.
+pub fn load(folder: [u8]) -> Option<Registration> needs { strata.sys.Sys } {
+    if !trusted_at(folder, FOLDER) { return .None }
+    let data = read_most(strata.desktop.join_str(folder, MANIFEST), MOST_MANIFEST, true)?
+    let (r, files) = manifest_of(data) catch { std.json.Bad { .. } => return .None }
+    if last_name(folder) != r.id || r.command.is_empty() { return .None }
+    // Links of installed programs are followed; neither PATH nor a folder that is looked at matters.
+    if !r.command[0].starts_with("/") { return .None }
+    let real = strata.desktop.real_path(std.bytes.of_str(r.command[0]))
+    if real.is_empty() || !trusted_at(std.bytes.of_str(real), FILE) { return .None }
+    for f in files {
+        if !is_slug(f.0) || f.1.contains("/") || !f.1.ends_with(".png") { return .None }
+        let png = read_most(strata.desktop.join_str(folder, f.1), MOST_ICON, true)?
+        if !is_picture(png) { return .None }
+        r.icons.push(Picture { id: f.0.clone(), png })
+    }
+    .Some(r)
+}
+priv fn last_name(path: [u8]) -> str {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    std.text.from_utf8_lossy(path[from..end])
+}
+
+/// With the names of the files of its pictures.
+priv fn manifest_of(d: [u8]) -> (Registration, Vec<(str, str)>) fails { std.json.Bad } {
+    if !d.is_valid_utf8() { fail unfit() }
+    let r = Registration { id: "", name: "", command: [] }
+    let files: Vec<(str, str)> = []
+    let (name, version): (Option<str>, u64) = (.None, 0)
+    let seen: u64 = 0
+    let c = std.json.Cursor.new(d)
+    while c.next_field()? is .Some(f) {
+        let i = once(f, ["version", "id", "name", "icon", "command", "icons", "category"], mut seen)? ?? continue
+        // These may be null.
+        if (i == 2 || i == 3 || i == 6) && f.value.kind()? is .Null { continue }
+        match i {
+            0 => version = f.value.as_u64()?,
+            1 => r.id = f.value.as_str()?,
+            2 => name = .Some(f.value.as_str()?),
+            3 => r.icon = .Some(f.value.as_str()?),
+            4 => { let list = f.value; while list.next_elem()? is .Some(s) { r.command.push(s.as_str()?) } },
+            5 => { let list = f.value; while list.next_field()? is .Some(p) { let id = p.key_str()?; files.retain(|x| x.0 != id); files.push((id, p.value.as_str()?)) } },
+            _ => r.category = Category.of(f.value.as_str()?),
+        }
+    }
+    finished(d, c)?
+    if version != 1 || !is_slug(r.id) || r.command.len() > 16 || files.len() > 16 { fail unfit() }
+    if name is .Some(n) { if !is_plain(n, 64) { fail unfit() } }
+    r.name = name ?? r.id.clone()
+    if r.icon is .Some(i) { if !files.any(|x| x.0 == i) { fail unfit() } }
+    if r.command.any(|s| s.len() > 4096 || s.contains("\0")) { fail unfit() }
+    (r, files)
+}
+
+/// Which of these fields it is, `.None` for one that isn't known. One that comes twice is refused.
+fn once(f: std.json.Field, names: [str], mut seen: u64) -> Option<u64> fails { std.json.Bad } {
+    for i in 0..names.len() {
+        if !f.key_eq(names[i]) { continue }
+        if seen >> i & 1 != 0 { fail unfit() }
+        seen |= 1u64 << i
+        return .Some(i)
+    }
+    .None
+}
+fn unfit() -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: "", found: .Other } }
+/// Nothing may come after what was read.
+fn finished(d: [u8], c: std.json.Cursor) fails { std.json.Bad } {
+    for i in c.offset()..d.len() { if d[i] != ' ' && d[i] != '\n' && d[i] != '\r' && d[i] != '\t' { fail unfit() } }
+}
+
+/// The providers that are registered and on: at most eight, by their names.
+pub fn discover(root: [u8]) -> Vec<Registration> needs { strata.sys.Sys } {
+    let out: Vec<Registration> = []
+    if !trusted_at(root, FOLDER) { return out }
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, root, mut names)
+    names.truncate(64)
+    names.sort()
+    for n in names {
+        if out.len() == 8 { break }
+        let folder = strata.desktop.join_str(root, n)
+        if has_marker(folder) { continue }
+        if load(folder) is .Some(r) { out.push(r); continue }
+        let _ = strata.sys.put(2, "Strata provider ${if is_slug(n) { n } else { "invalid-id" }}: registration rejected (permissions, manifest or artwork)\n")
+    }
+    out
+}
+/// Whether something keeps the provider in this folder from being loaded.
+fn has_marker(folder: [u8]) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    strata.sys.stat(strata.sys.AT_FDCWD, strata.desktop.join_str(folder, DISABLED), 0, mut s) == 0
+}

@@ -92,12 +92,15 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
 - [>] Players start where the preview was
 - [-] Open With through the portal: only for Flatpak
-- [~] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs. Tested, but no menu or page uses them yet
-- [~] Document templates: listed, added and removed. Settings don't show them yet
-- [~] udiskie setup: changing its settings, undoing that, starting it again (`strata.desktop.udiskie`). The user's own file comes back byte for byte when nothing else changed. Differences: YAML with tags is refused; `yes`, `off` and the like count as yes and no, as udiskie itself reads them. Not in the settings or on the command line yet, and never tried with a real udiskie
-- [~] Updates: looking for them at the start and daily, three channels, release notes, the list of releases, what a package says of itself, the AUR, and installing in place with signatures, a try before and after, the old program kept, cancelling and restarting. Tested against a server and releases made here; there is no release on GitHub yet, and settings don't show it yet. **No key signs releases so far**: until `src/desktop/updates/keys.blood` has one (`tools/sign-release`), new releases are only told
+- [x] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs
+- [x] Document templates: listed, added and removed
+- [~] udiskie setup: changing its settings, undoing that, starting it again (`strata.desktop.udiskie`). The user's own file comes back byte for byte when nothing else changed. Differences: YAML with tags is refused; `yes`, `off` and the like count as yes and no, as udiskie itself reads them. Never tried with a real udiskie
+- [~] Updates: looking for them at the start and daily, three channels, release notes, the list of releases, what a package says of itself, the AUR, and installing in place with signatures, a try before and after, the old program kept, cancelling and restarting. Tested against a server and releases made here; there is no release on GitHub yet. **No key signs releases so far**: until `src/desktop/updates/keys.blood` has one (`tools/sign-release`), new releases are only told
 - [-] Updates through Omarchy's or pacman's repositories: this port isn't in them
-- [ ] File providers and integrations
+- [~] File providers: registrations and who may change them, the conversation with a provider, marks on files, rows in menus and below "Send to…", outcomes of actions, reloading. Reading what providers say was compared with the original on 200,000 made-up answers (14 differ: bytes that aren't UTF-8 in fields nobody reads are refused here). Differences: one that keeps failing rests longer each time, up to 64 s, unless the user waits for it. Tested with providers in shell; no menu or list uses them yet
+- [~] Integrations: a catalog in a folder (`STRATA_INTEGRATION_CATALOG`), installing, updating, turning off, removing, requirements, translations, the check for authors. Settings and the command line don't call them yet
+- [>] The community's integrations, which are downloaded
+- [>] The folder that the file chooser for other programs opened last (`portal/last_folder`)
 - [>] The settings of plugins and `--install-portal`; what the settings file has about plugins is kept as it is
 
 ## Languages (src/words)

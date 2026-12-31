@@ -1,0 +1,488 @@
+/// Integrations: file providers that Strata can install. A catalog is a folder with one for each,
+/// whose `catalog.toml` tells what it is and needs. The original brings none itself any more, so the
+/// catalog is empty unless `STRATA_INTEGRATION_CATALOG` names one; its community list isn't in this
+/// version. What was installed, by whomever, can be turned off and removed.
+///
+/// All of this reads and writes the disk, and `needs` starts programs: call it on a thread.
+namespace strata.desktop.providers
+
+pub const CATALOG_FILE: str = "catalog.toml"
+/// Beside an installed copy. Without it, it was put there by hand.
+const RECORD_FILE: str = "catalog-install.json"
+priv const LOCALES: str = "locales"
+/// The newest way of talking with providers that this version knows.
+const PROTOCOL: i64 = 1
+priv const MOST_FILES: u64 = 32
+const MOST_FILE: u64 = 1_048_576
+priv const MOST_LOCALES: u64 = 64
+priv const MOST_LOCALE: u64 = 65_536
+
+/// Something an integration needs: a program of the system, or a module for its interpreter.
+@derive(Eq)
+pub struct Requirement {
+    pub command: Option<str> = .None,
+    /// Any of these does as well.
+    pub alternatives: Vec<str> = [],
+    pub module: Option<str> = .None,
+    /// What it is called for `Packages`, by their ids.
+    pub packages: Vec<(str, str)> = [],
+}
+pub fn Requirement.label(r: Requirement) -> str { (r.command ?? r.module ?? "").clone() }
+/// The command that installs it.
+pub fn Requirement.advice(r: Requirement, system: Option<strata.desktop.Packages>) -> Option<str> {
+    let s = system?
+    for p in r.packages { if p.0 == s.id() { return s.command([p.1.clone()]) } }
+    .None
+}
+
+@derive(Eq)
+struct Locale { code: str, words: Vec<(str, str)> }
+
+@derive(Eq)
+pub struct Entry {
+    pub id: str,
+    pub version: Option<str> = .None,
+    /// Whether this version of Strata can use it.
+    pub supported: bool = true,
+    priv name: str = "",
+    priv description: str = "",
+    pub category: Category = .Other,
+    pub maintainer: str = "",
+    /// The interpreter, a program of the system.
+    pub runtime: str = "",
+    entry: str = "",
+    icon: Option<str> = .None,
+    icons: Vec<(str, str)> = [],
+    requirements: Vec<Requirement> = [],
+    priv locales: Vec<Locale> = [],
+    /// By their names, `locales/<language>.json` among them.
+    files: Vec<(str, Vec<u8>)> = [],
+    /// Of all the files. Another one than was installed is an update.
+    hash: str = "",
+}
+/// In the user's language, if it brings that itself.
+pub fn Entry.name(e: Entry) -> str needs { strata.sys.Sys } { e.said(e.name) }
+pub fn Entry.description(e: Entry) -> str needs { strata.sys.Sys } { e.said(e.description) }
+priv fn Entry.said(e: Entry, english: str) -> str needs { strata.sys.Sys } { (e.word(strata.words.here().language.code(), english) ?? english).clone() }
+/// Its own word for it. The two Portugueses help each other out, and then there is its English.
+fn Entry.word(e: Entry, code: str, key: str) -> Option<str> {
+    let other = match code { "pt-PT" => "pt-BR", "pt-BR" => "pt-PT", _ => code }
+    for c in [code.clone(), other.clone(), "en"] { for l in e.locales { if l.code == c { for w in l.words { if w.0 == key { return .Some(w.1.clone()) } } } } }
+    .None
+}
+/// A PNG.
+pub fn Entry.picture(e: Entry) -> Option<[u8]> from { e } {
+    let id = e.icon ?? return .None
+    for i in e.icons { if i.0 == id { for f in 0..e.files.len() { if e.files[f].0 == i.1 { return .Some(e.files[f].1.view_of()) } } } }
+    .None
+}
+/// All it needs, with its interpreter first.
+fn Entry.needed(e: Entry) -> Vec<Requirement> {
+    let out: Vec<Requirement> = []
+    if !e.requirements.any(|r| r.command == .Some(e.runtime.clone())) { out.push(Requirement { command: .Some(e.runtime.clone()) }) }
+    out.append_cloned(e.requirements)
+    out
+}
+
+/// The name of a file or program, and nothing that leads elsewhere.
+priv fn is_name(s: str) -> bool {
+    let d: [u8] = s
+    !d.is_empty() && d.len() <= 64 && d[0] != '.' && d.all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '+' || c == '-')
+}
+/// The language of `locales/<language>.json`.
+priv fn locale_of(name: str) -> Option<str> {
+    if !name.starts_with("locales/") || !name.ends_with(".json") || name.len() < 14 { return .None }
+    let code = name[8..name.len() - 5].clone()
+    if code.len() > 16 { return .None }
+    for part in code.split("-") {
+        let d: [u8] = part
+        if d.is_empty() || !d.all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) { return .None }
+    }
+    .Some(code)
+}
+priv fn refuse(why: str) fails { strata.desktop.Refused } { fail strata.desktop.Refused { why: why.clone() } }
+/// A name in a complaint, on one line.
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// What the files of an integration are, when everything about them is right. The complaints are for
+/// those who make integrations, and in English as in the original.
+fn entry_of(id: str, move files: Vec<(str, Vec<u8>)>) -> Entry fails { strata.desktop.Refused } {
+    if !is_slug(id) { refuse("directory name must be a slug")? }
+    files.sort_by(|a, b| a.0.cmp(b.0))
+    let e = Entry { id: id.clone() }
+    for f in files {
+        let code = locale_of(f.0) ?? continue
+        if f.1.len() > MOST_LOCALE { refuse("${f.0}: exceeds $MOST_LOCALE bytes")? }
+        e.locales.push(Locale { code, words: words_of(f.1) catch { std.json.Bad { .. } => fail strata.desktop.Refused { why: "${f.0}: not a JSON object of texts" } } })
+    }
+    if e.locales.len() > MOST_LOCALES { refuse("at most $MOST_LOCALES files in $LOCALES")? }
+    if files.len() - e.locales.len() > MOST_FILES { refuse("at most $MOST_FILES files")? }
+    let at: Option<u64> = .None
+    for i in 0..files.len() {
+        let name = files[i].0.clone()
+        if !is_name(name) && locale_of(name) is .None { refuse("invalid filename ${quoted(name)}")? }
+        if name == MANIFEST || name == RECORD_FILE || name == DISABLED { refuse("$name is written by Strata at install time")? }
+        if files[i].1.len() > MOST_FILE { refuse("$name exceeds $MOST_FILE bytes")? }
+        if name == CATALOG_FILE { at = .Some(i) }
+    }
+    let i = at ?? fail strata.desktop.Refused { why: "$CATALOG_FILE is missing" }
+    if !files[i].1.view_of().is_valid_utf8() { refuse("$CATALOG_FILE is not UTF-8")? }
+    let t = strata.desktop.toml.parse(std.text.from_utf8_lossy(files[i].1)) catch { bad => fail strata.desktop.Refused { why: "$CATALOG_FILE: ${bad.text()}" } }
+    e.fill(t, files)?
+    e.hash = hash_of(files)
+    e.files = files
+    e
+}
+priv fn words_of(d: [u8]) -> Vec<(str, str)> fails { std.json.Bad } {
+    if !d.is_valid_utf8() { fail unfit() }
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(d)
+    while c.next_field()? is .Some(f) { out.push((f.key_str()?, f.value.as_str()?)) }
+    finished(d, c)?
+    out
+}
+
+priv const KEYS: [str; 14] = ["schema_version", "id", "version", "protocol", "min_strata", "name", "description", "category", "maintainer", "runtime", "entry", "icon", "icons", "requirements"]
+priv fn Entry.fill(mut e: Entry, t: strata.desktop.toml.Table, files: Vec<(str, Vec<u8>)>) fails { strata.desktop.Refused } {
+    let schema = whole(t, "schema_version", .None)?
+    let id = text(t, "id")?
+    let protocol = whole(t, "protocol", .Some(1))?
+    e.version = maybe(t, "version")?
+    let least = maybe(t, "min_strata")?
+    e.name = text(t, "name")?
+    e.description = text(t, "description")?
+    let category = text(t, "category")?
+    e.category = Category.of(category) ?? fail wrong("unknown variant `$category`, expected one of `cloud`, `devices`, `version-control`, `other`")
+    e.maintainer = text(t, "maintainer")?
+    e.runtime = text(t, "runtime")?
+    e.entry = text(t, "entry")?
+    e.icon = maybe(t, "icon")?
+    e.icons = pairs(t, "icons")?
+    if schema != 1 { refuse("unsupported schema_version $schema")? }
+    if id != e.id { refuse("id ${quoted(id)} does not match the directory")? }
+    if protocol == 0 { refuse("protocol starts at 1")? }
+    let _ = version_of("version", e.version)?
+    e.supported = is_supported(protocol, version_of("min_strata", least)?, strata.desktop.updates.Version.parse(strata.VERSION))
+    // One for a newer Strata may have keys that this one has never heard of.
+    if e.supported { for k in t.keys { if !KEYS.any(|x| x == k) { fail wrong("unknown field `$k`") } } }
+    if !is_plain(e.name, 64) { refuse("name must be plain text of at most 64 bytes")? }
+    if !is_plain(e.description, 400) { refuse("description must be plain text of at most 400 bytes")? }
+    for l in e.locales {
+        for (key, english, most) in [("name", e.name.clone(), 256u64), ("description", e.description.clone(), 1600u64)] {
+            if e.word(l.code, english) is .Some(w) { if !is_plain(w, most) { refuse("$LOCALES/${l.code}.json: the $key must be plain text of at most $most bytes")? } }
+        }
+    }
+    if e.maintainer.len() > 39 || !is_slug(e.maintainer) { refuse("maintainer must be a GitHub username")? }
+    if !is_name(e.runtime) { refuse("runtime must be an interpreter basename")? }
+    if !files.any(|f| f.0 == e.entry) { refuse("entry ${quoted(e.entry)} is not among the files")? }
+    if e.icons.len() > 16 { refuse("at most 16 icons")? }
+    for i in e.icons {
+        if !is_slug(i.0) || !i.1.ends_with(".png") || !files.any(|f| f.0 == i.1 && is_picture(f.1)) { refuse("icon ${quoted(i.0)} must name a bundled PNG of at most 256×256")? }
+    }
+    if e.icon is .Some(i) { if !e.icons.any(|x| x.0 == i) { refuse("icon ${quoted(i)} is not declared")? } }
+    if t.get("requirements") is .Some(v) {
+        let .List(list) = v else { fail wrong("invalid type for key `requirements`, expected a sequence") }
+        for x in list {
+            let .Table(r) = x else { fail wrong("invalid type for key `requirements`, expected a table") }
+            e.requirements.push(requirement_of(r)?)
+        }
+    }
+    if e.requirements.len() > 8 { refuse("at most 8 requirements")? }
+    for r in e.requirements { r.check()? }
+}
+priv fn wrong(what: str) -> strata.desktop.Refused { strata.desktop.Refused { why: "$CATALOG_FILE: $what" } }
+priv fn text(t: strata.desktop.toml.Table, key: str) -> str fails { strata.desktop.Refused } { maybe(t, key)? ?? fail wrong("missing field `$key`") }
+priv fn maybe(t: strata.desktop.toml.Table, key: str) -> Option<str> fails { strata.desktop.Refused } {
+    if !t.has(key) { return .None }
+    .Some(t.str_of(key) ?? fail wrong("invalid type for key `$key`, expected a string"))
+}
+priv fn whole(t: strata.desktop.toml.Table, key: str, otherwise: Option<i64>) -> i64 fails { strata.desktop.Refused } {
+    if !t.has(key) { return otherwise ?? fail wrong("missing field `$key`") }
+    let n = t.int_of(key) ?? fail wrong("invalid type for key `$key`, expected u32")
+    if n < 0 || n > 4_294_967_295 { fail wrong("invalid value for key `$key`, expected u32") }
+    n
+}
+priv fn pairs(t: strata.desktop.toml.Table, key: str) -> Vec<(str, str)> fails { strata.desktop.Refused } {
+    let out: Vec<(str, str)> = []
+    if !t.has(key) { return out }
+    let all = t.table_of(key) ?? fail wrong("invalid type for key `$key`, expected a map")
+    for k in all.keys { out.push((k.clone(), text(all, k)?)) }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    out
+}
+priv fn requirement_of(t: strata.desktop.toml.Table) -> Requirement fails { strata.desktop.Refused } {
+    for k in t.keys { if k != "command" && k != "alternatives" && k != "module" && k != "packages" { fail wrong("unknown field `$k`, expected one of `command`, `alternatives`, `module`, `packages`") } }
+    let alternatives: Vec<str> = if t.has("alternatives") { t.strs_of("alternatives") ?? fail wrong("invalid type for key `alternatives`, expected a sequence of strings") } else { [] }
+    Requirement { command: maybe(t, "command")?, alternatives, module: maybe(t, "module")?, packages: pairs(t, "packages")? }
+}
+priv fn Requirement.check(r: Requirement) fails { strata.desktop.Refused } {
+    let fine = if r.command is .Some(c) { r.module is .None && is_name(c) } else { r.module is .Some(_) }
+    if !fine { refuse("each requirement names exactly one command or module")? }
+    if r.module is .Some(m) {
+        let d: [u8] = m
+        if d.is_empty() || d.len() > 64 || (d[0] >= '0' && d[0] <= '9') || !d.all(|c| (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { refuse("module must be a top-level module name")? }
+        if !r.alternatives.is_empty() { refuse("alternatives belong to a command requirement")? }
+    }
+    if r.alternatives.len() > 4 || !r.alternatives.all(|a| is_name(a)) { refuse("at most 4 alternatives, each an executable basename")? }
+    for p in r.packages {
+        if !["pacman", "apt", "dnf", "zypper"].any(|x| x == p.0) { refuse("unknown package manager ${quoted(p.0)}")? }
+        if strata.desktop.Packages.Pacman.command([p.1.clone()]) is .None { refuse("invalid package name ${quoted(p.1)}")? }
+    }
+}
+/// Releases only, and as they are written.
+priv fn version_of(key: str, s: Option<str>) -> Option<strata.desktop.updates.Version> fails { strata.desktop.Refused } {
+    let t = s ?? return .None
+    if strata.desktop.updates.Version.parse(t) is .Some(v) { if v.kind != strata.desktop.updates.Kind.Nightly && v.text() == t { return .Some(v) } }
+    fail strata.desktop.Refused { why: "$key must be MAJOR.MINOR.PATCH, optionally with -alpha.N, -beta.N or -rc.N" }
+}
+fn is_supported(protocol: i64, least: Option<strata.desktop.updates.Version>, own: Option<strata.desktop.updates.Version>) -> bool {
+    if protocol > PROTOCOL { return false }
+    let need = least ?? return true
+    let have = own ?? return true
+    !need.is_after(have)
+}
+
+priv fn hash_of(files: Vec<(str, Vec<u8>)>) -> str {
+    let h = std.crypto.Sha256.new()
+    for f in files {
+        h.update(std.bytes.of_str(f.0))
+        let size: [u8; 9] = [0; 9]
+        for i in 0..8 { size[i + 1] = (f.1.len() >> (56 - i * 8) & 255).to_u8() }
+        h.update(size)
+        h.update(f.1)
+    }
+    strata.desktop.updates.hex(h.finish())
+}
+priv fn sum_of(d: [u8]) -> str { strata.desktop.updates.hex(std.crypto.sha256(d)) }
+
+/// The integration in a folder that has its id for a name. READMEs, hidden files and folders such as
+/// `tests/` are left out. It may be anybody's: a link is a mistake and isn't followed out of the
+/// folder, and of a file no more is read than shows that it is too large.
+pub fn read_integration(folder: [u8]) -> Entry needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let id = last_name(folder)
+    if !std.bytes.of_str(id).view_of().is_valid_utf8() || id.contains("\u{fffd}") { refuse("directory name is not UTF-8")? }
+    let files: Vec<(str, Vec<u8>)> = []
+    gather(folder, "", mut files)?
+    let locales = strata.desktop.join_str(folder, LOCALES)
+    let kind = strata.desktop.kind_at(locales)
+    if kind == strata.desktop.IS_FOLDER { gather(locales, "$LOCALES/", mut files)? }
+    else if kind != -strata.sys.ENOENT { refuse(if kind < 0 { "$LOCALES: ${strata.words.error(-kind)}" } else { "$LOCALES is not a directory" })? }
+    entry_of(id, files)?
+}
+priv fn gather(folder: [u8], before: str, mut files: Vec<(str, Vec<u8>)>) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let names: Vec<str> = []
+    if !strata.sys.list_dir(strata.sys.AT_FDCWD, folder, mut names) { refuse(strata.words.error(strata.sys.EACCES))? }
+    names.sort()
+    for n in names {
+        // One that isn't UTF-8 is passed over.
+        if n.starts_with(".") || n == "README.md" || n.contains("\u{fffd}") { continue }
+        let path = strata.desktop.join_str(folder, n)
+        let kind = strata.desktop.kind_at(path)
+        let name = "$before$n"
+        if kind == strata.desktop.IS_FOLDER { continue }
+        if kind < 0 { refuse("$name: ${strata.words.error(-kind)}")? }
+        if kind != strata.desktop.IS_FILE { refuse("$name is not a regular file")? }
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0 && s.size > MOST_FILE { refuse("$name exceeds $MOST_FILE bytes")? }
+        files.push((name, read_most(path, MOST_FILE) ?? fail strata.desktop.Refused { why: "$before$n: ${strata.words.error(strata.sys.EACCES)}" }))
+    }
+}
+
+/// The integrations of a folder of them. One that isn't right is left out, with a complaint.
+pub fn integrations_in(root: [u8]) -> Vec<Entry> needs { strata.sys.Sys } {
+    let out: Vec<Entry> = []
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, root, mut names)
+    names.sort()
+    for n in names {
+        if n.starts_with(".") || n.starts_with("_") { continue }
+        let folder = strata.desktop.join_str(root, n)
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, folder, 0, mut s) != 0 || s.mode.to_u32() & 0o170000 != 0o040000 { continue }
+        out.push(read_integration(folder) catch { strata.desktop.Refused { why } => {
+            let _ = strata.sys.put(2, "Strata integration ${strata.desktop.shown(folder)}: $why\n")
+            continue
+        } })
+    }
+    out
+}
+pub fn catalog() -> Vec<Entry> needs { strata.sys.Sys } {
+    let from = strata.sys.env_bytes("STRATA_INTEGRATION_CATALOG")
+    if from.is_empty() { [] } else { integrations_in(from) }
+}
+
+// ---- what is installed
+
+@derive(Copy, Eq)
+pub enum Installed { No, Yes { update: bool, modified: bool }, ByHand }
+
+/// What was written when it was installed. What this version doesn't use is of the original's
+/// community list.
+struct Record { version: u64 = 0, catalog: str = "", files: Vec<(str, str)> = [] }
+priv fn record_of(d: [u8]) -> Record fails { std.json.Bad } {
+    if !d.is_valid_utf8() { fail unfit() }
+    let r = Record {}
+    let seen: u64 = 0
+    let c = std.json.Cursor.new(d)
+    while c.next_field()? is .Some(f) {
+        match once(f, ["version", "catalog", "files"], mut seen)? ?? continue {
+            0 => r.version = f.value.as_u64()?,
+            1 => r.catalog = f.value.as_str()?,
+            _ => { let all = f.value; while all.next_field()? is .Some(x) { r.files.push((x.key_str()?, x.value.as_str()?)) } },
+        }
+    }
+    finished(d, c)?
+    if seen != 7 { fail unfit() }
+    r
+}
+fn read_record(folder: [u8]) -> Option<Record> needs { strata.sys.Sys } {
+    let d = read_most(strata.desktop.join_str(folder, RECORD_FILE), MOST_FILE)?
+    .Some(record_of(d) catch { std.json.Bad { .. } => return .None })
+}
+priv fn is_folder(path: [u8]) -> bool needs { strata.sys.Sys } { strata.desktop.kind_at(path) == strata.desktop.IS_FOLDER }
+
+pub fn Entry.state(e: Entry, root: [u8]) -> Installed needs { strata.sys.Sys } {
+    let folder = strata.desktop.join_str(root, e.id)
+    if !is_folder(folder) { return .No }
+    let r = read_record(folder) ?? return .ByHand
+    if r.version != 1 { return .ByHand }
+    let modified = r.files.any(|f| {
+        // Such a name was never written here.
+        if f.0 != MANIFEST && !is_name(f.0) && locale_of(f.0) is .None { return true }
+        let d = read_most(strata.desktop.join_str(folder, f.0), MOST_FILE) ?? return true
+        sum_of(d) != f.1
+    })
+    .Yes { update: e.supported && r.catalog != e.hash, modified }
+}
+pub fn is_enabled(root: [u8], id: str) -> bool needs { strata.sys.Sys } { !has_marker(strata.desktop.join_str(root, id)) }
+/// Turns an installed one on or off. `Providers.reload` makes it count.
+pub fn set_enabled(root: [u8], id: str, on: bool) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if !is_slug(id) { refuse("$id: not a provider id")? }
+    let folder = strata.desktop.join_str(root, id)
+    if !is_folder(folder) { refuse("$id: not installed")? }
+    let marker = strata.desktop.join_str(folder, DISABLED)
+    if !on { write_own(marker, b"")?; return }
+    let error = strata.desktop.unlink(marker)
+    if error != 0 && error != strata.sys.ENOENT { refuse("${strata.desktop.shown(marker)}: ${strata.words.error(error)}")? }
+}
+
+/// One that no catalog has.
+@derive(Eq)
+pub struct Stranger { pub id: str, pub name: str, pub png: Option<Vec<u8>> = .None, pub enabled: bool = true }
+pub fn strangers(root: [u8], catalog: Vec<Entry>) -> Vec<Stranger> needs { strata.sys.Sys } {
+    let out: Vec<Stranger> = []
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, root, mut names)
+    names.sort()
+    for n in names {
+        let folder = strata.desktop.join_str(root, n)
+        if !is_slug(n) || catalog.any(|e| e.id == n) || !is_folder(folder) { continue }
+        let one = Stranger { id: n.clone(), name: n.clone(), enabled: !has_marker(folder) }
+        if load(folder) is .Some(r) {
+            one.name = r.name.clone()
+            if r.icon is .Some(i) { if r.picture(i) is .Some(d) { one.png = .Some(d.to_vec()) } }
+        } else if read_most(strata.desktop.join_str(folder, MANIFEST), MOST_FILE) is .Some(d) {
+            // It isn't used as it is, but may have a name.
+            let said = std.json.Cursor.new(d).opt_str("name") catch { std.json.Bad { .. } => .None }
+            if said is .Some(s) { if d.view_of().is_valid_utf8() && is_plain(s, 64) { one.name = s } }
+        }
+        out.push(one)
+    }
+    out
+}
+
+/// Writes a file that only the user can read or change, whole or not at all.
+priv fn write_own(path: [u8], d: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if strata.desktop.kind_at(path) == IS_LINK { refuse("${strata.desktop.shown(path)} is a symbolic link")? }
+    let _ = strata.desktop.write_file(path, d, .Refuse, .None, 0o600) catch { strata.desktop.Refused { why } => fail strata.desktop.Refused { why: "${strata.desktop.shown(path)}: $why" } }
+}
+priv const IS_LINK: i32 = 0o120000
+/// Makes a folder for providers, or makes sure that one is fit for them.
+priv fn own(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let name = strata.desktop.shown(path)
+    let kind = strata.desktop.kind_at(path)
+    if kind == IS_LINK { refuse("$name is a symbolic link")? }
+    if kind >= 0 && kind != strata.desktop.IS_FOLDER { refuse("$name is not a folder")? }
+    if kind < 0 {
+        let error = strata.desktop.new_folder(path)
+        if error != 0 { refuse("$name: ${strata.words.error(error)}")? }
+        return
+    }
+    let s = strata.sys.Stat.empty()
+    let _ = strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+    if s.mode.to_u32() & 0o022 != 0 { refuse("$name is writable by other users, so Strata will not load providers from it")? }
+}
+
+/// Installs it or brings an installed one up to date; one that is turned off stays off. Answers its folder.
+pub fn Entry.install(e: Entry, root: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if !e.supported { refuse("${e.id} needs a newer version of Strata")? }
+    let program = strata.desktop.trusted(e.runtime) ?? fail strata.desktop.Refused { why: "${e.runtime} is not installed in a system directory" }
+    let above = strata.desktop.parent(root)
+    if !is_folder(above) { strata.desktop.make_folders(above) }
+    own(root)?
+    let folder = strata.desktop.join_str(root, e.id)
+    own(folder)?
+    let before = if read_record(folder) is .Some(r) { r.files.clone() } else { [] }
+    let locales = strata.desktop.join_str(folder, LOCALES)
+    if !e.locales.is_empty() { own(locales)? }
+    let written: Vec<(str, str)> = []
+    for f in e.files { write_own(strata.desktop.join_str(folder, f.0), f.1)?; written.push((f.0.clone(), sum_of(f.1))) }
+    let manifest = std.bytes.of_str(e.manifest(program, strata.desktop.join_str(folder, e.entry)))
+    write_own(strata.desktop.join_str(folder, MANIFEST), manifest)?
+    written.push((MANIFEST, sum_of(manifest)))
+    written.sort_by(|a, b| a.0.cmp(b.0))
+    let list: Vec<str> = []
+    for w in written { list.push("    ${quoted(w.0)}: ${quoted(w.1)}") }
+    write_own(strata.desktop.join_str(folder, RECORD_FILE), std.bytes.of_str("{\n  \"version\": 1,\n  \"catalog\": ${quoted(e.hash)},\n  \"files\": {\n${std.text.join(list, ",\n")}\n  }\n}"))?
+    // What the last version had and this one hasn't.
+    for f in before {
+        if (is_name(f.0) || locale_of(f.0) is .Some(_)) && !written.any(|w| w.0 == f.0) { let _ = strata.desktop.unlink(strata.desktop.join_str(folder, f.0)) }
+    }
+    if e.locales.is_empty() { let _ = strata.desktop.remove_folder(locales) }
+    folder
+}
+priv fn Entry.manifest(e: Entry, program: [u8], script: [u8]) -> str {
+    let icons: Vec<str> = []
+    for i in e.icons { icons.push("${quoted(i.0)}: ${quoted(i.1)}") }
+    let icon = if e.icon is .Some(i) { quoted(i) } else { "null" }
+    "{\n  \"version\": 1,\n  \"id\": ${quoted(e.id)},\n  \"name\": ${quoted(e.name)},\n  \"category\": ${quoted(e.category.id())},\n  \"command\": [${quoted(strata.desktop.shown(program))}, ${quoted(strata.desktop.shown(script))}],\n  \"icon\": $icon,\n  \"icons\": {${std.text.join(icons, ", ")}}\n}"
+}
+
+/// Deletes an installed one, whoever installed it.
+pub fn remove(root: [u8], id: str) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if !is_slug(id) { refuse("${quoted(id)} is not a provider id")? }
+    let folder = strata.desktop.join_str(root, id)
+    let kind = strata.desktop.kind_at(folder)
+    if kind < 0 { refuse("${strata.desktop.shown(folder)} is not installed")? }
+    let error = if kind == strata.desktop.IS_FOLDER { strata.desktop.remove_tree(folder) } else { strata.desktop.unlink(folder) }
+    if error != 0 { refuse("${strata.desktop.shown(folder)}: ${strata.words.error(error)}")? }
+}
+
+/// What an integration needs, and whether it is there. Asks its interpreter for modules, which may take
+/// up to five seconds for each.
+pub fn Entry.needs(e: Entry) -> Vec<(Requirement, bool)> needs { strata.sys.Sys } {
+    let program = strata.desktop.trusted(e.runtime)
+    let out: Vec<(Requirement, bool)> = []
+    for r in e.needed() {
+        let there = false
+        if r.command is .Some(c) { there = strata.desktop.trusted(c) is .Some(_) || r.alternatives.any(|a| strata.desktop.trusted(a) is .Some(_)) }
+        else if r.module is .Some(m) { if program is .Some(p) {
+            let look = b"import importlib.util, sys\nsys.exit(0 if importlib.util.find_spec(sys.argv[1]) else 1)"
+            there = strata.desktop.answer_of([p.clone(), b"-I".to_vec(), b"-c".to_vec(), look.to_vec(), std.bytes.of_str(m)]) is .Some(_)
+        } }
+        out.push((r.clone(), there))
+    }
+    out
+}
+
+/// What the settings show: those of the catalog, those that came in another way, and what this system
+/// installs packages with.
+pub struct Shelf { pub entries: Vec<(Entry, Installed, bool)>, pub strangers: Vec<Stranger>, pub system: Option<strata.desktop.Packages> }
+/// The third of an entry is whether it is on.
+pub fn Shelf.read(root: [u8]) -> Shelf needs { strata.sys.Sys } {
+    let all = catalog()
+    let others = strangers(root, all)
+    let entries: Vec<(Entry, Installed, bool)> = []
+    for e in all { entries.push((e.clone(), e.state(root), is_enabled(root, e.id))) }
+    Shelf { entries, strangers: others, system: strata.desktop.Packages.here() }
+}
