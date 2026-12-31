@@ -1,0 +1,102 @@
+namespace strata.preview.doc
+
+test "what counts as text" {
+    assert looks_like_text("plain") && looks_like_text("") && looks_like_text([0xff, 0xfe, 'a', 0])
+    assert !looks_like_text(['a', 0, 'b']) && looks_like_text(['a', 0xe2, 0x98])
+    let old: Vec<u8> = ['c', 'a', 'f', 0xe9, ' ']
+    for _ in 0..40 { old.push('x') }
+    assert looks_like_text(old)
+    assert !looks_like_text([0x89, 1, 2, 3, 0xff, 0xfd])
+    assert encoding_of(old) is .Windows && encoding_of("café") is .Utf8 && encoding_of([0xfe, 0xff]) is .BigWide
+    assert encoding_of(['a', 0xc3]) is .Utf8
+}
+
+test "texts in several encodings" {
+    let d = text([0xff, 0xfe, 'h', 0, 'i', 0, 0x3d, 0xd8, 0x00, 0xde, '\n', 0, 'x', 0], 0, 14, "a.txt", [])
+    expect(std.text.from_utf8_lossy(d.text), "hi😀\nx")
+    assert d.lines.len() == 2 && d.language.is_empty() && !d.clipped && d.runs.len() == 0
+    let d = text(['c', 'a', 'f', 0xe9, ' ', 0x80], 0, 6, "a.txt", [])
+    expect(std.text.from_utf8_lossy(d.text), "café €")
+    let d = text(['a', 0, 'b'], 0, 3, "a", [])
+    expect(std.text.from_utf8_lossy(d.text), "a\u{fffd}b")
+    let d = text("\u{feff}x", 0, 4, "a", [])
+    assert d.text.len() == 1 && d.from == 3
+}
+
+test "windows of a long text" {
+    let all = std.bytes.of_str("first\nsecond\nthird\nfourth\n")
+    let d = text(all[0..10], 0, all.len(), "a.txt", [])
+    expect(std.text.from_utf8_lossy(d.text), "first\n")
+    assert d.clipped && d.from == 0 && d.to == 6
+    let d = text(all[3..22], 3, all.len(), "a.txt", all[0..8])
+    expect(std.text.from_utf8_lossy(d.text), "second\nthird\n")
+    assert d.from == 6 && d.to == 19
+    // One long line: whole characters.
+    let long = std.bytes.of_str("aéééé")
+    let d = text(long[2..8], 2, long.len(), "a.txt", long[0..4])
+    expect(std.text.from_utf8_lossy(d.text), "éé")
+    assert window_of(5_000_001, 9_000_000).0 == 5_000_000 && window_of(8_999_000, 9_000_000).1 == 1000
+}
+
+/// What a tail shows of a file, given its content at each step.
+struct Watched { t: Tail, content: Vec<u8>, inode: u64 = 1 }
+priv fn Watched.poll(mut w: Watched) -> str {
+    match w.t.step(w.content.len(), 1, w.inode) {
+        .Unchanged => "=",
+        .Append { from, len } => "+".concat(std.text.from_utf8_lossy(w.t.more(w.content[from..from + len]))),
+        .Restart { from, len } => match try w.t.restart(w.content[0..std.num.min(2, w.content.len())], from, w.content[from..from + len], 1, w.inode) {
+            .Ok(d) => (if d.clipped { "~" } else { "" }).concat(std.text.from_utf8_lossy(d.text)),
+            .Err(r) => "! ".concat(r.why),
+        },
+    }
+}
+
+test "following a log" {
+    assert is_log("build.log") && is_log("SERVICE.LOG") && !is_log("app.log.1") && !is_log("log") && !is_log("notes.txt")
+    let w = Watched { t: Tail.new(12), content: std.bytes.of_str("first line\nsecond\nthird\n") }
+    expect(w.poll(), "~third\n")
+    expect(w.poll(), "=")
+    w.content.push_bytes("fourth\n")
+    expect(w.poll(), "+fourth\n")
+    let x = Watched { t: Tail.new(5), content: w.content.clone() }
+    expect(x.poll(), "~urth\n")
+    let x = Watched { t: Tail.new(1024), content: w.content.clone() }
+    expect(x.poll(), "first line\nsecond\nthird\nfourth\n")
+
+    // A character in several pieces.
+    let u = Watched { t: Tail.new(1024), content: [] }
+    expect(u.poll(), "")
+    u.content.push_bytes(['a', 0xe2])
+    expect(u.poll(), "+a")
+    u.content.push(0x98)
+    expect(u.poll(), "+")
+    u.content.push(0x83)
+    expect(u.poll(), "+☃")
+
+    // Cut, replaced, and grown by more than a window.
+    let r = Watched { t: Tail.new(16), content: std.bytes.of_str("old one\nold two\n") }
+    let _ = r.poll()
+    r.content = std.bytes.of_str("new\n")
+    expect(r.poll(), "new\n")
+    r.content = std.bytes.of_str("rotated\n")
+    r.inode = 2
+    expect(r.poll(), "rotated\n")
+    r.content.push_bytes("0123456789\nabcdefghij\nlast\n")
+    expect(r.poll(), "~last\n")
+    let v = Watched { t: Tail.new(4), content: [0xff, 0xfe, 'a', 0, 'b', 0] }
+    expect(v.poll(), "! UTF-16 logs are not followed")
+}
+
+test "a followed log keeps its colours and its limit" {
+    let t = Tail.new(1024)
+    let d = t.restart("20", 0, "2024 ERROR one\n2024 INFO tw", 1, 1)?
+    assert d.lines.len() == 2
+    assert d.follow("o\n2024 WARN three\n", 1024) == 0
+    let whole = text("2024 ERROR one\n2024 INFO two\n2024 WARN three\n", 0, 45, "x.log", [])
+    assert d.text == whole.text && d.lines == whole.lines && d.runs.len() == whole.runs.len()
+    for i in 0..d.runs.len() { assert d.runs[i].at == whole.runs[i].at && d.runs[i].len == whole.runs[i].len && d.runs[i].tone == whole.runs[i].tone }
+    let gone: u64 = 0
+    for _ in 0..100 { gone += d.follow("2024 INFO more\n", 200) }
+    assert d.text.len() <= 200 && gone + d.lines.len() == 104 && d.clipped
+    assert d.runs[0].at == 0 && d.lines[1] == 15
+}

@@ -1,0 +1,1065 @@
+/// Goes through a source text once and tells what its pieces are.
+namespace strata.preview.doc.code
+
+/// A line longer than this is left plain: it is data, or a program made small.
+const LONG_LINE: u64 = 16 * 1024
+
+/// The words of a language, found by their hash.
+struct Words { slots: Vec<u16>, text: str, any_case: bool }
+
+@overflow(wrap)
+priv fn hash(w: [u8], any_case: bool) -> u64 {
+    let h: u32 = 0x811c9dc5
+    for b in w { h = (h ^ (if any_case { strata.preview.doc.lower(b) } else { b }).to_u32()) * 0x01000193 }
+    (h ^ h >> 15).to_u64()
+}
+
+/// `text` is the words, a '|' and the names of types.
+priv fn Words.new(l: Language) -> Words {
+    let any_case = l.flags & ANY_CASE != 0
+    let text = l.words.concat("|").concat(l.types)
+    let w = Words { slots: Vec.filled(1024, 0), text, any_case }
+    let d: [u8] = w.text
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ' ')
+        if end > at && d[at] != '|' {
+            let slot = hash(d[at..end], any_case) & 1023
+            while w.slots[slot] != 0 { slot = slot + 1 & 1023 }
+            w.slots[slot] = (at + 1).to_u16()
+        }
+        at = end + 1
+    }
+    w
+}
+
+priv fn Words.find(w: Words, word: [u8]) -> strata.preview.doc.Tone {
+    let d: [u8] = w.text
+    let slot = hash(word, w.any_case) & 1023
+    while w.slots[slot] != 0 {
+        let at = w.slots[slot].to_u64() - 1
+        if at + word.len() < d.len() && d[at + word.len()] == ' ' {
+            let same = true
+            for i in 0..word.len() {
+                let b = if w.any_case { strata.preview.doc.lower(word[i]) } else { word[i] }
+                let c = if w.any_case { strata.preview.doc.lower(d[at + i]) } else { d[at + i] }
+                if b != c { same = false; break }
+            }
+            if same { return if at < std.bytes.find_byte(d, 0, d.len(), '|') { .Keyword } else { .Type } }
+        }
+        slot = slot + 1 & 1023
+    }
+    .Plain
+}
+
+/// Where the pieces go: runs of a text that begins at `base` in the document.
+pub struct Pen { pub out: Vec<strata.preview.doc.Run> = [], pub base: u32 = 0 }
+
+priv fn Pen.put(mut p: Pen, from: u64, to: u64, tone: strata.preview.doc.Tone) {
+    if to <= from || tone is .Plain { return }
+    let at = p.base + from.to_u32()
+    let n = p.out.len()
+    if n > 0 && p.out[n - 1].tone == tone && p.out[n - 1].at + p.out[n - 1].len == at {
+        p.out[n - 1].len += (to - from).to_u32()
+        return
+    }
+    p.out.push(strata.preview.doc.Run { at, len: (to - from).to_u32(), tone })
+}
+
+@inline
+priv fn alpha(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b >= 0x80 }
+@inline
+priv fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+@inline
+priv fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+@inline
+priv fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+
+/// Whether a word is in a list with a space before and after each.
+priv fn one_of(w: [u8], list: str) -> bool {
+    let l: [u8] = list
+    if w.len() == 0 { return false }
+    let at = std.bytes.find(l, 0, l.len(), w)
+    while at < l.len() {
+        if l[at - 1] == ' ' && l[at + w.len()] == ' ' { return true }
+        at = std.bytes.find(l, at + 1, l.len(), w)
+    }
+    false
+}
+priv fn at_text(d: [u8], at: u64, t: [u8]) -> bool { t.len() > 0 && at + t.len() <= d.len() && d[at] == t[0] && d[at..at + t.len()] == t }
+priv fn line_end(d: [u8], at: u64, end: u64) -> u64 { std.bytes.find_byte(d, at, end, '\n') }
+
+/// Colours `d` from `from` to `to`.
+pub fn color(d: [u8], language: str, mut p: Pen) {
+    let l = find(language)
+    if l == NOTHING { return }
+    region_color(d, 0, d.len(), LANGUAGES[l], 0, mut p)
+}
+
+/// `deep` counts languages within languages.
+priv fn region_color(d: [u8], from: u64, to: u64, l: Language, deep: u32, mut p: Pen) {
+    if deep > 3 { return }
+    match l.manner {
+        .Words => words(d, from, to, l, mut p),
+        .Markup | .Template => markup(d, from, to, l, deep, mut p),
+        .Css => css(d, from, to, l, mut p),
+        .Json => json(d, from, to, mut p),
+        .Yaml => yaml(d, from, to, mut p),
+        .Ini => ini(d, from, to, l, mut p),
+        .Markdown => markdown(d, from, to, deep, mut p),
+        .Diff => diff(d, from, to, mut p),
+        .Tex => tex(d, from, to, mut p),
+        .Log => log(d, from, to, mut p),
+        .Make => make(d, from, to, l, mut p),
+        .Php => php(d, from, to, l, deep, mut p),
+        .Plain => {}
+    }
+}
+
+priv fn within(d: [u8], from: u64, to: u64, name: str, deep: u32, mut p: Pen) {
+    let l = find(name)
+    if l != NOTHING { region_color(d, from, to, LANGUAGES[l], deep + 1, mut p) }
+}
+
+// ---- strings and numbers
+
+/// Behind the string whose opening quote is at `at`.
+priv fn string_end(d: [u8], at: u64, to: u64, flags: u32) -> u64 {
+    let q = d[at]
+    if flags & TRIPLE != 0 && at + 2 < to && d[at + 1] == q && d[at + 2] == q {
+        let i = at + 3
+        while i < to {
+            i = std.bytes.find_byte(d, i, to, q)
+            if i + 2 < to && d[i + 1] == q && d[i + 2] == q {
+                let back: u64 = 0
+                while back < i && d[i - 1 - back] == '\\' { back += 1 }
+                if back % 2 == 0 { return i + 3 }
+            }
+            i += 1
+        }
+        return to
+    }
+    let multi = q == '`' || flags & MULTI != 0
+    let i = at + 1
+    while i < to {
+        let b = d[i]
+        if b == q {
+            // A doubled quote stands for itself.
+            if flags & NO_ESCAPE != 0 && i + 1 < to && d[i + 1] == q { i += 2; continue }
+            return i + 1
+        }
+        if b == '\n' && !multi { return i }
+        if b == '\\' && flags & NO_ESCAPE == 0 && i + 1 < to {
+            // An escaped line end keeps the string going.
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    to
+}
+
+priv fn number_end(d: [u8], at: u64, to: u64) -> u64 {
+    let i = at + 1
+    while i < to {
+        let b = d[i]
+        if digit(b) || alpha(b) && b < 0x80 { i += 1; continue }
+        if b == '.' && i + 1 < to && digit(d[i + 1]) && d[i - 1] != '.' { i += 1; continue }
+        // 1e-5, but not 0xe-5.
+        if (b == '-' || b == '+') && (d[i - 1] == 'e' || d[i - 1] == 'E') && !(at + 1 < to && (d[at + 1] == 'x' || d[at + 1] == 'X')) && i + 1 < to && digit(d[i + 1]) { i += 1; continue }
+        if b == '\'' && i + 1 < to && digit(d[i + 1]) && digit(d[i - 1]) { i += 1; continue }
+        break
+    }
+    i
+}
+
+/// Behind a character between single quotes, or `at` when this is something else.
+priv fn char_end(d: [u8], at: u64, to: u64) -> u64 {
+    if at + 2 >= to { return at }
+    if d[at + 1] == '\\' {
+        let end = std.num.min(at + 14, to)
+        let i = at + 3
+        while i < end { if d[i] == '\'' { return i + 1 }; i += 1 }
+        return at
+    }
+    let i = at + 2
+    while i < to && d[i] & 0xc0 == 0x80 { i += 1 }
+    if i < to && d[i] == '\'' && d[at + 1] != '\'' { i + 1 } else { at }
+}
+
+priv fn block_end(d: [u8], at: u64, to: u64, l: Language) -> u64 {
+    if l.flags & NESTED == 0 || l.open == l.close { return std.num.min(std.bytes.find(d, at + l.open.len(), to, l.close) + l.close.len(), to) }
+    let depth: u64 = 1
+    let i = at + l.open.len()
+    while i < to {
+        if at_text(d, i, l.close) {
+            i += l.close.len()
+            depth -= 1
+            if depth == 0 { return i }
+        } else if at_text(d, i, l.open) { i += l.open.len(); depth += 1 } else { i += 1 }
+    }
+    to
+}
+
+/// The length of the sign that begins a comment here, or 0.
+priv fn comment_sign(d: [u8], i: u64, to: u64, l: Language) -> u64 {
+    let s: [u8] = l.line
+    let at: u64 = 0
+    while at < s.len() {
+        let end = std.bytes.find_byte(s, at, s.len(), ' ')
+        let n = end - at
+        if i + n <= to && strata.preview.doc.lower(d[i]) == s[at] && strata.preview.doc.starts_like(d[i..to], s[at..end]) {
+            // "rem" is a word, and must stand alone.
+            let word = alpha(s[at]) && s[at] < 0x80
+            if !word || (i == 0 || !alpha(d[i - 1])) && (i + n == to || !alpha(d[i + n])) {
+                if l.flags & LOOSE_COMMENT == 0 || i == 0 || blank(d[i - 1]) || d[i - 1] == '\n' || d[i - 1] == ';' { return n }
+            }
+        }
+        at = end + 1
+    }
+    0
+}
+
+// ---- languages made of words
+
+priv fn words(d: [u8], from: u64, to: u64, l: Language, mut p: Pen) { words_with(d, from, to, l, Words.new(l), mut p) }
+priv fn words_with(d: [u8], from: u64, to: u64, l: Language, w: Words, mut p: Pen) {
+    let f = l.flags
+    let i = from
+    // Whether a value has just ended, so that "/" divides and "<" compares.
+    let value = false
+    let fresh = from == 0 || d[from - 1] == '\n'
+    // The depths of braces at which a ${ in a template began.
+    let braces: u64 = 0
+    let inside: Vec<u64> = []
+    // Names to end the texts that << began in this line.
+    let ends: Vec<(u64, u64)> = []
+    let first_open: u8 = if l.open.is_empty() { 0 } else { l.open.byte(0) }
+    while i < to {
+        let b = d[i]
+        if b == '\n' {
+            i += 1
+            fresh = true
+            value = false
+            if ends.len() > 0 {
+                let start = i
+                for (a, z) in ends { i = heredoc_end(d, i, to, d[a..z]) }
+                ends.clear()
+                p.put(start, i, .String)
+            }
+            let end = line_end(d, i, to)
+            if end - i > LONG_LINE { i = end }
+            continue
+        }
+        if blank(b) { i += 1; continue }
+        let first = fresh
+        fresh = false
+        if b == first_open && first_open != 0 && at_text(d, i, l.open) {
+            let end = block_end(d, i, to, l)
+            p.put(i, end, .Comment)
+            i = end
+            continue
+        }
+        if first && f & HASH != 0 && b == '#' {
+            let end = i + 1
+            while end < to && blank(d[end]) { end += 1 }
+            let name = end
+            while end < to && alpha(d[end]) { end += 1 }
+            if end == name && end < to && (d[end] == '[' || d[end] == '!') {
+                // Rust's #[attribute].
+                let depth: u64 = 0
+                while end < to {
+                    if d[end] == '[' { depth += 1 } else if d[end] == ']' { depth -= 1; if depth == 0 { end += 1; break } } else if d[end] == '\n' && depth == 0 { break }
+                    end += 1
+                }
+                p.put(i, end, .Attribute)
+                i = end
+                continue
+            }
+            p.put(i, end, .Preprocessor)
+            i = end
+            while i < to && blank(d[i]) { i += 1 }
+            if i < to && d[i] == '<' && end > name {
+                let stop = std.bytes.find_byte(d, i, line_end(d, i, to), '>')
+                if stop < to && d[stop] == '>' { p.put(i, stop + 1, .String); i = stop + 1 }
+            }
+            continue
+        }
+        let sign = comment_sign(d, i, to, l)
+        if sign > 0 {
+            let end = line_end(d, i, to)
+            p.put(i, end, .Comment)
+            i = end
+            continue
+        }
+        if b == '"' && f & NO_DOUBLE == 0 || b == '\'' && f & (SINGLE | TRIPLE) != 0 && (f & SINGLE != 0 || at_text(d, i, "'''")) {
+            let end = string_end(d, i, to, f)
+            let key = f & KEYED != 0 && first && next_sign(d, end, to) == ':'
+            p.put(i, end, if key { .Property } else { .String })
+            i = end
+            value = true
+            continue
+        }
+        if b == '\'' && f & CHAR != 0 {
+            let end = char_end(d, i, to)
+            if end > i { p.put(i, end, .String); i = end; value = true; continue }
+            // A lifetime, or a mark on a name.
+            end = i + 1
+            while end < to && (alpha(d[end]) || digit(d[end])) { end += 1 }
+            p.put(i, end, .Attribute)
+            i = end
+            continue
+        }
+        if b == '`' && f & BACK != 0 {
+            i = template(d, i, i + 1, to, f, mut p)
+            if i > 1 && d[i - 1] == '{' { braces += 1; inside.push(braces); value = false } else { value = true }
+            continue
+        }
+        if digit(b) || b == '.' && i + 1 < to && digit(d[i + 1]) && !value {
+            let end = number_end(d, i, to)
+            p.put(i, end, .Number)
+            i = end
+            value = true
+            continue
+        }
+        if alpha(b) || b == '-' && f & DASHED != 0 && i + 1 < to && alpha(d[i + 1]) && !value || b == '.' && f & NO_TYPES != 0 && first && i + 1 < to && alpha(d[i + 1]) {
+            let end = i + 1
+            while end < to && (alpha(d[end]) || digit(d[end]) || d[end] == '-' && f & DASHED != 0 && end + 1 < to && (alpha(d[end + 1]) || digit(d[end + 1]))) { end += 1 }
+            if f & LISP != 0 { while end < to && !blank(d[end]) && !(d[end] == '(' || d[end] == ')' || d[end] == '[' || d[end] == ']' || d[end] == '{' || d[end] == '}' || d[end] == '\n' || d[end] == '"' || d[end] == ';') { end += 1 } }
+            // Letters just before a quote belong to the string: b"", f'', R"(".
+            if end < to && end - i <= 3 && (d[end] == '"' && f & NO_DOUBLE == 0 || d[end] == '\'' && f & SINGLE != 0) && f & (TRIPLE | RAW | HASH | CHAR) != 0 && b < 0x80 {
+                let stop = if f & RAW != 0 && d[end] == '"' && (d[end - 1] == 'r' || d[end - 1] == 'R') { raw_end(d, end, to, d[end - 1] == 'R') } else { string_end(d, end, to, f) }
+                p.put(i, stop, .String)
+                i = stop
+                value = true
+                continue
+            }
+            if f & RAW != 0 && end < to && d[end] == '#' && end - i <= 2 && d[end - 1] == 'r' {
+                let stop = raw_end(d, end, to, false)
+                if stop > end { p.put(i, stop, .String); i = stop; value = true; continue }
+            }
+            let word = d[i..end]
+            let after_dot = i > from && d[i - 1] == '.' && !(i > from + 1 && d[i - 2] == '.')
+            let tone: strata.preview.doc.Tone = if after_dot { .Plain } else { w.find(word) }
+            if tone is .Keyword {
+                p.put(i, end, .Keyword)
+                // After these a pattern or a tag may come.
+                value = f & (REGEX | JSX) != 0 && (one_of(word, " this super true false null self end nil "))
+                i = end
+                continue
+            }
+            let next = next_sign(d, end, to)
+            let near = if end < to { d[end] } else { 0 }
+            let tone: strata.preview.doc.Tone = if tone is .Type { .Type }
+                else if f & LISP != 0 { if i > from && d[i - 1] == '(' { .Function } else { .Plain } }
+                else if f & KEYED != 0 && first && (next == ':' || next == '=') { .Property }
+                else if near == '(' || near == '!' && f & RAW != 0 && end + 1 < to && (d[end + 1] == '(' || d[end + 1] == '[' || d[end + 1] == '{') { .Function }
+                else if after_dot { if f & NO_TYPES != 0 { .Plain } else { .Property } }
+                else if f & NO_TYPES != 0 { if first && f & DOLLAR != 0 && near != '=' { .Function } else if near == '=' && first { .Variable } else { .Plain } }
+                else if upper(b) { if all_capitals(word) && word.len() > 1 { .Variable } else { .Type } }
+                else { .Plain }
+            p.put(i, end, tone)
+            i = end
+            value = true
+            continue
+        }
+        if b == '@' && f & AT != 0 && i + 1 < to && (alpha(d[i + 1]) || d[i + 1] == '@') {
+            let end = i + 2
+            while end < to && (alpha(d[end]) || digit(d[end]) || d[end] == '.' && end + 1 < to && alpha(d[end + 1])) { end += 1 }
+            p.put(i, end, .Attribute)
+            i = end
+            value = true
+            continue
+        }
+        if b == '$' && f & DOLLAR != 0 && i + 1 < to {
+            let end = i + 1
+            if d[end] == '{' || d[end] == '(' && f & LOOSE_COMMENT == 0 {
+                let stop = line_end(d, end, to)
+                let close = std.bytes.find_byte(d, end, stop, if d[end] == '{' { '}' } else { ')' })
+                end = std.num.min(close + 1, stop)
+            } else if alpha(d[end]) || digit(d[end]) { while end < to && (alpha(d[end]) || digit(d[end])) { end += 1 } } else if d[end] == '(' { end = i + 1 } else { end += 1 }
+            p.put(i, end, .Variable)
+            i = end
+            value = true
+            continue
+        }
+        if b == '/' && f & REGEX != 0 && !value {
+            let end = regex_end(d, i, to)
+            if end > i { p.put(i, end, .Regex); i = end; value = true; continue }
+        }
+        if b == '<' && f & HEREDOC != 0 && at_text(d, i, "<<") {
+            let a = i + 2
+            while a < to && (d[a] == '<' || d[a] == '-' || d[a] == '~') { a += 1 }
+            let q = a < to && (d[a] == '"' || d[a] == '\'')
+            if q { a += 1 }
+            let z = a
+            while z < to && (alpha(d[z]) || digit(d[z])) { z += 1 }
+            if z > a && !digit(d[a]) && (!value || f & LOOSE_COMMENT != 0) {
+                p.put(i, z + (if q { 1u64 } else { 0 }), .String)
+                ends.push((a, z))
+                i = std.num.min(z + (if q { 1u64 } else { 0 }), to)
+                continue
+            }
+        }
+        if b == '<' && f & JSX != 0 && i + 1 < to && (!value || d[i + 1] == '/') && (alpha(d[i + 1]) || d[i + 1] == '/' && i + 2 < to && (alpha(d[i + 2]) || d[i + 2] == '>')) {
+            let name = i + 1
+            if d[name] == '/' { name += 1 }
+            let end = name
+            while end < to && (alpha(d[end]) || digit(d[end]) || d[end] == '-' || d[end] == '.' || d[end] == ':') { end += 1 }
+            p.put(i, name, .Punctuation)
+            p.put(name, end, .Keyword)
+            i = end
+            value = true
+            continue
+        }
+        if b == '{' { braces += 1 }
+        if b == '}' {
+            if inside.len() > 0 && inside[inside.len() - 1] == braces {
+                // Back in the template around.
+                let _ = inside.try_pop()
+                braces -= 1
+                p.put(i, i + 1, .Punctuation)
+                i = template(d, i + 1, i + 1, to, f, mut p)
+                if d[i - 1] == '{' { braces += 1; inside.push(braces); value = false } else { value = true }
+                continue
+            }
+            braces = braces.saturating_sub(1)
+        }
+        let sign = b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == ';' || b == ':' || b == '.'
+        value = b == ')' || b == ']' || b == '}'
+        p.put(i, i + 1, if sign { .Punctuation } else { .Operator })
+        i += 1
+    }
+}
+
+/// The next sign in the line that isn't white space, or 0.
+priv fn next_sign(d: [u8], at: u64, to: u64) -> u8 {
+    let i = at
+    while i < to && blank(d[i]) { i += 1 }
+    if i < to && d[i] != '\n' { d[i] } else { 0 }
+}
+priv fn all_capitals(w: [u8]) -> bool {
+    for b in w { if b >= 'a' && b <= 'z' || b >= 0x80 { return false } }
+    true
+}
+
+/// A template from `at` to its end, or up to and with the "${" of a piece of code in it. `at` is
+/// its quote, or the "}" of such a piece.
+priv fn template(d: [u8], at: u64, from: u64, to: u64, flags: u32, mut p: Pen) -> u64 {
+    let i = from
+    while i < to {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] == '`' { i += 1; p.put(at, i, .String); return i }
+        if flags & TEMPLATE != 0 && d[i] == '$' && i + 1 < to && d[i + 1] == '{' {
+            p.put(at, i, .String)
+            p.put(i, i + 2, .Punctuation)
+            return i + 2
+        }
+        i += 1
+    }
+    p.put(at, to, .String)
+    to
+}
+
+/// Behind r#"text"# or R"x(text)x", whose first # or quote is at `at`.
+priv fn raw_end(d: [u8], at: u64, to: u64, cpp: bool) -> u64 {
+    let i = at
+    while i < to && d[i] == '#' { i += 1 }
+    if i >= to || d[i] != '"' { return at }
+    let close: Vec<u8> = []
+    if cpp {
+        let open = std.bytes.find_byte(d, i, line_end(d, i, to), '(')
+        if open - i > 17 || open >= to || d[open] != '(' { return string_end(d, at, to, 0) }
+        close.push(')')
+        close.push_bytes(d[i + 1..open])
+    }
+    close.push('"')
+    if !cpp { for _ in at..i { close.push('#') } }
+    std.num.min(std.bytes.find(d, i + 1, to, close) + close.len(), to)
+}
+
+priv fn heredoc_end(d: [u8], from: u64, to: u64, name: [u8]) -> u64 {
+    let at = from
+    while at < to {
+        let end = line_end(d, at, to)
+        let a = at
+        while a < end && blank(d[a]) { a += 1 }
+        let z = end
+        while z > a && (blank(d[z - 1]) || d[z - 1] == ';') { z -= 1 }
+        if d[a..z] == name { return end }
+        if end >= to { return to }
+        at = end + 1
+    }
+    to
+}
+
+priv fn regex_end(d: [u8], at: u64, to: u64) -> u64 {
+    let i = at + 1
+    let class = false
+    while i < to && d[i] != '\n' {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] == '[' { class = true } else if d[i] == ']' { class = false }
+        if d[i] == '/' && !class {
+            if i == at + 1 { return at }
+            i += 1
+            while i < to && d[i] >= 'a' && d[i] <= 'z' { i += 1 }
+            return i
+        }
+        i += 1
+    }
+    at
+}
+
+// ---- data
+
+priv fn json(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let i = from
+    while i < to {
+        let b = d[i]
+        if b == '\n' {
+            i += 1
+            let end = line_end(d, i, to)
+            if end - i > LONG_LINE { i = end }
+            continue
+        }
+        if blank(b) { i += 1; continue }
+        if b == '"' || b == '\'' {
+            let end = string_end(d, i, to, 0)
+            p.put(i, end, if next_sign(d, end, to) == ':' { .Property } else { .String })
+            i = end
+        } else if digit(b) || b == '-' && i + 1 < to && digit(d[i + 1]) {
+            let end = number_end(d, i, to)
+            p.put(i, end, .Number)
+            i = end
+        } else if alpha(b) || b == '$' {
+            let end = i + 1
+            while end < to && (alpha(d[end]) || digit(d[end])) { end += 1 }
+            let t = d[i..end]
+            let next = next_sign(d, end, to)
+            p.put(i, end, if one_of(t, " true false null local function import if then else ") { .Keyword } else if next == ':' { .Property } else { .Plain })
+            i = end
+        } else if b == '/' && at_text(d, i, "//") || b == '#' {
+            let end = line_end(d, i, to)
+            p.put(i, end, .Comment)
+            i = end
+        } else if b == '/' && at_text(d, i, "/*") {
+            let end = std.num.min(std.bytes.find(d, i + 2, to, "*/") + 2, to)
+            p.put(i, end, .Comment)
+            i = end
+        } else { p.put(i, i + 1, .Punctuation); i += 1 }
+    }
+}
+
+/// A value of a setting: a string, a number, a word such as true, or plain text.
+priv fn setting(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let i = from
+    while i < to {
+        let b = d[i]
+        if blank(b) { i += 1; continue }
+        if b == '"' || b == '\'' {
+            let end = string_end(d, i, to, 0)
+            p.put(i, end, .String)
+            i = end
+            continue
+        }
+        if b == '$' || b == '%' {
+            let end = i + 1
+            while end < to && !blank(d[end]) && d[end] != '"' && d[end] != ',' { end += 1 }
+            p.put(i, end, .Variable)
+            i = end
+            continue
+        }
+        if b == '[' || b == ']' || b == '{' || b == '}' || b == ',' || b == '=' || b == ':' { p.put(i, i + 1, .Punctuation); i += 1; continue }
+        if b == '#' && (i == from || blank(d[i - 1])) { p.put(i, to, .Comment); return }
+        let end = i + 1
+        let plain = true
+        while end < to && !blank(d[end]) && d[end] != ',' && d[end] != ']' && d[end] != '}' && !(d[end] == '=' || d[end] == ':' && end + 1 < to && blank(d[end + 1])) { end += 1 }
+        let t = strata.preview.doc.lower_all(d[i..end])
+        let number = digit(b) || (b == '-' || b == '+' || b == '.') && end > i + 1 && digit(d[i + 1])
+        if number { for c in t { if !(digit(c) || c == '.' || c == '-' || c == ':' || c == '_' || c == '+' || c >= 'a' && c <= 'f' || c == 'x' || c == 't' || c == 'z') { plain = false } } }
+        let sign = next_sign(d, end, to)
+        p.put(i, end, if number && plain { .Number } else if one_of(t, " true false null yes no on off ~ ") { .Keyword } else if sign == '=' || sign == ':' && end < to && d[end] == ':' { .Property } else { .Plain })
+        i = end
+    }
+}
+
+priv fn yaml(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let at = from
+    // The indent of the line whose text block we are in.
+    let block: Option<u64> = .None
+    while at < to {
+        let end = line_end(d, at, to)
+        let next = end + 1
+        let i = at
+        while i < end && d[i] == ' ' { i += 1 }
+        let indent = i - at
+        if end - at > LONG_LINE || i == end || d[i] == '\r' { at = next; continue }
+        if block is .Some(n) {
+            if indent > n { p.put(i, end, .String); at = next; continue }
+            block = .None
+        }
+        if d[i] == '#' { p.put(i, end, .Comment); at = next; continue }
+        if indent == 0 && (at_text(d, i, "---") || at_text(d, i, "...")) && (i + 3 == end || blank(d[i + 3])) { p.put(i, i + 3, .Punctuation); i += 3 }
+        if i < end && d[i] == '%' && indent == 0 { p.put(i, end, .Preprocessor); at = next; continue }
+        while i + 1 < end && (d[i] == '-' || d[i] == '?') && blank(d[i + 1]) || i + 1 == end && d[i] == '-' {
+            p.put(i, i + 1, .Punctuation)
+            indent = i - at
+            i += 1
+            while i < end && blank(d[i]) { i += 1 }
+        }
+        if i >= end { at = next; continue }
+        // The key.
+        let k = i
+        if d[k] == '"' || d[k] == '\'' { k = string_end(d, k, end, 0) } else {
+            while k < end && !(d[k] == ':' && (k + 1 == end || blank(d[k + 1]))) {
+                if d[k] == '#' && blank(d[k - 1]) || d[k] == '{' || d[k] == '[' || d[k] == '"' { k = end; break }
+                k += 1
+            }
+        }
+        if k < end && d[k] == ':' && (k + 1 == end || blank(d[k + 1])) {
+            p.put(i, k, .Property)
+            p.put(k, k + 1, .Punctuation)
+            i = k + 1
+            while i < end && blank(d[i]) { i += 1 }
+        }
+        while i < end && (d[i] == '&' || d[i] == '*' || d[i] == '!') {
+            let z = i
+            while z < end && !blank(d[z]) { z += 1 }
+            p.put(i, z, if d[i] == '!' { .Type } else { .Variable })
+            i = z
+            while i < end && blank(d[i]) { i += 1 }
+        }
+        if i < end && (d[i] == '|' || d[i] == '>') {
+            p.put(i, i + 1, .Operator)
+            block = .Some(indent)
+        } else { value_text(d, i, end, mut p) }
+        at = next
+    }
+}
+/// A value without quotes is text up to a comment.
+priv fn value_text(d: [u8], from: u64, to: u64, mut p: Pen) {
+    if from >= to { return }
+    let b = d[from]
+    if b == '"' || b == '\'' || b == '[' || b == '{' { setting(d, from, to, mut p); return }
+    let end = from
+    while end < to && !(d[end] == '#' && end > from && blank(d[end - 1])) { end += 1 }
+    let z = end
+    while z > from && blank(d[z - 1]) { z -= 1 }
+    let n = p.out.len()
+    setting(d, from, z, mut p)
+    // Several words are one text.
+    let words = false
+    for i in from..z { if blank(d[i]) { words = true } }
+    if words || p.out.len() == n { p.out.truncate(n); p.put(from, z, .String) }
+    if end < to { p.put(end, to, .Comment) }
+}
+
+priv fn ini(d: [u8], from: u64, to: u64, l: Language, mut p: Pen) {
+    let at = from
+    while at < to {
+        let end = line_end(d, at, to)
+        let i = at
+        while i < end && blank(d[i]) { i += 1 }
+        at = end + 1
+        if i >= end || end - i > LONG_LINE { continue }
+        if comment_sign(d, i, end, l) > 0 { p.put(i, end, .Comment); continue }
+        if d[i] == '[' && !(i + 1 < end && (d[i + 1] == '"' || d[i + 1] == ']')) {
+            let z = std.bytes.find_byte(d, i, end, ']')
+            while z < end && d[z] == ']' { z += 1 }
+            p.put(i, z, .Heading)
+            if z < end { setting(d, z, end, mut p) }
+            continue
+        }
+        let k = i
+        if d[k] == '"' { k = string_end(d, k, end, 0) }
+        while k < end && d[k] != '=' && d[k] != ':' { k += 1 }
+        if k < end {
+            let z = k
+            while z > i && blank(d[z - 1]) { z -= 1 }
+            p.put(i, z, .Property)
+            p.put(k, k + 1, .Operator)
+            let a = k + 1
+            while a < end && blank(d[a]) { a += 1 }
+            if a + 2 < end && (at_text(d, a, "\"\"\"") || at_text(d, a, "'''")) {
+                let z = string_end(d, a, to, TRIPLE)
+                p.put(a, z, .String)
+                at = line_end(d, z, to) + 1
+            } else { value_line(d, a, end, mut p) }
+        } else { setting(d, i, end, mut p) }
+    }
+}
+priv fn value_line(d: [u8], from: u64, to: u64, mut p: Pen) {
+    if from >= to { return }
+    let n = p.out.len()
+    setting(d, from, to, mut p)
+    if p.out.len() == n { p.put(from, to, .String) }
+}
+
+priv fn diff(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let at = from
+    while at < to {
+        let end = line_end(d, at, to)
+        if end > at {
+            let head = at_text(d, at, "diff ") || at_text(d, at, "index ") || at_text(d, at, "--- ") || at_text(d, at, "+++ ") || at_text(d, at, "new file") || at_text(d, at, "deleted file") || at_text(d, at, "rename ") || at_text(d, at, "similarity ")
+            p.put(at, end, if head { .Heading } else {
+                match d[at] { '+' | '>' => .Inserted, '-' | '<' => .Deleted, '@' => .Preprocessor, '#' => .Comment, _ => .Plain }
+            })
+        }
+        at = end + 1
+    }
+}
+
+/// A log: when, how bad, and what is quoted.
+priv fn log(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let at = from
+    while at < to {
+        let end = line_end(d, at, to)
+        let i = at
+        at = end + 1
+        if end - i > LONG_LINE { continue }
+        while i < end {
+            let b = d[i]
+            if digit(b) {
+                let z = i
+                while z < end && (digit(d[z]) || d[z] == '-' || d[z] == ':' || d[z] == '.' || d[z] == '/' || d[z] == ',' && z + 1 < end && digit(d[z + 1]) || (d[z] == 'T' || d[z] == 'Z') && z > i) { z += 1 }
+                let long = false
+                while z < end && (alpha(d[z]) || digit(d[z])) { z += 1; long = true }
+                p.put(i, z, if long { .Plain } else { .Number })
+                i = z
+            } else if alpha(b) {
+                let z = i + 1
+                while z < end && (alpha(d[z]) || digit(d[z])) { z += 1 }
+                if z - i <= 9 { p.put(i, z, level(strata.preview.doc.lower_all(d[i..z]))) }
+                i = z
+            } else if b == '"' {
+                let z = string_end(d, i, end, 0)
+                p.put(i, z, .String)
+                i = z
+            } else if b == '[' || b == ']' || b == '=' || b == '|' { p.put(i, i + 1, .Punctuation); i += 1 } else { i += 1 }
+        }
+    }
+}
+priv fn level(w: [u8]) -> strata.preview.doc.Tone {
+    if one_of(w, " error err fatal critical crit panic failed failure emerg alert severe ") { return .Deleted }
+    if one_of(w, " warn warning ") { return .Attribute }
+    if one_of(w, " info notice ok success ") { return .Inserted }
+    if one_of(w, " debug trace verbose ") { return .Comment }
+    if one_of(w, " true false null none ") { return .Keyword }
+    .Plain
+}
+
+// ---- texts with marks
+
+priv fn tex(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let i = from
+    while i < to {
+        let b = d[i]
+        if b == '%' {
+            let end = line_end(d, i, to)
+            p.put(i, end, .Comment)
+            i = end
+        } else if b == '\\' && i + 1 < to {
+            let end = i + 1
+            while end < to && alpha(d[end]) && d[end] < 0x80 { end += 1 }
+            if end == i + 1 { end += 1 }
+            let word = d[i + 1..std.num.min(end, to)]
+            p.put(i, std.num.min(end, to), if one_of(word, " begin end documentclass usepackage ") { .Keyword } else { .Function })
+            i = end
+            if one_of(word, " begin end ") {
+                let z = std.bytes.find_byte(d, i, line_end(d, std.num.min(i, to), to), '}')
+                if i < to && d[i] == '{' && z < to { p.put(i, i + 1, .Punctuation); p.put(i + 1, z, .Type); i = z }
+            }
+        } else if b == '$' {
+            let two = i + 1 < to && d[i + 1] == '$'
+            p.put(i, i + (if two { 2u64 } else { 1 }), .String)
+            i += if two { 2u64 } else { 1 }
+        } else if b == '@' && i + 1 < to && alpha(d[i + 1]) {
+            let end = i + 1
+            while end < to && alpha(d[end]) { end += 1 }
+            p.put(i, end, .Keyword)
+            i = end
+        } else if b == '{' || b == '}' || b == '[' || b == ']' || b == '&' || b == '~' { p.put(i, i + 1, .Punctuation); i += 1 } else { i += 1 }
+    }
+}
+
+/// Markdown and its relatives.
+priv fn markdown(d: [u8], from: u64, to: u64, deep: u32, mut p: Pen) {
+    let at = from
+    while at < to {
+        let end = line_end(d, at, to)
+        let i = at
+        while i < end && blank(d[i]) { i += 1 }
+        let start = at
+        at = end + 1
+        if i >= end || end - start > LONG_LINE { continue }
+        if at_text(d, i, "```") || at_text(d, i, "~~~") {
+            let info = i
+            while info < end && d[info] == d[i] { info += 1 }
+            p.put(i, info, .Punctuation)
+            let name = info
+            while name < end && !blank(d[name]) && d[name] != '{' { name += 1 }
+            p.put(info, name, .Attribute)
+            let sign = d[i..info]
+            let body = std.num.min(end + 1, to)
+            let z = body
+            loop {
+                if z >= to { break }
+                let e = line_end(d, z, to)
+                let a = z
+                while a < e && blank(d[a]) { a += 1 }
+                if at_text(d, a, sign) { break }
+                z = e + 1
+            }
+            let z = std.num.min(z, to)
+            let language = std.text.from_utf8_lossy(d[info..name])
+            if language.is_empty() { p.put(body, z, .String) } else { within(d, body, z, language, deep, mut p) }
+            let e = line_end(d, z, to)
+            p.put(z, e, .Punctuation)
+            at = e + 1
+            continue
+        }
+        if d[i] == '#' || d[i] == '=' && next_sign(d, i, end) == '=' && i + 1 < end && (d[i + 1] == '=' || d[i + 1] == ' ') { p.put(i, end, .Heading); continue }
+        if d[i] == '>' { p.put(i, i + 1, .Punctuation); i += 1 }
+        let mark = i
+        while mark < end && digit(d[mark]) { mark += 1 }
+        if mark == i && (d[std.num.min(i, end - 1)] == '-' || d[std.num.min(i, end - 1)] == '*' || d[std.num.min(i, end - 1)] == '+') || mark > i && mark < end && (d[mark] == '.' || d[mark] == ')') {
+            if mark + 1 < end && d[mark + 1] == ' ' { p.put(i, mark + 1, .Punctuation); i = mark + 1 }
+        }
+        spans(d, i, end, mut p)
+    }
+}
+priv fn spans(d: [u8], from: u64, to: u64, mut p: Pen) {
+    let i = from
+    while i < to {
+        let b = d[i]
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let n = i
+            while n < to && d[n] == '`' { n += 1 }
+            let z = std.bytes.find(d, n, to, d[i..n])
+            if z < to { p.put(i, z + n - i, .String); i = z + n - i } else { i = n }
+            continue
+        }
+        if (b == '*' || b == '_') && i + 1 < to && !blank(d[i + 1]) && (i == from || !alpha(d[i - 1])) {
+            let two = d[i + 1] == b
+            let a = i + (if two { 2u64 } else { 1 })
+            let z = std.bytes.find(d, std.num.min(a, to), to, if two { d[i..i + 2] } else { d[i..i + 1] })
+            if z < to && z > a { p.put(i, z + (if two { 2u64 } else { 1 }), if two { .Keyword } else { .Type }); i = z + (if two { 2u64 } else { 1 }); continue }
+        }
+        if b == '[' {
+            let z = std.bytes.find_byte(d, i, to, ']')
+            if z + 1 < to && (d[z + 1] == '(' || d[z + 1] == '[') {
+                let y = std.bytes.find_byte(d, z + 1, to, if d[z + 1] == '(' { ')' } else { ']' })
+                p.put(i, z + 1, .String)
+                p.put(z + 1, std.num.min(y + 1, to), .Link)
+                i = std.num.min(y + 1, to)
+                continue
+            }
+        }
+        if b == 'h' && (at_text(d, i, "http://") || at_text(d, i, "https://")) || b == '<' && (at_text(d, i, "<http")) {
+            let z = i
+            while z < to && !blank(d[z]) && d[z] != ')' && d[z] != '>' { z += 1 }
+            p.put(i, z, .Link)
+            i = z
+            continue
+        }
+        i += 1
+    }
+}
+
+// ---- markup
+
+priv fn markup(d: [u8], from: u64, to: u64, l: Language, deep: u32, mut p: Pen) {
+    let templates = l.manner is .Template || l.words.len() > 0
+    let i = from
+    while i < to {
+        let b = d[i]
+        if templates && (b == '{' && i + 1 < to && (d[i + 1] == '{' || d[i + 1] == '%' || d[i + 1] == '#' && l.manner is .Template)) {
+            let sign: u8 = if d[i + 1] == '{' { '}' } else { d[i + 1] }
+            let z = std.bytes.find(d, i + 2, to, [sign, '}'])
+            let stop = std.num.min(z + 2, to)
+            if sign == '#' { p.put(i, stop, .Comment) } else {
+                p.put(i, i + 2, .Punctuation)
+                within(d, i + 2, z, "auto", deep, mut p)
+                p.put(z, stop, .Punctuation)
+            }
+            i = stop
+            continue
+        }
+        if b == '&' {
+            let z = i + 1
+            while z < to && z < i + 34 && (alpha(d[z]) || digit(d[z]) || d[z] == '#') { z += 1 }
+            if z < to && d[z] == ';' { p.put(i, z + 1, .Variable); i = z + 1 } else { i += 1 }
+            continue
+        }
+        if b != '<' { i += 1; continue }
+        if at_text(d, i, "<!--") {
+            let z = std.num.min(std.bytes.find(d, i + 4, to, "-->") + 3, to)
+            p.put(i, z, .Comment)
+            i = z
+            continue
+        }
+        if at_text(d, i, "<![CDATA[") {
+            let z = std.num.min(std.bytes.find(d, i, to, "]]>") + 3, to)
+            p.put(i, z, .String)
+            i = z
+            continue
+        }
+        if at_text(d, i, "<%") {
+            let z = std.bytes.find(d, i, to, "%>")
+            let stop = std.num.min(z + 2, to)
+            p.put(i, i + 2, .Punctuation)
+            within(d, i + 2, z, "auto", deep, mut p)
+            p.put(z, stop, .Punctuation)
+            i = stop
+            continue
+        }
+        let name = i + 1
+        if name < to && (d[name] == '/' || d[name] == '!' || d[name] == '?') { name += 1 }
+        if name >= to || !alpha(d[name]) { i += 1; continue }
+        let end = name
+        while end < to && (alpha(d[end]) || digit(d[end]) || d[end] == '-' || d[end] == ':' || d[end] == '.') { end += 1 }
+        p.put(i, name, .Punctuation)
+        p.put(name, end, if d[name - 1] == '!' || d[name - 1] == '?' { .Preprocessor } else { .Keyword })
+        let tag = strata.preview.doc.lower_all(d[name..end])
+        let opens = d[i + 1] != '/'
+        let kind: str = ""
+        i = end
+        while i < to && d[i] != '>' {
+            let c = d[i]
+            if c == '"' || c == '\'' {
+                let z = std.num.min(std.bytes.find_byte(d, i + 1, to, c) + 1, to)
+                p.put(i, z, .String)
+                if std.bytes.find(d, i, z, "ts") < z { kind = "typescript" }
+                i = z
+            } else if alpha(c) || c == '@' || c == ':' || c == '#' || c == '*' || c == '(' || c == '[' {
+                let z = i + 1
+                while z < to && !blank(d[z]) && d[z] != '\n' && d[z] != '=' && d[z] != '>' && d[z] != '/' { z += 1 }
+                p.put(i, z, .Attribute)
+                i = z
+            } else {
+                if !blank(c) && c != '\n' { p.put(i, i + 1, .Punctuation) }
+                i += 1
+            }
+        }
+        if i < to { i += 1; p.put(i - 1, i, .Punctuation) }
+        if opens && l.words.len() > 0 && (one_of(tag, " script style ")) && !(i > 1 && d[i - 2] == '/') {
+            let close: Vec<u8> = ['<', '/']
+            close.push_bytes(tag)
+            let z = std.bytes.find(d, i, to, close)
+            within(d, i, z, if tag.len() == 5 { "css" } else if kind.is_empty() { "javascript" } else { kind }, deep, mut p)
+            i = z
+        }
+    }
+}
+
+priv fn php(d: [u8], from: u64, to: u64, l: Language, deep: u32, mut p: Pen) {
+    let i = from
+    // A piece of PHP without its tag, as in a fence.
+    if std.bytes.find(d, from, to, "<?") >= to { words(d, from, to, l, mut p); return }
+    while i < to {
+        let a = std.bytes.find(d, i, to, "<?")
+        within(d, i, a, "html", deep, mut p)
+        if a >= to { return }
+        let start = a + 2
+        if at_text(d, start, "php") || at_text(d, start, "=") { start += if d[start] == '=' { 1u64 } else { 3 } }
+        p.put(a, start, .Preprocessor)
+        let z = std.bytes.find(d, start, to, "?>")
+        words(d, start, z, l, mut p)
+        i = std.num.min(z + 2, to)
+        p.put(z, i, .Preprocessor)
+    }
+}
+
+priv fn css(d: [u8], from: u64, to: u64, l: Language, mut p: Pen) {
+    let i = from
+    // Within braces a word before a colon is a property, unless a brace comes before the ";".
+    let depth: u64 = 0
+    let value = false
+    while i < to {
+        let b = d[i]
+        if b == '\n' {
+            i += 1
+            let end = line_end(d, i, to)
+            if end - i > LONG_LINE { i = end }
+            continue
+        }
+        if blank(b) { i += 1; continue }
+        if at_text(d, i, "/*") {
+            let end = std.num.min(std.bytes.find(d, i + 2, to, "*/") + 2, to)
+            p.put(i, end, .Comment)
+            i = end
+            continue
+        }
+        if l.line.len() > 0 && at_text(d, i, "//") { let end = line_end(d, i, to); p.put(i, end, .Comment); i = end; continue }
+        if b == '"' || b == '\'' { let end = string_end(d, i, to, 0); p.put(i, end, .String); i = end; continue }
+        if b == '{' { depth += 1; value = false } else if b == '}' { depth = depth.saturating_sub(1); value = false } else if b == ';' { value = false }
+        let word = alpha(b) || b == '-' || b == '@' || b == '$' || (b == '.' || b == '#' || b == '%' || b == '&') && i + 1 < to && (alpha(d[i + 1]) || d[i + 1] == '-' || value && digit(d[i + 1]))
+        if digit(b) || (b == '.' || b == '-' || b == '+') && i + 1 < to && digit(d[i + 1]) && value {
+            let end = i + 1
+            while end < to && (digit(d[end]) || d[end] == '.' || alpha(d[end]) || d[end] == '%') { end += 1 }
+            p.put(i, end, .Number)
+            i = end
+            continue
+        }
+        if word {
+            let end = i + 1
+            while end < to && (alpha(d[end]) || digit(d[end]) || d[end] == '-') { end += 1 }
+            let next = next_sign(d, end, to)
+            let tone: strata.preview.doc.Tone = if b == '@' { .Keyword } else if b == '$' || at_text(d, i, "--") { .Variable }
+                else if value { if b == '#' { .Number } else if next == '(' && end < to && d[end] == '(' { .Function } else { .Plain } }
+                else if depth > 0 && next == ':' && !nested_rule(d, end, to) { .Property }
+                else if b == '.' || b == '#' || b == '%' || b == '&' { .Type } else { .Keyword }
+            p.put(i, end, tone)
+            i = end
+            if tone is .Property || tone is .Variable && next == ':' {
+                while i < to && blank(d[i]) { i += 1 }
+                if i < to && d[i] == ':' { p.put(i, i + 1, .Punctuation); i += 1; value = true }
+            }
+            continue
+        }
+        p.put(i, i + 1, if b == '{' || b == '}' || b == '(' || b == ')' || b == '[' || b == ']' || b == ';' || b == ',' || b == ':' { .Punctuation } else { .Operator })
+        i += 1
+    }
+}
+/// "a:hover {" within a rule: a brace comes before the end of the line's declaration.
+priv fn nested_rule(d: [u8], at: u64, to: u64) -> bool {
+    let i = at
+    while i < to { match d[i] { '{' => return !(i > 0 && d[i - 1] == '#'), ';' | '}' => return false, '\n' => return i > 0 && d[i - 1] == ',', _ => i += 1 } }
+    false
+}
+
+priv fn make(d: [u8], from: u64, to: u64, l: Language, mut p: Pen) {
+    let at = from
+    let w = Words.new(l)
+    while at < to {
+        let end = line_end(d, at, to)
+        // A backslash at its end goes on with the line.
+        while end < to && end > at && d[end - 1] == '\\' { end = line_end(d, end + 1, to) }
+        let i = at
+        at = end + 1
+        if i >= end || end - i > LONG_LINE { continue }
+        if d[i] == '\t' || l.name == "just" && d[i] == ' ' { words_with(d, i, end, l, w, mut p); continue }
+        while i < end && blank(d[i]) { i += 1 }
+        if i < end && d[i] == '#' { p.put(i, end, .Comment); continue }
+        let k = i
+        while k < end && d[k] != ':' && d[k] != '=' && d[k] != '#' { if d[k] == '$' && k + 1 < end && d[k + 1] == '(' { k = std.bytes.find_byte(d, k, end, ')') } else { k += 1 } }
+        let z = std.num.min(k, end)
+        while z > i && (blank(d[z - 1]) || d[z - 1] == '?' || d[z - 1] == '+' || d[z - 1] == '!') { z -= 1 }
+        if k < end && (d[k] == '=' || k + 1 < end && d[k + 1] == '=') {
+            p.put(i, z, .Property)
+            k += if d[k] == '=' { 1u64 } else { 2 }
+            p.put(z, k, .Operator)
+            words_with(d, k, end, l, w, mut p)
+        } else if k < end && d[k] == ':' {
+            p.put(i, z, .Function)
+            p.put(k, k + 1, .Punctuation)
+            words_with(d, k + 1, end, l, w, mut p)
+        } else {
+            let word = i
+            while word < end && (alpha(d[word]) || d[word] == '-') { word += 1 }
+            p.put(i, word, .Keyword)
+            words_with(d, word, end, l, w, mut p)
+        }
+    }
+}

@@ -1,0 +1,232 @@
+/// Plain text and source code: what it is written in, a window of a long file, and the colours of
+/// its language.
+namespace strata.preview.doc
+
+/// How much of a file is shown at once.
+pub const TEXT_WINDOW: u64 = 1024 * 1024
+/// How much of the beginning of a file tells what it is.
+pub const HEAD: u64 = 8 * 1024
+
+/// `Windows` is the old code page 1252, for files that aren't UTF-8.
+@derive(Copy, Eq)
+pub enum Encoding { Utf8, LittleWide, BigWide, Windows }
+
+/// Whether the beginning of a file is text.
+pub fn looks_like_text(sample: [u8]) -> bool {
+    if !(encoding_mark(sample) is .Utf8) { return true }
+    if std.bytes.find_byte(sample, 0, sample.len(), 0) < sample.len() { return false }
+    if std.bytes.is_valid_utf8(sample[0..whole_characters(sample)]) { return true }
+    let control: u64 = 0
+    for b in sample { if b >= 1 && b <= 8 || b >= 0x0e && b <= 0x1a || b >= 0x1c && b <= 0x1f { control += 1 } }
+    control * 32 < sample.len()
+}
+priv fn encoding_mark(d: [u8]) -> Encoding {
+    if d.len() < 2 { return .Utf8 }
+    if d[0] == 0xff && d[1] == 0xfe { .LittleWide } else if d[0] == 0xfe && d[1] == 0xff { .BigWide } else { .Utf8 }
+}
+/// How long `d` is without a character that is cut off at its end.
+pub fn whole_characters(d: [u8]) -> u64 {
+    let n = d.len()
+    for back in 1..std.num.min(n, 3) + 1 {
+        let b = d[n - back]
+        if b & 0xc0 == 0x80 { continue }
+        let need: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+        return if need > back { n - back } else { n }
+    }
+    n
+}
+
+/// What a file is written in, by a piece of it. A file that has no correct character beyond
+/// ASCII is an old one; one with some mistakes is UTF-8 with mistakes.
+pub fn encoding_of(head: [u8]) -> Encoding {
+    let mark = encoding_mark(head)
+    if !(mark is .Utf8) { return mark }
+    let good: u64 = 0
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < head.len() {
+        let b = head[i]
+        if b < 0x80 { i += 1; continue }
+        let n: u64 = if b >= 0xf5 || b < 0xc2 { 0 } else if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else { 2 }
+        if n > 0 && i + n > head.len() { break }
+        if n > 0 && std.bytes.is_valid_utf8(head[i..i + n]) { good += 1; i += n } else { bad += 1; i += 1 }
+    }
+    if bad > good { .Windows } else { .Utf8 }
+}
+
+/// Which bytes of a file of `size` bytes to read for the window that begins near `from`.
+pub fn window_of(from: u64, size: u64) -> (u64, u64) {
+    let at = std.num.min(from, size) & ~1
+    (at, std.num.min(size - at, TEXT_WINDOW))
+}
+
+/// The part of a file that begins at `from`; `size` is the whole file's. It begins and ends at
+/// whole lines, as far as they fit. `name` and `head`, the file's first bytes, tell the language.
+pub fn text(part: [u8], from: u64, size: u64, name: [u8], head: [u8]) -> Doc {
+    let d = Doc { shape: .Text, total: 0 }
+    let e = encoding_of(if head.len() > 0 { head } else { part })
+    let wide = e is .LittleWide || e is .BigWide
+    let step: u64 = if wide { 2 } else { 1 }
+    let low: u64 = if e is .BigWide { 1 } else { 0 }
+    let a: u64 = 0
+    let z = part.len()
+    if from > 0 {
+        let i = a
+        while i + step <= z && !(part[i + low] == '\n' && (!wide || part[i + 1 - low] == 0)) { i += step }
+        // One line fills the window: begin at a character.
+        if i + step < z { a = i + step } else if !wide { while a < z && a < 3 && part[a] & 0xc0 == 0x80 { a += 1 } }
+    } else if wide { a = 2 } else if z >= 3 && part[0] == 0xef && part[1] == 0xbb && part[2] == 0xbf { a = 3 }
+    let more = from + z < size
+    if more {
+        let i = z - z % step
+        while i > a + step && !(part[i - step + low] == '\n' && (!wide || part[i - step + 1 - low] == 0)) { i -= step }
+        if i > a + step { z = i } else if e is .Utf8 { z = a + whole_characters(part[a..z]) }
+    }
+    decode_text(part[a..std.num.max(a, z)], e, mut d.text)
+    d.from = from + a
+    d.to = from + std.num.max(a, z)
+    d.clipped = more || from > 0
+    d.language = strata.preview.doc.code.name_of(strata.preview.doc.code.detect(name, if from == 0 { part } else { head }))
+    let p = strata.preview.doc.code.Pen {}
+    strata.preview.doc.code.color(d.text, d.language, mut p)
+    d.runs = p.out
+    d.index_lines()
+    d
+}
+
+priv fn decode_text(d: [u8], e: Encoding, mut out: Vec<u8>) {
+    match e {
+        .Utf8 => {
+            if std.bytes.is_valid_utf8(d) {
+                out.reserve(d.len())
+                push_whole(d, mut out)
+            } else { push_whole(std.text.from_utf8_lossy(d), mut out) }
+        }
+        .Windows => for b in d { push_char(mut out, if b == 0 { 0xfffd } else { cp1252(b) }) },
+        .LittleWide | .BigWide => {
+            let low: u64 = if e is .BigWide { 1 } else { 0 }
+            let i: u64 = 0
+            while i + 1 < d.len() {
+                let u = d[i + low].to_u32() | d[i + 1 - low].to_u32() << 8
+                i += 2
+                if u >= 0xd800 && u < 0xdc00 && i + 1 < d.len() {
+                    let v = d[i + low].to_u32() | d[i + 1 - low].to_u32() << 8
+                    if v >= 0xdc00 && v < 0xe000 { u = 0x1_0000 + (u - 0xd800 << 10) + (v - 0xdc00); i += 2 }
+                }
+                push_char(mut out, if u == 0 || u >= 0xd800 && u < 0xe000 { 0xfffd } else { u })
+            }
+        }
+    }
+}
+priv fn push_whole(d: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 0)
+        out.push_bytes(d[at..end])
+        if end < d.len() { out.push_bytes("\u{fffd}") }
+        at = end + 1
+    }
+}
+
+// ---- logs that grow
+
+/// Logs are shown from their end, and followed.
+pub fn is_log(name: [u8]) -> bool { name.len() > 4 && starts_like(name[name.len() - 4..name.len()], ".log") }
+
+/// Follows a file that others write to. It tells which bytes to read, and the caller, who has
+/// the file open, reads them.
+pub struct Tail {
+    window: u64 = 0x10_0000
+    at: u64 = 0
+    device: u64 = 0
+    inode: u64 = 0
+    /// The beginning of a character that the last read cut off.
+    carry: Vec<u8> = []
+}
+
+pub enum Step { Unchanged, Append { from: u64, len: u64 }, Restart { from: u64, len: u64 } }
+
+pub fn Tail.new(window: u64) -> Tail { Tail { window } }
+
+/// What to read of the file as it is now. It starts afresh when another file took the name, or
+/// this one was cut or grew by more than a window.
+pub fn Tail.step(t: Tail, size: u64, device: u64, inode: u64) -> Step {
+    if device != t.device || inode != t.inode || size < t.at || size - t.at > t.window { return .Restart { from: size.saturating_sub(t.window), len: std.num.min(size, t.window) } }
+    if size == t.at { .Unchanged } else { .Append { from: t.at, len: size - t.at } }
+}
+
+/// The last window, read from `from`. `head` is the first bytes of the file: logs in UTF-16 are
+/// not followed.
+pub fn Tail.restart(mut t: Tail, head: [u8], from: u64, bytes: [u8], device: u64, inode: u64) -> Doc fails { Refused } {
+    if !(encoding_mark(head) is .Utf8) { fail Refused { why: "UTF-16 logs are not followed" } }
+    t.device = device
+    t.inode = inode
+    t.at = from + bytes.len()
+    t.carry.clear()
+    let start: u64 = 0
+    if from > 0 {
+        let line = std.bytes.find_byte(bytes, 0, bytes.len(), '\n') + 1
+        if line < bytes.len() { start = line }
+    }
+    let d = Doc { shape: .Text, from: from + start, to: t.at, clipped: from > 0 }
+    d.text = t.decode(bytes[start..bytes.len()])
+    let p = strata.preview.doc.code.Pen {}
+    strata.preview.doc.code.color(d.text, "log", mut p)
+    d.runs = p.out
+    d.index_lines()
+    d
+}
+
+/// The text that was added; nothing while a character is incomplete.
+pub fn Tail.more(mut t: Tail, bytes: [u8]) -> Vec<u8> {
+    t.at += bytes.len()
+    t.decode(bytes)
+}
+priv fn Tail.decode(mut t: Tail, bytes: [u8]) -> Vec<u8> {
+    let all = std.mem.take(mut t.carry)
+    all.push_bytes(bytes)
+    let n = whole_characters(all)
+    t.carry = all[n..all.len()].to_vec()
+    let out: Vec<u8> = []
+    decode_text(all[0..n], .Utf8, mut out)
+    out
+}
+
+/// Adds to a log's text, and drops lines from its beginning once it is longer than `limit`.
+/// Returns how many lines went.
+pub fn Doc.follow(mut d: Doc, more: [u8], limit: u64) -> u64 {
+    let dropped: u64 = 0
+    if d.text.len() + more.len() > limit {
+        // A quarter more than needed, so that this isn't done for each line.
+        let cut = std.num.min(d.text.len() + more.len() - limit + limit / 4, d.text.len())
+        while dropped + 1 < d.lines.len() && d.lines[dropped].to_u64() < cut { dropped += 1 }
+        let at = if d.lines[dropped].to_u64() < cut { d.text.len() } else { d.lines[dropped].to_u64() }
+        d.text = d.text[at..d.text.len()].to_vec()
+        let first = d.run_after(at.to_u32())
+        let runs: Vec<Run> = Vec.with_capacity(d.runs.len() - first)
+        for i in first..d.runs.len() {
+            let r = d.runs[i]
+            if r.at.to_u64() >= at { r.at -= at.to_u32(); runs.push(r) }
+        }
+        d.runs = runs
+        d.clipped = true
+        d.from += at
+        d.index_lines()
+    }
+    let last = d.lines[d.lines.len() - 1].to_u64()
+    while d.runs.len() > 0 && d.runs[d.runs.len() - 1].at.to_u64() >= last { let _ = d.runs.try_pop() }
+    let at = d.text.len()
+    d.text.push_bytes(more)
+    let end = d.text.len()
+    let i = at
+    loop {
+        i = std.bytes.find_byte(d.text.view_of(), i, end, '\n') + 1
+        if i > end { break }
+        d.lines.push(i.to_u32())
+    }
+    let p = strata.preview.doc.code.Pen { out: std.mem.take(mut d.runs), base: last.to_u32() }
+    strata.preview.doc.code.color(d.text[last..end], "log", mut p)
+    d.runs = p.out
+    d.to += more.len()
+    dropped
+}
