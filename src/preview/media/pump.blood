@@ -59,8 +59,10 @@ struct Order {
     w: u32,
     h: u32,
     planes: bool,
-    /// How much is left out to be faster, from 0 on.
+    /// How much is left out to be faster, from 0 to 4.
     haste: u8,
+    /// As in `Facts`.
+    quarters: u8 = 0,
     /// From the facts.
     track: u32,
     num: u32,
@@ -76,7 +78,7 @@ fn Order.pack(o: Order) -> std.bytes.Bytes {
     b.push_byte(o.turn)
     b.push_byte((if o.picture { 1u8 } else { 0 }) | (if o.sound { 2 } else { 0 }) | (if o.planes { 4 } else { 0 }) | (if o.raw { 8 } else { 0 }) | (if o.clear { 16 } else { 0 }))
     b.push_byte(o.haste)
-    b.push_byte(0)
+    b.push_byte(o.quarters)
     for v in [o.w, o.h, o.track, o.num, o.den] { strata.preview.put32(mut b, v) }
     strata.preview.put64(mut b, o.at.to_u64())
     b.resize(ORDER_BYTES, 0)
@@ -87,9 +89,9 @@ priv fn order_of(d: [u8]) -> Order {
     let turn = r.u8(d)
     let bits = r.u8(d)
     let haste = r.u8(d)
-    let _ = r.u8(d)
+    let quarters = r.u8(d)
     Order {
-        turn, haste, picture: bits & 1 != 0, sound: bits & 2 != 0, planes: bits & 4 != 0, raw: bits & 8 != 0, clear: bits & 16 != 0,
+        turn, haste, quarters, picture: bits & 1 != 0, sound: bits & 2 != 0, planes: bits & 4 != 0, raw: bits & 8 != 0, clear: bits & 16 != 0,
         w: r.u32(d), h: r.u32(d), track: r.u32(d), num: r.u32(d), den: r.u32(d), at: r.u64(d).to_i64(),
     }
 }
@@ -137,16 +139,22 @@ fn Child.end(mut c: Child, kill: bool) -> i32 needs { strata.sys.Sys, strata.pre
 /// What ffmpeg is told for the picture.
 fn picture_line(o: Order) -> Vec<str> {
     let a: Vec<str> = []
-    // Smoothing the blocks' edges is a fifth of the work of H.264; then every picture that no other needs.
-    if o.haste >= 1 { a.append_move(["-skip_loop_filter", if o.haste == 1 { "nonref" } else { "all" }]) }
-    if o.haste >= 3 { a.append_move(["-skip_frame", "nonref"]) }
+    // Smoothing the blocks' edges is a fifth of the work of H.264. Then every picture that no other needs, and at last all
+    // but those that need no other.
+    if o.haste >= 1 { a.append_move(["-skip_loop_filter", if o.haste == 1 { "noref" } else { "all" }]) }
+    if o.haste >= 3 { a.append_move(["-skip_frame", if o.haste == 3 { "noref" } else { "nokey" }]) }
+    // ffmpeg would turn the large picture, and make it smaller after that.
+    if o.quarters < 4 { a.append_move(["-noautorotate"]) }
     let seeks = o.at > 0
     // The picture that covers this place may be from before it: `fps` leaves out all but the last of those.
     if seeks && !o.raw { a.append_move(["-ss", seconds(o.at), "-noaccurate_seek"]) }
     a.append_move(["-i", "/proc/self/fd/0"])
     if seeks && o.raw { a.append_move(["-ss", seconds(o.at)]) }
     let form = if o.planes { "format=yuv420p|yuvj420p" } else if o.clear { "format=yuv420p,format=bgra" } else { "format=bgra" }
-    a.append_move(["-map", "0:${o.track}", "-an", "-sn", "-dn", "-vf", "fps=${o.den}/${o.num}:start_time=0,scale=${o.w}:${o.h}:flags=fast_bilinear,setsar=1,$form",
+    let lies = o.quarters == 1 || o.quarters == 3
+    let (w, h) = if lies { (o.h, o.w) } else { (o.w, o.h) }
+    let turned = match o.quarters { 1 => "transpose=clock,", 2 => "hflip,vflip,", 3 => "transpose=cclock,", _ => "" }
+    a.append_move(["-map", "0:${o.track}", "-an", "-sn", "-dn", "-vf", "fps=${o.den}/${o.num}:start_time=0,scale=$w:$h:flags=fast_bilinear,setsar=1,$turned$form",
         "-c:v", "rawvideo", "-threads", "1", "-f", "rawvideo", "pipe:1"])
     a
 }
@@ -241,7 +249,8 @@ priv fn Pump.obey(mut p: Pump, o: Order, pipe_in: i32) needs { strata.sys.Sys, s
         p.count = 0
         let (from, to) = pipe(0)
         p.from = from
-        p.picture = begin(picture_line(o), to, 0)
+        // The sound goes first, and whoever draws.
+        p.picture = begin(picture_line(o), to, 5)
     }
     if o.sound {
         let _ = p.sound.end(true)

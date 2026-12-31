@@ -89,6 +89,10 @@ priv const SIZE_REST: i64 = 250
 /// Shorter clips aren't eased in.
 priv const RISE_LEAST: i64 = 10_000_000
 priv const AGAIN_MS: i64 = 500
+/// Pictures that come so much too late for so long: from then on something is left out.
+priv const LATE: i64 = 300_000
+priv const LATE_MS: i64 = 700
+priv const HASTE_MOST: u8 = 4
 
 pub struct Player {
     pub facts: Facts = Facts {},
@@ -134,6 +138,9 @@ pub struct Player {
     priv sought_at: i64 = 0,
     /// The size of the pictures that come, and when to look whether another would be better.
     priv w: u32 = 0,
+    /// Each stays for `num / den` seconds.
+    priv num: u32 = 1,
+    priv den: u32 = 30,
     priv h: u32 = 0,
     priv planes: bool = false,
     priv resized_at: i64 = std.i64.MAX,
@@ -156,6 +163,10 @@ pub struct Player {
     priv rests_at: i64 = std.i64.MAX,
     priv rise: i64 = 0,
     priv haste: u8 = 0,
+    /// In time until then, and how long the last start took.
+    priv late_at: i64 = std.i64.MAX,
+    priv took: i64 = 0,
+    priv first_at: i64 = 0,
     /// The sound before `past_end` moments after `from`, for whoever asked for it at `asked_at`.
     priv past: Vec<f32> = [],
     priv past_end: u64 = 0,
@@ -183,6 +194,7 @@ pub fn Player.due(p: Player) -> i64 {
     if p.live is .None { return if p.job != 0 || (p.is_idle() && !p.sought) { std.i64.MAX } else { p.not_before } }
     let at = std.num.min(p.resized_at, if p.rests_at < std.i64.MAX { p.rests_at + IDLE_MS } else { std.i64.MAX })
     if p.sought { at = std.num.min(at, p.seek_time()) }
+    at = std.num.min(at, p.late_at)
     // Something that doesn't come.
     if p.state == .Seeking || (p.known && !p.is_shown()) { return std.num.min(at, p.begun + STARTS_MS) }
     if p.state != .Playing { return at }
@@ -210,6 +222,7 @@ pub fn Player.land(mut p: Player, mut helper: strata.preview.Previews, now: i64,
                 if p.playing && f.sound && (f.length == 0 || f.length >= RISE_LEAST) { p.rise = if f.moving { 1_000_000 } else { 500_000 } }
                 p.facts = f
                 p.facts.beside = live.beside
+                p.haste = helper.pace.haste(p.facts.work())
                 p.known = true
             }
             p.sought = false
@@ -350,8 +363,7 @@ priv fn Player.time_of(p: Player, at: i64) -> i64 {
     let (then, since) = if !p.has_voice() { (p.at, p.since * 1000) } else if p.told.runs { (p.told.heard, p.told.stamp) } else { return std.i64.MAX }
     (since + at - then) / 1000 + 1
 }
-priv fn Player.step(p: Player) -> i64 { std.num.max(p.facts.num.to_i64() * 1_000_000 / p.facts.den.to_i64(), 1) }
-priv fn Player.place_of(p: Player, n: u32) -> i64 { p.picture_from + n.to_i64() * p.facts.num.to_i64() * 1_000_000 / p.facts.den.to_i64() }
+priv fn Player.place_of(p: Player, n: u32) -> i64 { p.picture_from + n.to_i64() * p.num.to_i64() * 1_000_000 / p.den.to_i64() }
 /// Where all that came ends.
 priv fn Player.end(p: Player) -> i64 {
     let pictures = if p.facts.moving && !p.waiting.is_empty() { p.place_of(p.waiting[p.waiting.len() - 1].1 + 1) } else { p.pictures_end }
@@ -399,8 +411,9 @@ priv fn Player.start(mut p: Player, mut helper: strata.preview.Previews, now: i6
     let with_sound = sound && p.facts.sound
     let with_picture = picture && p.facts.moving
     let pixels = p.facts.pixels
+    let (num, den) = p.facts.rhythm(p.haste)
     let o = Order {
-        turn: p.turn, picture: with_picture, sound: with_sound, at: p.at, w, h, planes: p.wish.planes, haste: p.haste, track: p.facts.picture, num: p.facts.num, den: p.facts.den, raw: p.facts.raw,
+        turn: p.turn, picture: with_picture, sound: with_sound, at: p.at, w, h, planes: p.wish.planes, haste: p.haste, track: p.facts.picture, num, den, raw: p.facts.raw, quarters: p.facts.quarters,
         clear: pixels.starts_with("yuva") || pixels.starts_with("rgba") || pixels.starts_with("bgra") || pixels.starts_with("argb") || pixels.starts_with("abgr") || pixels.starts_with("gbrap") || pixels.starts_with("ya") || pixels == "pal8",
     }
     p.begun = now
@@ -409,12 +422,16 @@ priv fn Player.start(mut p: Player, mut helper: strata.preview.Previews, now: i6
         p.picture_turn = p.turn
         p.picture_from = p.at
         p.pictures_end = p.at
+        p.num = num
+        p.den = den
         p.waiting.clear()
         p.no_more_pictures = false
         p.w = w
         p.h = h
         p.planes = p.wish.planes
-        p.seen = false
+        // Under a sound that goes on it comes when it is its turn.
+        p.seen = !sound && p.state == .Playing
+        p.late_at = std.i64.MAX
     }
     let fds: Vec<i32> = []
     if with_sound {
@@ -495,10 +512,12 @@ priv fn Player.sing(mut p: Player, mut helper: strata.preview.Previews, on: bool
 
 /// The pictures anew, in another size or with less work, from where it is; the sound goes on.
 priv fn Player.again(mut p: Player, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
-    let at = p.at
-    p.at = p.position(now)
+    let (at, playing) = (p.at, p.state == .Playing)
+    // It takes a while, and by then it is later.
+    p.at = p.position(now) + (if playing { p.took * 1000 } else { 0 })
+    if p.facts.length > 0 { p.at = std.num.min(p.at, p.facts.length) }
     p.start(mut helper, now, true, false)
-    if p.has_voice() || p.state != .Playing { p.at = at } else { p.since = now }
+    p.at = at
 }
 
 /// Hears what the job and the voice have to say.
@@ -511,7 +530,7 @@ priv fn Player.listen(mut p: Player, mut helper: strata.preview.Previews, now: i
         if strata.sys.get(line, mut b) != 8 { p.stumble(mut helper, now, .Other(.Crashed)); return }
         let (what, turn, slot, count) = (b[0], b[1], b[2].to_u32(), std.bytes.load_u32_le(b, 4))
         match what {
-            SAYS_FRAME if turn == p.picture_turn && p.waiting.len() < 8 => { p.waiting.push((slot, count)); p.pictures_end = p.place_of(count + 1); p.news_at = now },
+            SAYS_FRAME if turn == p.picture_turn && p.waiting.len() < 8 => { p.waiting.push((slot, count)); if count == 0 { p.took = std.num.min(now - p.begun, 5000); p.first_at = now }; p.pictures_end = p.place_of(count + 1); p.news_at = now },
             SAYS_LAST_FRAME if turn == p.picture_turn => {
                 p.no_more_pictures = true
                 if slot == 0 && count == 0 { p.stumble(mut helper, now, .NoDecoder); return }
@@ -584,6 +603,19 @@ priv fn Player.look_after(mut p: Player, mut helper: strata.preview.Previews, no
         p.playing = false
         return
     }
+    // The decoder is too slow: better fewer pictures, or worse ones, than old ones.
+    if p.facts.moving && !p.no_more_pictures && at - p.pictures_end > LATE && p.haste < HASTE_MOST {
+        if p.late_at == std.i64.MAX { p.late_at = now + LATE_MS + p.took }
+        if now >= p.late_at {
+            // How much of what is needed it can do: without smoothing it is a quarter faster, without half of the pictures
+            // twice as fast.
+            let able = (p.pictures_end - p.picture_from) / std.num.max((now - p.first_at) * 10, 1)
+            p.haste = std.num.max(p.haste + 1, if able >= 80 { 2 } else if able >= 45 { 3 } else { HASTE_MOST })
+            helper.pace.learn(p.facts.work(), p.haste)
+            p.again(mut helper, now)
+            return
+        }
+    } else { p.late_at = std.i64.MAX }
     // The clock goes by itself while a picture is there; what is stuck is a sound that doesn't get on, or a decoder.
     let moves = if p.has_voice() && !p.told.last { p.told.runs && now * 1000 - p.told.stamp < 1_000_000 } else { !p.waiting.is_empty() || p.no_more_pictures }
     if moves { p.news_at = now; return }
