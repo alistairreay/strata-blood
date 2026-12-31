@@ -65,7 +65,7 @@ Themes: `strata.ui.theme.bundled("tokyo-night")`, `read(id, toml)`, `omarchy(..)
 `Touch`: `hovered`, `pressed` (went down now), `down`, `released`, `clicked`, `count` (2: a double click; set for presses too), `right`
 (a context menu is asked for: right button, or a finger that stays), `middle`, `dragging` (moved more than 8 px since the press),
 `dx`, `dy` (since the last pass), `x`, `y`, `from_x`, `from_y`, `mods`, `finger`. Flags: `SCROLLS`, `TRACKS` (every move of the pointer on it makes a
-pass), `DRAGS` (a finger drags it instead of scrolling), `PASSIVE` (only tells `hovered`), `DROPS`.
+pass), `DRAGS` (a finger drags it instead of scrolling: for handles, not for rows of a list, which the pointer drags anyway), `PASSIVE` (only tells `hovered`), `DROPS`.
 
 The pointer moving within one area makes no pass. For a list with thousands of rows declare one area for the list with
 `TRACKS`, or one per visible row; `ui.over(b)` says whether the pointer is in a box. `ui.holds(id)`, `ui.pointer()`, `ui.mods()`,
