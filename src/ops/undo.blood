@@ -38,6 +38,8 @@ pub struct Undo {
     pub proofs: Vec<Record> = Vec.new(),
     /// The folder that was made for the items: it goes when they are out of it.
     pub folder: Vec<u8> = Vec.new(),
+    /// A folder to make first, as it was removed without a trash.
+    pub make: Vec<u8> = Vec.new(),
     /// How many entries `proofs` have in all.
     pub weight: u64 = 0,
 }
@@ -50,3 +52,287 @@ pub fn Undo.prove(mut u: Undo, move r: Record) -> u32 {
     u.proofs.push(r)
     (u.proofs.len() - 1).to_u32()
 }
+/// The step after a folder was made for items that then were moved into it: undoing it takes both back.
+/// Nothing if `moved` isn't such a move.
+pub fn Undo.into_folder(move moved: Undo, folder: [u8]) -> Option<Undo> {
+    if moved.deed != .Move || moved.moved.len() == 0 || moved.made.len() + moved.thrown.len() + moved.covered.len() > 0 { return .None }
+    for m in moved.moved { if !split_path(m.now).0.eq(folder) { return .None } }
+    let u = moved
+    u.deed = .Group
+    u.folder = folder.to_vec()
+    .Some(u)
+}
+/// The folder of a group got another name.
+pub fn Undo.regrouped(mut u: Undo, folder: [u8]) {
+    for i in 0..u.moved.len() { u.moved[i].now = join_path(folder, split_path(u.moved[i].now).1) }
+    u.folder = folder.to_vec()
+}
+
+/// Leaves only this item and what is below it.
+priv fn Record.only(mut r: Record, item: u32) {
+    let keep: Vec<u32> = []
+    let up = item
+    while !r.items[up.to_u64()].top() { up = r.items[up.to_u64()].parent; keep.push(up) }
+    for i in 0..r.items.len() {
+        let k = i.to_u32()
+        if k == item || keep.contains(k) { continue }
+        let x = r.items[i]
+        if x.top() || (x.parent != item && r.items[x.parent.to_u64()].made == .Out) || keep.contains(x.parent) { r.items[i].made = .Out }
+    }
+}
+/// How taking a copy away went.
+pub enum Uncopied { Gone, Kept, Refused(Fault), Cancelled }
+/// Deletes the copy at `path` if it still is what this record says.
+priv fn Undo.uncopied(u: Undo, path: [u8], proof: u32, item: Option<u32>) -> Uncopied needs { Files, Job } {
+    let n = proof
+    let k = item
+    if n == NOTHING {
+        for i in 0..u.proofs.len() { if k is .None { if item_at(u.proofs[i], path) is .Some(x) { n = i.to_u32(); k = .Some(x) } } }
+    }
+    let at_item = match k { .Some(x) => x, .None => return .Kept }
+    if n == NOTHING { return .Kept }
+    let r = u.proofs[n.to_u64()].clone()
+    r.only(at_item)
+    if (try r.reopen(true)) is .Err(_) { r.close(); return .Kept }
+    let kept = try r.remove_copies()
+    r.close()
+    match kept {
+        .Ok(k) => {
+            for x in k { return match x.why { .Refused(e) => .Refused(.Io(e)), .StillOpen => .Refused(.Io(BUSY)), _ => .Kept } }
+            .Gone
+        }
+        .Err(Fault.Cancelled) => .Cancelled
+        .Err(f) => .Refused(f)
+    }
+}
+
+/// Undoes what `u` says. The report's `undo` does it again, and its `rest` is what is still to be
+/// undone. `again` says that `u` is itself such an answer, which only changes some words.
+pub fn revert(move u: Undo, bins: Bins, again: bool = false) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    Job.phase(.Preparing)
+    let u = u
+    let out = Report { }
+    let errors = Errors { }
+    let back = Undo { deed: u.deed }
+    let rest = Undo { deed: u.deed, folder: u.folder.clone(), make: u.make.clone() }
+    Job.expect(u.covered.len() + u.made.len() + u.thrown.len(), 0)
+    if u.moved.len() == 0 { Job.phase(.Working) }
+    for c in std.mem.replace(mut u.covered, Vec.new()) {
+        if out.cancelled || Job.cancelled() { out.cancelled = true; rest.covered.push(c.clone()); continue }
+        u.uncover(mut out, mut errors, mut rest, c)
+    }
+    let t = Trash.new(bins.clone())
+    let near = Near { }
+    for path in std.mem.replace(mut u.made, Vec.new()) {
+        if out.cancelled || Job.cancelled() { out.cancelled = true; rest.made.push(path.clone()); continue }
+        let (up, name) = split_path(path)
+        let r = try {
+            let a = at(near.dir(up)?, name)
+            t.take(a, path, .None)?
+        }
+        Job.finished(1)
+        match r {
+            .Ok(x) => { back.thrown.push(x.clone()); out.done.push(path.clone()); Job.tell(News.Gone(path.clone())) }
+            .Err(.Io(NOENT)) => out.done.push(path.clone())
+            .Err(.Cancelled) => { out.cancelled = true; rest.made.push(path.clone()) }
+            .Err(.Unsupported) => match u.uncopied(path, NOTHING, .None) {
+                .Gone => { out.done.push(path.clone()); Job.tell(News.Gone(path.clone())) }
+                .Kept => { errors.about(name, strata.words.t("It was kept, as it may have changed since it was copied")); out.failed.push(path.clone()) }
+                .Cancelled => { out.cancelled = true; rest.made.push(path.clone()) }
+                .Refused(f) => { errors.about(name, strata.words.t2("Could not delete “%{name}”: %{error}", "name", seen(name), "error", fault_detail(f))); out.failed.push(path.clone()); rest.made.push(path.clone()) }
+            }
+            .Err(f) => { trash_error(mut errors, name, path, f); out.failed.push(path.clone()); rest.made.push(path.clone()) }
+        }
+    }
+    near.close()
+    t.close()
+    if errors.n > 0 { out.says(errors.summary(.Trash)); errors = Errors { } }
+    if u.make.len() > 0 && !out.cancelled { make_again(u.make) }
+    for x in std.mem.replace(mut u.thrown, Vec.new()) {
+        if out.cancelled || Job.cancelled() { out.cancelled = true; rest.thrown.push(x.clone()); continue }
+        let failed = out.failed.len()
+        if restored(mut out, mut errors, x.path(), .Some(x.mark), x.origin) { if u.deed != .Group { back.made.push(x.origin.clone()) } else { back.folder = x.origin.clone() } } else if out.failed.len() == failed { out.cancelled = true; rest.thrown.push(x.clone()) } else { rest.thrown.push(x.clone()) }
+        Job.finished(1)
+    }
+    if errors.n > 0 { out.says(errors.summary(.Restore)) }
+    if u.make.len() > 0 { back.folder = u.make.clone() }
+    if u.moved.len() > 0 { if out.cancelled { for m in u.moved { rest.moved.push(m.clone()) } } else { u.move_back(mut out, mut back, mut rest, bins, again) } }
+    if u.folder.len() > 0 && rest.moved.len() == 0 && out.failed.len() == 0 && !out.cancelled { discard_folder(u.folder, mut out, mut back, bins) }
+    if !back.empty() && u.deed != .Merge { out.undo = .Some(back) }
+    if !rest.empty() {
+        rest.proofs = std.mem.replace(mut u.proofs, Vec.new())
+        out.rest = .Some(rest)
+    }
+    out
+}
+priv fn make_again(path: [u8]) needs { Files } {
+    let (up, name) = split_path(path)
+    let dir = open_folder(up) catch { _ => return }
+    let _ = Files.mkdir(dir, name, 0o777)
+    let_go(dir)
+}
+/// The folder that was made for the items goes too, whatever was put into it since.
+priv fn discard_folder(path: Vec<u8>, mut out: Report, mut back: Undo, bins: Bins) needs { Files, Job, strata.sys.Sys } {
+    let (up, name) = split_path(path)
+    let dir = open_folder(up) catch { _ => return }
+    defer let_go(dir)
+    let a = at(dir, name)
+    if a.gone() { return }
+    let t = Trash.new(bins.clone())
+    match try t.take(a, path, .None) {
+        .Ok(x) => { back.thrown.push(x.clone()); Job.tell(News.Gone(path.clone())) }
+        .Err(.Unsupported) => {
+            back.make = path.clone()
+            if (try a.stat()) is .Ok(s) { if (try remove_folder(a, s.bare())) is .Ok(_) { Job.tell(News.Gone(path.clone())) } else { back.make = Vec.new() } }
+        }
+        .Err(.Cancelled) => out.cancelled = true
+        .Err(f) => out.says(fault_text(f))
+    }
+    t.close()
+}
+
+/// Takes away what replaced an item, and brings that back.
+priv fn Undo.uncover(u: Undo, mut out: Report, mut errors: Errors, mut rest: Undo, c: Covered) needs { Files, Job, strata.sys.Sys } {
+    Job.finished(1)
+    let (_, name) = split_path(c.path)
+    let kept = false
+    if !(at(CWD, c.path).gone()) {
+        match if c.proof == NOTHING { Uncopied.Kept } else { u.uncopied(c.path, c.proof, .Some(c.item)) } {
+            .Gone => ()
+            .Kept => kept = true
+            .Cancelled => { out.cancelled = true; rest.covered.push(c.clone()); return }
+            .Refused(f) => {
+                errors.about(name, strata.words.t2("Could not delete “%{name}”: %{error}", "name", seen(name), "error", fault_detail(f)))
+                out.failed.push(c.path.clone())
+                rest.covered.push(c.clone())
+                return
+            }
+        }
+    }
+    if kept {
+        out.kept_in_trash.push(Kept { path: c.path.clone(), why: .ReplacementChanged })
+        out.done.push(c.path.clone())
+        return
+    }
+    let item = c.thrown.path()
+    match try bring_back(item, .Some(c.thrown.mark), .Some(c.thrown.origin)) {
+        .Ok(r) => {
+            if r.1 is .Some(f) { out.kept_in_trash.push(Kept { path: item, why: .Refused(f.code()) }) }
+            out.done.push(c.path.clone())
+            out.made.push(c.path.clone())
+            Job.tell(News.Made(c.path.clone()))
+        }
+        .Err(l) => {
+            errors.about(name, lost_text(l, name))
+            out.failed.push(c.path.clone())
+            rest.covered.push(Covered { proof: NOTHING, ..c.clone() })
+        }
+    }
+}
+
+/// Moves items back to where they were, all questions first.
+priv fn Undo.move_back(mut u: Undo, mut out: Report, mut back: Undo, mut rest: Undo, bins: Bins, again: bool) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let groups: Vec<(Vec<u8>, Vec<u64>)> = []
+    let lost: Vec<u64> = []
+    for i in 0..u.moved.len() {
+        if at(CWD, u.moved[i].now).gone() { if u.moved[i].replaced is .Some(_) { lost.push(i) }; continue }
+        let up = split_path(u.moved[i].before).0.to_vec()
+        let k = groups.len()
+        for g in 0..groups.len() { if groups[g].0 == up { k = g } }
+        if k == groups.len() { groups.push((up, [i])) } else { groups[k].1.push(i) }
+    }
+    if lost.len() > 0 { out.says(lost_moves(u, lost, again)) }
+    let planned: Vec<Pasting> = []
+    let halt = Option<Halt>.None
+    let always: Vec<Choice> = []
+    for g in groups {
+        let items: Vec<Vec<u8>> = []
+        let names: Vec<Vec<u8>> = []
+        for i in g.1 { items.push(u.moved[i].now.clone()); names.push(split_path(u.moved[i].before).1.to_vec()) }
+        let x = Pasting.open(Paste { items, names, to: g.0.clone(), how: .Move }, bins.clone()) catch { f => {
+            halt = .Some(.Text(strata.words.t1("Unable to inspect the destination: %{error}", "error", fault_detail(f))))
+            break
+        } }
+        x.always = always.clone()
+        x.undoing = true
+        x.again = again
+        if (try x.plan()) is .Err(h) { halt = .Some(h.clone()) }
+        always = x.always.clone()
+        planned.push(x)
+        if halt is .Some(_) { break }
+    }
+    let done: Set<Vec<u8>> = Set.new()
+    let moved: Vec<Shifted> = []
+    for x in move planned {
+        let h = halt.clone()
+        let r = if h is .Some(h) { x.stop(h) } else { x.go() }
+        if r.cancelled { halt = .Some(.Cancelled) } else if r.why != "" { halt = .Some(.Text(r.why.clone())) }
+        for p in r.done { let _ = done.insert(p.clone()) }
+        if r.undo.take() is .Some(w) {
+            for m in w.moved { moved.push(m.clone()) }
+            for t in w.thrown { back.thrown.push(t.clone()) }
+        }
+        out.absorb(r)
+    }
+    if halt is .Some(h) { match h { .Text(t) => out.says(t), .Cancelled => out.cancelled = true, _ => () } }
+    for i in 0..u.moved.len() {
+        let s = u.moved[i].clone()
+        if !done.contains(s.now) {
+            // What was skipped is not asked about again.
+            if out.failed.contains(s.now) || out.left.contains(s.now) || halt is .Some(_) { if !at(CWD, s.now).gone() { rest.moved.push(s) } }
+            continue
+        }
+        former_names(s, mut out)
+        if s.replaced is .Some(t) {
+            let errors = Errors { }
+            let seen_failed = out.failed.len()
+            let seen_done = out.done.len()
+            let came = restored(mut out, mut errors, t.path(), .Some(t.mark), t.origin)
+            while out.failed.len() > seen_failed { let _ = out.failed.pop() ?? Vec.new() }
+            while out.done.len() > seen_done { let _ = out.done.pop() ?? Vec.new() }
+            if !came { for e in errors.list { out.says(e) }; back.thrown.push(t.clone()) }
+        }
+    }
+    for m in move moved { back.moved.push(m) }
+}
+priv fn Report.absorb(mut out: Report, move r: Report) {
+    let Report { done, failed, left, made, renamed, skipped, kept, kept_in_trash, beyond_undo, .. } = move r
+    out.done.append_move(done)
+    out.failed.append_move(failed)
+    out.left.append_move(left)
+    out.made.append_move(made)
+    out.renamed.append_move(renamed)
+    out.skipped.append_move(skipped)
+    out.kept.append_move(kept)
+    out.kept_in_trash.append_move(kept_in_trash)
+    out.beyond_undo.append_move(beyond_undo)
+}
+/// Items that are gone, so that what they replaced stays in the trash.
+priv fn lost_moves(u: Undo, lost: Vec<u64>, again: bool) -> str needs { strata.sys.Sys } {
+    if lost.len() == 1 {
+        return strata.words.t1(if again { "“%{name}” is no longer there, so the move could not be redone. The replaced original is still in Trash." } else { "“%{name}” is no longer there, so the move could not be undone. The replaced original is still in Trash." }, "name", seen(split_path(u.moved[lost[0]].now).1))
+    }
+    strata.words.t(if again { "The moved items are no longer there, so the move could not be redone. Their replaced originals are still in Trash." } else { "The moved items are no longer there, so the move could not be undone. Their replaced originals are still in Trash." })
+}
+/// Gives names back that the other file system could not hold, the deepest first.
+priv fn former_names(s: Shifted, mut out: Report) needs { Files, Job } {
+    let order: Vec<u64> = []
+    for i in 0..s.names.len() { order.push(i) }
+    order.sort_by { a, b => slashes(s.names[b].0).cmp(slashes(s.names[a].0)) }
+    let near = Near { }
+    for i in order {
+        let path = join_path(s.before, s.names[i].0)
+        let (up, name) = split_path(path)
+        let old = s.names[i].1.clone()
+        let dir = near.dir(up) catch { _ => continue }
+        match try rename_in_place(at(dir, name), at(dir, old)) {
+            .Ok(_) => ()
+            .Err(.Place(Fault.Io(NOENT))) => ()
+            .Err(.Place(Fault.Exists)) => out.renamed.push(Renamed { wanted: join_path(up, old), saved: path, cause: .Taken })
+            .Err(.Place(f)) => if f.refuses_name() { out.renamed.push(Renamed { wanted: join_path(up, old), saved: path, cause: .Invalid }) } else { out.kept.push(Kept { path: join_path(up, old), why: .NameStays(f.code()), saved_as: path }) }
+            .Err(.Stranded(where, f)) => out.kept.push(Kept { path: join_path(up, old), why: .NameStays(f.code()), saved_as: join_path(up, where) })
+        }
+    }
+    near.close()
+}
+priv fn slashes(p: [u8]) -> u64 { let n: u64 = 0; for b in p { if b == '/' { n += 1 } }; n }

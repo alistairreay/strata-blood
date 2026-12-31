@@ -1,0 +1,108 @@
+/// Every step of pasting made to fail once, answered wrongly once, and cancelled at: whatever
+/// happens, no contents are lost.
+namespace strata.ops
+
+priv fn sweep_plant(b: Bench) needs { Files } {
+    b.folder("home")
+    b.folder("from")
+    b.folder("to")
+    b.write("from/a.txt", "new-a")
+    b.write("from/b.txt", "new-b")
+    b.folder("from/dir")
+    b.write("from/dir/x", "new-x")
+    b.folder("from/dir/sub")
+    b.write("from/dir/sub/z", "new-z")
+    b.write("to/a.txt", "old-a")
+    b.folder("to/dir")
+    b.write("to/dir/x", "old-x")
+    b.write("to/dir/w", "old-w")
+}
+priv fn sweep_paste(b: Bench, bins: bool, how: How, choice: Choice) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let items: Vec<Vec<u8>> = [b.at("from/a.txt"), b.at("from/b.txt"), b.at("from/dir")]
+    let trash = if bins { Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 } } else { Bins { path: raw("/tmp/none"), home: raw("/tmp"), uid: 0 } }
+    paste(Paste { items, to: b.at("to"), how, choice }, trash)
+}
+priv fn is_done(b: Bench, r: Report, name: str) -> bool { r.done.contains(b.at(name)) }
+/// What is wrong after a paste, or nothing.
+priv fn sweep_lost(b: Bench, r: Report, bins: bool, choice: Choice) -> str needs { Files } {
+    let all = b.tree("")
+    for t in ["new-a", "new-b", "new-x", "new-z", "old-w"] {
+        if !all.contains(t) && !(t == "old-w" && choice == .Replace && !bins) { return "$t is gone: $all" }
+    }
+    if !all.contains("old-a") && (bins || !is_done(b, r, "from/a.txt")) { return "old-a is gone: $all" }
+    if !all.contains("old-x") && (bins || !is_done(b, r, "from/dir")) { return "old-x is gone: $all" }
+    if r.done.len() + r.failed.len() + r.left.len() != 3 { return "not all are accounted for" }
+    // What is said to be done is there.
+    if is_done(b, r, "from/a.txt") && b.read("to/a.txt") != "new-a" { return "a.txt is not done: $all" }
+    if is_done(b, r, "from/b.txt") && b.read("to/b.txt") != "new-b" { return "b.txt is not done: $all" }
+    if is_done(b, r, "from/dir") && (b.read("to/dir/x") != "new-x" || b.read("to/dir/sub/z") != "new-z") { return "dir is not done: $all" }
+    ""
+}
+
+test "no step of a paste loses anything when it fails" {
+    let runs: u64 = 0
+    for bins in [true, false] {
+        for how in [How.Copy, How.Move] {
+            for choice in [Choice.Replace, Choice.Merge] {
+                for (code, acted) in [(EIO, false), (NOSPC, false), (EIO, true), (ACCES, false)] {
+                    let n: u32 = 0
+                    loop {
+                        let w = World.new(if bins { Trouble { } } else { Trouble { kind: "ext4", options: "rw,x-gvfs-notrash" } })
+                        defer World.drop(move w)
+                        let over = false
+                        provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                            let b = Bench.within("/dev/shm")
+                            defer b.drop()
+                            sweep_plant(b)
+                            std.sync.Shared.with_mutex(w.board, { mut x => x.always = .Some(Answer { what: .Replace }) })
+                            std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules.push(Rule { op: "*", code, acted, skip: n }) })
+                            let r = sweep_paste(b, bins, how, choice)
+                            over = std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits <= n })
+                            std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules.clear() })
+                            // Where the trash may not be written to, there is none.
+                            let wrong = sweep_lost(b, r, bins && code != ACCES, choice)
+                            if wrong != "" { dbg("step $n, error $code, acted $acted, trash $bins, move ${how == .Move}, merge ${choice == .Merge}: $wrong, ${r.why}") }
+                            assert wrong == ""
+                            runs += 1
+                        } } }
+                        if over { break }
+                        n += 1
+                    }
+                    assert n > 20
+                }
+            }
+        }
+    }
+    let _ = dbg("$runs runs")
+}
+
+test "a paste can be cancelled at any moment" {
+    for bins in [true, false] {
+        for how in [How.Copy, How.Move] {
+            for choice in [Choice.Replace, Choice.Merge] {
+                let n: i64 = 1
+                loop {
+                    let w = World.new(if bins { Trouble { } } else { Trouble { kind: "ext4", options: "rw,x-gvfs-notrash" } })
+                    defer World.drop(move w)
+                    let over = false
+                    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                        let b = Bench.within("/dev/shm")
+                        defer b.drop()
+                        sweep_plant(b)
+                        std.sync.Shared.with_mutex(w.board, { mut x => x.stop_at = n; x.always = .Some(Answer { what: .Replace }) })
+                        let r = sweep_paste(b, bins, how, choice)
+                        over = std.sync.Shared.with_mutex(w.board, { mut x => x.stop_at > 0 })
+                        let wrong = sweep_lost(b, r, bins, choice)
+                        if wrong == "" && b.tree("").contains(".strata") { wrong = "left over: ${b.tree("")}" }
+                        if wrong == "" && r.failed.len() > 0 { wrong = "failed: ${r.why}" }
+                        if wrong != "" { dbg("cancelled at $n, trash $bins, move ${how == .Move}, merge ${choice == .Merge}: $wrong, ${r.why}") }
+                        assert wrong == ""
+                    } } }
+                    if over { break }
+                    n += 1
+                }
+                assert n > 5
+            }
+        }
+    }
+}

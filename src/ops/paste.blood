@@ -12,6 +12,8 @@ pub struct Paste {
     pub how: How,
     /// What to do about taken names, instead of asking.
     pub choice: Choice = Choice.Ask,
+    /// The names that the items get, for each its own; else they keep theirs.
+    pub names: Vec<Vec<u8>> = Vec.new(),
 }
 
 /// A folder that items come from.
@@ -65,6 +67,11 @@ pub struct Pasting {
     pub mount: Mount,
     pub trashes: bool,
     pub trash: Trash,
+    /// Undoing: only replacing makes sense where something new has the name.
+    pub undoing: bool = false,
+    pub again: bool = false,
+    /// The answers that stand for all.
+    pub always: Vec<Choice> = Vec.new(),
     pub from: Vec<Origin> = Vec.new(),
     pub things: Vec<Thing> = Vec.new(),
     pub report: Report = Report { },
@@ -81,32 +88,54 @@ pub struct Pasting {
 /// Does all of it on this thread, with help. Stops at the first item that fails; what was done until
 /// then stays done.
 pub fn paste(move p: Paste, move bins: Bins) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
-    Job.phase(.Preparing)
-    let to = open_folder(p.to) catch { f => {
-        let r = Report { left: p.items.clone() }
+    let items = p.items.clone()
+    let x = Pasting.open(p, bins) catch { f => {
+        let r = Report { left: items }
         r.says(strata.words.t1("Unable to inspect the destination: %{error}", "error", fault_detail(f)))
         return r
     } }
+    match try x.plan() { .Ok(_) => x.go(), .Err(h) => x.stop(h) }
+}
+pub fn Pasting.open(move p: Paste, move bins: Bins) -> Pasting needs { Files, Job, strata.sys.Sys } fails { Fault } {
+    Job.phase(.Preparing)
+    let to = open_folder(p.to)?
     let here = Files.stat_fd(to) catch { _ => Stat { } }
     let trash = Trash.new(bins)
     let trashes = trash.serves(p.to, here.device)
     let deed = if p.how == .Move { Deed.Move } else { Deed.Copy }
-    let x = Pasting { p, to, here, mount: mount_of(to), trashes, trash, undo: Undo { deed } }
-    let r = try x.run()
-    x.settle()
-    if r is .Err(h) { match h {
-        .Cancelled => x.report.cancelled = true
-        .Text(t) => x.report.says(t)
-        .Unheld(_) => ()
-    } }
-    x.finish()
-    x.report
+    let always: Vec<Choice> = []
+    if p.choice != .Ask { always.push(p.choice) }
+    Pasting { p, to, here, mount: mount_of(to), trashes, trash, always, undo: Undo { deed } }
 }
-
-priv fn Pasting.run(mut x: Pasting) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
+/// Looks at everything and asks. Nothing is changed.
+pub fn Pasting.plan(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fails { Halt } {
     x.look()?
     x.name()?
     x.decide()?
+}
+pub fn Pasting.stop(move x: Pasting, h: Halt) -> Report needs { Files, Job, strata.sys.Sys } {
+    let x = x
+    match h {
+        .Cancelled => x.report.cancelled = true
+        .Text(t) => x.report.says(t)
+        .Unheld(_) => ()
+    }
+    x.finish()
+    let Pasting { report, .. } = move x
+    report
+}
+/// Does what was planned.
+pub fn Pasting.go(move x: Pasting) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    let x = x
+    let r = try x.run()
+    x.settle()
+    if r is .Err(h) { return x.stop(h) }
+    x.finish()
+    let Pasting { report, .. } = move x
+    report
+}
+
+priv fn Pasting.run(mut x: Pasting) needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } fails { Halt } {
     x.count()?
     Job.phase(.Working)
     // First what is new here, then copies beside their own originals, then what people were asked about.
@@ -140,7 +169,7 @@ priv fn Pasting.run(mut x: Pasting) needs { Files, Job, std.tasks.Tasks, strata.
 
 /// Who they are and where they are from.
 priv fn Pasting.look(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fails { Halt } {
-    for path in x.p.items {
+    for path in x.p.items.clone() {
         if Job.cancelled() { fail Halt.Cancelled }
         let (up, name) = split_path(path)
         let t = Thing { path: path.clone(), name: name.to_vec() }
@@ -156,7 +185,8 @@ priv fn Pasting.look(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fails 
         t.s = at(x.from[k].fd, name).stat() catch { f => { t.broken = .Some(f); Stat { } } }
         t.crossing = x.from[k].key != x.mount.key
         t.twin = x.from[k].same && x.p.how == .Copy
-        t.idle = x.p.how != .Link && ((x.from[k].same && x.p.how == .Move) || (t.s.folder() && contains(t.s.bare(), x.to) == .Some(true)))
+        let own = x.p.names.len() == 0 || x.p.names[x.things.len()].view_of().eq(name)
+        t.idle = x.p.how != .Link && ((x.from[k].same && x.p.how == .Move && own) || (t.s.folder() && contains(t.s.bare(), x.to) == .Some(true)))
         x.things.push(t)
     }
 }
@@ -167,9 +197,9 @@ priv fn Pasting.name(mut x: Pasting) needs { strata.sys.Sys } fails { Halt } {
     let planned: Vec<Planned> = []
     let of: Vec<u64> = []
     for i in 0..x.things.len() {
-        x.things[i].target = x.things[i].name.clone()
+        x.things[i].target = if x.p.names.len() > 0 { x.p.names[i].clone() } else { x.things[i].name.clone() }
         if x.things[i].twin || x.things[i].idle { continue }
-        planned.push(Planned { name: x.things[i].name.clone(), folder: x.things[i].s.folder(), fixing: x.things[i].crossing || x.p.how == .Link, repeatable: true })
+        planned.push(Planned { name: x.things[i].target.clone(), folder: x.things[i].s.folder(), fixing: x.things[i].crossing || x.p.how == .Link, repeatable: true })
         of.push(i)
     }
     plan_names(mut planned, r, true) catch { f => fail Halt.Text(fault_text(f)) }
@@ -211,8 +241,6 @@ priv fn Pasting.decide(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fail
         met.push(i)
         waiting -= 1
     }
-    let always: Vec<Choice> = []
-    if x.p.choice != .Ask { always.push(x.p.choice) }
     for k in 0..met.len() {
         let i = met[k]
         let there = x.things[i].there ?? Stat { }
@@ -220,9 +248,9 @@ priv fn Pasting.decide(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fail
         // A folder may not be merged into one that is in it.
         let holds = folder && there.folder() && x.p.how != .Link && x.below(there, i)
         let alike = !x.things[i].short && (if x.p.how == .Link { !there.folder() } else { folder == there.folder() })
-        let mergeable = alike && folder && there.folder() && !holds && x.p.how != .Link
+        let mergeable = alike && folder && there.folder() && !holds && x.p.how != .Link && !x.undoing
         let choice = Option<Choice>.None
-        for c in always { if choice is .None && allows(c, mergeable, alike) { choice = .Some(c) } }
+        for c in x.always { if choice is .None && allows(c, mergeable, alike) { choice = .Some(c) } }
         if choice is .None {
             let t = x.things[i].target.clone()
             let a = Job.ask(Question {
@@ -230,12 +258,12 @@ priv fn Pasting.decide(mut x: Pasting) needs { Files, Job, strata.sys.Sys } fail
                 there: Side { path: join_path(x.p.to, t), kind: there.kind, size: there.size, mtime: there.mtime },
                 mergeable, replaceable: alike, more: met.len() - k - 1, others: waiting > 0 || k + 1 < met.len(),
                 saved_as: if x.things[i].cause == .None { .None } else { .Some(t) },
-                moving: x.p.how == .Move, trash: x.trashes, renames_inside: mergeable && x.things[i].crossing && changes_names(x.mount.names()), short_name: x.things[i].short,
+                moving: x.p.how == .Move, trash: x.trashes, undoing: x.undoing, again: x.again, renames_inside: mergeable && x.things[i].crossing && changes_names(x.mount.names()), short_name: x.things[i].short,
             })
             if Job.cancelled() || a.what == .Ask { fail Halt.Cancelled }
             // A dialog can't offer this; the item is safer where it is.
             choice = .Some(if allows(a.what, mergeable, alike) { a.what } else { .Skip })
-            if a.all { always.push(a.what) }
+            if a.all { x.always.push(a.what) }
         }
         x.things[i].choice = choice ?? .Skip
         if x.things[i].choice == .Skip { x.things[i].fate = .Passed } else { waiting += 1 }
@@ -329,6 +357,13 @@ priv fn Pasting.renamed(mut x: Pasting, i: u64, taken: Taken) -> bool needs { Fi
     let numbers: Vec<Numbered> = []
     let avoid = if x.things[i].variant { x.reserved() } else { Vec.new() }
     let crossing = false
+    if x.from[x.things[i].from].same && !x.things[i].twin {
+        // Another name in the same folder, maybe only in another case.
+        match try rename_in_place(a, at(to, name)) {
+            .Ok(_) => { x.quick(i, name); return true }
+            .Err(s) => { x.things[i].fate = .Failed; fail rename_halt(x.things[i].name, name, s) }
+        }
+    }
     let first = true
     loop {
         if !first || taken == .Fail || at(to, name).gone() {
@@ -585,6 +620,7 @@ priv fn Pasting.finish(mut x: Pasting) needs { Files, Job, strata.sys.Sys } {
             if done { x.undo.covered.push(Covered { path: x.things[i].now.clone(), thrown: t, proof: x.things[i].proof, item: x.things[i].proof_item }) } else { x.undo.thrown.push(t) }
         } else if done && !x.things[i].idle && x.things[i].choice != .Merge && !x.things[i].for_good { x.undo.made.push(x.things[i].now.clone()) }
     }
+    for i in x.things.len()..x.p.items.len() { x.report.left.push(x.p.items[i].clone()) }
     for f in x.from { let_go(f.fd) }
     if x.barrier.take() is .Some(b) { b.drop() }
     for b in std.mem.replace(mut x.nested, Vec.new()) { b.drop() }

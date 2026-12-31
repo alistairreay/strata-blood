@@ -1,0 +1,261 @@
+/// Throwing away, deleting for good, emptying the trash and restoring from it. Here a failure doesn't
+/// stop the rest.
+namespace strata.ops
+
+/// What went wrong with single items, for one text at the end.
+pub struct Errors { pub list: Vec<str> = Vec.new(), pub n: u64 = 0 }
+@derive(Copy, Eq)
+pub enum Action { Delete, Trash, Restore }
+pub fn Errors.add(mut e: Errors, move text: str) {
+    e.n += 1
+    if e.list.len() < 8 { e.list.push(text) }
+}
+pub fn Errors.about(mut e: Errors, name: [u8], detail: str) needs { strata.sys.Sys } { e.add(strata.words.t2("%{name}: %{error}", "name", seen(name), "error", detail)) }
+pub fn Errors.summary(e: Errors, a: Action) -> str needs { strata.sys.Sys } {
+    if e.n == 0 { return "" }
+    let key = match a {
+        .Delete => "%{items} could not be deleted. The remaining items were processed."
+        .Trash => "%{items} could not be moved to Trash. The remaining items were processed."
+        .Restore => "%{items} could not be restored. The remaining items were processed."
+    }
+    let out = strata.words.t1(key, "items", strata.words.count("items", e.n)).clone()
+    for x in e.list { out.push("\n\n• $x") }
+    if e.n > e.list.len() { out.push("\n\n${strata.words.count("more_items", e.n - e.list.len())}") }
+    out
+}
+
+/// The last folder that was opened, as items mostly come from one.
+pub struct Near { path: Vec<u8> = Vec.new(), fd: i32 = -1 }
+pub fn Near.dir(mut n: Near, path: [u8]) -> i32 needs { Files } fails { Fault } {
+    if n.fd >= 0 && n.path.view_of().eq(path) { return n.fd }
+    let_go(n.fd)
+    n.fd = -1
+    n.fd = open_folder(path)?
+    n.path = path.to_vec()
+    n.fd
+}
+pub fn Near.close(mut n: Near) needs { Files } { let_go(n.fd); n.fd = -1 }
+
+/// Someone else's items are the usual reason for "Permission denied".
+priv fn owner_text(path: [u8], f: Fault) -> str needs { Files, strata.sys.Sys } {
+    if !(f is .Io(ACCES) || f is .Io(PERM)) { return "" }
+    let s = at(CWD, path).stat() catch { _ => return "" }
+    if s.uid == strata.sys.Sys.geteuid() { return "" }
+    "\n${strata.words.t1("Owned by another user (uid %{uid}). It may have been created by a container or by root.", "uid", "${s.uid}")}"
+}
+pub fn trash_error(mut e: Errors, name: [u8], path: [u8], f: Fault) needs { Files, strata.sys.Sys } {
+    e.add(match f {
+        .Unsupported => strata.words.t1("%{name}: This location doesn't support Trash.", "name", seen(name))
+        .Io(ROFS) => strata.words.t1("%{name}: This location is read-only.", "name", seen(name))
+        .Io(NOSPC | DQUOT) => strata.words.t1("%{name}: Not enough space to move to Trash.", "name", seen(name))
+        _ => "${strata.words.t2("%{name}: %{error}", "name", seen(name), "error", fault_detail(f))}${owner_text(path, f)}"
+    })
+}
+
+/// Moves items to the trash. `retry` has those that could only be deleted for good.
+pub fn throw_away(items: Vec<Vec<u8>>, move bins: Bins) -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    Job.expect(items.len(), 0)
+    let out = Report { }
+    let errors = Errors { }
+    let undo = Undo { deed: .Trash }
+    let t = Trash.new(bins)
+    let near = Near { }
+    for i in 0..items.len() {
+        if Job.cancelled() {
+            for k in i..items.len() { out.left.push(items[k].clone()) }
+            out.cancelled = true
+            break
+        }
+        let path = items[i].clone()
+        let (up, name) = split_path(path)
+        let r = try {
+            let a = at(near.dir(up)?, name)
+            t.take(a, path, .None)?
+        }
+        match move r {
+            .Err(f) => {
+                if f == Fault.Cancelled { out.left.push(path.clone()); continue }
+                if f == Fault.Unsupported { out.retry.push(path.clone()) }
+                trash_error(mut errors, name, path, f)
+                out.failed.push(path.clone())
+                continue
+            }
+            .Ok(x) => undo.thrown.push(x)
+        }
+        Job.finished(1)
+        Job.tell(News.Gone(path.clone()))
+        out.done.push(path)
+    }
+    near.close()
+    t.close()
+    out.why = errors.summary(.Trash)
+    if !undo.empty() { out.undo = .Some(undo) }
+    out
+}
+
+/// Why a tree could not be deleted, in words, and whether that is all of the text.
+priv fn delete_text(o: Obstacle) -> str needs { strata.sys.Sys } {
+    match o {
+        .Separate => strata.words.t("The folder is a mount point or a separate volume")
+        .Open(h) => open_text(h)
+        .Fault(f) => fault_detail(f)
+    }
+}
+pub fn open_text(h: Holder) -> str needs { strata.sys.Sys } {
+    match h {
+        .Program(p) => strata.words.t1("A file in it is still open in %{program}. Close it there and try again.", "program", p)
+        .Strata => strata.words.t("A file in it is still in use by Strata. Try again when its other operation or search ends.")
+        _ => strata.words.t("A file in it is still open in a program on this or another computer.")
+    }
+}
+/// As many as there are processors, up to eight, and one for a disk with a head.
+pub fn deleting_workers(dirs: [i32]) -> u64 needs { Files } {
+    for d in dirs { if is_rotational(d) { return 1 } }
+    std.num.min(Files.cores(), 8)
+}
+/// Something in an item that kept it from being deleted, to be shown to the person.
+pub struct Blocker { pub root: Vec<u8>, pub child: Vec<u8>, pub denied: bool }
+
+priv fn undeleted(mut out: Report, mut errors: Errors, move path: Vec<u8>, s: Stopped, mut blockers: Vec<Blocker>) needs { Files, strata.sys.Sys } {
+    let (_, name) = split_path(path)
+    let whole = if s.child.len() == 0 { path.clone() } else { join_path(path, s.child) }
+    let label = if s.child.len() == 0 { name.to_vec() } else { join_path(name, s.child) }
+    let f = s.why.fault()
+    let text = match s.why {
+        .Fault(Fault.Changed) => strata.words.t1("%{name} changed while it was being deleted", "name", seen(label))
+        _ => strata.words.t2("%{name}: %{error}", "name", seen(label), "error", if s.child.len() > 0 { delete_text(s.why) } else { strata.words.t2("Could not delete “%{name}”: %{error}", "name", seen(name), "error", delete_text(s.why)) })
+    }
+    errors.add("$text${owner_text(whole, f)}")
+    if s.child.len() > 0 { blockers.push(Blocker { root: path.clone(), child: s.child.clone(), denied: f is .Io(ACCES) || f is .Io(PERM) }) }
+    out.failed.push(path)
+}
+
+/// Deletes items for good.
+pub fn erase(items: Vec<Vec<u8>>) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    Job.phase(.Working)
+    let out = Report { }
+    let errors = Errors { }
+    let blockers: Vec<Blocker> = []
+    let doomed: Vec<Doomed> = []
+    let paths: Vec<Vec<u8>> = []
+    let folders: Vec<(Vec<u8>, i32)> = []
+    for path in items {
+        let (up, name) = split_path(path)
+        let dir = -1i32
+        for f in folders { if f.0.view_of().eq(up) { dir = f.1 } }
+        if dir < 0 {
+            dir = open_folder(up) catch { f => {
+                errors.about(name, fault_detail(f))
+                out.failed.push(path.clone())
+                continue
+            } }
+            folders.push((up.to_vec(), dir))
+        }
+        paths.push(path.clone())
+        doomed.push(Doomed { dir, name: name.to_vec() })
+    }
+    let dirs: Vec<i32> = []
+    for f in folders { dirs.push(f.1) }
+    let d = Deletion.new(doomed, deleting_workers(dirs))
+    d.run()
+    let i: u64 = 0
+    for x in move d.finish() {
+        let path = paths[i].clone()
+        i += 1
+        if x.gone { forget_note(path); Job.tell(News.Gone(path.clone())); out.done.push(path); continue }
+        match x.stopped {
+            .Some(s) => if s.why is .Fault(Fault.Cancelled) { if s.child.len() > 0 { out.failed.push(path) } else { out.left.push(path) } } else { undeleted(mut out, mut errors, path, s, mut blockers) }
+            .None => out.left.push(path)
+        }
+    }
+    for f in folders { let_go(f.1) }
+    out.cancelled = Job.cancelled()
+    out.why = errors.summary(.Delete)
+    if errors.n > 0 && out.done.len() > 0 { out.why = "${out.why}\n\n${strata.words.t("Some entries were already deleted.")}" }
+    out.blockers = blockers
+    out
+}
+
+/// Deletes all that is in these trash folders.
+pub fn empty_trash(bins: Vec<Vec<u8>>) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    Job.phase(.Working)
+    let out = Report { }
+    let errors = Errors { }
+    let blockers: Vec<Blocker> = []
+    let all = all_waste(bins)
+    let dirs: Vec<i32> = []
+    for b in bins { if (try open_folder(b)) is .Ok(fd) { dirs.push(fd) } }
+    let workers = deleting_workers(dirs)
+    for d in dirs { let_go(d) }
+    for x in move delete_waste(all, workers) {
+        if x.stopped is .Some(s) { if !(s.why is .Fault(Fault.Cancelled)) { undeleted(mut out, mut errors, x.name.clone(), s, mut blockers) } }
+    }
+    out.cancelled = Job.cancelled()
+    out.why = errors.summary(.Delete)
+    out.blockers = blockers
+    out
+}
+
+pub fn lost_text(l: Lost, name: [u8]) -> str needs { strata.sys.Sys } {
+    match l {
+        .NoOrigin => strata.words.t("Unable to determine where this item was deleted from")
+        .Invalid => strata.words.t("The original location is invalid")
+        .NoFolder => strata.words.t("The original location's parent folder no longer exists")
+        .LinkedFolder => strata.words.t("The original location's parent is a symlink and cannot be restored.")
+        .Outside => strata.words.t("The original location is outside the trash volume and cannot be restored.")
+        .InTrash => strata.words.t("The original location must not be inside the trash directory")
+        .Moved => strata.words.t("The original location changed and no longer matches the confirmed destination")
+        .Gone => strata.words.t("The original is no longer in Trash")
+        .Taken => strata.words.t1("Could not restore %{name}: something already exists at the destination", "name", seen(name))
+        .Fault(f) => fault_detail(f)
+    }
+}
+/// An item in the trash, and where it goes, as the person was told.
+pub struct Restoring { pub item: Vec<u8>, pub to: Vec<u8> }
+/// Brings items back from the trash to where they were.
+pub fn restore(items: Vec<Restoring>) -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    Job.expect(items.len(), 0)
+    let out = Report { }
+    let errors = Errors { }
+    for i in 0..items.len() {
+        if Job.cancelled() {
+            for k in i..items.len() { out.left.push(items[k].item.clone()) }
+            out.cancelled = true
+            break
+        }
+        restored(mut out, mut errors, items[i].item, .None, items[i].to)
+        Job.finished(1)
+    }
+    out.why = errors.summary(.Restore)
+    out
+}
+/// Whether an item came back. `failed` and `done` have its place in the trash.
+pub fn restored(mut out: Report, mut errors: Errors, item: Vec<u8>, m: Option<Mark>, to: Vec<u8>) -> bool needs { Files, Job, strata.sys.Sys } {
+    let (_, name) = split_path(to)
+    match try bring_back(item, m, .Some(to)) {
+        .Ok(r) => {
+            if r.1 is .Some(f) { out.kept_in_trash.push(Kept { path: item.clone(), why: if f == Fault.SourceChanged { .Changed } else { .Refused(f.code()) } }) }
+            out.done.push(item.clone())
+            out.made.push(to.clone())
+            Job.tell(News.Moved(item.clone(), to.clone(), false))
+            true
+        }
+        .Err(l) => {
+            if l is .Fault(Fault.Cancelled) { out.left.push(item.clone()) } else {
+                errors.about(name, lost_text(l, name))
+                out.failed.push(item.clone())
+            }
+            false
+        }
+    }
+}
+/// Where an item in the trash would go back to, or why it can't.
+pub fn trash_destination(item: [u8]) -> Result<Vec<u8>, str> needs { Files, strata.sys.Sys } {
+    let (_, name) = split_path(item)
+    match try found_in_trash(item) {
+        .Ok(f) => if at(CWD, split_path(f.origin).0).gone() { .Err(lost_text(.NoFolder, name)) } else { .Ok(f.origin) }
+        .Err(l) => .Err(lost_text(l, name))
+    }
+}

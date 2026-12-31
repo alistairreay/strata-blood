@@ -1,0 +1,172 @@
+namespace strata.ops
+
+priv fn undone(b: Bench, r: Report, bins: Bins, again: bool = false) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    match r.undo { .Some(u) => revert(u.clone(), bins, again), .None => Report { why: "nothing to undo" } }
+}
+
+test "a paste is undone and redone" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for how in [How.Copy, How.Move, How.Link] {
+            for taken in [false, true] {
+                std.sync.Shared.with_mutex(w.board, { mut x => x.always = .Some(Answer { what: .Replace }) })
+                if taken && how == .Link { continue }
+                let b = Bench.new()
+                defer b.drop()
+                if taken { plant_taken(b) } else { laid(b) }
+                let before = "${b.tree("from")} | ${b.tree("to")}"
+                let r = run(b, ["from/a.txt", "from/dir"], how, .Replace)
+                assert report_text(b, r) == "done2 failed0 left0"
+                let after = "${b.tree("from")} | ${b.tree("to")}"
+                let u1 = undone(b, r, bin_of(b))
+                assert report_text(b, u1) == "done2 failed0 left0"
+                assert "${b.tree("from")} | ${b.tree("to")}" == before
+                assert u1.rest is .None && tidy(b)
+                if how == .Copy && taken { assert u1.undo is .None; continue }
+                let r2 = undone(b, u1, bin_of(b), true)
+                assert report_text(b, r2) == "done2 failed0 left0"
+                assert "${b.tree("from")} | ${b.tree("to")}" == after
+                let u2 = undone(b, r2, bin_of(b))
+                assert report_text(b, u2) == "done2 failed0 left0"
+                assert "${b.tree("from")} | ${b.tree("to")}" == before
+                assert tidy(b)
+            }
+        }
+    } } }
+}
+
+test "undoing a merge takes back what it put there" {
+    for bins in [true, false] {
+        let w = World.new(if bins { Trouble { } } else { binless_trouble() })
+        defer World.drop(move w)
+        provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            defer b.drop()
+            plant_taken(b)
+            let before = b.tree("to")
+            let trash = if bins { bin_of(b) } else { binless() }
+            let r = paste(Paste { items: some(b, ["from/dir"]), to: b.at("to"), how: .Copy, choice: .Merge }, trash.clone())
+            assert report_text(b, r) == "done1 failed0 left0"
+            // Someone works on one of the copies.
+            b.write("to/dir/y", "newer y")
+            let u = undone(b, r, trash)
+            if bins {
+                // What goes to the trash isn't lost, so it goes.
+                assert b.tree("to") == before && u.failed.len() == 0
+                assert b.tree("home/Trash/files").contains("y=newer y")
+            } else {
+                assert b.tree("to") == "a.txt=old a dir/(w=old w x=new x y=newer y)"
+                assert u.why.contains("It was kept, as it may have changed since it was copied")
+            }
+            assert u.undo is .None && tidy(b)
+        } } }
+    }
+}
+
+test "a changed replacement stays and its original stays in the trash" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_taken(b)
+        let r = run(b, ["from/a.txt", "from/dir"], .Copy, .Replace)
+        b.write("to/a.txt", "edited")
+        let u = undone(b, r, bin_of(b))
+        assert b.read("to/a.txt") == "edited" && b.tree("to/dir") == "w=old w x=old x"
+        assert u.kept_in_trash.len() == 1 && u.kept_in_trash[0].why is .ReplacementChanged
+        assert b.tree("home/Trash/files") == "a.txt=old a" && tidy(b)
+    } } }
+}
+
+test "undoing a move asks about what has the old name now" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for (what, from) in [(Choice.Replace, "a.txt=new a b.txt=new b"), (Choice.Skip, "a.txt=newest b.txt=new b"), (Choice.Ask, "a.txt=newest")] {
+            let b = Bench.new()
+            defer b.drop()
+            laid(b)
+            let r = run(b, ["from/dir"], .Move, .Ask, "home")
+            let r = run(b, ["from/a.txt", "from/b.txt"], .Move)
+            b.write("from/a.txt", "newest")
+            answers(w, [Answer { what }])
+            let u = undone(b, r, bin_of(b))
+            assert b.tree("from") == from
+            std.sync.Shared.with_mutex(w.board, { mut x => assert x.heard.len() == 1 && x.heard[0].undoing && !x.heard[0].mergeable })
+            assert u.cancelled == (what == .Ask)
+            match u.rest { .Some(x) => { assert what == .Ask && x.moved.len() == 2 }, .None => { assert what != .Ask } }
+            assert tidy(b)
+        }
+    } } }
+}
+
+test "items that are gone don't stop an undo" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        for how in [How.Copy, How.Move] {
+            let b = Bench.new()
+            defer b.drop()
+            plant_taken(b)
+            let r = run(b, ["from/a.txt", "from/b.txt"], how, .Replace)
+            assert Files.unlink(b.fd, "to/a.txt") == 0
+            let u = undone(b, r, bin_of(b))
+            assert u.failed.len() == 0 && b.read("from/b.txt") == "new b"
+            if how == .Copy { assert b.read("to/a.txt") == "old a" } else {
+                assert u.why == "“a.txt” is no longer there, so the move could not be undone. The replaced original is still in Trash."
+                assert b.tree("home/Trash/files") == "a.txt=old a"
+            }
+        }
+    } } }
+}
+
+test "throwing away is undone, also in part" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        laid(b)
+        let before = b.tree("from")
+        let r = throw_away(some(b, ["from/a.txt", "from/b.txt", "from/dir"]), bin_of(b))
+        assert report_text(b, r) == "done3 failed0 left0" && b.tree("from") == ""
+        b.write("from/b.txt", "newest b")
+        let u = undone(b, r, bin_of(b))
+        assert report_text(b, u) == "done2 failed1 left0 why: 1 item could not be restored. The remaining items were processed.\n\n• b.txt: Could not restore b.txt: something already exists at the destination"
+        assert b.tree("from") == before.replace("b.txt=new b", "b.txt=newest b")
+        let rest = match move u.rest { .Some(x) => x, .None => { assert false; return } }
+        assert rest.thrown.len() == 1
+        assert Files.unlink(b.fd, "from/b.txt") == 0
+        let u2 = revert(rest, bin_of(b))
+        assert b.tree("from") == before && u2.rest is .None
+        let r2 = match move u.undo { .Some(x) => revert(x, bin_of(b), true), .None => { assert false; return } }
+        assert b.tree("from") == "b.txt=new b" && report_text(b, r2) == "done2 failed0 left0"
+    } } }
+}
+
+test "items go back out of the folder that was made for them" {
+    for bins in [true, false] {
+        let w = World.new(if bins { Trouble { } } else { binless_trouble() })
+        defer World.drop(move w)
+        provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            defer b.drop()
+            laid(b)
+            let before = b.tree("from")
+            b.folder("from/group")
+            let r = run(b, ["from/a.txt", "from/dir"], .Move, .Ask, "from/group")
+            let after = b.tree("from")
+            let u = match move r.undo { .Some(x) => x, .None => { assert false; return } }
+            let g = match Undo.into_folder(u, b.at("from/group")) { .Some(x) => x, .None => { assert false; return } }
+            let trash = if bins { bin_of(b) } else { binless() }
+            let u1 = revert(g, trash)
+            assert u1.why == "" && b.tree("from") == before
+            let r1 = undone(b, u1, trash, true)
+            assert r1.why == "" && b.tree("from") == after
+            let u2 = undone(b, r1, trash)
+            assert u2.why == "" && b.tree("from") == before && tidy(b)
+        } } }
+    }
+}
