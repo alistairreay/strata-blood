@@ -231,7 +231,8 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] The shelf: files are put on it, dragged from it, copied or moved to where one is. Its looks weren't compared
 - [~] The user's own actions: rows, questions, how they run, what they answer. Tried with tests, not in the window
 - [x] A terminal in a folder, also on an SSH server
-- [ ] Archives
+- [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, TAR.GZ and TAR, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
+- [ ] Single files out of an archive: they are picked in its preview, which doesn't list archives yet
 - [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
 - [ ] What the 10xer mode says for a moment when there is nothing to cut, paste or open
 
