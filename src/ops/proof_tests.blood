@@ -1,0 +1,147 @@
+namespace strata.ops
+
+/// Copies and answers the record, with its folders open again.
+priv fn recorded(b: Bench, names: Vec<str>) -> Record needs { Files, Job } fails { Fault } {
+    let c = Copying.new(Options { moving: true, durable: true })
+    let e = c.ends(b.at("from"), b.at("to")) catch { f => { let _ = c.finish(); fail f } }
+    for n in names { let _ = c.ask(e, n, n, .Fail, .Publish) }
+    let r = try c.run_here()
+    let s = c.finish()
+    s.record.close()
+    assert r is .Ok(_)
+    s.record.reopen(false)?
+    s.record.reopen(true)?
+    s.record
+}
+priv fn plant_move(b: Bench) needs { Files } {
+    b.folder("from")
+    b.write("from/a", "alpha")
+    b.folder("from/dir")
+    b.write("from/dir/one", "1")
+    b.folder("from/dir/sub")
+    b.write("from/dir/sub/two", "2")
+    b.link("from/dir/link", "../a")
+    b.folder("to")
+}
+const PLANTED: str = "a=alpha dir/(link-> ../a one=1 sub/(two=2))"
+priv fn why_word(y: Why) -> str {
+    match y { .Changed => "changed", .CopyGone => "copy", .NotCopied => "not copied", .StillOpen => "open", .Refused(e) => "error $e", .OriginalStays => "original", .NameStays => "name" }
+}
+priv fn kept_text(b: Bench, kept: Vec<Kept>) -> str {
+    let out = ""
+    for k in kept {
+        if out != "" { out.push(", ") }
+        out.push("${shown(k.path).replace("${shown(b.path)}/", "")} ${why_word(k.why)}")
+    }
+    out
+}
+
+test "sources go once their copies are proven, and what changed since stays" {
+    // What someone else does after the copy, what is said to be kept, what stays, and where.
+    let cases = [
+        ("", "", ""),
+        ("write @/from/a other", "from/a changed", "a=other"),
+        ("write @/from/a ALPHA", "from/a changed", "a=ALPHA"),
+        ("write @/from/dir/sub/new x", "from/dir/sub changed", "dir/(sub/(new=x))"),
+        ("write @/from/dir/one 3", "from/dir/one changed", "dir/(one=3)"),
+        ("rm @/from/a; write @/from/a alpha", "from/a changed", "a=alpha"),
+        ("rm @/from/a", "", ""),
+        ("mv @/from/dir @/from/away", "", "away/(link-> ../a one=1 sub/(two=2))"),
+        ("ln @/from/a @/second", "from/a changed", "a=alpha"),
+        ("write @/to/a other", "from/a copy, from/dir copy", PLANTED),
+        ("rm @/to/dir/sub/two", "from/a copy, from/dir copy", PLANTED),
+        ("mv @/to/dir @/elsewhere", "from/a copy, from/dir copy", PLANTED),
+    ]
+    for c in cases {
+        let w = World.new(Trouble { })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            defer b.drop()
+            plant_move(b)
+            let r = recorded(b, ["a", "dir"])?
+            act(c.0.replace("@", shown(b.path)))
+            let kept = kept_text(b, r.remove_sources()?)
+            r.close()
+            if kept != c.1 || b.tree("from") != c.2 { let _ = dbg("${c.0}: $kept: ${b.tree("from")}") }
+            assert kept == c.1 && b.tree("from") == c.2
+        } }
+    }
+}
+
+test "a file with several names is deleted by all of them, and kept when another name is added" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_move(b)
+        assert Files.link(b.fd, "from/dir/one", b.fd, "from/dir/sub/uno") == 0
+        assert Files.link(b.fd, "from/dir/one", b.fd, "from/dir/eins") == 0
+        let r = recorded(b, ["dir"])?
+        assert r.remove_sources()?.len() == 0
+        r.close()
+        assert b.tree("from") == "a=alpha"
+        assert b.tree("to") == "dir/(eins=1 link-> ../a one=1 sub/(two=2 uno=1))"
+    } }
+}
+
+test "whatever call fails while sources are deleted, everything is in one place or the other" {
+    for op in ["any", "*"] {
+        for acted in [false, true] {
+            let n: u32 = 0
+            loop {
+                let w = World.new(Trouble { })
+                defer World.drop(move w)
+                let hit = provide { Calls, Files.Live } {
+                    let b = Bench.new()
+                    plant_move(b)
+                    let done = ""
+                    let hit = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                        let r = recorded(b, ["a", "dir"])?
+                        w.fails(Rule { op: op.clone(), code: EIO, skip: n, acted })
+                        done = match try r.remove_sources() { .Ok(k) => kept_text(b, k), .Err(f) => fault_word(f) }
+                        let hit = std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                        r.close()
+                        hit
+                    }
+                    assert b.tree("to") == PLANTED
+                    // Nothing is left out in silence.
+                    if done == "" && b.tree("from") != "" { let _ = dbg("$op $n: ${b.tree("from")}") }
+                    assert done != "" || b.tree("from") == ""
+                    b.drop()
+                    hit
+                }
+                if !hit { break }
+                n += 1
+            }
+            assert n > 4
+        }
+    }
+}
+
+test "undoing a copy deletes it only as it was made" {
+    let cases = [
+        ("", "", ""),
+        ("write @/to/dir/sub/new x", "to/dir/sub changed", "a=alpha dir/(link-> ../a one=1 sub/(new=x two=2))"),
+        ("write @/to/dir/one 3", "to/dir/one changed", "a=alpha dir/(link-> ../a one=3 sub/(two=2))"),
+        ("rm @/to/a", "to/a changed", "dir/(link-> ../a one=1 sub/(two=2))"),
+        ("mv @/to/a @/to/b; write @/to/a alpha", "to/a changed", "a=alpha b=alpha dir/(link-> ../a one=1 sub/(two=2))"),
+    ]
+    for c in cases {
+        let w = World.new(Trouble { })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            defer b.drop()
+            plant_move(b)
+            let r = recorded(b, ["a", "dir"])?
+            act(c.0.replace("@", shown(b.path)))
+            let kept = kept_text(b, r.remove_copies()?)
+            r.close()
+            if kept != c.1 || b.tree("to") != c.2 { let _ = dbg("${c.0}: $kept: ${b.tree("to")}") }
+            assert kept == c.1 && b.tree("to") == c.2
+            assert b.tree("from") == PLANTED
+        } }
+    }
+}

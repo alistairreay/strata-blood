@@ -1,11 +1,84 @@
 /// Making sure that a copy is on the disk before the original is deleted.
 namespace strata.ops
 
-/// Whether every file has to be flushed by itself, because flushing the whole file system does not
-/// report what went wrong with one.
-pub fn flushes_each(m: Mount, kernel: u64) -> bool {
-    match m.family {
-        .Fuse | .Smb | .Other => true
-        _ => kernel < 5_008_000
+/// What a mount needs for that.
+@derive(Copy, Eq)
+pub struct Flush { pub each: bool = false, pub all: bool = false, pub folder: bool = false }
+
+pub fn Flush.of(m: Mount, kernel: u64) -> Flush {
+    let f = match m.family {
+        .Fat | .Ntfs3 => Flush { all: true, folder: true }
+        .Fuse => if m.windows_disk { Flush { all: true, folder: true } } else { Flush { each: true, folder: true } }
+        .Smb => Flush { each: true }
+        .Other => Flush { each: true, all: true }
+        _ => Flush { all: true }
     }
+    // Before 5.8 `syncfs` said nothing about what could not be written.
+    if kernel < 5_008_000 { f.each = true }
+    f
+}
+/// Whether every file has to be flushed by itself.
+pub fn flushes_each(m: Mount, kernel: u64) -> bool { Flush.of(m, kernel).each }
+
+/// A target that copies go to, opened before the first of them.
+pub struct Barrier { priv fd: i32, priv key: u64, priv how: Flush, priv removable: bool }
+
+/// `path` is where `dir` is, for the case that it can't be read, and a folder above it can.
+pub fn Barrier.open(dir: i32, path: [u8]) -> Barrier needs { Files, Job } fails { Fault } {
+    let m = mount_of(dir)
+    let how = Flush.of(m, kernel())
+    let removable = is_removable(dir)
+    let fd = -1
+    if how.all || how.folder || removable {
+        match try Files.open(dir, b".", RDONLY | folder_flag(), 0, 0) {
+            .Ok(x) => fd = x
+            .Err(Fault.Io(ACCES)) => {
+                if how.folder { fail Fault.Io(ACCES) }
+                fd = above(path, m.key)
+                if fd < 0 { fd = Files.open_unnamed(dir, 0o600)? }
+            }
+            .Err(f) => fail f
+        }
+    }
+    Barrier { fd, key: m.key, how, removable }
+}
+/// A folder above on the same mount that can be read.
+priv fn above(path: [u8], key: u64) -> i32 needs { Files } {
+    let at = path
+    while at.len() > 1 {
+        at = split_path(at).0
+        let fd = Files.open(CWD, at, RDONLY | folder_flag(), 0, 0) catch { _ => continue }
+        if Files.mount_key(fd) == key { return fd }
+        let_go(fd)
+        break
+    }
+    -1
+}
+/// Waits until the device has what was written.
+pub fn Barrier.reach(b: Barrier) needs { Files } fails { Fault } {
+    if b.fd < 0 { return }
+    if b.how.folder && b.how.all { must(Files.sync(b.fd))? }
+    if b.how.all { must(Files.sync_all(b.fd))? }
+    if b.how.folder || b.removable { sync_folder(b.fd)? }
+}
+pub fn sync_folder(fd: i32) needs { Files } fails { Fault } {
+    let e = Files.sync(fd)
+    // Some file systems have nothing to do for a folder and say so.
+    if e != 0 && e != INVAL && !unsupported(e) { fail Fault.Io(e) }
+}
+pub fn Barrier.drop(move b: Barrier) needs { Files } { let_go(b.fd) }
+
+/// Whether the disk may be pulled out at any time.
+pub fn is_removable(dir: i32) -> bool needs { Files } {
+    let device = (Files.stat_fd(dir) catch { _ => return false }).device
+    if major_of(device) == 0 {
+        let s = match site_of(dir) { .Some(s) => s, .None => return false }
+        if !s.source.view_of().starts_with(b"/dev/") { return false }
+        device = (Files.stat(CWD, s.source, false) catch { _ => return false }).rdev
+    }
+    let at = "/sys/dev/block/${major_of(device)}:${minor_of(device)}"
+    let where = shown(Files.readlink(CWD, raw(at)) catch { _ => return false })
+    if where.contains("/usb") { return true }
+    let own = shown(Files.text(raw("$at/removable")))
+    (if own == "" { shown(Files.text(raw("$at/../removable"))) } else { own }).trim() == "1"
 }

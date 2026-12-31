@@ -1,0 +1,228 @@
+/// Deleting whole trees for good.
+namespace strata.ops
+
+/// Why a tree could not be deleted, and the item below it that was to blame, or nothing.
+pub struct Stopped { pub why: Obstacle, pub child: Vec<u8> = Vec.new() }
+pub enum Obstacle {
+    Fault(Fault),
+    /// Another disk is mounted there, or it is a volume of its own.
+    Separate,
+    Open(Holder),
+}
+
+pub struct Doomed {
+    /// The folder that it is in stays the caller's.
+    pub dir: i32,
+    pub name: Vec<u8>,
+    /// Only if it is still this one.
+    pub mark: Option<Mark> = Option.None,
+    pub gone: bool = false,
+    pub stopped: Option<Stopped> = Option.None,
+}
+
+/// A folder that is being emptied.
+priv struct Emptying { fd: i32, mark: Mark, name: Vec<u8>, up: u32, root: u32, left: u32 = 1 }
+/// `up` is the folder that it is in, or `NOTHING` for an item that was asked for.
+priv struct Chore { up: u32, root: u32, name: Vec<u8> }
+priv struct Heap {
+    roots: Vec<Doomed>,
+    open: Vec<Emptying> = Vec.new(),
+    free: Vec<u32> = Vec.new(),
+    chores: Vec<Chore> = Vec.new(),
+    left: u64 = 0,
+    over: bool = false,
+}
+pub linear struct Deletion { priv heap: std.sync.Mutex<Heap>, priv ready: std.sync.Semaphore, priv workers: u64 }
+
+pub fn Deletion.new(move roots: Vec<Doomed>, workers: u64) -> Deletion {
+    let h = Heap { roots }
+    let i = h.roots.len()
+    h.left = i
+    while i > 0 { i -= 1; h.chores.push(Chore { up: NOTHING, root: i.to_u32(), name: h.roots[i].name.clone() }) }
+    h.over = h.left == 0
+    let n = if h.over { workers } else { h.left }
+    Deletion { heap: std.sync.Mutex.new(h), ready: std.sync.Semaphore.new(n), workers }
+}
+pub fn Deletion.finish(move d: Deletion) -> Vec<Doomed> {
+    let Deletion { heap, ready, .. } = move d
+    let _ = move ready
+    std.sync.Mutex.into_inner(move heap).roots
+}
+/// Deletes until all is gone, or stopped by what can't be deleted, each tree for itself. Cancelling
+/// leaves what is not deleted yet.
+pub fn Deletion.run(d: Deletion) needs { Files, Job, std.tasks.Tasks } {
+    if d.workers > 1 { std.tasks.parallel_for(d.workers, { _ => d.work() }) } else { d.work() }
+    d.close()
+}
+pub fn Deletion.run_here(d: Deletion) needs { Files, Job } {
+    d.work()
+    d.close()
+}
+priv fn Deletion.close(d: Deletion) needs { Files } {
+    let fds = std.sync.Mutex.with(d.heap, { mut h =>
+        let out: Vec<i32> = []
+        for e in h.open { out.push(e.fd) }
+        for i in h.free { out[i.to_u64()] = -1 }
+        h.open.clear()
+        h.free.clear()
+        out
+    })
+    for fd in fds { let_go(fd) }
+}
+priv fn Deletion.work(d: Deletion) needs { Files, Job } {
+    loop {
+        d.ready.acquire(1)
+        let chore = std.sync.Mutex.with(d.heap, { mut h => if h.over { Option<Chore>.None } else { h.next() } })
+        let c = match move chore { .Some(c) => c, .None => return }
+        let (dir, mark, stopped) = std.sync.Mutex.with(d.heap, { mut h =>
+            let r = c.root.to_u64()
+            (if c.up == NOTHING { h.roots[r].dir } else { h.open[c.up.to_u64()].fd }, h.roots[r].mark, h.roots[r].stopped is .Some(_))
+        })
+        if !stopped && !Job.cancelled() {
+            let a = at(dir, c.name)
+            if c.up == NOTHING {
+                if (try d.root(c.root, a, mark)) is .Err(r) { d.stop(c.root, r, Vec.new()) }
+            } else if (try d.empty(a, c.up, c.root)) is .Err(r) { d.stop(c.root, r, d.path(c.up, c.name)) }
+        }
+        let over = std.sync.Mutex.with(d.heap, { mut h =>
+            h.left -= 1
+            if h.left == 0 { h.over = true }
+            h.over
+        })
+        if over { d.ready.release(d.workers) }
+    }
+}
+priv fn Heap.next(mut h: Heap) -> Option<Chore> { .Some(h.chores.pop() catch { _ => return .None }) }
+priv fn Deletion.stop(d: Deletion, root: u32, move why: Obstacle, move child: Vec<u8>) {
+    let s = Option<Stopped>.Some(Stopped { why, child })
+    std.sync.Mutex.with(d.heap, { mut h => if h.roots[root.to_u64()].stopped is .None { h.roots[root.to_u64()].stopped = s.take() } })
+}
+/// The way from the item that was asked for.
+priv fn Deletion.path(d: Deletion, up: u32, name: [u8]) -> Vec<u8> {
+    std.sync.Mutex.with(d.heap, { mut h =>
+        let out = name.to_vec()
+        let at = up
+        while h.open[at.to_u64()].up != NOTHING {
+            out = join_path(h.open[at.to_u64()].name, out)
+            at = h.open[at.to_u64()].up
+        }
+        out
+    })
+}
+
+priv fn Deletion.root(d: Deletion, i: u32, a: At, mark: Option<Mark>) needs { Files, Job } fails { Obstacle } {
+    let s = a.stat() catch { f => fail Obstacle.Fault(f) }
+    if mark is .Some(m) { if !m.removable(traits_of(a.dir), s) { fail Obstacle.Fault(.Changed) } }
+    if s.folder() { return d.empty(a, NOTHING, i)? }
+    let e = Files.unlink(a.dir, a.name)
+    if e != 0 { fail Obstacle.Fault(.Io(e)) }
+    Job.finished(1)
+    std.sync.Mutex.with(d.heap, { mut h => h.roots[i.to_u64()].gone = true })
+}
+/// Deletes the files in a folder and hands out the folders in it.
+priv fn Deletion.empty(d: Deletion, a: At, up: u32, root: u32) needs { Files, Job } fails { Obstacle } {
+    let fd = Files.open(a.dir, a.name, RDONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV) catch {
+        Fault.Io(XDEV) => fail Obstacle.Separate
+        Fault.Io(NOENT) => fail Obstacle.Fault(.Changed)
+        f => fail Obstacle.Fault(f)
+    }
+    let (names, m) = { errdefer let_go(fd); d.look(a, fd, up != NOTHING)? }
+    let i = std.sync.Mutex.with(d.heap, { mut h =>
+        let e = Emptying { fd, mark: m, name: a.name.to_vec(), up, root }
+        let i = h.free.pop() ?? h.open.len().to_u32()
+        if i.to_u64() == h.open.len() { h.open.push(e) } else { h.open[i.to_u64()] = e }
+        i
+    })
+    if !d.unmoved(i) { fail Obstacle.Fault(.Changed) }
+    let silly = mount_of(fd).silly
+    let folders: Vec<Vec<u8>> = []
+    let gone: u64 = 0
+    for k in 0..names.len() {
+        if k % 64 == 63 {
+            if Job.cancelled() { return }
+            if !d.unmoved(i) { fail Obstacle.Fault(.Changed) }
+            Job.finished(gone)
+            gone = 0
+        }
+        let name = names.name(k)
+        if names.kind(k) == .Folder { folders.push(name.to_vec()); continue }
+        if silly != .None && foreign_leftover(name) == silly { continue }
+        let e = Files.unlink(fd, name)
+        if e == 0 { gone += 1; continue }
+        if e == NOENT { continue }
+        if (try Files.stat(fd, name, false)) is .Ok(s) { if s.folder() { folders.push(name.to_vec()); continue } }
+        d.stop(root, .Fault(.Io(e)), d.path(i, name))
+        return
+    }
+    Job.finished(gone)
+    if folders.len() > 0 {
+        folders.reverse()
+        let n = folders.len()
+        std.sync.Mutex.with(d.heap, { mut h =>
+            for f in folders { h.chores.push(Chore { up: i, root, name: f.clone() }) }
+            h.left += n
+            h.open[i.to_u64()].left += n.to_u32()
+        })
+        d.ready.release(n)
+    }
+    d.done(i)?
+}
+priv fn Deletion.look(d: Deletion, a: At, fd: i32, below: bool) -> (Names, Mark) needs { Files, Job } fails { Obstacle } {
+    let s = Files.stat_fd(fd) catch { f => fail Obstacle.Fault(f) }
+    let names = Files.list(fd) catch { f => fail Obstacle.Fault(f) }
+    if below && names.len() > 0 {
+        let up = Files.stat_fd(a.dir) catch { f => fail Obstacle.Fault(f) }
+        if up.device != s.device { fail Obstacle.Separate }
+    }
+    (names, s.bare())
+}
+/// Whether all folders from the item that was asked for down to this one still are where they were:
+/// one that someone moved away in time is not deleted.
+priv fn Deletion.unmoved(d: Deletion, start: u32) -> bool needs { Files } {
+    let i = start
+    loop {
+        let (dir, name, mark, up) = std.sync.Mutex.with(d.heap, { mut h =>
+            let e = i.to_u64()
+            let up = h.open[e].up
+            (if up == NOTHING { h.roots[h.open[e].root.to_u64()].dir } else { h.open[up.to_u64()].fd }, h.open[e].name.clone(), h.open[e].mark, up)
+        })
+        if !mark.is(at(dir, name).stat() catch { _ => return false }) { return false }
+        if up == NOTHING { return true }
+        i = up
+    }
+}
+/// One part of a folder is gone; with the last one the folder itself goes.
+priv fn Deletion.done(d: Deletion, start: u32) needs { Files, Job } fails { Obstacle } {
+    let i = start
+    loop {
+        let (last, dir, name, mark, up, root, stopped) = std.sync.Mutex.with(d.heap, { mut h =>
+            let e = i.to_u64()
+            h.open[e].left -= 1
+            let up = h.open[e].up
+            (h.open[e].left == 0, if up == NOTHING { h.roots[h.open[e].root.to_u64()].dir } else { h.open[up.to_u64()].fd }, h.open[e].name.clone(), h.open[e].mark, up, h.open[e].root, h.roots[h.open[e].root.to_u64()].stopped is .Some(_))
+        })
+        if !last || stopped { return }
+        let a = at(dir, name)
+        if (try remove_folder(a, mark, true)) is .Err(r) {
+            let why = match r {
+                .Stopped => return
+                .Changed => Obstacle.Fault(.Changed)
+                .Os(e) => Obstacle.Fault(.Io(e))
+                .StillOpen(_) => Obstacle.Open(match holder_below(a) { .Nobody => .Unknown, h => h })
+            }
+            d.stop(root, why, if up == NOTHING { Vec.new() } else { d.path(up, name) })
+            return
+        }
+        Job.finished(1)
+        let fd = std.sync.Mutex.with(d.heap, { mut h =>
+            let fd = h.open[i.to_u64()].fd
+            h.open[i.to_u64()].fd = -1
+            h.free.push(i)
+            if up == NOTHING { h.roots[root.to_u64()].gone = true }
+            fd
+        })
+        let_go(fd)
+        if up == NOTHING { return }
+        i = up
+    }
+}

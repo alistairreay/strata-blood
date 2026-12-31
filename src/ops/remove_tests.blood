@@ -1,0 +1,147 @@
+namespace strata.ops
+
+priv fn plant(b: Bench) needs { Files } {
+    b.folder("dir")
+    b.write("dir/a", "1")
+    b.write("dir/b", "2")
+    b.folder("dir/sub")
+    b.write("dir/sub/c", "3")
+    b.folder("dir/sub/empty")
+    b.folder("dir/sub/deep")
+    b.write("dir/sub/deep/d", "4")
+    b.link("dir/out", "../keep")
+    b.folder("keep")
+    b.write("keep/x", "x")
+    b.write("file", "f")
+}
+const REST: str = "keep/(x=x)"
+priv fn doomed(b: Bench, names: Vec<str>) -> Vec<Doomed> needs { Files } fails { Fault } {
+    let out: Vec<Doomed> = []
+    for n in names { out.push(Doomed { dir: b.fd, name: raw(n), mark: .Some(at(b.fd, raw(n)).stat()?.mark()) }) }
+    out
+}
+priv fn said(d: Doomed) -> str {
+    let s = match d.stopped { .None => return if d.gone { "gone" } else { "left" }, .Some(s) => s }
+    let why = match s.why {
+        .Fault(f) => fault_word(f)
+        .Separate => "separate"
+        .Open(.Program(p)) => "open in $p"
+        .Open(.Strata) => "open here"
+        .Open(_) => "open"
+    }
+    "$why at ${shown(s.child)}"
+}
+priv fn deleted(b: Bench, names: Vec<str>) -> str needs { Files, Job } fails { Fault } {
+    let d = Deletion.new(doomed(b, names)?, 1)
+    d.run_here()
+    let out = ""
+    for x in d.finish() { out.push(if out == "" { said(x) } else { ", ${said(x)}" }) }
+    out
+}
+
+test "trees and files are deleted, what links point to stays, and each is counted" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        for workers in [1u64, 4] {
+            let b = Bench.new()
+            plant(b)
+            for i in 0..40 { b.folder("dir/n$i"); for k in 0..5 { b.write("dir/n$i/f$k", "") } }
+            let before = std.sync.Shared.with_mutex(w.board, { mut x => x.count.items })
+            let d = Deletion.new(doomed(b, ["dir", "file"])?, workers)
+            d.run()
+            for x in d.finish() { assert said(x) == "gone" }
+            assert b.tree("") == REST
+            assert std.sync.Shared.with_mutex(w.board, { mut x => x.count.items }) - before == 9 + 1 + 240
+            b.drop()
+        }
+    } } }
+}
+
+test "a call that fails stops its tree, says where, and nothing else is touched" {
+    let n: u32 = 0
+    loop {
+        let w = World.new(Trouble { })
+        defer World.drop(move w)
+        let hit = provide { Calls, Files.Live } {
+            let b = Bench.new()
+            plant(b)
+            w.fails(Rule { op: "any", code: EIO, skip: n })
+            let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { deleted(b, ["dir", "file"]) catch { _ => "refused" } }
+            let hit = std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+            let rest = b.tree("")
+            if !(rest.contains(REST) && (r == "gone, gone") == (rest == REST)) { let _ = dbg("call $n: $r: $rest") }
+            assert rest.contains(REST) && (r == "gone, gone") == (rest == REST)
+            b.drop()
+            hit
+        }
+        if !hit { break }
+        n += 1
+    }
+    assert n > 20
+}
+
+test "cancelling leaves what is not deleted yet" {
+    let n: i64 = 1
+    loop {
+        let w = World.new(Trouble { })
+        defer World.drop(move w)
+        let over = provide { Calls, Files.Live } {
+            let b = Bench.new()
+            plant(b)
+            std.sync.Shared.with_mutex(w.board, { mut x => x.stop_at = n })
+            let r = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { deleted(b, ["dir", "file"]) catch { _ => "refused" } }
+            assert b.tree("").contains(REST)
+            assert r == "gone, gone" || r.contains("left") || r == "refused"
+            b.drop()
+            r == "gone, gone"
+        }
+        if over { break }
+        n += 1
+    }
+    assert n > 4
+}
+
+test "an item that was replaced since is kept, and so is a folder that someone moves away meanwhile" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        plant(b)
+        let d = Deletion.new(doomed(b, ["file"])?, 1)
+        b.write("other", "new")
+        assert Files.rename(b.fd, "other", b.fd, "file", 0) == 0
+        d.run_here()
+        assert said(d.finish()[0]) == "changed at "
+        assert b.read("file") == "new"
+        // `dir` goes elsewhere while its first folder is read, and another takes its place.
+        let b2 = shown(b.path)
+        w.fails(Rule { op: "unlink", name: "c", before: "mv $b2/dir $b2/moved; mkdir $b2/dir; mkdir $b2/dir/sub" })
+        assert deleted(b, ["dir"])?.starts_with("changed at sub")
+        assert b.tree("dir") == "sub/()"
+        assert b.tree("moved") == "sub/(deep/(d=4) empty/())"
+        b.drop()
+    } }
+}
+
+test "another disk below, and a folder that is itself a mount, are refused" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant(b)
+        let point = b.at("dir/sub/deep")
+        if !mounted("tmpfs", "none", point, "size=1m") { return }
+        defer unmounted(point)
+        b.write("dir/sub/deep/other", "disk")
+        assert deleted(b, ["dir"])? == "separate at sub/deep"
+        assert b.read("dir/sub/deep/other") == "disk"
+        let up = Files.open(b.fd, "dir/sub", RDONLY | folder_flag(), 0, 0)?
+        let d = Deletion.new([Doomed { dir: up, name: raw("deep") }], 1)
+        d.run_here()
+        assert said(d.finish()[0]) == "separate at "
+        let_go(up)
+        assert b.read("dir/sub/deep/other") == "disk"
+    } }
+}

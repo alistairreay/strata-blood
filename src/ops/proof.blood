@@ -1,0 +1,257 @@
+/// Deleting on the strength of a record: the sources of a move once their copies are safe, and the
+/// copies again when they are undone. Whatever is not exactly what was written down stays.
+namespace strata.ops
+
+@derive(Copy, Eq)
+pub enum Why {
+    /// It was changed since, or something was put into the folder.
+    Changed,
+    /// The copy is not what was written any more, so the source is all there is.
+    CopyGone,
+    /// It was not copied, because the target can't hold it.
+    NotCopied,
+    StillOpen,
+    Refused(i32),
+    /// A replaced original that is still beside its replacement.
+    OriginalStays,
+    /// It didn't get its former name back.
+    NameStays,
+}
+/// An item that is still there although the operation should have removed it.
+pub struct Kept { pub path: Vec<u8>, pub why: Why, pub holder: str = "", pub saved_as: Vec<u8> = Vec.new() }
+
+/// The folder that items are looked up in, kept open for the next. One that can't be opened, or is
+/// another by now, is only opened once.
+priv struct Shelf { parent: u32 = NOTHING, fd: i32 = -1, own: bool = false, broken: Vec<(u32, Option<Why>)> = Vec.new() }
+priv fn Shelf.of(mut s: Shelf, r: Record, i: u32, copy: bool) -> i32 needs { Files, Job } fails { Fault } {
+    let x = r.item(i)
+    if s.fd >= 0 && x.parent == s.parent { return s.fd }
+    s.close()
+    let e = r.ends_of(i)
+    let base = if copy { r.ends[e].to_fd } else { r.ends[e].from_fd }
+    s.parent = x.parent
+    if x.top() { s.fd = base; s.own = false; return base }
+    for b in s.broken { if b.0 == x.parent { fail Fault.Changed } }
+    let fd = open_beneath(base, r.path(x.parent, NOTHING, copy)) catch { f => { s.broken.push((x.parent, why_of(f))); fail f } }
+    let m = if copy { r.twin(x.parent) } else { r.source(x.parent) }
+    let same = match try Files.stat_fd(fd) { .Ok(now) => m.unchanged(traits_of(fd), now), .Err(_) => false }
+    if !same {
+        let_go(fd)
+        s.broken.push((x.parent, .Some(.Changed)))
+        fail Fault.Changed
+    }
+    s.fd = fd
+    s.own = true
+    fd
+}
+/// Nothing for a folder that is gone, along with what was in it.
+priv fn why_of(f: Fault) -> Option<Why> {
+    match f { .Io(e) => if e == NOENT { .None } else if e == NOTDIR || e == LOOP { .Some(.Changed) } else { .Some(.Refused(e)) }, _ => .Some(.Changed) }
+}
+priv fn Shelf.fault(s: Shelf, i: u32) -> Option<Why> {
+    for b in s.broken { if b.0 == i { return b.1 } }
+    .None
+}
+priv fn Shelf.close(mut s: Shelf) needs { Files } {
+    if s.own { let_go(s.fd) }
+    s.fd = -1
+    s.own = false
+}
+/// Opens the folders again that a record starts from.
+pub fn Record.reopen(mut r: Record, copies: bool) needs { Files } fails { Fault } {
+    for i in 0..r.ends.len() {
+        if copies && r.ends[i].to_fd < 0 { r.ends[i].to_fd = open_folder(r.ends[i].to)? }
+        if !copies && r.ends[i].from_fd < 0 { r.ends[i].from_fd = open_folder(r.ends[i].from)? }
+    }
+}
+
+/// Reads a file again whose time could not have told of a change, once it can.
+priv fn same_contents(mut w: Worker, a: At, m: Mark, c: Contents) -> bool needs { Files, Job } fails { Fault } {
+    loop {
+        go_on()?
+        let now = Files.now().ms()
+        // Its time lies ahead, so that any change would have set it back.
+        if now < c.ahead { return true }
+        // The clock was set back, and times tell nothing any more.
+        if now < c.read { return false }
+        if now >= c.settled { break }
+        Files.rest(std.num.min(c.settled - now, 50))
+    }
+    let fd = Files.open(a.dir, a.name, RDONLY | NONBLOCK | nofollow(), 0, 0) catch { _ => return false }
+    defer let_go(fd)
+    let before = Files.stat_fd(fd)?
+    if !m.is(before) || before.size != m.size { return false }
+    let d = digest_file(mut w, fd, before.size)?
+    let after = Files.stat_fd(fd)?
+    d == c.digest && after.size == m.size && after.mtime.stamp() == m.mtime
+}
+
+/// Whether every copy is still there as it was made, or nothing if it was cancelled.
+pub fn Record.copies_hold(r: Record) -> bool needs { Files, Job } fails { Fault } {
+    let s = Shelf { }
+    defer s.close()
+    let w = Worker { }
+    for k in 0..r.items.len() {
+        let i = k.to_u32()
+        let x = r.item(i)
+        if x.made != .Yes && x.made != .Merged { continue }
+        if k % 64 == 0 { go_on()? }
+        let dir = s.of(r, i, true) catch { _ => return false }
+        let a = at(dir, r.saved(i))
+        let now = a.fresh() catch { _ => return false }
+        let m = r.twin(i)
+        if x.made == .Merged || x.kind == .Folder { if !m.is(now) { return false }; continue }
+        if !m.holds(traits_of(dir), now) { return false }
+        if r.contents_of(i, true) is .Some(c) { if !same_contents(mut w, a, m, c)? { return false } }
+    }
+    true
+}
+
+/// Files with several names, of which this program removed some.
+priv struct Unlinked { gone: Map<(u64, u64), (u32, u64)> = Map.new() }
+
+/// Deletes what was copied from where it came. What changed since, or was not copied, stays with the
+/// folders around it.
+pub fn Record.remove_sources(r: Record) -> Vec<Kept> needs { Files, Job } fails { Fault } {
+    let out: Vec<Kept> = []
+    if !r.copies_hold()? {
+        for i in 0..r.items.len() { if r.items[i].top() { out.push(Kept { path: r.from(i.to_u32()), why: .CopyGone }) } }
+        return out
+    }
+    let stays: Vec<bool> = Vec.with_capacity(r.items.len())
+    for _ in r.items { stays.push(false) }
+    let links = Unlinked { }
+    let s = Shelf { }
+    defer s.close()
+    let w = Worker { }
+    let i = r.items.len().to_u32()
+    while i > 0 {
+        i -= 1
+        let x = r.item(i)
+        let why = match x.made {
+            .Changed => Option<Why>.Some(.Changed)
+            .Skipped | .No | .Claimed => Option<Why>.Some(.NotCopied)
+            _ => if stays[i.to_u64()] { Option<Why>.None } else if s.fault(i) is .Some(y) { Option<Why>.Some(y) } else {
+                match try s.of(r, i, false) {
+                    .Ok(dir) => r.remove_source(i, at(dir, r.name(i)), mut links, mut w)?
+                    // The folder itself is told about.
+                    .Err(_) => Option<Why>.None
+                }
+            }
+        }
+        if why is .Some(y) {
+            stays[i.to_u64()] = true
+            out.push(Kept { path: r.from(i), why: y, holder: if y == .StillOpen { r.holder_of(i, mut s) } else { "" } })
+        }
+        if stays[i.to_u64()] && !x.top() { stays[x.parent.to_u64()] = true }
+    }
+    out.reverse()
+    out
+}
+priv fn Record.holder_of(r: Record, i: u32, mut s: Shelf) -> str needs { Files, Job } {
+    let dir = s.of(r, i, false) catch { _ => return "" }
+    match holder_below(at(dir, r.name(i))) { .Program(p) => p, _ => "" }
+}
+priv fn Record.remove_source(r: Record, i: u32, a: At, mut links: Unlinked, mut w: Worker) -> Option<Why> needs { Files, Job } fails { Fault } {
+    let m = r.source(i)
+    if r.item(i).kind == .Folder { return folder_kept(a, m) }
+    let now = a.fresh() catch {
+        // Someone else deleted it, which is as well.
+        Fault.Io(NOENT) => return .None
+        Fault.Io(e) => return .Some(.Refused(e))
+        f => fail f
+    }
+    let key = (m.device, m.inode)
+    let (gone, stamp) = links.gone.get(key) ?? (0u32, m.ctime)
+    let t = traits_of(a.dir)
+    let counted = t.numbers != .Renewed || t.made_up_births
+    let untouched = if counted { now.links + gone == m.links && now.ctime.stamp() == stamp } else { now.ctime.stamp() == m.ctime || m.links > 1 }
+    if !untouched || !(Mark { facts: .Kept, ..m }).holds(t, now) { return .Some(.Changed) }
+    if r.contents_of(i, false) is .Some(c) { if !same_contents(mut w, a, m, c)? { return .Some(.Changed) } }
+    let fd = if m.links > 1 { Files.open(a.dir, a.name, PATHONLY | nofollow(), 0, 0) catch { _ => -1 } } else { -1 }
+    defer let_go(fd)
+    let e = Files.unlink(a.dir, a.name)
+    if e != 0 && e != NOENT { return .Some(.Refused(e)) }
+    if fd >= 0 {
+        // Removing one name is a change to the file, which must not count as someone else's.
+        if (try Files.stat_fd(fd)) is .Ok(left) { links.gone.insert(key, (gone + 1, left.ctime.stamp())) }
+    }
+    .None
+}
+/// Removes an empty folder, or says why it stays.
+priv fn folder_kept(a: At, m: Mark) -> Option<Why> needs { Files, Job } {
+    let now = a.fresh() catch { Fault.Io(NOENT) => return .None, Fault.Io(e) => return .Some(.Refused(e)), _ => return .Some(.Changed) }
+    if !m.unchanged(traits_of(a.dir), now) { return .Some(.Changed) }
+    match try remove_folder(a, m) {
+        .Ok(_) => .None
+        .Err(Refused.Os(e)) => if e == NOENT { .None } else if e == NOTEMPTY || e == EXIST { .Some(.Changed) } else { .Some(.Refused(e)) }
+        .Err(Refused.StillOpen(_)) => .Some(.StillOpen)
+        .Err(_) => .Some(.Changed)
+    }
+}
+
+/// Deletes the copies again, unless anything about them is not as it was made: then all of them stay,
+/// and the answer says which one it was. A folder that was there before stays with what it had.
+pub fn Record.remove_copies(r: Record) -> Vec<Kept> needs { Files, Job } fails { Fault } {
+    let out: Vec<Kept> = []
+    let counts: Vec<u32> = Vec.with_capacity(r.items.len())
+    for _ in r.items { counts.push(0) }
+    for x in r.items { if !x.top() && x.made == .Yes { counts[x.parent.to_u64()] += 1 } }
+    let s = Shelf { }
+    defer s.close()
+    let locked: Vec<(u32, u32)> = []
+    if !r.copies_hold()? { out.push(Kept { path: r.changed_copy(), why: .Changed }); return out }
+    for k in 0..r.items.len() {
+        let x = r.items[k]
+        if x.made != .Yes || x.kind != .Folder { continue }
+        let i = k.to_u32()
+        let dir = s.of(r, i, true)?
+        let names = at(dir, r.saved(i)).names()?
+        let silly = mount_of(dir).silly
+        let there: u32 = 0
+        for n in 0..names.len() { if silly == .None || foreign_leftover(names.name(n)) != silly { there += 1 } }
+        if there != counts[k] { out.push(Kept { path: r.to(i), why: .Changed }); return out }
+        let mode = (at(dir, r.saved(i)).stat() catch { _ => Stat { mode: 0o777 } }).mode
+        if mode & 0o700 != 0o700 { locked.push((i, mode)) }
+    }
+    // Folders were copied with their permissions, which may keep their own owner out.
+    for l in locked { set_mode(at(s.of(r, l.0, true)?, r.saved(l.0)), r.twin(l.0), l.1 | 0o700) }
+    let i = r.items.len().to_u32()
+    while i > 0 {
+        i -= 1
+        let x = r.item(i)
+        if x.made != .Yes { continue }
+        let a = at(s.of(r, i, true)?, r.saved(i))
+        let m = r.twin(i)
+        let why = if x.kind == .Folder { folder_kept(a, m) } else {
+            if !m.holds(traits_of(a.dir), a.fresh() catch { _ => Stat { } }) { Option<Why>.Some(.Changed) } else { match try try_remove_if(a, m, false) {
+                .Ok(ours) => if ours || a.gone() { Option<Why>.None } else { Option<Why>.Some(.Changed) }
+                .Err(Fault.Io(e)) => Option<Why>.Some(.Refused(e))
+                .Err(_) => Option<Why>.Some(.Changed)
+            } }
+        }
+        Job.finished(1)
+        if why is .Some(y) {
+            for l in locked { if (try s.of(r, l.0, true)) is .Ok(dir) { set_mode(at(dir, r.saved(l.0)), r.twin(l.0), l.1) } }
+            out.push(Kept { path: r.to(i), why: y })
+            return out
+        }
+    }
+    out
+}
+priv fn set_mode(a: At, m: Mark, mode: u32) needs { Files } {
+    let fd = Files.open(a.dir, a.name, RDONLY | folder_flag() | nofollow(), 0, 0) catch { _ => Files.open(a.dir, a.name, PATHONLY | folder_flag() | nofollow(), 0, 0) catch { _ => return } }
+    if m.is(Files.stat_fd(fd) catch { _ => Stat { } }) { let _ = Files.chmod(fd, mode) }
+    let_go(fd)
+}
+/// The first copy that is not as it was made.
+priv fn Record.changed_copy(r: Record) -> Vec<u8> needs { Files, Job } {
+    for k in 0..r.items.len() {
+        let i = k.to_u32()
+        if r.item(i).made != .Yes { continue }
+        let path = r.to(i)
+        let now = at(CWD, path).stat() catch { _ => return path }
+        if !r.twin(i).holds(Traits { }, now) { return path }
+    }
+    if r.items.len() > 0 { r.to(0) } else { Vec.new() }
+}
