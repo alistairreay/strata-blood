@@ -178,7 +178,7 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [x] One view for all folders or each folder's own, in all tabs and windows
 - [x] Encrypted volumes: unlocked, locked, and by `--unlock-volume`
 - [x] Keys within the bars: Tab from the files to the line at the bottom and around, the arrows, Home and End
-- [~] While a pinned folder is dragged the files keep their colours; the original dims their selection
+- [~] A click on a button of the bars, or a drag of a pinned folder, leaves the keyboard with the files; in the original the button gets it, the files' selection pales, and an arrow goes from there
 - [~] Submenus lie beside their menu, not over its edge as the original's
 - [x] The notice of a new version at the foot of the sidebar; it opens the page Updates of the settings
 
