@@ -1,0 +1,177 @@
+/// Items that go to a folder which is chosen in a dialog, or to a device: Move to, Copy to, Send to.
+/// And the menus' lists of devices and templates.
+namespace strata.view.act
+
+/// What happens with the folder that was chosen.
+enum Purpose {
+    Put { items: Vec<strata.fs.Location>, kind: Kind },
+    /// Copies to a folder of a device, which is remembered.
+    Send { items: Vec<strata.fs.Location>, device: Device },
+}
+
+/// A device that can be taken away, and where it is.
+struct Device { id: str, name: str, root: Vec<u8> }
+
+/// Those that items can be sent to, by their names.
+fn devices_of(rows: [strata.remote.Row]) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for r in rows {
+        let goes = match r.release { .EjectVolume | .EjectMount | .PowerOff => true, _ => false }
+        if !goes || r.system || r.network || r.pending { continue }
+        let .Some(root) = r.mount_point() else { continue }
+        let id = if !r.uuid.is_empty() { "volume:${r.uuid}" } else if !r.device.is_empty() { "unix:${r.device}" } else { "root:${strata.fs.Location.local(root).to_uri()}" }
+        out.push(Device { id, name: r.name.clone(), root })
+    }
+    // Two that can't be told apart: nobody could say which one gets the files.
+    let sure: Vec<Device> = []
+    for d in out { let n: u64 = 0; for e in out { if e.id == d.id { n += 1 } }; if n == 1 { sure.push(d.clone()) } }
+    sure.sort_by_key { d => d.name.lower() }
+    sure
+}
+/// The rows below "Send to…".
+fn device_rows(devices: [Device], s: strata.desktop.Settings) -> Vec<strata.ui.MenuItem> needs { strata.sys.Sys } {
+    let out: Vec<strata.ui.MenuItem> = []
+    for n in 0..devices.len() {
+        let sub: Vec<strata.ui.MenuItem> = [strata.ui.item("send:$n", strata.words.t("Drive root"))]
+        let recent = s.send_to(devices[n].id)
+        for k in 0..recent.len() { sub.push(strata.ui.item("send:$n:$k", strata.words.t1("%{folder} (recent)", "folder", recent[k]))) }
+        sub.push(strata.ui.line())
+        sub.push(strata.ui.item("send:$n:?", strata.words.t("Choose folder…")))
+        out.push(strata.ui.item("send-device:$n", devices[n].name, icon: "hard-drive", sub: sub))
+    }
+    out
+}
+
+/// "Move to…" and "Copy to…".
+fn choose_place(mut app: strata.view.App, s: Scene, kind: Kind) -> bool needs { strata.sys.Sys } {
+    if s.items.is_empty() || s.away || (kind == .Move && !s.items.all(|i| can_remove(i.at))) { return true }
+    if kind == .Move && refuse_read_only(mut app, s) { return true }
+    let start = if s.at.path() is .Some(_) { s.at.clone() } else { app.home.clone() }
+    ask_place(mut app, s.tab, if kind == .Move { ("Move to", "Move here") } else { ("Copy to", "Copy here") }, start, s.items.len(), .Put { items: places_of(s.items), kind })
+    true
+}
+priv fn ask_place(mut app: strata.view.App, tab: u64, words: (str, str), move start: strata.fs.Location, count: u64, move p: Purpose) needs { strata.sys.Sys } {
+    let n = app.ask.ask(tab, .Place(strata.view.ask.Place { title: strata.words.t(words.0), button: strata.words.t(words.1), start, summary: strata.words.count("items", count) }))
+    app.act.asked.push((n, .Place { tab, purpose: p }))
+}
+
+/// What was chosen below "Send to…": `send:DEVICE`, `send:DEVICE:FOLDER`, or `send:DEVICE:?`.
+fn send_to(mut app: strata.view.App, s: Scene, devices: [Device], action: str) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let parts: Vec<str> = []
+    for p in action.split(":") { parts.push(p.clone()) }
+    if parts.len() < 2 || s.items.is_empty() || s.away { return false }
+    let n = std.text.parse_u64(parts[1].clone()) ?? return false
+    if n >= devices.len() { return false }
+    let d = devices[n].clone()
+    if parts.len() == 3 && parts[2] == "?" {
+        let start = strata.fs.Location.local(d.root)
+        ask_place(mut app, s.tab, ("Send to folder", "Copy here"), start, s.items.len(), .Send { items: places_of(s.items), device: d })
+        return true
+    }
+    let inside = ""
+    if parts.len() == 3 {
+        let recent = app.saved.now.send_to(d.id)
+        let k = std.text.parse_u64(parts[2].clone()) ?? return false
+        if k >= recent.len() { return false }
+        inside = recent[k].clone()
+    }
+    let to = if inside.is_empty() { d.root.clone() } else { strata.fs.join_path(d.root, inside) }
+    look_at_device(mut app, s.tab, places_of(s.items), d, to, inside)
+    true
+}
+
+/// Items that wait until it is known whether the device still is there.
+struct Sending { errand: u64, tab: u64, items: Vec<strata.fs.Location>, device: Device, was: str }
+
+fn look_at_device(mut app: strata.view.App, tab: u64, move items: Vec<strata.fs.Location>, move device: Device, move to: Vec<u8>, move was: str) needs { strata.sys.Sys, std.sys.Threads } {
+    let errand = app.act.crew.send(tab, .Reach { root: device.root.clone(), folder: to })
+    app.act.sending.push(Sending { errand, tab, items, device, was })
+}
+/// `found`: the folder's path from the root of the device.
+fn send_now(mut ui: strata.ui.Ui, mut app: strata.view.App, errand: u64, found: Option<Vec<u8>>) needs { strata.sys.Sys, std.sys.Threads } {
+    let at = app.act.sending.len()
+    for k in 0..app.act.sending.len() { if app.act.sending[k].errand == errand { at = k } }
+    let .Some(w) = app.act.sending.try_remove(at) else { return }
+    let .Some(inside) = found else {
+        trouble(mut app, w.tab, strata.words.t("Destination unavailable"), strata.words.t(if w.was.is_empty() { "The removable device is no longer available." } else { "The removable device or folder is no longer available." }))
+        return
+    }
+    let name = std.text.from_utf8_lossy(inside)
+    // A name that isn't text can't be kept in the settings.
+    if !inside.is_empty() && std.bytes.of_str(name) == inside && app.saved.now.remember_send_to(w.device.id, name, w.was) { app.save(mut ui) }
+    let to = strata.fs.Location.local(if inside.is_empty() { w.device.root.clone() } else { strata.fs.join_path(w.device.root, inside) })
+    begin_transfer(mut app, Order { tab: w.tab, kind: .Copy, work: .Nothing, items: w.items, to: .Some(to), device: w.device.name }, ui.now)
+}
+/// "Copied to Stick"
+fn sent_text(device: str, items: u64) -> str needs { strata.sys.Sys } {
+    if items == 1 { strata.words.t1("Copied to %{device_name}", "device_name", device) } else { strata.words.t2("%{items} copied to %{device_name}", "items", strata.words.count("items", items), "device_name", device) }
+}
+const SENT_STAYS: i64 = 2000
+
+/// Where a folder really is, seen from the root of its device: `.None` when it isn't on it, or takes
+/// no files.
+fn reach(root: [u8], folder: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let (top, at) = (true_path(root)?, true_path(folder)?)
+    let _ = strata.sys.Sys.faccessat(strata.sys.AT_FDCWD, with_end(at), 3, 0) catch { std.os.Errno { .. } => return .None }
+    if at == top { return .Some([]) }
+    if !strata.fs.path_within(at, top) { return .None }
+    .Some(at[if top.len() == 1 { 1 } else { top.len() + 1 }..at.len()].to_vec())
+}
+priv fn with_end(path: Vec<u8>) -> Vec<u8> { let p = path.clone(); p.push(0); p }
+priv fn true_path(folder: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return .None }
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let link: str = "/proc/self/fd/$fd"
+    let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, with_end(std.bytes.of_str(link)), mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+    let _ = strata.sys.Sys.close(fd)
+    if n <= 0 || n >= 4096 || buf[0] != '/' { return .None }
+    buf.truncate(n.to_u64())
+    .Some(buf)
+}
+
+// ---- templates
+
+/// The documents that a new file can begin as, in the order of the menu.
+fn read_templates(folder: [u8]) -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return out }
+    strata.sys.each_name(fd) { name =>
+        let s = strata.sys.Stat.empty()
+        // One that is being added isn't whole yet.
+        if !name.starts_with(b".adding-") && strata.sys.stat(fd, name, 0, mut s) == 0 && s.mode & 0o170000 == 0o100000 { out.push(strata.fs.join_path(folder, name)) }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    // "Report (1).docx" comes after "Report.docx".
+    out.sort_by { a, b =>
+        let (x, y) = (strata.fs.base_name(a), strata.fs.base_name(b))
+        let first = strata.fs.compare_names(stem_of(x), stem_of(y))
+        if first != .Equal { first } else { strata.fs.compare_names(x, y) }
+    }
+    out
+}
+priv fn stem_of(name: [u8]) -> [u8] from { name } {
+    let i = name.len()
+    while i > 1 { if name[i - 1] == '.' { return name[0..i - 1] }; i -= 1 }
+    name
+}
+
+// ---- Recent
+
+/// Takes items out of the list of files that were used last. Answers why it couldn't.
+fn forget_recent(uris: Vec<str>) -> str needs { strata.sys.Sys } {
+    let path = strata.fs.recent_file()
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        let (code, stamp) = strata.fs.read_file(path, mut d)
+        if code != 0 { return strata.words.error(code) }
+        let .Some(text) = strata.fs.without_recent(d.view_of(), uris) else { return "" }
+        match strata.fs.save_file(path, text, .Follow, .Some(stamp)) {
+            .Done(_) => return "",
+            .Changed => {},
+            .Failed(e) => return if e is .Failed { code, .. } { strata.words.error(code) } else { strata.words.error(strata.sys.EACCES) },
+        }
+    }
+    strata.words.error(strata.sys.EAGAIN)
+}
