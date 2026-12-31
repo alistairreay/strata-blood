@@ -1,0 +1,160 @@
+/// The rules by which something is chosen, apart from any window: what a typed text means, and what
+/// follows from what is found at the places.
+namespace strata.view.choose
+
+/// What the text in the name's field is.
+pub enum Typed {
+    /// Something in the web, to be fetched.
+    Address(str),
+    /// A name in the folder that is shown.
+    Name,
+    /// `folder` when it ended with a slash: then it can't be a file.
+    Path { path: Vec<u8>, folder: bool },
+    /// Nothing that can be used, and why.
+    Not(str),
+}
+
+const LOCAL_ONLY: str = "The system file chooser supports local files and folders only."
+const OUTSIDE: str = "Choose an existing folder inside this removable device."
+const NO_FOLDER: str = "Choose an accessible local folder"
+const NO_FILE: str = "Choose an existing, accessible file"
+
+/// Only text with a slash is a path, so that a name which a program suggests can't lead out of the
+/// folder that is shown.
+pub fn typed(text: str, base: Option<[u8]>, home: [u8]) -> Typed needs { strata.sys.Sys } {
+    if web_address(text) is .Some(a) { return .Address(a) }
+    if !strata.fs.browser.is_path_like(text) { return .Name }
+    if text.contains("\0") { return .Not(strata.words.t("Names cannot contain NUL characters")) }
+    if strata.fs.browser.typed_uri(text) is .Some(uri) { if strata.fs.scheme_of(uri) != "file" { return .Not(strata.words.t(LOCAL_ONLY)) } }
+    let p = strata.fs.browser.typed_place(text, base, home) catch {
+        strata.fs.browser.BadPlace { why } => return .Not(if why == strata.words.t(strata.fs.browser.NO_SHORTHAND) { strata.words.t(LOCAL_ONLY) } else { why }),
+    }
+    if p.at.remote { return .Not(strata.words.t(LOCAL_ONLY)) }
+    // `%00` in an address of a file.
+    if p.at.text.any(|c| c == 0) { return .Not(strata.words.t("Names cannot contain NUL characters")) }
+    .Path { path: p.at.text, folder: p.folder }
+}
+
+/// An address of the web, without the name of a user in it.
+fn web_address(text: str) -> Option<str> {
+    let s = std.text.trim(text)
+    let low = std.text.ascii_lower_str(s)
+    let from: u64 = if low.starts_with("https://") { 8 } else if low.starts_with("http://") { 7 } else { return .None }
+    let d: [u8] = s
+    for i in from..d.len() {
+        if d[i] == '@' { return .None }
+        if d[i] == '/' || d[i] == '?' || d[i] == '#' { return if i > from { .Some(s) } else { .None } }
+    }
+    if d.len() > from { .Some(s) } else { .None }
+}
+
+/// A name that a file can have here. `Name`s that other programs send come through this, too.
+pub fn is_safe(name: [u8]) -> bool { !name.is_empty() && name.len() <= 255 && !name.any(|c| c == '/' || c == 0) && !name.eq(b".") && !name.eq(b"..") }
+
+// ---- what is found
+
+/// What the places are looked at for.
+@derive(Copy, Eq)
+pub enum Purpose {
+    /// The first is a file that is to be opened, or a folder to go into.
+    Open { folder: bool },
+    /// The first is where to save, or a folder to go into; the second is the folder it is in.
+    SaveAt { folder: bool },
+    /// The first is a folder, the others are to be made in it.
+    Into,
+    /// The first is a folder that was chosen.
+    Folder,
+}
+
+pub enum Verdict {
+    /// This folder is shown, and the name is emptied.
+    Go(Vec<u8>),
+    /// These are chosen.
+    Take(Vec<Vec<u8>>),
+    /// These are chosen if `there`, which is there already, may be replaced.
+    Replace { paths: Vec<Vec<u8>>, there: Vec<Vec<u8>> },
+    /// The name can't be used.
+    Bad(str),
+    /// It can't be chosen, and why.
+    No(str),
+}
+
+/// Decides. `within` is the folder that nothing may be outside of, without links; `fits` tells whether the
+/// filter takes a file with that name.
+pub fn judge(purpose: Purpose, paths: [Vec<u8>], found: [strata.fs.Standing], within: Option<[u8]>, fits: ([u8]) -> bool) -> Verdict needs { strata.sys.Sys } {
+    if found.len() != paths.len() || paths.is_empty() { return .No(strata.words.t(NO_FOLDER)) }
+    let first: view strata.fs.Standing = found[0]
+    match purpose {
+        .Open { folder } => {
+            // A link that leads nowhere isn't something to open.
+            if first.code != 0 || first.real.is_empty() { return .No(strata.words.t(NO_FILE)) }
+            if !inside(first, within) { return .No(strata.words.t(OUTSIDE)) }
+            if first.folder { return .Go(paths[0].clone()) }
+            if folder { return .No(strata.words.t(NO_FILE)) }
+            if !fits(strata.fs.base_name(paths[0])) { return .No(strata.words.t("The file does not match the selected filter")) }
+            .Take([paths[0].clone()])
+        },
+        .SaveAt { folder } => {
+            if first.folder {
+                if !first.opens { return if folder { .Bad(strata.words.t(NO_FOLDER)) } else { .No(strata.words.t(NO_FOLDER)) } }
+                return if inside(first, within) { .Go(paths[0].clone()) } else { .No(strata.words.t(OUTSIDE)) }
+            }
+            if folder || paths.len() < 2 { return .Bad(strata.words.t(NO_FOLDER)) }
+            into(paths[1], found[1], paths[0..1], found[0..1], within)
+        },
+        .Into => into(paths[0], first, paths[1..], found[1..], within),
+        .Folder => {
+            if first.code != 0 || !first.folder { return .No(strata.words.t("Choose an existing folder.")) }
+            if !inside(first, within) { return .No(strata.words.t(OUTSIDE)) }
+            .Take([paths[0].clone()])
+        },
+    }
+}
+
+priv fn into(folder: [u8], f: strata.fs.Standing, paths: [Vec<u8>], found: [strata.fs.Standing], within: Option<[u8]>) -> Verdict needs { strata.sys.Sys } {
+    if f.code != 0 || !f.folder || !f.opens { return .No(strata.words.t(NO_FOLDER)) }
+    if !inside(f, within) { return .No(strata.words.t(OUTSIDE)) }
+    let there: Vec<Vec<u8>> = []
+    for i in 0..paths.len() {
+        let name = strata.fs.base_name(paths[i])
+        let s: view strata.fs.Standing = found[i]
+        if s.code == strata.sys.ENOENT { continue }
+        if s.code != 0 { return .No(strata.words.t1("Unable to inspect the destination: %{error}", "error", strata.words.error_detail(s.code))) }
+        // A link to a folder is a folder that saving would take the place of.
+        if s.folder { return .No(strata.words.t1("A folder named “%{name}” already exists", "name", std.text.from_utf8_lossy(name))) }
+        // Writing through a link would end outside.
+        if !inside(s, within) { return .No(strata.words.t(OUTSIDE)) }
+        there.push(paths[i].clone())
+    }
+    let all: Vec<Vec<u8>> = []
+    for p in paths { all.push(p.clone()) }
+    if there.is_empty() { .Take(all) } else { .Replace { paths: all, there } }
+}
+
+priv fn inside(s: strata.fs.Standing, within: Option<[u8]>) -> bool { if within is .Some(root) { !s.real.is_empty() && strata.fs.path_within(s.real, root) } else { true } }
+
+/// What the button says: `_` before a letter was for its key, and two of them are one.
+pub fn without_mnemonic(label: str) -> str {
+    let out = ""
+    let after = false
+    for c: u32 in label.chars() {
+        if c == '_' && !after { after = true; continue }
+        after = false
+        out.push(strata.ui.character(c))
+    }
+    out
+}
+
+// ---- how large
+
+const LEAST: (f64, f64) = (640.0, 460.0)
+const MOST: (f64, f64) = (1000.0, 680.0)
+const USUAL: (f64, f64) = (920.0, 580.0)
+
+/// How large a chooser opens: as the user left the last one, else by the window that asks.
+pub fn first_size(kept: Option<(u32, u32)>, beside: Option<(f64, f64)>) -> (f64, f64) {
+    if kept is .Some((w, h)) { return (std.num.max(w.to_f64(), LEAST.0), std.num.max(h.to_f64(), LEAST.1)) }
+    let .Some((w, h)) = beside else { return USUAL }
+    if w <= 0.0 || h <= 0.0 { return USUAL }
+    (std.num.clamp(std.num.min((w * 0.8).floor(), w - 120.0), std.num.min(LEAST.0, w), MOST.0), std.num.clamp(std.num.min((h * 0.78).floor(), h - 100.0), std.num.min(LEAST.1, h), MOST.1))
+}
