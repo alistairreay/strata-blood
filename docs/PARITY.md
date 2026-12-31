@@ -263,7 +263,8 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 
 "The original" is the program 1.5.1 beside which this was looked at. "Compared" means: the same steps in both, with pictures side by side and the files that both leave.
 
-- [x] The look from the settings: the bundled themes, one's own with live reload (also of a file that is broken for a while), `overrides.toml`, size, weight and font of the text, roundness, scroll bars, glow, transparency. Compared for some of the themes and overrides, not for each. Of the cards in `overrides.toml` only some values have an effect
+- [x] The look from the settings: the bundled themes, one's own with live reload (also of a file that is broken for a while), `overrides.toml`, size, weight and font of the text, roundness, scroll bars, glow, transparency. Compared for some of the themes and overrides, not for each.
+- [~] Cards in `overrides.toml` for the sidebar, the pane, the header and the footer: `fill`, `border` and the sidebar's `padding` are drawn; `margin`, `radius`, `border_width`, `elevation` and the others' `padding` are read but do nothing
 - [x] The theme that Omarchy has, also when it changes, and the desktop's light and dark through the portal, tried with a stand-in for each. Compared
 - [ ] Light and dark from GSettings where there is no portal: "Follow system light/dark mode" is hidden then, the original shows it
 - [x] The settings file: one with everything that the original writes is the same afterwards but for the setting that was changed. Unknown keys, and those of parts that are left out, stay. A comment is lost at the first change, as in the original. Differences: only what was changed is written, not all defaults; the name of a theme that isn't there stays instead of being replaced
@@ -274,6 +275,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The font of the interface: only fonts that have all letters and that this program can read. Compared. One that is written into the settings file by hand isn't checked for its letters
 - [x] The language, with "Restart now". Compared
 - [x] Keyboard: both maps, search, recording, a key that something else has, taking keys away, resetting. Compared but for "Reset all", which was only tried alone. Commands of left-out parts have no row
+- [~] The list of shortcuts (F1) still names keys for sound and video, which this build doesn't play; the settings hide those commands
 - [x] Actions: new, from the library, changed, copied, deleted, turned off, exported, imported. Compared but for importing, which was only tried alone. An icon that isn't known stays in the file; the original drops it. The folder isn't watched
 - [~] Integrations: installing, turning off, removing, commands to copy, with a catalog in a folder. Compared with made-up ones; the community's list is left for later
 - [~] Unlocking encrypted volumes with udiskie: tried with tests, never with a real udiskie. Its state is read when the dialog opens, not all the time
