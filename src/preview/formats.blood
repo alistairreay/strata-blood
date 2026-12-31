@@ -1,0 +1,291 @@
+/// What the package `image` has no code for: icons, Photoshop files, and the size of a picture
+/// without decoding it.
+namespace strata.preview
+
+priv fn b16(d: [u8], at: u64) -> u32 { if at + 2 > d.len() { 0 } else { (d[at].to_u32() << 8) | d[at + 1].to_u32() } }
+priv fn b32(d: [u8], at: u64) -> u32 { if at + 4 > d.len() { 0 } else { be32(d, at) } }
+priv fn l16(d: [u8], at: u64) -> u32 { if at + 2 > d.len() { 0 } else { d[at].to_u32() | (d[at + 1].to_u32() << 8) } }
+priv fn l24(d: [u8], at: u64) -> u32 { l16(d, at) | (if at + 3 > d.len() { 0 } else { d[at + 2].to_u32() } << 16) }
+priv fn l32(d: [u8], at: u64) -> u32 { l16(d, at) | (l16(d, at + 2) << 16) }
+priv fn name_at(d: [u8], at: u64, name: str) -> bool { at + name.len() <= d.len() && strata.sys.parse.same(d[at..at + name.len()], name) }
+
+pub fn is_psd(d: [u8]) -> bool { name_at(d, 0, "8BPS") && (b16(d, 4) == 1 || b16(d, 4) == 2) }
+pub fn is_icon(d: [u8]) -> bool { d.len() > 22 && d[0] == 0 && d[1] == 0 && (d[2] == 1 || d[2] == 2) && d[3] == 0 && l16(d, 4) > 0 && l16(d, 4) <= 256 && d[9] == 0 }
+
+/// The entry of an icon with the most pixels, and among equals the most colours: where it is and how long.
+priv fn best_icon(d: [u8]) -> (u64, u64, u32, u32) {
+    let best = (0u64, 0u64, 0u32, 0u32)
+    let score: u64 = 0
+    for i in 0..l16(d, 4).to_u64() {
+        let e = 6 + i * 16
+        if e + 16 > d.len() { break }
+        let w = if d[e] == 0 { 256u32 } else { d[e].to_u32() }
+        let h = if d[e + 1] == 0 { 256u32 } else { d[e + 1].to_u32() }
+        let len = l32(d, e + 8).to_u64()
+        let at = l32(d, e + 12).to_u64()
+        let s = w.to_u64() * h.to_u64() * 64 + std.num.min(l16(d, e + 6), 32).to_u64()
+        if s <= score || at >= d.len() || len < 40 || len > d.len() - at { continue }
+        score = s
+        best = (at, at + len, w, h)
+    }
+    best
+}
+
+/// ICO and CUR: the largest picture in it.
+pub fn icon(d: [u8]) -> image.Image fails { image.Error } {
+    let (from, to, _, _) = best_icon(d)
+    if to == 0 { fail image.Error.Malformed }
+    let e = d[from..to]
+    let caps = image.Caps { max_pixels: 1_048_576, max_chunks: 4096 }
+    if e[0] == 0x89 { return image.decode(e, caps)? }
+    // A bitmap without its file header, twice as high as it is: below the colours lies one bit a pixel
+    // for what is see-through.
+    let head = l32(e, 0).to_u64()
+    let w = l32(e, 4).to_u64()
+    let h = l32(e, 8).to_u64() / 2
+    let bits = l16(e, 14).to_u64()
+    if head < 40 || head > e.len() || w == 0 || h == 0 || w > 1024 || h > 1024 || l32(e, 16) != 0 { fail image.Error.Malformed }
+    let used = l32(e, 32).to_u64()
+    let colours: u64 = if bits <= 8 { if used == 0 || used > 256 { std.num.min(1u64 << bits, 256) } else { used } } else { 0 }
+    let row = (w * bits + 31) / 32 * 4
+    let mask_row = (w + 31) / 32 * 4
+    let at = head + colours * 4
+    if at + row * h > e.len() { fail image.Error.Malformed }
+    let mask = at + row * h
+    let masked = mask + mask_row * h <= e.len()
+    let out: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let any = false
+    for y in 0..h {
+        let line = at + (h - 1 - y) * row
+        for x in 0..w {
+            let o = (y * w + x) * 4
+            match bits {
+                32 | 24 => {
+                    let p = line + x * bits / 8
+                    out[o] = e[p + 2]
+                    out[o + 1] = e[p + 1]
+                    out[o + 2] = e[p]
+                    if bits == 32 { out[o + 3] = e[p + 3]; any = any || e[p + 3] != 0 }
+                },
+                1 | 4 | 8 => {
+                    let v = (e[line + x * bits / 8].to_u64() >> (8 - bits - x * bits % 8)) & ((1u64 << bits) - 1)
+                    let p = head + std.num.min(v, colours - 1) * 4
+                    out[o] = e[p + 2]
+                    out[o + 1] = e[p + 1]
+                    out[o + 2] = e[p]
+                },
+                16 => {
+                    let v = l16(e, line + x * 2)
+                    out[o] = (((v >> 10) & 31) * 255 / 31).to_u8()
+                    out[o + 1] = (((v >> 5) & 31) * 255 / 31).to_u8()
+                    out[o + 2] = ((v & 31) * 255 / 31).to_u8()
+                },
+                _ => fail image.Error.Unsupported,
+            }
+        }
+    }
+    if !any {
+        for y in 0..h { for x in 0..w {
+            let clear = masked && (e[mask + (h - 1 - y) * mask_row + x / 8] >> (7 - x % 8).to_u8()) & 1 == 1
+            out[(y * w + x) * 4 + 3] = if clear { 0 } else { 255 }
+        } }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+
+/// PSD and PSB: the finished picture that Photoshop puts at the end for other programs.
+pub fn photoshop(d: [u8]) -> image.Image fails { image.Error } {
+    if d.len() < 40 { fail image.Error.Malformed }
+    let big = b16(d, 4) == 2
+    let channels = b16(d, 12).to_u64()
+    let h = b32(d, 14).to_u64()
+    let w = b32(d, 18).to_u64()
+    let depth = b16(d, 22).to_u64()
+    let mode = b16(d, 24)
+    if w == 0 || h == 0 || channels == 0 || channels > 56 || w > 300_000 || h > 300_000 { fail image.Error.Malformed }
+    if w * h > PIXELS_MOST { fail image.Error.PixelLimit { w: w.to_u32(), h: h.to_u32() } }
+    // Grey, palette, RGB and CMYK with 8 or 16 bits.
+    if depth != 8 && depth != 16 || !(mode == 1 || mode == 2 || mode == 3 || mode == 4) { fail image.Error.Unsupported }
+    let palette: u64 = 30
+    let at = 30 + b32(d, 26).to_u64()
+    at += 4 + b32(d, at).to_u64()
+    // The layers: longer than 4 GiB in the large kind.
+    if big { at += 8 + ((b32(d, at).to_u64() & 0x7fff_ffff) << 32) + b32(d, at + 4).to_u64() } else { at += 4 + b32(d, at).to_u64() }
+    if at + 2 > d.len() { fail image.Error.Malformed }
+    let packing = b16(d, at)
+    at += 2
+    let need: u64 = match mode { 3 => 3, 4 => 4, _ => 1 }
+    if channels < need || packing > 1 { fail image.Error.Unsupported }
+    // One more channel may be the alpha, or just a saved selection.
+    let alpha = mode != 4 && channels > need && psd_alpha(d)
+    let take = if alpha { need + 1 } else { need }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let step = depth / 8
+    let line: Vec<u8> = Vec.filled(w * step, 0)
+    // Packed rows: first the length of each row of each channel.
+    let lengths = at
+    let entry: u64 = if big { 4 } else { 2 }
+    if packing == 1 { at += h * channels * entry }
+    for c in 0..take {
+        for y in 0..h {
+            if packing == 0 {
+                if at + w * step > d.len() { fail image.Error.Malformed }
+                for k in 0..w * step { line[k] = d[at + k] }
+                at += w * step
+            } else {
+                let i = lengths + (c * h + y) * entry
+                let n = if big { b32(d, i).to_u64() } else { b16(d, i).to_u64() }
+                if at > d.len() || n > d.len() - at { fail image.Error.Malformed }
+                unpack_bits(d[at..at + n], mut line.view_of_mut())
+                at += n
+            }
+            for x in 0..w {
+                let v = line[x * step]
+                let o = (y * w + x) * 4
+                if mode == 4 && c > 0 {
+                    // Inks are stored inverted: 255 is none. Black is folded in at the end.
+                    if c < 3 { out[o + c] = v } else { for k in 0..3u64 { out[o + k] = (out[o + k].to_u32() * v.to_u32() / 255).to_u8() } }
+                } else if c >= need { out[o + 3] = v }
+                else if mode == 1 { out[o] = v; out[o + 1] = v; out[o + 2] = v }
+                else if mode == 2 {
+                    if palette + 768 > d.len() { fail image.Error.Malformed }
+                    for k in 0..3u64 { out[o + k] = d[palette + k * 256 + v.to_u64()] }
+                }
+                else { out[o + c] = v }
+            }
+        }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: move out }
+}
+/// A negative number of layers says that the first extra channel is the alpha of the finished picture.
+priv fn psd_alpha(d: [u8]) -> bool {
+    let big = b16(d, 4) == 2
+    let at = 30 + b32(d, 26).to_u64()
+    at += 4 + b32(d, at).to_u64()
+    at += if big { 16 } else { 8 }
+    b16(d, at) >= 0x8000
+}
+/// PackBits; what is missing stays 0.
+priv fn unpack_bits(d: [u8], mut out: [u8]) {
+    let i: u64 = 0
+    let o: u64 = 0
+    while i < d.len() && o < out.len() {
+        let n = d[i].to_u64()
+        i += 1
+        if n < 128 {
+            let m = std.num.min(n + 1, std.num.min(d.len() - i, out.len() - o))
+            for k in 0..m { out[o + k] = d[i + k] }
+            i += m
+            o += m
+        } else if n > 128 && i < d.len() {
+            let m = std.num.min(257 - n, out.len() - o)
+            for k in 0..m { out[o + k] = d[i] }
+            i += 1
+            o += m
+        }
+    }
+    while o < out.len() { out[o] = 0; o += 1 }
+}
+
+/// Width and height as the picture is shown, from the start of a file (or all of it); (0, 0) when they aren't known.
+pub fn measured(d: [u8]) -> (u32, u32) {
+    if is_jpeg(d) { return turned(jpeg_size(d), Exif.of_jpeg(d).turn) }
+    if name_at(d, 1, "PNG\r\n") { return (b32(d, 16), b32(d, 20)) }
+    if name_at(d, 0, "GIF8") { return (l16(d, 6), l16(d, 8)) }
+    if name_at(d, 0, "BM") { return (l32(d, 18), { let h = l32(d, 22); if h >= 0x8000_0000 { 0 - h } else { h } }) }
+    if name_at(d, 0, "RIFF") && name_at(d, 8, "WEBP") { return webp_size(d) }
+    if is_psd(d) { return (b32(d, 18), b32(d, 14)) }
+    if is_icon(d) { let i = best_icon(d); return (i.2, i.3) }
+    if name_at(d, 0, "qoif") { return (b32(d, 4), b32(d, 8)) }
+    if name_at(d, 4, "ftyp") { return heif_size(d) }
+    if name_at(d, 0, "II*\0") || name_at(d, 0, "MM\0*") {
+        let x = Exif {}
+        x.read(d, 0)
+        return turned((x.width, x.height), x.turn)
+    }
+    (0, 0)
+}
+priv fn turned(s: (u32, u32), turn: u16) -> (u32, u32) { if sideways(turn) { (s.1, s.0) } else { s } }
+
+priv fn webp_size(d: [u8]) -> (u32, u32) {
+    if name_at(d, 12, "VP8X") { return turned((l24(d, 24) + 1, l24(d, 27) + 1), webp_turn(d)) }
+    if name_at(d, 12, "VP8L") { let v = l32(d, 21); return ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1) }
+    if name_at(d, 12, "VP8 ") { return (l16(d, 26) & 0x3fff, l16(d, 28) & 0x3fff) }
+    (0, 0)
+}
+/// The chunks of a WebP: calls `visit` with where each name stands and where its content ends.
+priv fn riff(d: [u8], from: u64, to: u64, visit: (u64, u64) -> bool) {
+    let at = from
+    while at + 8 <= to {
+        let n = l32(d, at + 4).to_u64()
+        if n > to - at - 8 { return }
+        if !visit(at, at + 8 + n) { return }
+        at += 8 + n + n % 2
+    }
+}
+pub fn webp_turn(d: [u8]) -> u16 {
+    let x = Exif {}
+    if d.len() < 30 || !name_at(d, 12, "VP8X") || d[20] & 8 == 0 { return 1 }
+    riff(d, 12, d.len()) { at, end =>
+        if name_at(d, at, "EXIF") { x.read(d[0..end], if name_at(d, at + 8, "Exif") { at + 14 } else { at + 8 }); return false }
+        true
+    }
+    x.turn
+}
+
+/// HEIF and AVIF: the size that belongs to the main picture, turned.
+priv fn heif_size(d: [u8]) -> (u32, u32) {
+    let meta = (0u64, 0u64)
+    boxes(d, 0, d.len()) { name, from, to => if name_at(d, name, "meta") { meta = (from + 4, to); false } else { true } }
+    if meta.1 == 0 { return (0, 0) }
+    let main: u32 = 0
+    let props = (0u64, 0u64)
+    boxes(d, meta.0, meta.1) { name, from, to =>
+        if name_at(d, name, "pitm") { main = if b32(d, from) >> 24 == 0 { b16(d, from + 4) } else { b32(d, from + 4) } }
+        if name_at(d, name, "iprp") { props = (from, to) }
+        true
+    }
+    // The properties in order, then which of them each picture has.
+    let list: Vec<(u64, u64)> = []
+    let out = (0u32, 0u32)
+    let quarter = false
+    boxes(d, props.0, props.1) { name, from, to =>
+        if name_at(d, name, "ipco") { boxes(d, from, to) { n, a, b => list.push((n, a)); list.len() < 4096 } }
+        if !name_at(d, name, "ipma") { return true }
+        let wide_id = b32(d, from) >> 24 > 0
+        let wide = b32(d, from) & 1 == 1
+        let at = from + 8
+        for _ in 0..std.num.min(b32(d, from + 4), 4096) {
+            if at + 5 > to { break }
+            let id = if wide_id { b32(d, at) } else { b16(d, at) }
+            at += if wide_id { 4 } else { 2 }
+            let n = d[at].to_u64()
+            at += 1
+            for _ in 0..n {
+                if at + 2 > to { break }
+                let p = if wide { b16(d, at) & 0x7fff } else { d[at].to_u32() & 127 }
+                at += if wide { 2 } else { 1 }
+                if id != main || p == 0 || p.to_u64() > list.len() { continue }
+                let (what, body) = list[p.to_u64() - 1]
+                if name_at(d, what, "ispe") { out = (b32(d, body + 4), b32(d, body + 8)) }
+                if name_at(d, what, "irot") && body < d.len() { quarter = d[body] & 1 == 1 }
+            }
+        }
+        true
+    }
+    if quarter { (out.1, out.0) } else { out }
+}
+/// The boxes between `from` and `to`: where each name stands, and where its content starts and ends.
+pub fn boxes(d: [u8], from: u64, to: u64, visit: (u64, u64, u64) -> bool) {
+    let at = from
+    for _ in 0..4096 {
+        if to > d.len() || at + 8 > to { return }
+        let n = b32(d, at).to_u64()
+        let head: u64 = 8
+        if n == 1 { if b32(d, at + 8) != 0 { return }; n = b32(d, at + 12).to_u64(); head = 16 }
+        if n == 0 { n = to - at }
+        if n < head || n > to - at { return }
+        if !visit(at + 4, at + head, at + n) { return }
+        at += n
+    }
+}
