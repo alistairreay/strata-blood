@@ -17,8 +17,11 @@ enum Fate { No, Copy, Move, Ask }
 /// Files that were let go over a folder.
 struct Fall { items: Vec<strata.fs.Location>, to: strata.fs.Location, tab: u64, ctrl: bool, shift: bool, can_copy: bool, can_move: bool }
 
+/// All windows share it: what is dragged out of one can go into another.
 struct Drops {
     out: Option<Carried> = .None,
+    /// It isn't dragged any more. The window that it was dropped on may hear of that later.
+    done: bool = false,
     /// Which folder was asked about last, with what number, and what came of it.
     to: Option<strata.fs.Location> = .None,
     asked: u64 = 0,
@@ -28,13 +31,17 @@ struct Drops {
     fallen: Vec<(u64, Fall)> = [],
     /// The dialog that asks, by its number.
     questions: Vec<(u64, Fall)> = [],
+}
+
+/// What is held over a folder of this window.
+struct Hover {
     /// The folder under the pointer, and since when; 0 once it was opened.
     over: u32 = strata.fs.browser.NONE,
     watch: u64 = 0,
     since: i64 = 0,
     /// The last pass that had something over a folder.
     pass: u32 = 0,
-    /// Goes to and fro near the edges of a listing.
+    /// When the listing was last pushed on near its edge.
     pushed: i64 = 0,
 }
 
@@ -87,6 +94,7 @@ fn carry(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64) {
     ui.drag(strata.ui.Drag { clips: strata.view.act.clips_of(items, false), actions, label: std.text.from_utf8_lossy(name), icon: glyph(app.win.tabs[t].b.columns[depth].list.entries[ids[0].to_u64()], name), count: ids.len() })
     app.list.drops.out = .Some(Carried { items, tab: app.win.tabs[t].number, watch: app.win.tabs[t].b.columns[depth].watch, ids, can_move })
     app.list.drops.to = .None
+    app.list.drops.done = false
 }
 
 /// Whether files are being dragged over an area with `strata.ui.DROPS` and would go into `to`; when
@@ -104,13 +112,14 @@ pub fn drop_on(mut ui: strata.ui.Ui, mut app: strata.view.App, area: strata.ui.I
     if fate == .No { return false }
     ui.accept(strata.ui.file_kinds(), match fate { .Move => .Move, .Ask => .Ask, _ => .Copy })
     let .Some((clip, _)) = ui.dropped(area) else { return true }
-    if !own {
-        let .Some((uris, _)) = clip.files() else { return true }
-        let all: Vec<strata.fs.Location> = []
-        for u in uris { all.push(strata.fs.Location.from_text(u)) }
-        items = movable(all, to)
-        if items.is_empty() { return true }
-    }
+    // What was let go decides, not what was remembered: the sidebar drags things too.
+    let .Some((uris, _)) = clip.files() else { return true }
+    let all: Vec<strata.fs.Location> = []
+    for u in uris { all.push(strata.fs.Location.from_text(u)) }
+    all = movable(all, to)
+    if all.is_empty() { return true }
+    if own && all != items { own = false; can_move = true }
+    items = all
     let fall = Fall { items, to: to.clone(), tab: app.win.tabs[app.win.at].number, ctrl, shift, can_copy: true, can_move }
     // The answer matters only when no key and no setting has decided already.
     if own && app.list.drops.asked == 0 || fate_of(ctrl, shift, true, can_move, .Same, app.saved.now.across_disks) == fate_of(ctrl, shift, true, can_move, .Different, app.saved.now.across_disks) { land(mut ui, mut app, fall, app.list.drops.disks) }
@@ -118,7 +127,7 @@ pub fn drop_on(mut ui: strata.ui.Ui, mut app: strata.view.App, area: strata.ui.I
         if app.list.drops.asked == 0 || !own { ask_disks(mut app, fall.items, fall.to) }
         if app.list.drops.asked == 0 { land(mut ui, mut app, fall, app.list.drops.disks) } else { app.list.drops.fallen.push((app.list.drops.asked, fall)) }
     }
-    app.list.drops.over = strata.fs.browser.NONE
+    app.win.list.hover.over = strata.fs.browser.NONE
     ui.again()
     true
 }
@@ -165,6 +174,7 @@ pub fn hear(mut ui: strata.ui.Ui, mut app: strata.view.App, e: strata.fs.Event) 
         if app.list.drops.fallen[i].0 != id { i += 1; continue }
         let .Some(one) = app.list.drops.fallen.try_remove(i) else { break }
         let (_, f) = move one
+        let _ = app.turn_to_tab(mut ui, f.tab)
         land(mut ui, mut app, f, disks)
         mine = true
     }
@@ -201,20 +211,23 @@ priv fn land(mut ui: strata.ui.Ui, mut app: strata.view.App, move f: Fall, disks
     }
 }
 
-/// Follows a drag from pass to pass: the answers to the dialog, and the end.
-fn mind_drops(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
-    if ui.drag_over().is_some() { app.list.drops.out = .None }
+/// Between passes: does what was answered to the dialog.
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let did = false
     let i: u64 = 0
     while i < app.list.drops.questions.len() {
         let .Some(a) = app.ask.answer(app.list.drops.questions[i].0) else { i += 1; continue }
         let .Some(one) = app.list.drops.questions.try_remove(i) else { break }
         let (_, f) = move one
+        did = true
+        let _ = app.turn_to_tab(mut ui, f.tab)
         if a is .Button(1, _) { strata.view.act.drop(mut ui, mut app, f.items, f.to, .Move) } else if a is .Button(2, _) { strata.view.act.drop(mut ui, mut app, f.items, f.to, .Copy) }
     }
+    did
 }
 
 /// Whether the entry is being dragged from here.
-fn Drops.carries(d: Drops, watch: u64, id: u32) -> bool { if d.out is .Some(o) { o.watch == watch && o.ids.contains(id) } else { false } }
+fn Drops.carries(d: Drops, tab: u64, watch: u64, id: u32) -> bool { if !d.done && d.out is .Some(o) { o.tab == tab && o.watch == watch && o.ids.contains(id) } else { false } }
 
 /// Files dragged over a listing: they go into the folder under the pointer, or into the listing's
 /// own. Answers the row that lights up. A folder they are held over opens, and near the ends the
@@ -229,15 +242,15 @@ fn dropping(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, area: st
     let watch = app.win.tabs[t].b.columns[depth].watch
     if row is .Some(r) {
         let id = app.win.tabs[t].b.columns[depth].rows[r]
-        if app.win.tabs[t].b.columns[depth].list.entries[id.to_u64()].is_folder() && !app.list.drops.carries(watch, id) {
+        if app.win.tabs[t].b.columns[depth].list.entries[id.to_u64()].is_folder() && !app.list.drops.carries(app.win.tabs[t].number, watch, id) {
             let to = app.win.tabs[t].b.columns[depth].list.location(id)
             if !drop_on(mut ui, mut app, area, to) { return .None }
-            if app.list.drops.over != id || app.list.drops.watch != watch || app.list.drops.pass + 1 < app.list.pass { app.list.drops.over = id; app.list.drops.watch = watch; app.list.drops.since = ui.now }
-            app.list.drops.pass = app.list.pass
-            if app.list.drops.since != 0 && app.saved.now.drag_hover_navigation {
-                let left = app.list.drops.since + OPENS_AFTER - ui.now
+            if app.win.list.hover.over != id || app.win.list.hover.watch != watch || app.win.list.hover.pass + 1 < app.win.list.pass { app.win.list.hover.over = id; app.win.list.hover.watch = watch; app.win.list.hover.since = ui.now }
+            app.win.list.hover.pass = app.win.list.pass
+            if app.win.list.hover.since != 0 && app.saved.now.drag_hover_navigation {
+                let left = app.win.list.hover.since + OPENS_AFTER - ui.now
                 if left > 0 { ui.again_in(left.to_f64()) } else {
-                    app.list.drops.since = 0
+                    app.win.list.hover.since = 0
                     if app.win.tabs[t].mode == .Columns { app.win.tabs[t].b.descend(depth, to, .Nothing) } else { app.win.tabs[t].b.activate_in_place(depth, id) }
                     ui.again()
                 }
@@ -245,7 +258,7 @@ fn dropping(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, area: st
             return .Some(r)
         }
     }
-    app.list.drops.over = strata.fs.browser.NONE
+    app.win.list.hover.over = strata.fs.browser.NONE
     let own: strata.fs.Location = app.win.tabs[t].b.columns[depth].list.folder.clone()
     let _ = drop_on(mut ui, mut app, area, own)
     .None
@@ -256,8 +269,8 @@ priv fn push(mut ui: strata.ui.Ui, mut app: strata.view.App, v: strata.ui.View, 
     let up = v.box.y + EDGE - y
     let down = y - (v.box.bottom() - EDGE)
     let most = std.num.max(l.height() - v.box.h, 0.0)
-    let gone = std.num.clamp((ui.now - app.list.drops.pushed).to_f64(), 0.0, 50.0) / 1000.0
-    app.list.drops.pushed = ui.now
+    let gone = std.num.clamp((ui.now - app.win.list.hover.pushed).to_f64(), 0.0, 50.0) / 1000.0
+    app.win.list.hover.pushed = ui.now
     let by = if up > 0.0 && v.y > 0.0 { 0.0 - std.num.min(up / EDGE, 1.0) } else if down > 0.0 && v.y < most { std.num.min(down / EDGE, 1.0) } else { return }
     ui.scroll_to(v.id, v.x, std.num.clamp(v.y + by * FASTEST * gone, 0.0, most))
     ui.again()
