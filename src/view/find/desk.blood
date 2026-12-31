@@ -1,0 +1,119 @@
+/// Small work with the disk for keys: folders by letter, and whether a folder is there. One thread
+/// does it in the order it was asked for, and ends when there is no more.
+namespace strata.view.find
+
+enum Errand {
+    /// The letters that have a folder.
+    Letters
+    Save { letter: u8, folder: Vec<u8> }
+    /// The folder of a letter, if it is there.
+    Jump { letter: u8 }
+    /// Whether this is a folder; `missing` is what to say when it isn't.
+    Check { path: Vec<u8>, missing: str }
+}
+enum Reply {
+    Letters { all: std.Result<Vec<(u8, Vec<u8>)>, i32> }
+    Saved { letter: u8, trouble: Option<str> }
+    Jump { letter: u8, to: Jump }
+    Checked { path: Vec<u8>, missing: str, gone: bool }
+}
+enum Jump { To(Vec<u8>), Unavailable, None, Failed(i32) }
+
+priv linear struct Tray { errands: Vec<(u64, Errand)> = [], replies: Vec<(u64, Reply)> = [], busy: bool = false, left: Vec<std.sys.Thread<()>> }
+priv linear struct Boy { tray: std.sync.Shared<std.sync.Mutex<Tray>>, ready: i32 }
+
+linear struct Desk {
+    priv tray: std.sync.Shared<std.sync.Mutex<Tray>>,
+    /// Readable when there is a reply.
+    ready: i32,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u64 = 0,
+}
+
+fn Desk.new() -> Desk needs { strata.sys.Sys } {
+    let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    Desk { tray: std.sync.Shared.new_mutex(Tray { left: Vec.new_linear() }), ready, threads: Vec.new_linear() }
+}
+
+/// Answers the number that the reply comes with.
+fn Desk.send(mut d: Desk, move e: Errand) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    d.last += 1
+    let id = d.last
+    let idle = std.sync.Shared.with_mutex(d.tray, { mut t => t.errands.push((id, e.clone())); let was = t.busy; t.busy = true; !was })
+    if !idle { return id }
+    while true { let t = d.threads.pop_linear() catch { _ => break }; t.join() }
+    let boy = Boy { tray: d.tray.share(), ready: d.ready }
+    match std.sys.Thread.spawn(move boy, std.sys.Thread.Options { name: .Some("keys"), stack_bytes: .Some(262144) }, { move b => run_errands(move b) }) {
+        .Ok(t) => d.threads.push_linear(move t),
+        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; run_errands(move arg) },
+    }
+    id
+}
+
+fn Desk.take(mut d: Desk) -> Vec<(u64, Reply)> needs { strata.sys.Sys } {
+    if d.threads.is_empty_linear() { return [] }
+    strata.fs.hush(d.ready)
+    std.sync.Shared.with_mutex(d.tray, { mut t => std.mem.take(mut t.replies) })
+}
+
+/// Waits a moment for what is still to be written. A thread that hangs on a disk is left behind.
+fn Desk.close(move d: Desk) needs { strata.sys.Sys } {
+    let Desk { tray, ready, threads, .. } = move d
+    let end = strata.sys.now_ms() + 2000
+    while true {
+        let t = threads.pop_linear() catch { _ => break }
+        while !t.is_finished() && strata.sys.now_ms() < end { rest(2) }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(tray, { mut x => x.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    if std.sync.Shared.strong_count(tray) == 1 { let _ = strata.sys.Sys.close(ready) }
+    release_tray(move tray)
+}
+priv fn release_tray(move tray: std.sync.Shared<std.sync.Mutex<Tray>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move tray, { move t =>
+        let Tray { left, .. } = move t
+        // The thread that was left can't join itself: it sleeps until the program ends.
+        while left.len_linear() > 0 { rest(-1) }
+        left.drain_with({ move t => t.join() })
+    })
+}
+
+priv fn run_errands(move b: Boy) needs { strata.sys.Sys } {
+    let Boy { tray, ready } = move b
+    while true {
+        let next: Option<(u64, Errand)> = std.sync.Shared.with_mutex(tray, { mut t =>
+            if t.errands.is_empty() { t.busy = false }
+            t.errands.try_remove(0)
+        })
+        let .Some((id, e)) = next else { break }
+        let r = do_errand(e)
+        std.sync.Shared.with_mutex(tray, { mut t => t.replies.push((id, r.clone())) })
+        strata.fs.ring(ready)
+    }
+    release_tray(move tray)
+}
+
+priv fn do_errand(e: Errand) -> Reply needs { strata.sys.Sys } {
+    let file = strata.fs.letters_file()
+    match e {
+        .Letters => Reply.Letters { all: strata.fs.read_letters(file) },
+        .Save { letter, folder } => Reply.Saved { letter, trouble: if strata.fs.set_letter(file, letter, folder) is .Some(why) { .Some(why.message()) } else { .None } },
+        .Jump { letter } => Reply.Jump { letter, to: jump_of(file, letter) },
+        .Check { path, missing } => Reply.Checked { missing: missing.clone(), gone: look_at(path) is .Missing | .NotFolder, path: path.clone() },
+    }
+}
+fn jump_of(file: [u8], letter: u8) -> Jump needs { strata.sys.Sys } {
+    let all: Vec<(u8, Vec<u8>)> = match strata.fs.read_letters(file) { .Ok(all) => all, .Err(code) => return if code == 22 { .Unavailable } else { .Failed(code) } }
+    for (l, at) in all { if l == letter { return if look_at(at) is .Ok(_) { .To(at.clone()) } else { .Unavailable } } }
+    .None
+}
+
+priv fn look_at(path: [u8]) -> strata.fs.Look needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    let err = strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s)
+    if err != 0 { strata.fs.Look.of(err) } else if s.mode & 0o170000 != 0o040000 { .NotFolder } else { .Ok(strata.fs.Stamp {}) }
+}
+priv fn rest(ms: i32) needs { strata.sys.Sys } {
+    let none: [strata.sys.PollFd; 0] = []
+    let _ = strata.sys.Sys.poll(mut none, ms) catch { std.os.Errno { .. } => 0i32 }
+}

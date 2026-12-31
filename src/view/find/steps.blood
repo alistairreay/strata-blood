@@ -1,0 +1,257 @@
+/// Sequences of keys: after the first one, a mark in the footer and a panel above it show what can
+/// follow, until the next key.
+namespace strata.view.find
+
+@derive(Copy, Eq)
+pub enum Chord { Go, Copy, Sort, Action, FolderAction, Tabs, Shelf, BookmarkSet, BookmarkGo, PreviewTop }
+
+struct Line { keys: str, says: str }
+
+/// A sequence whose first key was pressed.
+struct Armed { chord: Chord, mark: str, lines: Vec<Line> }
+
+/// The keys that began it, as the footer shows them: "g-".
+fn Chord.mark(c: Chord, k: strata.desktop.keys.Keys) -> str needs { strata.sys.Sys } {
+    let keys = match c {
+        .Go | .PreviewTop => "go", .Copy => "copy_as", .Sort => "sort", .Action => "actions", .FolderAction => "actions>actions.folder",
+        .Tabs => "tabs", .Shelf => "shelf", .BookmarkSet => "bookmark_set", .BookmarkGo => "bookmark_go",
+    }
+    "${k.hint_of(keys)}-"
+}
+
+/// What can follow: a key as `Keys.hint_of` reads it, or after `=` as it is shown, and what it does.
+priv const GO: [(str, str); 14] = [
+    ("go.follow", "Follow search result"), ("go.home", "Home"), ("go.downloads", "Downloads"), ("go.config", "Config"), ("go.trash", "Trash"),
+    ("go.network", "Network"), ("go.recent", "Recent"), ("go.documents", "Documents"), ("go.music", "Music"), ("go.pictures", "Pictures"), ("go.videos", "Videos"),
+    ("=1–9", "Pins"), ("go.pin go.unpin", "Pin / unpin folder"), ("go.prompt", "Type a path"),
+]
+priv const SORT: [(str, str); 11] = [
+    ("sort.name", "Name"), ("sort.modified", "Modified"), ("sort.size", "Size"), ("sort.type", "Type"), ("sort.extension", "Extension"), ("sort.created", "Created"),
+    ("sort.unsorted", "Unsorted"), ("sort.natural", "Natural"), ("sort.alphabetical", "Alphabetical"), ("sort.case_sensitive", "Case-sensitive names"),
+    ("sort.folders_first", "Folders first"),
+]
+priv const COPY: [(str, str); 2] = [("copy_as.path", "Copy path"), ("copy_as.name", "Copy name")]
+priv const TABS: [(str, str); 4] = [("tabs.new", "New tab"), ("tabs.close", "Close tab"), ("tabs.previous", "Previous tab"), ("=1–9 / 0", "Select tab")]
+priv const ACTIONS: [(str, str); 6] = [
+    ("actions.folder", "Actions for this folder…"), ("actions.terminal", "Open terminal here"), ("actions.compress", "Compress…"),
+    ("actions.extract", "Extract here"), ("actions.extract_to", "Extract to…"), ("actions.size", "Calculate size"),
+]
+
+/// Lines without a key that does it are left out.
+priv fn add(mut out: Vec<Line>, k: strata.desktop.keys.Keys, all: [(str, str)]) needs { strata.sys.Sys } {
+    for (keys, says) in all {
+        let shown = if keys.starts_with("=") { "${keys[1..keys.len()]}" } else { k.hint_of(keys) }
+        if !shown.is_empty() { out.push(Line { keys: shown, says: strata.words.t(says) }) }
+    }
+}
+fn Chord.lines(c: Chord, k: strata.desktop.keys.Keys) -> Vec<Line> needs { strata.sys.Sys } {
+    let out: Vec<Line> = []
+    match c {
+        .Go => { add(mut out, k, [("go.first", "First item")]); add(mut out, k, GO) },
+        .PreviewTop => { add(mut out, k, [("go.first", "Top")]); add(mut out, k, GO) },
+        .Copy => add(mut out, k, COPY),
+        .Sort => {
+            add(mut out, k, SORT)
+            out.push(Line { keys: strata.desktop.keys.modifiers_label(strata.words.here(), strata.desktop.keys.SHIFT), says: strata.words.t("Reverse") })
+        },
+        .Tabs => add(mut out, k, TABS),
+        .BookmarkSet => add(mut out, k, [("=a–z", "Save bookmark")]),
+        .Action => {
+            // The user's own actions come first, when there are any.
+            add(mut out, k, [("=1–9 / 0", "No matching actions")])
+            add(mut out, k, ACTIONS)
+        },
+        .FolderAction => add(mut out, k, [("=1–9 / 0", "No matching actions")]),
+        .Shelf | .BookmarkGo => {},
+    }
+    out
+}
+
+/// Waits for the next key of a sequence.
+fn arm(mut app: strata.view.App, chord: Chord) needs { strata.sys.Sys } {
+    let lines = chord.lines(app.keys)
+    if chord == Chord.BookmarkGo { for (letter, at) in app.find.letters.all { lines.push(Line { keys: letter.clone(), says: at.display() }) } }
+    app.find.armed = .Some(Armed { chord, mark: chord.mark(app.keys), lines })
+}
+/// Forgets a sequence that was begun. True if there was one.
+fn disarm(mut app: strata.view.App) -> bool {
+    let had = app.find.armed is .Some(_)
+    app.find.armed = .None
+    app.find.jumping = false
+    had
+}
+
+/// The next key of a sequence. Nothing else gets it, unless it opens the settings.
+fn follow_up(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(a) = app.find.armed else { return false }
+    let chord = a.chord
+    let _ = disarm(mut app)
+    ui.again()
+    if app.keys.is(p, .Settings) { return false }
+    if app.keys.is(p, .Escape) { return true }
+    let done = match chord {
+        .Go | .PreviewTop => go(mut ui, mut app, p, chord),
+        .Copy => copy_as(mut ui, mut app, p),
+        .Sort => sort_by(mut app, p),
+        .Action => action(mut ui, mut app, p),
+        .FolderAction => p.digit_in(strata.desktop.keys.ACTIONS_FOLDER_NUMBERS) >= 0 && numbered(mut ui, mut app, p.digit_in(strata.desktop.keys.ACTIONS_FOLDER_NUMBERS)),
+        .Tabs => tab(mut ui, mut app, p),
+        .Shelf => run_step(mut ui, mut app, p, .Shelf),
+        .BookmarkSet => save_letter(mut app, p),
+        .BookmarkGo => open_letter(mut app, p),
+    }
+    if !done { flash(mut app, strata.words.t("Unknown chord")) }
+    true
+}
+
+/// Steps that are commands of other parts.
+priv fn run_step(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press, g: strata.desktop.keys.Group) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(c) = app.keys.step(p, g) else { return false }
+    let _ = app.run(mut ui, c)
+    true
+}
+
+// ---- sorting
+
+priv const ORDERS: [(strata.desktop.keys.Command, strata.fs.SortKey); 7] = [
+    (.SortByName, .Name), (.SortByModified, .Modified), (.SortBySize, .Size), (.SortByType, .Type), (.SortByExtension, .Extension), (.SortByCreated, .Created),
+    (.SortByUnsorted, .Unsorted),
+]
+/// The order a key asks for, from the one there is. With Shift it is the other way round.
+fn order_for(k: strata.desktop.keys.Keys, p: strata.desktop.keys.Press, now: strata.fs.Order) -> Option<strata.fs.Order> {
+    let o = now
+    if k.is(p, .SortByFoldersFirst) { o.folders_first = !o.folders_first; return .Some(o) }
+    if k.is(p, .SortByCaseSensitive) { o.case_sensitive = !o.case_sensitive; return .Some(o) }
+    if k.is(p, .SortByNatural) { o.natural = true; return .Some(o) }
+    if k.is(p, .SortByAlphabetical) { o.natural = false; return .Some(o) }
+    for (c, key) in ORDERS { if k.is(p, c) { o.key = key; o.descending = false; return .Some(o) } }
+    for (c, key) in ORDERS {
+        if key == strata.fs.SortKey.Unsorted { continue }
+        for n in 0..k.keymap.count(k.map, c) {
+            let b = k.keymap.at(k.map, c, n)
+            if p.is(strata.desktop.keys.Binding { mods: b.mods | strata.desktop.keys.SHIFT, ..b }) { o.key = key; o.descending = true; return .Some(o) }
+        }
+    }
+    .None
+}
+priv fn sort_by(mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool {
+    let n = app.win.at
+    let d = app.win.tabs[n].b.active
+    if d >= app.win.tabs[n].b.columns.len() { return false }
+    let .Some(o) = order_for(app.keys, p, app.win.tabs[n].b.columns[d].order_wanted()) else { return false }
+    app.win.tabs[n].b.sort(d, o, app.files.types)
+    true
+}
+
+// ---- copying, tabs, actions
+
+priv fn copy_as(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(c) = app.keys.step(p, .CopyAs) else { return false }
+    if !app.run(mut ui, c) { flash(mut app, strata.words.t("Nothing to copy")) }
+    true
+}
+
+priv fn tab(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if run_step(mut ui, mut app, p, .Tabs) { return true }
+    let digit = p.digit_in(strata.desktop.keys.TAB_CHORD_NUMBERS)
+    if digit < 0 { return false }
+    let at = ((digit + 9) % 10).to_u64()
+    if at < app.win.tabs.len() { app.win.at = at }
+    true
+}
+
+priv fn action(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if app.keys.step(p, .Actions) is .Some(c) {
+        if c == strata.desktop.keys.Command.ActionsFolder { arm(mut app, .FolderAction); return true }
+        if app.run(mut ui, c) { return true }
+        let why = match c {
+            .ActionsTerminal => "Can’t open a terminal here",
+            .ActionsCompress => "Nothing to compress",
+            .ActionsExtract | .ActionsExtractTo => "Nothing to extract",
+            _ => "Can’t calculate size here",
+        }
+        flash(mut app, strata.words.t(why))
+        return true
+    }
+    let digit = p.digit_in(strata.desktop.keys.ACTIONS_NUMBERS)
+    digit >= 0 && numbered(mut ui, mut app, digit)
+}
+/// One of the user's own actions, by its number.
+priv fn numbered(mut ui: strata.ui.Ui, mut app: strata.view.App, digit: i32) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let slot = if digit == 0 { 10u32 } else { digit.to_u32() }
+    for s in strata.desktop.keys.COMMANDS { if s.command.action_slot() == slot { if app.run(mut ui, s.command) { return true } } }
+    flash(mut app, strata.words.t1("No action %{digit}", "digit", "$digit"))
+    true
+}
+
+// ---- what is shown
+
+/// The mark of a sequence in the footer, or of a mode: letters on a tinted ground, at the right of `b`.
+fn pill(mut ui: strata.ui.Ui, mut b: strata.ui.Box, says: str) -> strata.ui.Box needs { strata.ui.Kit } {
+    let accent = ui.look.text_accent
+    let st = ui.look.small.in_color(accent)
+    st.font = strata.ui.UI_BOLD
+    st.spacing = 0.5
+    let high = std.num.min(ui.look.control, 24.0)
+    let at = b.cut_right((ui.text_width(says, st) + 0.5).ceil() + 2.0 * (ui.look.md + 1.0), ui.look.lg).center(0.0, high)
+    let w = (ui.text_width(says, st) + 0.5).ceil() + 2.0 * (ui.look.md + 1.0)
+    at = strata.ui.box(b.right() + ui.look.lg, at.y, w, high)
+    let r = std.num.min(ui.look.round(999.0), high / 2.0)
+    ui.fill(at, strata.ui.color.fade(accent, 0.14), r)
+    ui.frame(at, strata.ui.color.fade(accent, 0.4), r)
+    let _ = ui.label(at, says, st, .Center)
+    ui.say(strata.ui.id("mark").with(says), .Label, says, at)
+    at
+}
+
+/// One key on its cap, with its left edge at `x`. Answers how wide it is.
+fn cap(mut ui: strata.ui.Ui, x: f64, b: strata.ui.Box, key: str) -> f64 needs { strata.ui.Kit } {
+    let st = ui.look.small_medium.in_color(ui.look.text_muted)
+    let w = std.num.max((ui.text_width(key, st) + 0.5).ceil() + 10.0, 20.0)
+    let at = strata.ui.box(x, b.y + ((b.h - 20.0) / 2.0).round(), w, 20.0)
+    ui.fill(at, strata.ui.color.fade(ui.look.fill_muted, 0.6), ui.look.radius_xs)
+    ui.frame(at, ui.look.border_base, ui.look.radius_xs)
+    let _ = ui.label(at, key, st, .Center)
+    w
+}
+
+/// Narrower columns than this many letters become one.
+priv const LETTERS: f64 = 18.0
+
+/// The panel with what can follow, its lower right corner above the mark.
+fn show_steps(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let .Some(a) = app.find.armed else { return }
+    if a.lines.is_empty() { return }
+    let st = ui.look.small.in_color(ui.look.text_base)
+    let key = ui.look.small_medium
+    let (gap, pad) = (ui.look.sm, ui.look.sm + 1.0)
+    let room = std.num.max(ui.w - 16.0 - 2.0 * pad, 1.0)
+    let two = a.lines.len() > 1 && room >= 2.0 * LETTERS * st.size + ui.look.lg
+    let most = if two { std.num.max((room - ui.look.lg) / 2.0, 1.0) } else { room }
+    let rows = if two { (a.lines.len() + 1) / 2 } else { a.lines.len() }
+    let wide = [0.0f64, 0.0]
+    for i in 0..a.lines.len() {
+        let w = std.num.max((ui.text_width(a.lines[i].keys, key) + 0.5).ceil() + 10.0, 20.0) + gap + (ui.text_width(a.lines[i].says, st) + 0.5).ceil()
+        wide[i / rows] = std.num.min(std.num.max(wide[i / rows], w), most)
+    }
+    let high = std.num.max(20.0, st.line)
+    let w = 2.0 * pad + wide[0] + if two { ui.look.lg + wide[1] } else { 0.0 }
+    let h = std.num.min(2.0 * pad + rows.to_f64() * (high + ui.look.xs) - ui.look.xs, app.find.mark.y - 16.0)
+    let x = std.num.max(app.find.mark.right() - w, 8.0)
+    ui.layer(.Popover)
+    let b = strata.ui.box(x, app.find.mark.y - ui.look.xs - h, w, h)
+    ui.surface(b, ui.look.surface_raised, ui.look.radius_md)
+    let id = strata.ui.id("steps")
+    ui.say(id, .List, a.mark, b)
+    let inside = b.inset(pad)
+    let v = ui.scroll(id, inside, inside.w, rows.to_f64() * (high + ui.look.xs) - ui.look.xs)
+    for i in 0..a.lines.len() {
+        let second = i >= rows
+        let row = v.at(if second { wide[0] + ui.look.lg } else { 0.0 }, (i % rows).to_f64() * (high + ui.look.xs), if second { wide[1] } else { wide[0] }, high)
+        let used = cap(mut ui, row.x, row, a.lines[i].keys)
+        let _ = ui.label(row.trim(left: used + gap), a.lines[i].says, st, .Start, true)
+        ui.say(id.at(i), .Row, "${a.lines[i].keys}: ${a.lines[i].says}", row)
+    }
+    ui.scroll_end(v)
+    ui.layer_end()
+}
