@@ -1,0 +1,711 @@
+/// PPMd: each byte is guessed from the ones before it. This is what its two kinds have in common, and
+/// the kind that 7z has (H); `ppmd8.blood` is the kind that zip has (I). Written after the ppmd-rust
+/// crate, which is after the 7-zip source (both free of conditions).
+///
+/// The model lives in one piece of memory, of units of 12 bytes. A context has the number of its symbols,
+/// the sum of their weights (two bytes at 2), where they are (at 4) and the context that is one byte
+/// shorter (at 8); if it has only one symbol, that is at 2 instead. A symbol has six bytes: itself, its
+/// weight, and at 2 the context that it leads to, or the place in the text where that would start.
+namespace strata.ops.codec
+
+pub const UNIT: u64 = 12
+pub const STATE: u64 = 6
+/// How many sizes of blocks there are.
+pub const SIZES: u64 = 38
+pub const HEAVIEST: u64 = 124
+/// What a free block begins with. No context or symbol does.
+pub const FREE: u32 = 0xffff_ffff
+pub const SCALE: u64 = 1 << 14
+pub const ESCAPES: [u8; 16] = [25, 14, 9, 7, 5, 5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 2]
+pub const FIRST_BINS: [u16; 8] = [0x3cdd, 0x1f3f, 0x59bf, 0x48f3, 0x64a1, 0x5abc, 0x6632, 0x6051]
+/// Answers of a decoder that are not bytes.
+pub const NO_MORE: u64 = 256
+pub const NONSENSE: u64 = 257
+
+/// How likely it is that none of a context's symbols comes.
+@derive(Copy)
+pub struct See { pub sum: u16 = 0, pub shift: u8 = 0, pub count: u8 = 0 }
+
+pub struct Ppmd {
+    /// The kind of zip.
+    pub eight: bool,
+    /// How many bytes are still to come.
+    pub left: u64,
+    pub begun: bool = false,
+    /// What is done when the memory is full: start anew, or cut off the model.
+    pub cuts: bool = false,
+    pub m: Vec<u8>,
+    pub free: [u32; 38] = [0; 38],
+    pub counts: [u32; 38] = [0; 38],
+    /// How many units a block of a size has, and which size has room for so many units.
+    pub units: [u8; 38] = [0; 38],
+    pub size_for: [u8; 128] = [0; 128],
+    pub group: Vec<u8>,
+    pub see: Vec<See>,
+    pub bins: Vec<u16>,
+    pub size: u64,
+    pub align: u64,
+    /// The text grows from the beginning; from `start` on there are units, of which those between `lo`
+    /// and `hi` were never used.
+    pub text: u64 = 0,
+    pub start: u64 = 0,
+    pub lo: u64 = 0,
+    pub hi: u64 = 0,
+    pub glue: u64 = 0,
+    /// The context now, the longest one, and the symbol that was found.
+    pub c: u64 = 0,
+    pub top: u64 = 0,
+    pub found: u64 = 0,
+    pub fall: u64 = 0,
+    pub order: u64,
+    pub success: u64 = 0,
+    pub escape: u64 = 0,
+    pub high: u64 = 0,
+    pub run: i64 = 0,
+    pub first_run: i64 = 0,
+    pub range: u64 = 0xffff_ffff,
+    pub code: u64 = 0,
+    pub low: u64 = 0,
+}
+
+/// `left` is how much comes out, where that is known.
+@overflow(wrap)
+pub fn Ppmd.new(eight: bool, order: u64, memory: u64, left: u64, cuts: bool = false) -> Ppmd fails { Bad } {
+    if memory > most_back() { fail Bad.TooLarge }
+    if order < 2 || order > (if eight { 16 } else { 64 }) || memory < 2064 { fail Bad.Damaged }
+    let group = std.Vec.zeroed_u8(260)
+    let first: u64 = if eight { 5 } else { 3 }
+    for i in 0..first { group[i] = i.to_u8() }
+    let (m, k) = (first, 1u64)
+    for i in first..260 {
+        group[i] = m.to_u8()
+        k -= 1
+        if k == 0 { m += 1; k = m - (first - 1) }
+    }
+    let align = (4 - (memory & 3)) & 3
+    let see: Vec<See> = std.Vec.filled(if eight { 769 } else { 401 }, See { })
+    let bins: Vec<u16> = std.Vec.filled(if eight { 1600 } else { 8192 }, 0)
+    let p = Ppmd { eight, left, cuts, m: std.Vec.zeroed_u8(align + memory), group, see, bins, size: memory, align, order }
+    k = 0
+    for i in 0..SIZES {
+        for _ in 0..(if i >= 12 { 4 } else { i / 4 + 1 }) { p.size_for[k] = i.to_u8(); k += 1 }
+        p.units[i] = k.to_u8()
+    }
+    if eight { p.restart8() } else { p.restart() }
+    p
+}
+
+@inline pub fn weight(m: Vec<u8>, s: u64) -> u64 { m[s + 1].to_u64() }
+@inline pub fn weigh(mut m: Vec<u8>, s: u64, v: u64) { m[s + 1] = (v & 255).to_u8() }
+@inline pub fn leads(m: Vec<u8>, s: u64) -> u64 { std.bytes.load_u32_le(m, s + 2).to_u64() }
+@inline pub fn lead(mut m: Vec<u8>, s: u64, v: u64) { m.put_u32_le(s + 2, v.to_u32()) }
+@inline pub fn sum_of(m: Vec<u8>, c: u64) -> u64 { m[c + 2].to_u64() | (m[c + 3].to_u64() << 8) }
+@inline pub fn set_sum(mut m: Vec<u8>, c: u64, v: u64) { m[c + 2] = (v & 255).to_u8(); m[c + 3] = ((v >> 8) & 255).to_u8() }
+@inline pub fn word(m: Vec<u8>, at: u64) -> u64 { std.bytes.load_u32_le(m, at).to_u64() }
+@inline pub fn set_word(mut m: Vec<u8>, at: u64, v: u64) { m.put_u32_le(at, v.to_u32()) }
+/// The symbols of a context are at 4, the shorter context at 8.
+@inline pub fn states(m: Vec<u8>, c: u64) -> u64 { word(m, c + 4) }
+@inline pub fn shorter(m: Vec<u8>, c: u64) -> u64 { word(m, c + 8) }
+@inline pub fn copy_state(mut m: Vec<u8>, from: u64, to: u64) {
+    let (a, b, v) = (m[from], m[from + 1], word(m, from + 2))
+    m[to] = a
+    m[to + 1] = b
+    set_word(mut m, to + 2, v)
+}
+pub fn swap_states(mut m: Vec<u8>, x: u64, y: u64) {
+    let (a, b, v) = (m[x], m[x + 1], word(m, x + 2))
+    copy_state(mut m, y, x)
+    m[y] = a
+    m[y + 1] = b
+    set_word(mut m, y + 2, v)
+}
+/// Where a symbol is that a context has.
+pub fn find_state(m: Vec<u8>, c: u64, symbol: u8) -> u64 {
+    let s = states(m, c)
+    while m[s] != symbol { s += STATE }
+    s
+}
+/// Moves a symbol before those that are lighter; the first one of all if `all`.
+pub fn lift(mut m: Vec<u8>, s: u64, first: u64, all: bool) {
+    let (a, b, v) = (m[s], m[s + 1], word(m, s + 2))
+    let at = s
+    while at != first && (all || b > m[at - STATE + 1]) { copy_state(mut m, at - STATE, at); at -= STATE }
+    m[at] = a
+    m[at + 1] = b
+    set_word(mut m, at + 2, v)
+}
+
+/// A free block has `FREE`, the next free one of its size, and how many units it has.
+@overflow(wrap)
+pub fn Ppmd.insert(mut p: Ppmd, node: u64, size: u64) {
+    set_word(mut p.m, node, FREE.to_u64())
+    set_word(mut p.m, node + 4, p.free[size].to_u64())
+    set_word(mut p.m, node + 8, p.units[size].to_u64())
+    p.free[size] = node.to_u32()
+    p.counts[size] = p.counts[size] + 1
+}
+@overflow(wrap)
+pub fn Ppmd.remove(mut p: Ppmd, size: u64) -> u64 {
+    let node = p.free[size].to_u64()
+    p.free[size] = word(p.m, node + 4).to_u32()
+    p.counts[size] = p.counts[size] - 1
+    node
+}
+/// Makes free blocks of `n` units.
+pub fn Ppmd.release(mut p: Ppmd, node: u64, n: u64) {
+    let size = p.size_for[n - 1].to_u64()
+    if p.units[size].to_u64() != n {
+        size -= 1
+        let k = p.units[size].to_u64()
+        // Few units have a size of their own.
+        p.insert(node + k * UNIT, n - k - 1)
+    }
+    p.insert(node, size)
+}
+/// Keeps the beginning of a block, and frees the rest.
+pub fn Ppmd.split(mut p: Ppmd, node: u64, from: u64, to: u64) {
+    let keep = p.units[to].to_u64()
+    p.release(node + keep * UNIT, p.units[from].to_u64() - keep)
+}
+/// Sorts blocks, chained by their second word, into the lists of their sizes.
+pub fn Ppmd.fill(mut p: Ppmd, head: u64) {
+    let next = head
+    while next != 0 {
+        let node = next
+        let n = word(p.m, node + 8)
+        next = word(p.m, node + 4)
+        if n == 0 { continue }
+        while n > 128 { p.insert(node, SIZES - 1); n -= 128; node += 128 * UNIT }
+        p.release(node, n)
+    }
+}
+/// Joins free blocks that are beside each other.
+priv fn Ppmd.join(mut p: Ppmd) {
+    p.glue = 255
+    if p.lo != p.hi { set_word(mut p.m, p.lo, 1) }
+    let head: u64 = 0
+    for i in 0..SIZES {
+        let next = p.free[i].to_u64()
+        p.free[i] = 0
+        while next != 0 {
+            let node = next
+            next = word(p.m, node + 4)
+            set_word(mut p.m, node + 4, head)
+            head = node
+        }
+    }
+    let (node, before) = (head, 0u64)
+    while node != 0 {
+        let n = word(p.m, node + 8)
+        let next = word(p.m, node + 4)
+        if n == 0 { if before == 0 { head = next } else { set_word(mut p.m, before + 4, next) } } else {
+            before = node
+            while true {
+                let other = node + n * UNIT
+                if word(p.m, other) != FREE.to_u64() { break }
+                n += word(p.m, other + 8)
+                if n >= 0x1_0000 { break }
+                set_word(mut p.m, node + 8, n)
+                set_word(mut p.m, other + 8, 0)
+            }
+        }
+        node = next
+    }
+    p.fill(head)
+}
+/// A block of a size, or 0 if the memory is full.
+@inline(never)
+pub fn Ppmd.search(mut p: Ppmd, size: u64) -> u64 {
+    if p.glue == 0 {
+        if p.eight { p.join8() } else { p.join() }
+        if p.free[size] != 0 { return p.remove(size) }
+    }
+    for i in size + 1..SIZES {
+        if p.free[i] == 0 { continue }
+        let node = p.remove(i)
+        p.split(node, i, size)
+        return node
+    }
+    let bytes = p.units[size].to_u64() * UNIT
+    p.glue -= 1
+    if p.start - p.text <= bytes { return 0 }
+    p.start -= bytes
+    p.start
+}
+pub fn Ppmd.block(mut p: Ppmd, size: u64) -> u64 {
+    if p.free[size] != 0 { return p.remove(size) }
+    let bytes = p.units[size].to_u64() * UNIT
+    if p.hi - p.lo < bytes { return p.search(size) }
+    p.lo += bytes
+    p.lo - bytes
+}
+/// A context, taken from the end.
+pub fn Ppmd.context(mut p: Ppmd) -> u64 {
+    if p.hi != p.lo { p.hi -= UNIT; return p.hi }
+    if p.free[0] != 0 { p.remove(0) } else { p.search(0) }
+}
+pub fn Ppmd.copy_units(mut p: Ppmd, from: u64, to: u64, n: u64) { p.m.copy_within(to, from, n * UNIT) }
+
+/// Empties the memory, and makes the context with all 256 symbols.
+pub fn Ppmd.clear(mut p: Ppmd) {
+    p.free = [0; 38]
+    p.counts = [0; 38]
+    p.text = p.align
+    p.hi = p.align + p.size
+    p.start = p.hi - p.size / 8 / UNIT * 7 * UNIT
+    p.lo = p.start
+    p.glue = 0
+    p.fall = p.order
+    p.first_run = -(std.num.min(p.order, 12).to_i64()) - 1
+    p.run = p.first_run
+    p.success = 0
+    p.hi -= UNIT
+    p.c = p.hi
+    p.top = p.hi
+    p.found = p.lo
+    p.lo += 128 * UNIT
+    set_sum(mut p.m, p.c, 257)
+    set_word(mut p.m, p.c + 4, p.found)
+    set_word(mut p.m, p.c + 8, 0)
+    for i in 0..256 {
+        let s = p.found + i * STATE
+        p.m[s] = i.to_u8()
+        p.m[s + 1] = 1
+        lead(mut p.m, s, 0)
+    }
+}
+priv fn Ppmd.restart(mut p: Ppmd) {
+    p.clear()
+    p.m[p.c] = 0
+    p.m[p.c + 1] = 1
+    for i in 0..128 { for k in 0..64 { p.bins[i * 64 + k] = (SCALE - FIRST_BINS[k & 7].to_u64() / (i + 2)).to_u16() } }
+    for i in 0..400 { p.see[i] = See { sum: ((5 * (i / 16) + 10) << 3).to_u16(), shift: 3, count: 4 } }
+    p.see[400] = See { sum: 0, shift: 7, count: 64 }
+}
+
+@inline priv fn count_of(m: Vec<u8>, c: u64) -> u64 { m[c].to_u64() | (m[c + 1].to_u64() << 8) }
+@inline priv fn set_count(mut m: Vec<u8>, c: u64, n: u64) { m[c] = (n & 255).to_u8(); m[c + 1] = (n >> 8).to_u8() }
+
+/// The contexts that the found symbol leads to are made, from the shortest on: 0 if there is no room.
+@inline(never)
+priv fn Ppmd.successors(mut p: Ppmd) -> u64 {
+    let c = p.c
+    let up = leads(p.m, p.found)
+    let ways: [u32; 64] = [0; 64]
+    let n: u64 = 0
+    if p.fall != 0 { ways[0] = p.found.to_u32(); n = 1 }
+    while shorter(p.m, c) != 0 {
+        c = shorter(p.m, c)
+        let s = if count_of(p.m, c) != 1 { find_state(p.m, c, p.m[p.found]) } else { c + 2 }
+        let to = leads(p.m, s)
+        if to != up {
+            c = to
+            if n == 0 { return c }
+            break
+        }
+        ways[n] = s.to_u32()
+        n += 1
+    }
+    let symbol = p.m[up]
+    let w: u64 = 0
+    if count_of(p.m, c) == 1 { w = weight(p.m, c + 2) } else {
+        let cf = weight(p.m, find_state(p.m, c, symbol)) - 1
+        let s0 = sum_of(p.m, c) - count_of(p.m, c) - cf
+        w = 1 + if 2 * cf <= s0 { if 5 * cf > s0 { 1 } else { 0 } } else { (2 * cf + s0 - 1) / (2 * s0) + 1 }
+    }
+    while n > 0 {
+        let new = p.context()
+        if new == 0 { return 0 }
+        set_count(mut p.m, new, 1)
+        p.m[new + 2] = symbol
+        weigh(mut p.m, new + 2, w)
+        lead(mut p.m, new + 2, up + 1)
+        set_word(mut p.m, new + 8, c)
+        n -= 1
+        lead(mut p.m, ways[n].to_u64(), new)
+        c = new
+    }
+    c
+}
+
+@inline(never)
+priv fn Ppmd.update(mut p: Ppmd) {
+    let mc = p.c
+    let heavy = weight(p.m, p.found)
+    let symbol = p.m[p.found]
+    if heavy < HEAVIEST / 4 && shorter(p.m, mc) != 0 {
+        let c = shorter(p.m, mc)
+        if count_of(p.m, c) == 1 {
+            let w = weight(p.m, c + 2)
+            if w < 32 { weigh(mut p.m, c + 2, w + 1) }
+        } else {
+            let s = states(p.m, c)
+            if p.m[s] != symbol {
+                s = find_state(p.m, c, symbol)
+                if weight(p.m, s) >= weight(p.m, s - STATE) { swap_states(mut p.m, s, s - STATE); s -= STATE }
+            }
+            let w = weight(p.m, s)
+            if w < HEAVIEST - 9 { weigh(mut p.m, s, w + 2); set_sum(mut p.m, c, sum_of(p.m, c) + 2) }
+        }
+    }
+    if p.fall == 0 {
+        let c = p.successors()
+        if c == 0 { p.restart(); return }
+        p.c = c
+        p.top = c
+        lead(mut p.m, p.found, c)
+        return
+    }
+    p.m[p.text] = symbol
+    p.text += 1
+    if p.text >= p.start { p.restart(); return }
+    let longest = p.text
+    let next = leads(p.m, p.found)
+    if next == 0 {
+        lead(mut p.m, p.found, longest)
+        next = p.c
+    } else {
+        if next <= longest {
+            next = p.successors()
+            if next == 0 { p.restart(); return }
+        }
+        p.fall -= 1
+        if p.fall == 0 {
+            longest = next
+            if p.top != p.c { p.text -= 1 }
+        }
+    }
+    let c = p.top
+    p.c = next
+    p.top = next
+    if c == mc { return }
+    let ns = count_of(p.m, mc)
+    let found = weight(p.m, p.found)
+    let s0 = sum_of(p.m, mc) - ns - (found - 1)
+    while c != mc {
+        let n = count_of(p.m, c)
+        let sum: u64 = 0
+        if n != 1 {
+            if n & 1 == 0 && !p.grow(c, n >> 1) { p.restart(); return }
+            sum = sum_of(p.m, c)
+            sum += (if 2 * n < ns { 1 } else { 0 }) + (if 4 * n <= ns && sum <= 8 * n { 2 } else { 0 })
+        } else {
+            let w = p.twofold(c)
+            if w == 0 { p.restart(); return }
+            sum = w + p.escape + if ns > 3 { 1 } else { 0 }
+        }
+        let s = states(p.m, c) + n * STATE
+        let cf = 2 * (sum + 6) * found
+        let sf = s0 + sum
+        p.m[s] = symbol
+        set_count(mut p.m, c, n + 1)
+        lead(mut p.m, s, longest)
+        if cf < 6 * sf {
+            cf = 1 + (if cf > sf { 1 } else { 0 }) + (if cf >= 4 * sf { 1 } else { 0 })
+            sum += 3
+        } else {
+            cf = 4 + (if cf >= 9 * sf { 1 } else { 0 }) + (if cf >= 12 * sf { 1 } else { 0 }) + (if cf >= 15 * sf { 1 } else { 0 })
+            sum += cf
+        }
+        set_sum(mut p.m, c, sum)
+        weigh(mut p.m, s, cf)
+        c = shorter(p.m, c)
+    }
+}
+/// Room for one more symbol in a context whose `n` units are full.
+pub fn Ppmd.grow(mut p: Ppmd, c: u64, n: u64) -> bool {
+    let i = p.size_for[n - 1].to_u64()
+    if i == p.size_for[n].to_u64() { return true }
+    let to = p.block(i + 1)
+    if to == 0 { return false }
+    let from = states(p.m, c)
+    p.copy_units(from, to, n)
+    p.insert(from, i)
+    set_word(mut p.m, c + 4, to)
+    true
+}
+/// Moves the only symbol of a context to where there is room for two, and answers its new weight.
+pub fn Ppmd.twofold(mut p: Ppmd, c: u64) -> u64 {
+    let s = p.block(0)
+    if s == 0 { return 0 }
+    copy_state(mut p.m, c + 2, s)
+    let w = weight(p.m, s)
+    w = if w < HEAVIEST / 4 - 1 { w * 2 } else { HEAVIEST - 4 }
+    weigh(mut p.m, s, w)
+    set_word(mut p.m, c + 4, s)
+    w
+}
+
+/// Halves the weights of a context, and drops the symbols that have none left.
+@inline(never)
+priv fn Ppmd.rescale(mut p: Ppmd) {
+    let mc = p.c
+    let first = states(p.m, mc)
+    lift(mut p.m, p.found, first, true)
+    let sum = weight(p.m, first)
+    let rest = sum_of(p.m, mc) - sum
+    let adder: u64 = if p.fall != 0 { 1 } else { 0 }
+    sum = (sum + 4 + adder) >> 1
+    weigh(mut p.m, first, sum)
+    let n = count_of(p.m, mc)
+    let s = first
+    for _ in 1..n {
+        s += STATE
+        let w = weight(p.m, s)
+        rest -= w
+        w = (w + adder) >> 1
+        sum += w
+        weigh(mut p.m, s, w)
+        if w > weight(p.m, s - STATE) { lift(mut p.m, s, first, false) }
+    }
+    if weight(p.m, s) == 0 {
+        let gone: u64 = 0
+        while weight(p.m, s) == 0 { gone += 1; s -= STATE }
+        rest += gone
+        let new = n - gone
+        set_count(mut p.m, mc, new)
+        let (old_units, new_units) = ((n + 1) >> 1, (new + 1) >> 1)
+        if new == 1 {
+            let w = weight(p.m, first)
+            while true {
+                rest >>= 1
+                w = (w + 1) >> 1
+                if rest <= 1 { break }
+            }
+            copy_state(mut p.m, first, mc + 2)
+            weigh(mut p.m, mc + 2, w)
+            p.found = mc + 2
+            p.insert(first, p.size_for[old_units - 1].to_u64())
+            return
+        }
+        set_word(mut p.m, mc + 4, p.shrink(first, old_units, new_units))
+    }
+    set_sum(mut p.m, mc, sum + rest - (rest >> 1))
+    p.found = states(p.m, mc)
+}
+/// Makes a block smaller, and answers where it is now.
+pub fn Ppmd.shrink(mut p: Ppmd, node: u64, from: u64, to: u64) -> u64 {
+    let (i, k) = (p.size_for[from - 1].to_u64(), p.size_for[to - 1].to_u64())
+    if i == k { return node }
+    if p.free[k] == 0 { p.split(node, i, k); return node }
+    let new = p.remove(k)
+    p.copy_units(node, new, to)
+    p.insert(node, i)
+    new
+}
+
+priv fn Ppmd.follow(mut p: Ppmd) {
+    let next = leads(p.m, p.found)
+    if p.fall == 0 && next >= p.start { p.c = next; p.top = next } else { p.update() }
+}
+@inline
+pub fn high_bit(symbol: u8, bit: u64) -> u64 { if symbol >= 0x40 { bit } else { 0 } }
+
+@inline
+pub fn Ppmd.byte(mut p: Ppmd, mut i: In) -> u64 {
+    let b = if i.at < i.buf.len() { i.buf[i.at].to_u64() } else { 0 }
+    i.at += 1
+    b
+}
+@inline
+priv fn Ppmd.normal(mut p: Ppmd, mut i: In) {
+    while p.range < 1 << 24 { p.code = (p.code << 8) | p.byte(mut i); p.range <<= 8 }
+}
+@inline
+priv fn Ppmd.narrow(mut p: Ppmd, from: u64, size: u64) { p.code -= from * p.range; p.range *= size }
+
+/// Raises the weight of a found symbol. One with another before it changes places with that if it is heavier.
+@overflow(wrap)
+priv fn Ppmd.raise(mut p: Ppmd, w: u64) {
+    set_sum(mut p.m, p.c, sum_of(p.m, p.c) + 4)
+    weigh(mut p.m, p.found, w)
+}
+/// What the escape from a context weighs, and which of the guesses says so.
+@overflow(wrap)
+priv fn Ppmd.guess(mut p: Ppmd, masked: u64) -> (u64, u64) {
+    let n = count_of(p.m, p.c)
+    if n == 256 { return (1, 400) }
+    let plain = n - masked
+    let i = p.group[plain - 1].to_u64() * 16
+    if plain < count_of(p.m, shorter(p.m, p.c)) - n { i += 1 }
+    if sum_of(p.m, p.c) < 11 * n { i += 2 }
+    if masked > plain { i += 4 }
+    i += p.high
+    p.weigh_escape(i)
+}
+@overflow(wrap)
+pub fn Ppmd.weigh_escape(mut p: Ppmd, i: u64) -> (u64, u64) {
+    let s = p.see[i]
+    let r = s.sum >> s.shift.to_u16()
+    s.sum -= r
+    p.see[i] = s
+    (if r == 0 { 1 } else { r.to_u64() }, i)
+}
+@overflow(wrap)
+pub fn Ppmd.guessed(mut p: Ppmd, i: u64) {
+    let s = p.see[i]
+    if s.shift >= 7 { return }
+    s.count -= 1
+    if s.count == 0 {
+        s.sum <<= 1
+        s.count = ((3u32 << s.shift.to_u32()) & 255).to_u8()
+        s.shift += 1
+    }
+    p.see[i] = s
+}
+
+/// The next byte, `NO_MORE` or `NONSENSE`.
+@overflow(wrap)
+priv fn Ppmd.next(mut p: Ppmd, mut i: In) -> u64 {
+    let mask: [bool; 256] = [false; 256]
+    let n = count_of(p.m, p.c)
+    if n != 1 {
+        let first = states(p.m, p.c)
+        let sum = sum_of(p.m, p.c)
+        p.range /= sum
+        let count = p.code / p.range
+        let below = weight(p.m, first)
+        if count < below {
+            p.narrow(0, below)
+            p.normal(mut i)
+            p.found = first
+            let symbol = p.m[first]
+            p.success = if 2 * below > sum { 1 } else { 0 }
+            p.run += p.success.to_i64()
+            p.raise(below + 4)
+            if below + 4 > HEAVIEST { p.rescale() }
+            p.follow()
+            return symbol.to_u64()
+        }
+        p.success = 0
+        let s = first
+        for _ in 1..n {
+            s += STATE
+            let w = weight(p.m, s)
+            if count < below + w {
+                p.narrow(below, w)
+                p.normal(mut i)
+                p.found = s
+                let symbol = p.m[s]
+                p.raise(w + 4)
+                if w + 4 > weight(p.m, s - STATE) {
+                    swap_states(mut p.m, s, s - STATE)
+                    p.found = s - STATE
+                    if w + 4 > HEAVIEST { p.rescale() }
+                }
+                p.follow()
+                return symbol.to_u64()
+            }
+            below += w
+        }
+        if count >= sum { return NONSENSE }
+        p.narrow(below, sum - below)
+        p.high = high_bit(p.m[p.found], 8)
+        s = first
+        for _ in 0..n { mask[p.m[s].to_u64()] = true; s += STATE }
+    } else {
+        let s = p.c + 2
+        p.high = high_bit(p.m[p.found], 8)
+        let w = weight(p.m, s)
+        let k = (w - 1) * 64 + p.success + (if p.run < 0 { 32 } else { 0 }) + steps(count_of(p.m, shorter(p.m, p.c)) - 1) + high_bit(p.m[s], 16) + p.high
+        let chance = p.bins[k].to_u64()
+        let size = (p.range >> 14) * chance
+        chance -= (chance + 32) >> 7
+        if p.code < size {
+            p.bins[k] = (chance + 128).to_u16()
+            p.range = size
+            p.normal(mut i)
+            let symbol = p.m[s]
+            p.found = s
+            p.success = 1
+            p.run += 1
+            if w < 128 { weigh(mut p.m, s, w + 1) }
+            p.follow()
+            return symbol.to_u64()
+        }
+        p.bins[k] = chance.to_u16()
+        p.escape = ESCAPES[chance >> 10].to_u64()
+        p.code -= size
+        p.range -= size
+        mask[p.m[s].to_u64()] = true
+        p.success = 0
+    }
+    while true {
+        p.normal(mut i)
+        let masked = count_of(p.m, p.c)
+        while count_of(p.m, p.c) == masked {
+            p.fall += 1
+            if shorter(p.m, p.c) == 0 { return NO_MORE }
+            p.c = shorter(p.m, p.c)
+        }
+        let (first, many) = (states(p.m, p.c), count_of(p.m, p.c))
+        let plain: u64 = 0
+        let s = first
+        for _ in 0..many { if !mask[p.m[s].to_u64()] { plain += weight(p.m, s) }; s += STATE }
+        let (escape, k) = p.guess(masked)
+        let sum = plain + escape
+        p.range /= sum
+        let count = p.code / p.range
+        if count < plain {
+            s = first
+            let below: u64 = 0
+            while true {
+                if !mask[p.m[s].to_u64()] {
+                    let w = weight(p.m, s)
+                    if count < below + w { p.narrow(below, w); break }
+                    below += w
+                }
+                s += STATE
+            }
+            p.normal(mut i)
+            p.guessed(k)
+            p.found = s
+            let symbol = p.m[s]
+            p.run = p.first_run
+            let w = weight(p.m, s) + 4
+            p.raise(w)
+            if w > HEAVIEST { p.rescale() }
+            p.update()
+            return symbol.to_u64()
+        }
+        if count >= sum { return NONSENSE }
+        p.narrow(plain, sum - plain)
+        let see = p.see[k]
+        see.sum += (sum & 0xffff).to_u16()
+        p.see[k] = see
+        s = first
+        for _ in 0..many { mask[p.m[s].to_u64()] = true; s += STATE }
+    }
+    NONSENSE
+}
+/// Contexts with one, two, up to eleven and more symbols are guessed apart; `n` is one less than that.
+@inline
+pub fn steps(n: u64) -> u64 { if n == 0 { 0 } else if n == 1 { 2 } else if n < 11 { 4 } else { 6 } }
+
+/// More than one symbol can take.
+priv const AHEAD: u64 = 2048
+
+pub fn Ppmd.run(mut p: Ppmd, mut i: In, mut w: Window, limit: u64) -> Want fails { Bad } {
+    if !p.begun {
+        if i.left() < 5 && !i.ended { return .Input }
+        if !p.eight { if p.byte(mut i) != 0 { fail Bad.Damaged } }
+        for _ in 0..4 { p.code = (p.code << 8) | p.byte(mut i) }
+        if i.at > i.buf.len() { fail Bad.Short }
+        if p.code == 0xffff_ffff { fail Bad.Damaged }
+        p.begun = true
+    }
+    while p.left > 0 {
+        if w.pos == limit { return .Room }
+        if i.left() < AHEAD && !i.ended { return .Input }
+        let b = if p.eight { p.next8(mut i) } else { p.next(mut i) }
+        if i.at > i.buf.len() { fail Bad.Short }
+        if b > 255 {
+            if b == NO_MORE && p.eight && p.code == 0 { p.left = 0; break }
+            fail Bad.Damaged
+        }
+        w.buf[w.pos] = b.to_u8()
+        w.pos += 1
+        p.left -= 1
+    }
+    .Done
+}
