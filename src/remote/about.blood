@@ -1,0 +1,157 @@
+/// What Properties and previews want to know of things on servers.
+namespace strata.remote
+
+/// What a server says of a thing. What it doesn't say is left out.
+pub struct About {
+    pub size: Option<u64> = .None,
+    /// Seconds since 1970.
+    pub modified: Option<i64> = .None,
+    pub hidden: Option<bool> = .None,
+    pub mode: Option<u32> = .None,
+    pub owner: str = "",
+    pub group: str = "",
+    /// Its type, as in `text/plain`.
+    pub kind: str = "",
+    /// Bytes that are free where it is, for a folder.
+    pub free: Option<u64> = .None,
+}
+
+/// For a preview, a file is fetched whole. This is as large as it may be, and as long as it may take.
+@derive(Copy, Eq)
+pub enum Preview { Any, Film }
+pub fn Preview.most(p: Preview) -> u64 { if p == .Film { 256 << 20 } else { 64 << 20 } }
+fn Preview.patience(p: Preview) -> i64 { if p == .Film { 60_000 } else { 30_000 } }
+
+/// So many fetched files there may be at a time.
+const MOST_FETCHED: u64 = 4
+/// Folders in folders, and how long adding them up may take.
+priv const DEPTH: u64 = 64
+priv const SUM_TIME: i64 = 300_000
+/// How often it says how far it is.
+priv const TELL: i64 = 100
+
+priv const O_EXCL: i32 = 0o200
+
+priv struct Branch { file: u64, depth: u64, hidden: bool }
+
+/// Adds up a folder. Says how far it is after each folder at least, which tells that the server still answers.
+fn add_up(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, limit: i64 = SUM_TIME) needs { strata.sys.Sys, Glib } {
+    let sum = strata.fs.Summary {}
+    let end = strata.sys.now_ms() + limit
+    let told: i64 = 0
+    let todo: Vec<Branch> = [Branch { file: g.file(at), depth: 0, hidden: false }]
+    while todo.try_pop() is .Some(b) {
+        if !p.stopped() && !sum.timed_out {
+            let more = add_folder(p, g, id, b, end, mut sum, mut told) catch { Failure { .. } => { sum.unreadable = true; sum.partial = sum.partial || b.depth == 0; [] } }
+            todo.append_move(more)
+        }
+        g.drop(b.file)
+        tell_sum(p, id, sum, mut told)
+    }
+    p.post(.Summed { id, sum, done: true })
+}
+priv fn tell_sum(p: Pipe, id: u64, sum: strata.fs.Summary, mut told: i64) needs { strata.sys.Sys } {
+    let now = strata.sys.now_ms()
+    if now - told < TELL { return }
+    told = now
+    p.post(.Summed { id, sum, done: false })
+}
+/// Answers the folders in it that are to be added up as well.
+priv fn add_folder(p: Pipe, g: Gio, id: u64, b: Branch, end: i64, mut sum: strata.fs.Summary, mut told: i64) -> Vec<Branch> needs { strata.sys.Sys, Glib } fails { Failure } {
+    let more: Vec<Branch> = []
+    let list = g.list(b.file, FOR_SUM, false)?
+    defer g.end(list)
+    loop {
+        if p.stopped() { break }
+        if strata.sys.now_ms() >= end { sum.timed_out = true; sum.partial = sum.partial || b.depth == 0; break }
+        // What was found until something goes wrong counts.
+        let i = g.next(list) catch { Failure { .. } => { sum.unreadable = true; sum.partial = sum.partial || b.depth == 0; break } }
+        if i == 0 { break }
+        let name = g.name(i)
+        let link = g.flag(i, IS_LINK) ?? false
+        let kind = g.number(i, KIND) ?? 0
+        let folder = kind == IS_FOLDER && !link
+        let hidden = b.hidden || (g.flag(i, IS_HIDDEN) ?? false) || name.view_of().starts_with(".")
+        let size = if kind == IS_FILE && !link { g.number(i, SIZE) ?? 0 } else { 0 }
+        g.drop(i)
+        sum.items += 1
+        if b.depth == 0 { sum.children += 1 }
+        // Some servers say that a size is less than nothing when they don't know it.
+        if size <= std.i64.MAX.to_u64() { sum.size = std.u64.saturating_add(sum.size, size) }
+        if !hidden { if folder { sum.folders += 1 } else { sum.files += 1 } }
+        if folder {
+            if b.depth >= DEPTH { sum.too_deep = true } else if !name.is_empty() { more.push(Branch { file: g.child(b.file, name), depth: b.depth + 1, hidden }) }
+        }
+        tell_sum(p, id, sum, mut told)
+    }
+    more
+}
+
+/// What the server says of this, and of the space there.
+fn learn(p: Pipe, g: Gio, id: u64, at: strata.fs.Location) needs { strata.sys.Sys, Glib } {
+    let file = g.file(at)
+    defer g.drop(file)
+    let f = About {}
+    let i = g.info(file, FOR_FACTS, false) catch { Failure { .. } => 0 }
+    if i != 0 {
+        f.size = g.number(i, SIZE)
+        if g.number(i, MODIFIED) is .Some(n) && n > 0 && n <= std.i64.MAX.to_u64() { f.modified = .Some(n.to_i64()) }
+        f.hidden = g.flag(i, IS_HIDDEN)
+        if g.number(i, MODE) is .Some(m) && m != 0 { f.mode = .Some((m & 0xffff_ffff).to_u32()) }
+        f.owner = std.text.from_utf8_lossy(g.text(i, OWNER_NAME))
+        f.group = std.text.from_utf8_lossy(g.text(i, GROUP_NAME))
+        let kind = g.text(i, TYPE)
+        f.kind = std.text.from_utf8_lossy(if kind.is_empty() { g.text(i, FAST_TYPE) } else { kind })
+        let folder = g.number(i, KIND) == .Some(IS_FOLDER)
+        g.drop(i)
+        if folder && !p.stopped() { f.free = g.space(file) }
+    }
+    p.post(.Told { id, about: f })
+}
+
+/// Fetches a file into a folder that belongs to this user alone, under a name that nobody knows.
+fn fetch(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, folder: [u8], most: u64) needs { strata.sys.Sys, Glib } {
+    let to = strata.fs.join_path(folder, fetched_name(id, at.name() ?? []))
+    let r = try fetch_to(p, g, at, to, most)
+    if r is .Ok(_) && !p.stopped() { p.post(.Fetched { id, file: .Ok(to) }); return }
+    remove(to)
+    p.post(.Fetched { id, file: .Err(match r { .Err(f) => f.message(), .Ok(_) => "" }) })
+}
+/// With the original's last extension when that is a plain one: programs go by it.
+fn fetched_name(id: u64, name: [u8]) -> str needs { strata.sys.Sys } {
+    let dot = std.bytes.rfind_byte(name, '.') ?? 0
+    let end = if dot > 0 { name[dot + 1..] } else { b"" }
+    let plain = end.len() >= 1 && end.len() <= 8 && end.all({ c => c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' })
+    "strata-remote-preview-${strata.sys.epoch_ms()}-$id${if plain { "." } else { "" }}${if plain { std.text.from_utf8_lossy(end) } else { "" }}"
+}
+priv fn too_large(most: u64) -> Failure needs { strata.sys.Sys } { own_words(say_with("Remote preview exceeds the %{limit} download limit", [("limit", strata.words.size(most))])) }
+priv fn fetch_to(p: Pipe, g: Gio, at: strata.fs.Location, to: [u8], most: u64) needs { strata.sys.Sys, Glib } fails { Failure } {
+    let file = g.file(at)
+    defer g.drop(file)
+    let from = g.read_from(file)?
+    defer g.close_input(from)
+    let path = to.to_vec()
+    path.push(0)
+    let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, path, strata.sys.O_WRONLY | strata.sys.O_CREAT | O_EXCL | strata.sys.O_CLOEXEC, 0o600) catch { std.os.Errno { code } => fail own_words(strata.words.error(code)) }
+    defer { let _ = strata.sys.Sys.close(fd) }
+    let buf: Vec<u8> = Vec.zeroed_u8(65536)
+    let all: u64 = 0
+    while !p.stopped() {
+        let n = g.read(from, mut buf.view_of_mut())?
+        if n == 0 { return }
+        all += n
+        if all > most { fail too_large(most) }
+        let done: u64 = 0
+        while done < n {
+            let k = strata.sys.put(fd, buf[done..n])
+            if k == 0i64 - strata.sys.EINTR.to_i64() { continue }
+            if k <= 0 { fail own_words(strata.words.error((0i64 - k).to_i32())) }
+            done += k.to_u64()
+        }
+    }
+}
+fn remove(path: [u8]) needs { strata.sys.Sys } {
+    let p = path.to_vec()
+    p.push(0)
+    let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, p, 0) catch { std.os.Errno { .. } => 0i32 }
+}

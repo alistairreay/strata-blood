@@ -1,0 +1,113 @@
+/// Against the real GVfs and GIO, with servers on this machine.
+namespace strata.remote
+
+fn summed(list: Vec<FileEvent>) -> Option<strata.fs.Summary> { for e in list { if e is .Summed { sum, done: true, .. } { return .Some(sum) } }; .None }
+fn fetched(list: Vec<FileEvent>) -> Option<Result<Vec<u8>, str>> { for e in list { if e is .Fetched { file, .. } { return .Some(file.clone()) } }; .None }
+fn told_of(list: Vec<FileEvent>) -> Option<About> { for e in list { if e is .Told { about, .. } { return .Some(about.clone()) } }; .None }
+
+test "sums, facts and fetched files of servers" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("about") else { return }
+    v.enter()
+    assert v.connect(place("dav://me@${v.dav}/"))
+    assert v.connect(place("ftp://me@${v.ftp}/"))
+    for d in ["in", ".in"] { strata.sys.make_dirs("${v.dir}/files/sub/$d") }
+    v.put("sub/one", "12345")
+    v.put("sub/.dot", "123")
+    v.put("sub/in/two.txt", "1234567")
+    v.put("sub/.in/three", "1")
+    let own = "${v.dir}/own"
+    strata.sys.make_dirs(own)
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    for server in ["dav://me@${v.dav}", "ftp://me@${v.ftp}"] {
+        c.list = []
+        let _ = f.sum(uri("$server/sub"))
+        assert c.until(mut f, { list => summed(list).is_some() })
+        assert summed(c.list) == .Some(strata.fs.Summary { items: 6, children: 4, size: 16, files: 2, folders: 1 })
+        c.list = []
+        let _ = f.sum(uri("$server/none"))
+        assert c.until(mut f, { list => summed(list).is_some() })
+        assert summed(c.list) == .Some(strata.fs.Summary { unreadable: true, partial: true })
+
+        c.list = []
+        let _ = f.learn(uri("$server/sub/in/two.txt"))
+        assert c.until(mut f, { list => told_of(list).is_some() })
+        let .Some(x) = told_of(c.list) else { assert false; return }
+        assert x.size == .Some(7) && x.kind == "text/plain" && x.modified.is_some() && x.free is .None
+        c.list = []
+        let _ = f.learn(uri("$server/none"))
+        assert c.until(mut f, { list => told_of(list).is_some() })
+        let .Some(y) = told_of(c.list) else { assert false; return }
+        assert y.size is .None && y.kind == ""
+
+        c.list = []
+        let _ = f.fetch(uri("$server/sub/in/two.txt"), own, .Some(7))
+        assert c.until(mut f, { list => fetched(list).is_some() })
+        let .Some(.Ok(path)) = fetched(c.list) else { assert false; return }
+        let name = std.text.from_utf8_lossy(path)
+        assert name.starts_with("$own/strata-remote-preview-") && name.ends_with(".txt")
+        assert strata.sys.child.run(["stat", "-c", "%a %s", name.clone()]) == "600 7\n"
+        f.let_go(path)
+        assert !strata.sys.exists(name)
+        c.list = []
+        let _ = f.fetch(uri("$server/none"), own, .None)
+        assert c.until(mut f, { list => fetched(list).is_some() })
+        assert fetched(c.list) is .Some(.Err(why)) && why != ""
+    }
+    // Larger than what a preview may be, whether the list says so or not.
+    let _ = strata.sys.child.run(["truncate", "-s", "65M", "${v.dir}/files/large"])
+    for size in [Option.Some(65u64 << 20), Option.None] {
+        c.list = []
+        let _ = f.fetch(uri("ftp://me@${v.ftp}/large"), own, size)
+        assert c.until(mut f, { list => fetched(list).is_some() })
+        assert fetched(c.list) is .Some(.Err(why)) && why.contains("exceeds the") && why.contains("download limit")
+    }
+    assert strata.sys.child.run(["ls", "-A", own.clone()]) == ""
+    f.close()
+    v.stop()
+} } }
+
+test "what a server doesn't answer, and what nobody wants any more, leaves nothing" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("silent") else { return }
+    v.enter()
+    let dav = "dav://me@${v.dav}"
+    assert v.connect(place("$dav/"))
+    for i in 0..6 { v.put("f$i", "12345") }
+    let own = "${v.dir}/own"
+    strata.sys.make_dirs(own)
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    // Four at a time, those that were taken too.
+    for i in 0..4 { let _ = f.fetch(uri("$dav/f$i"), own, .Some(5)) }
+    assert c.until(mut f, { list => list.len() == 4 })
+    let _ = f.fetch(uri("$dav/f4"), own, .Some(5))
+    assert c.until(mut f, { list => list.len() == 5 })
+    assert c.list[4] is .Fetched { file: .Err(why), .. } && why == "Too many remote previews are active; try again shortly"
+    for e in c.list { if e is .Fetched { file: .Ok(path), .. } { f.let_go(path) } }
+    assert strata.sys.child.run(["ls", "-A", own.clone()]) == ""
+
+    let _ = strata.sys.replace_file("${v.dir}/stuck", "")
+    c.list = []
+    let sum = f.sum(uri("$dav/"))
+    let got = f.fetch(uri("$dav/f5"), own, .Some(5))
+    assert !c.until(mut f, { list => !list.is_empty() }, 3000)
+    f.cancel(got)
+    assert c.until(mut f, { list => summed(list).is_some() })
+    assert summed(c.list) == .Some(strata.fs.Summary { unreadable: true, partial: true }) && c.list.len() == 1 && c.list[0].id() == sum
+    let _ = strata.sys.child.run(["rm", "${v.dir}/stuck"])
+    // One that nobody took before the end.
+    let _ = f.fetch(uri("$dav/f1"), own, .Some(5))
+    let end = strata.sys.now_ms() + 5000
+    while strata.sys.now_ms() < end && strata.sys.child.run(["ls", "-A", own.clone()]) == "" { let _ = strata.sys.wait(-1, 20, strata.sys.POLLIN) }
+    f.close()
+    let _ = strata.sys.wait(-1, 300, strata.sys.POLLIN)
+    assert strata.sys.child.run(["ls", "-A", own.clone()]) == ""
+    v.stop()
+} } }
+
+test "names of fetched files" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    for (name, end) in [("a.png", ".png"), ("a.tar.GZ", ".GZ"), ("a", ""), (".png", ""), ("a.p g", ""), ("a.toolong12", ""), ("a.", "")] {
+        let n = fetched_name(3, name)
+        assert n.starts_with("strata-remote-preview-") && if end == "" { !n.contains(".") } else { n.ends_with(end) }
+    }
+} } }

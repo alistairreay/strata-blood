@@ -19,10 +19,15 @@ pub enum FileEvent {
     Gone { id: u64 }
     /// This server doesn't tell what changes: only `check` helps.
     Blind { id: u64 }
+    /// What was added up so far; `done` with the last one.
+    Summed { id: u64, sum: strata.fs.Summary, done: bool }
+    /// The file that was fetched, which `let_go` removes, or why there is none.
+    Fetched { id: u64, file: Result<Vec<u8>, str> }
+    Told { id: u64, about: About }
 }
 pub fn FileEvent.id(e: FileEvent) -> u64 {
     match e {
-        .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Checked { id, .. } | .Changed { id, .. } | .Rescan { id } | .Gone { id } | .Blind { id } => id,
+        .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Checked { id, .. } | .Changed { id, .. } | .Rescan { id } | .Gone { id } | .Blind { id } | .Summed { id, .. } | .Fetched { id, .. } | .Told { id, .. } => id,
     }
 }
 
@@ -33,6 +38,9 @@ enum Post {
     Wrong { id: u64, why: Failure }
     Checked { id: u64, why: Option<Failure>, stamp: strata.fs.Stamp }
     Looked { id: u64, changes: Vec<strata.fs.browser.Change> }
+    Summed { id: u64, sum: strata.fs.Summary, done: bool }
+    Fetched { id: u64, file: Result<Vec<u8>, str> }
+    Told { id: u64, about: About }
     /// The last thing it says.
     End { id: u64 }
 }
@@ -64,7 +72,9 @@ fn Pipe.close(move p: Pipe) needs { strata.sys.Sys } {
 /// The last to go. When that is a thread that was left behind, it can't wait for itself, so it sleeps until the
 /// program ends.
 priv fn close_posts(move m: Post_) needs { strata.sys.Sys } {
-    let Post_ { left, .. } = move m
+    let Post_ { left, posts } = move m
+    // Nobody will take these any more.
+    for p in posts { if p is .Fetched { file: .Ok(path), .. } { remove(path) } }
     while !left.is_empty_linear() {
         let none: [strata.sys.PollFd; 0] = []
         let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
@@ -76,7 +86,14 @@ enum Task {
     Load { options: strata.fs.LoadOptions, types: strata.fs.Types }
     Check
     Look { names: Vec<Vec<u8>>, moves: Vec<(Vec<u8>, Vec<u8>)> }
+    Sum
+    Fetch { folder: Vec<u8>, way: Preview }
+    Learn
 }
+/// What is waited for.
+@derive(Copy, Eq)
+priv enum Wait { Load, Check, Look, Sum, Fetch(Preview), Learn }
+priv fn Task.wait(t: Task) -> Wait { match t { .Load { .. } => .Load, .Check => .Check, .Look { .. } => .Look, .Sum => .Sum, .Fetch { way, .. } => .Fetch(way), .Learn => .Learn } }
 
 priv linear struct Order_ { id: u64, at: strata.fs.Location, pipe: Pipe, task: Task }
 
@@ -86,7 +103,9 @@ priv fn run(move o: Order_) needs { strata.sys.Sys, Glib } {
     match Gio.open() {
         .None => {
             let why = Failure.new(NOT_SUPPORTED, "")
-            match task { .Load { .. } => pipe.post(.Wrong { id, why }), .Check => pipe.post(.Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} }), .Look { .. } => {} }
+            match task { .Load { .. } => pipe.post(.Wrong { id, why }), .Check => pipe.post(.Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} }), .Look { .. } => {},
+                .Sum => pipe.post(.Summed { id, sum: strata.fs.Summary { unreadable: true, partial: true }, done: true }), .Learn => pipe.post(.Told { id, about: About {} }),
+                .Fetch { .. } => pipe.post(.Fetched { id, file: .Err(why.message()) }) }
         },
         .Some(g) => {
             let stop = g.stop
@@ -98,6 +117,9 @@ priv fn run(move o: Order_) needs { strata.sys.Sys, Glib } {
                     .Load { options, types } => load(pipe, g, id, at, options, types),
                     .Check => check(pipe, g, id, at),
                     .Look { names, moves } => look(pipe, g, id, at, names, moves),
+                    .Sum => add_up(pipe, g, id, at),
+                    .Fetch { folder, way } => fetch(pipe, g, id, at, folder, way.most()),
+                    .Learn => learn(pipe, g, id, at),
                 }
             }
             g.close()
@@ -112,8 +134,7 @@ priv linear struct Work_ {
     thread: std.sys.Thread<()>,
     reins: std.sync.Shared<std.sync.Mutex<Reins>>,
     at: strata.fs.Location,
-    /// Of `Load` and `Check`.
-    loads: bool,
+    what: Wait,
     /// Somebody waits for it, until `end`.
     waits: bool,
     end: i64,
@@ -124,6 +145,7 @@ priv linear struct Work_ {
     mute: bool = false,
     /// What is known of the folder so far.
     came: Option<strata.fs.Loaded> = .None,
+    sum: strata.fs.Summary = strata.fs.Summary {},
 }
 
 priv fn Work_.stop(mut w: Work_) needs { strata.sys.Sys } {
@@ -155,6 +177,8 @@ pub linear struct Files {
     priv watch: Listener,
     /// Why the Network folder was empty when it was read last.
     pub network: Discovery = .Searched,
+    /// Files that were fetched and not let go of yet.
+    priv fetched: Vec<Vec<u8>> = [],
 }
 
 /// `address`: of the session's bus, in tests.
@@ -186,22 +210,22 @@ priv fn Files.start(mut f: Files, at: strata.fs.Location, move task: Task, budge
 }
 priv fn Files.begin(mut f: Files, id: u64, at: strata.fs.Location, move task: Task, budget: i64) needs { strata.sys.Sys, std.sys.Threads, Glib } {
     let reins = std.sync.Shared.new_mutex(Reins {})
-    let loads = task is .Load { .. }
-    let waits = !(task is .Look { .. })
+    let what = task.wait()
+    let waits = what != .Look
     let pipe = Pipe { mail: f.mail.share(), ready: f.ready, reins: reins.share() }
     let options = std.sys.Thread.Options { name: .Some("servers"), stack_bytes: .Some(262144) }
     let now = strata.sys.now_ms()
     // Before GVfs does anything for an administrator, the system may ask for a password.
     let patience = if at.is_administrator() { PATIENCE } else { 0 }
     match std.sys.Thread.spawn(move Order_ { id, at: at.clone(), pipe, task }, options, { move o => run(move o) }) {
-        .Ok(thread) => f.work.push_linear(Work_ { id, thread, reins, at: at.clone(), loads, waits, end: now + budget + patience, heard: now + patience }),
+        .Ok(thread) => f.work.push_linear(Work_ { id, thread, reins, at: at.clone(), what, waits, end: now + budget + patience, heard: now + patience }),
         .Err(e) => {
             // A server can't be waited for here.
             let std.sys.Thread.SpawnError { arg, .. } = move e
             let Order_ { pipe, .. } = move arg
             pipe.close()
             std.sync.Shared.release_mutex(move reins)
-            if waits { f.early.push(gave_up(id, loads, .None)) }
+            if waits { f.early.push(gave_up(id, what, .None, strata.fs.Summary {})) }
         },
     }
 }
@@ -213,6 +237,27 @@ pub fn Files.load(mut f: Files, at: strata.fs.Location, options: strata.fs.LoadO
 }
 /// Whether this is a folder that can be opened, and when it changed. Answered with `Checked`.
 pub fn Files.check(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Check, SILENT) }
+
+/// Adds up all that is in a folder: `Summed` comes with this number until it is done. When the server doesn't answer
+/// for ten seconds it ends with what is known.
+pub fn Files.sum(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Sum, SILENT) }
+/// What the server says of a thing beyond its row in the list, and what is free there. Answered with `Told`.
+pub fn Files.learn(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Learn, SILENT) }
+/// Fetches a file into `folder`, which must exist and be this user's alone. `size` is what the list says. Answered with
+/// `Fetched`; the file stays until `let_go`, or `close`.
+pub fn Files.fetch(mut f: Files, at: strata.fs.Location, folder: [u8], size: Option<u64>, way: Preview = Preview.Any) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    let busy = f.fetched.len()
+    for w in f.work.view_linear() { if w.what is .Fetch(_) { busy += 1 } }
+    let no = if size is .Some(n) && n > way.most() { too_large(way.most()).message() } else if busy >= MOST_FETCHED { say("Too many remote previews are active; try again shortly") } else { "" }
+    if no != "" { f.last += 1; f.early.push(.Fetched { id: f.last, file: .Err(no) }); return f.last }
+    f.start(at, .Fetch { folder: folder.to_vec(), way }, way.patience())
+}
+/// Removes a file that was fetched.
+pub fn Files.let_go(mut f: Files, path: [u8]) needs { strata.sys.Sys } {
+    if !f.fetched.any({ p => p == path }) { return }
+    f.fetched.retain({ p => p != path })
+    remove(path)
+}
 
 /// Tells what changes in a folder until `unwatch`, or that this server doesn't.
 pub fn Files.watch(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys } {
@@ -259,14 +304,20 @@ priv fn refused(at: strata.fs.Location, f: Failure) -> strata.fs.browser.Failure
 }
 
 /// What to say of something that a server didn't answer in time.
-priv fn gave_up(id: u64, loads: bool, came: Option<strata.fs.Loaded>) -> FileEvent needs { strata.sys.Sys } {
+priv fn gave_up(id: u64, what: Wait, came: Option<strata.fs.Loaded>, sum: strata.fs.Summary) -> FileEvent needs { strata.sys.Sys } {
+    match what {
+        .Sum => { let s = sum; s.unreadable = true; s.partial = s.partial || s.items == 0; return .Summed { id, sum: s, done: true } },
+        .Fetch(_) => return .Fetched { id, file: .Err(say("Remote preview download timed out")) },
+        .Learn => return .Told { id, about: About {} },
+        _ => {},
+    }
     if came is .Some(l) {
         let loaded = l.clone()
         loaded.truncated = true
         return .Done { id, loaded }
     }
     let why = strata.fs.browser.Failure { message: say("The operation timed out"), silent: true }
-    if loads { .Failed { id, why } } else { .Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} } }
+    if what == .Load { .Failed { id, why } } else { .Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} } }
 }
 
 /// The place of a request that is still wanted, or the end.
@@ -309,6 +360,29 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<FileEvent> needs { strata.sys.S
                 let said: Option<strata.fs.browser.Failure> = match why { .Some(w) => .Some(refused(f.work[i].at, w)), .None => .None }
                 out.push(.Checked { id, why: said, stamp })
             },
+            .Summed { id, sum, done } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].heard = now
+                f.work[i].end = now + SILENT
+                f.work[i].waits = !done
+                let same = f.work[i].sum == sum
+                f.work[i].sum = sum
+                if done || !same { out.push(.Summed { id, sum, done }) }
+            },
+            .Fetched { id, file } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { if file is .Ok(path) { remove(path) }; continue }
+                f.work[i].waits = false
+                if file is .Ok(path) { f.fetched.push(path.clone()) }
+                out.push(.Fetched { id, file })
+            },
+            .Told { id, about } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].waits = false
+                out.push(.Told { id, about })
+            },
             .Looked { id, changes } => { if f.watch.looked(id) && !changes.is_empty() { out.push(.Changed { id, changes }) } },
             .End { id } => {
                 for i in 0..f.work.len_linear() {
@@ -326,14 +400,14 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<FileEvent> needs { strata.sys.S
         let id = f.work[i].id
         if !f.work[i].slow && now - f.work[i].heard >= SLOW {
             f.work[i].slow = true
-            out.push(.Slow { id })
+            if f.work[i].what == .Load || f.work[i].what == .Check { out.push(.Slow { id }) }
         }
         if now < f.work[i].end + GRACE { continue }
         f.work[i].stop()
         f.work[i].slow = true
-        if f.work[i].loads && f.work[i].came.is_none() && f.work[i].at.is_network_root() {
+        if f.work[i].what == .Load && f.work[i].came.is_none() && f.work[i].at.is_network_root() {
             out.push(.Failed { id, why: failed(f.work[i].at, Failure.new(TIMED_OUT, "")) })
-        } else { out.push(gave_up(id, f.work[i].loads, f.work[i].came)) }
+        } else { out.push(gave_up(id, f.work[i].what, f.work[i].came, f.work[i].sum)) }
     }
     f.watch.take(now, mut out)
     while f.watch.next(now) is .Some(w) { f.begin(w.id, w.at, .Look { names: w.names.clone(), moves: w.moves.clone() }, SILENT) }
@@ -342,7 +416,8 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<FileEvent> needs { strata.sys.S
 
 /// Ends all work. A thread that waits for a server is left behind.
 pub fn Files.close(move f: Files) needs { strata.sys.Sys } {
-    let Files { mail, ready, work, watch, .. } = move f
+    let Files { mail, ready, work, watch, fetched, .. } = move f
+    for x in fetched { remove(x) }
     watch.close()
     for i in 0..work.len_linear() { work[i].stop() }
     let end = strata.sys.now_ms() + 300
