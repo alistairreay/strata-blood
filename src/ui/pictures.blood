@@ -81,6 +81,28 @@ fn Pictures.tidy(mut p: Pictures) {
 }
 
 /// Where a picture in another size is kept; the picture itself when the size is its own.
+pub fn Pictures.is_solid(p: Pictures, id: u32) -> bool { p.all[id.to_u64()].solid }
+fn Pictures.turn_of(p: Pictures, id: u32) -> u32 { p.all[id.to_u64()].turn }
+/// A picture in a size, with round corners cut out of it, for a texture: blue, green, red, alpha.
+fn Pictures.pixels_in(mut p: Pictures, id: u32, w: i32, h: i32, radius: i32) -> std.bytes.Bytes {
+    let one: view Picture = p.all[id.to_u64()]
+    let out = std.bytes.Bytes.with_capacity((w * h * 4).to_u64())
+    let other: Vec<u32> = []
+    let own = one.w == w && one.h == h
+    if !own { other = resize(one.pixels, one.w, one.h, w, h) }
+    let n: u64 = 0
+    for y in 0..h {
+        let dy = std.num.min(y, h - 1 - y)
+        for x in 0..w {
+            let v = if own { one.pixels[n] } else { other[n] }
+            n += 1
+            if dy < radius { let c = (corner(std.num.min(x, w - 1 - x), dy, radius) * 256.0 + 0.5).to_u32(); if c < 256 { v = under(0, v, c) } }
+            out.push_u32_le(v)
+        }
+    }
+    out
+}
+
 fn Pictures.in_size(mut p: Pictures, id: u32, w: i32, h: i32) -> u32 {
     let from = p.all[id.to_u64()].w
     if from == w && p.all[id.to_u64()].h == h { return OWN_SIZE }
@@ -291,14 +313,46 @@ priv fn soft(x: f64) -> f64 {
     if x < 0.0 { e } else { 1.0 - e }
 }
 
+/// Where a shadow is hidden by what casts it.
+pub fn shadow_hole(i: Item) -> Area {
+    let reach = i.line.to_f64() * 1.5
+    let down = i.from.to_i32()
+    Area { x0: (i.area.x0.to_f64() + reach).round().to_i32() + i.radius, y0: (i.area.y0.to_f64() + reach).round().to_i32() - down + i.radius, x1: (i.area.x1.to_f64() - reach).round().to_i32() - i.radius, y1: (i.area.y1.to_f64() - reach).round().to_i32() - down - i.radius }
+}
+
+/// The top left cw by ch pixels of the shadow of something that is w by h with its edges.
+pub fn soft_corner(line: i32, w: i32, h: i32, cw: i32, ch: i32) -> std.bytes.Bytes {
+    let reach = line.to_f64() * 1.5
+    let sigma = std.num.max(line.to_f64() / 2.0, 0.5)
+    let out = std.bytes.Bytes.with_capacity((cw * ch).to_u64())
+    for y in 0..ch {
+        let at = y.to_f64() + 0.5
+        let k = soft((at - reach) / sigma) - soft((at - h.to_f64() + reach) / sigma)
+        for x in 0..cw {
+            let at = x.to_f64() + 0.5
+            out.push_byte(std.num.clamp((soft((at - reach) / sigma) - soft((at - w.to_f64() + reach) / sigma)) * k * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        }
+    }
+    out
+}
+
+/// A colour between two, mixed as they are drawn: a clear one adds nothing of its own.
+pub fn mixed(a: u32, b: u32, t: f64) -> u32 {
+    let (p, q) = (parts_of(a), parts_of(b))
+    let alpha = p[3] + (q[3] - p[3]) * t
+    if alpha < 0.5 { return 0 }
+    let out = std.num.min(alpha + 0.5, 255.0).to_u32() << 24
+    for k in 0u32..3u32 { out |= std.num.clamp((p[k.to_u64()] + (q[k.to_u64()] - p[k.to_u64()]) * t) * 255.0 / alpha + 0.5, 0.0, 255.0).to_u32() << (k * 8) }
+    out
+}
+
 priv fn shade(mut band: Vec<u32>, stride: i32, top: i32, r: Area, i: Item) {
     let reach = i.line.to_f64() * 1.5
     let sigma = std.num.max(i.line.to_f64() / 2.0, 0.5)
     // The box that casts it.
     let (x0, x1) = (i.area.x0.to_f64() + reach, i.area.x1.to_f64() - reach)
     let (y0, y1) = (i.area.y0.to_f64() + reach, i.area.y1.to_f64() - reach)
-    let down = i.from.to_i32()
-    let own = Area { x0: x0.round().to_i32() + i.radius, y0: y0.round().to_i32() - down + i.radius, x1: x1.round().to_i32() - i.radius, y1: y1.round().to_i32() - down - i.radius }
+    let own = shadow_hole(i)
     let across: Vec<f64> = Vec.with_capacity((r.x1 - r.x0).to_u64())
     for x in r.x0..r.x1 {
         let at = x.to_f64() + 0.5
@@ -354,11 +408,18 @@ priv fn parts_of(c: u32) -> [f64; 4] {
 
 /// What lies under a pane of glass is painted once, much smaller, and blurred there; a blur has no
 /// detail to lose.
-priv const COARSE: i32 = 4
+pub const COARSE: i32 = 4
+pub fn frost_size(i: Item) -> (i32, i32) { ((i.area.x1 - i.area.x0 + COARSE - 1) / COARSE + 1, (i.area.y1 - i.area.y0 + COARSE - 1) / COARSE + 1) }
+/// The same for a texture.
+fn Canvas.frosted(mut c: Canvas, i: Item) -> std.bytes.Bytes {
+    let (w, h) = frost_size(i)
+    let out = std.bytes.Bytes.with_capacity((w * h * 4).to_u64())
+    for v in c.glimpse(i, w, h) { out.push_u32_le(v) }
+    out
+}
 
 fn Canvas.paint_frost(mut c: Canvas, top: i32, r: Area, i: Item) {
-    let w = (i.area.x1 - i.area.x0 + COARSE - 1) / COARSE + 1
-    let h = (i.area.y1 - i.area.y0 + COARSE - 1) / COARSE + 1
+    let (w, h) = frost_size(i)
     if c.pictures.frost_of != i.from || c.pictures.frost_w != w || c.pictures.frost_h != h {
         c.pictures.frost_of = i.from
         c.pictures.frost_w = w
@@ -447,4 +508,27 @@ priv fn average(mut p: Vec<u32>, n: i32, lines: i32, reach: i32, step: i32) {
             for k in 0u32..4u32 { sum[k.to_u64()] = sum[k.to_u64()] + (new >> (k * 8) & 255) - (gone >> (k * 8) & 255) }
         }
     }
+}
+
+// ---- effects
+
+/// Something drawn by a program of its own, and only by the graphics processor: which program, its
+/// box in device pixels, how much of it shows, and numbers for it.
+struct Shown { shader: u32, x: i32, y: i32, w: i32, h: i32, alpha: f32, data: Vec<f32> }
+
+/// Draws a box with a fragment shader (OpenGL ES 2, only `main` and what it needs). It finds its
+/// place in the box in `v_at` and the box's size in `area.xy`, both in interface pixels, the scale in
+/// `area.z`, how much of it should show in `area.w`, and up to 16 numbers of yours in `data[0..4]`;
+/// it sets `gl_FragColor`, multiplied by its alpha. The software leaves it out.
+pub fn Canvas.effect(mut c: Canvas, b: strata.ui.Box, shader: str, data: [f64]) {
+    let which = c.shaders.len()
+    for i in 0..c.shaders.len() { if c.shaders[i] == shader { which = i; break } }
+    if which == c.shaders.len() { c.shaders.push(shader.clone()) }
+    let i = item(.Effect, c.area(b), 0xffffffff)
+    i.from = c.effects.len().to_u32()
+    i.hash = which.to_u32()
+    let own: Vec<f32> = Vec.filled(16, 0.0)
+    for k in 0..std.num.min(data.len(), 16) { own[k] = data[k].to_f32(); i.hash = stir(i.hash, own[k].to_bits()) }
+    c.effects.push(Shown { shader: which.to_u32(), x: i.area.x0, y: i.area.y0, w: i.area.x1 - i.area.x0, h: i.area.y1 - i.area.y0, alpha: c.alpha.to_f32(), data: move own })
+    c.add(i)
 }

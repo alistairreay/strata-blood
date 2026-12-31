@@ -32,21 +32,33 @@ struct Offered {
     /// Formats and their modifiers, by the numbers the compositor uses.
     table: Vec<(u32, u64)> = [],
     modifiers: Vec<u64> = [],
+    /// Of formats with an alpha.
+    clear_modifiers: Vec<u64> = [],
 }
 
-/// Has the graphics processor draw the window from now on. Answers why not when that can't be:
-/// the software goes on then.
-pub fn Display.use_gpu(mut d: Display) -> str needs { strata.sys.Sys, strata.ui.shaping.Native, strata.ui.gpu.Gl } {
-    // Version 4 says which device to use.
-    if d.offered.version < 4 { return "the compositor does not take its buffers" }
-    d.offered.manager = d.bind(d.offered.global, "zwp_linux_dmabuf_v1", 4)
-    d.offered.feedback = d.new_id()
-    d.call(d.offered.manager, 2, [d.offered.feedback])
-    d.settle()
-    if d.offered.feedback != 0 { d.call(d.offered.feedback, 0, []) }
-    d.offered.feedback = 0
-    d.offered.table = []
-    if d.broken || d.offered.modifiers.is_empty() { return "the compositor does not say which buffers it takes" }
+/// Which graphics processor the compositor would take buffers of: its driver and its number. Empty
+/// if none; `error` says why then.
+pub fn Display.gpu_device(mut d: Display) -> str needs { strata.sys.Sys } {
+    if d.offered.device == 0 {
+        // Version 4 says which device to use.
+        if d.offered.version < 4 { d.error = "the compositor does not take a graphics processor's buffers"; return "" }
+        d.offered.manager = d.bind(d.offered.global, "zwp_linux_dmabuf_v1", 4)
+        d.offered.feedback = d.new_id()
+        d.call(d.offered.manager, 2, [d.offered.feedback])
+        d.settle()
+        if d.offered.feedback != 0 { d.call(d.offered.feedback, 0, []) }
+        d.offered.feedback = 0
+        d.offered.table = []
+    }
+    if d.broken || d.offered.modifiers.is_empty() { if !d.broken { d.error = "the compositor does not say which buffers it takes" }; return "" }
+    strata.ui.gpu.device_name(d.offered.device)
+}
+
+/// Has the graphics processor draw all windows from now on, the largest being w by h. Answers why
+/// not when that can't be: the software goes on then.
+pub fn Display.use_gpu(mut d: Display, w: i32, h: i32) -> str needs { strata.sys.Sys, strata.ui.shaping.Native, strata.ui.gpu.Gl } {
+    if d.gpu.is_some() { return "" }
+    if d.gpu_device().is_empty() { return d.error.clone() }
     let fd = strata.ui.gpu.render_node(d.offered.device)
     if fd < 0 { return "the graphics device can't be opened" }
     match strata.ui.gpu.open(fd, d.offered.modifiers) {
@@ -54,11 +66,13 @@ pub fn Display.use_gpu(mut d: Display) -> str needs { strata.sys.Sys, strata.ui.
         .Ok(gpu) => {
             // A buffer the compositor can't take would cost the window, so one is tried first.
             let g = gpu
+            g.clear_modifiers = d.offered.clear_modifiers.clone()
             let planes: Vec<strata.ui.gpu.Plane> = []
             let modifier: u64 = 0
-            let .Some(t) = g.target(64, 64, mut planes, mut modifier) else { g.close(); return "the driver has no memory the compositor can read" }
+            let .Some(t) = g.target(w, h, mut planes, mut modifier) else { g.close(); return "the driver has no memory the compositor can read" }
+            d.offered.tried = 0
             d.offered.params = d.describe(planes, modifier)
-            d.call(d.offered.params, 2, [64, 64, strata.ui.gpu.FORMAT, 0])
+            d.call(d.offered.params, 2, [w.to_u32(), h.to_u32(), strata.ui.gpu.FORMAT, 0])
             d.settle()
             d.call(d.offered.params, 0, [])
             d.offered.params = 0
@@ -68,7 +82,22 @@ pub fn Display.use_gpu(mut d: Display) -> str needs { strata.sys.Sys, strata.ui.
             d.gpu = .Some(g)
         },
     }
+    for n in 0..d.wins.len() { d.wins[n].shown.clear() }
     ""
+}
+
+/// Goes back to the software, in all windows, and gives back what the graphics processor had.
+pub fn Display.leave_gpu(mut d: Display) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    if std.mem.replace(mut d.gpu, .None) is .Some(one) { let g = one; d.end_gpu(mut g) }
+}
+priv fn Display.end_gpu(mut d: Display, mut g: strata.ui.gpu.Gpu) needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    for n in 0..d.wins.len() {
+        let kept: Vec<Buffer> = []
+        for b in move std.mem.take(mut d.wins[n].buffers) { if b.addr != 0 { kept.push(b) } else { d.call(b.id, 0, []); g.drop(b.target) } }
+        d.wins[n].buffers = move kept
+        d.wins[n].shown.clear()
+    }
+    g.close()
 }
 
 /// What draws the windows, if not the software.
@@ -96,6 +125,7 @@ fn Display.offer_event(mut d: Display, op: u32, m: [u8]) needs { strata.sys.Sys 
             if i >= d.offered.table.len() { continue }
             let (format, modifier) = d.offered.table[i]
             if format == strata.ui.gpu.FORMAT && !d.offered.modifiers.contains(modifier) { d.offered.modifiers.push(modifier) }
+            if format == strata.ui.gpu.CLEAR_FORMAT && !d.offered.clear_modifiers.contains(modifier) { d.offered.clear_modifiers.push(modifier) }
         }
     }
 }
@@ -117,15 +147,15 @@ fn Display.describe(mut d: Display, planes: Vec<strata.ui.gpu.Plane>, modifier: 
 }
 
 /// A buffer for the graphics processor to draw into; its id is 0 when there is no memory.
-fn Display.gpu_buffer(mut d: Display, mut g: strata.ui.gpu.Gpu, wide: i32, high: i32) -> Buffer needs { strata.sys.Sys, strata.ui.gpu.Gl } {
-    let b = Buffer { id: 0, addr: 0, bytes: 0, w: wide, h: high, busy: false, seen: strata.ui.canvas.Seen {} }
+fn Display.gpu_buffer(mut d: Display, mut g: strata.ui.gpu.Gpu, wide: i32, high: i32, clear: bool) -> Buffer needs { strata.sys.Sys, strata.ui.gpu.Gl } {
+    let b = Buffer { id: 0, addr: 0, bytes: 0, w: wide, h: high, busy: false, seen: strata.ui.canvas.Seen {}, clear }
     let planes: Vec<strata.ui.gpu.Plane> = []
     let modifier: u64 = 0
-    let .Some(t) = g.target(wide, high, mut planes, mut modifier) else { return b }
+    let .Some(t) = g.target(wide, high, mut planes, mut modifier, clear) else { return b }
     b.target = t
     let params = d.describe(planes, modifier)
     b.id = d.new_id()
-    d.call(params, 3, [b.id, wide.to_u32(), high.to_u32(), strata.ui.gpu.FORMAT, 0])
+    d.call(params, 3, [b.id, wide.to_u32(), high.to_u32(), if clear { strata.ui.gpu.CLEAR_FORMAT } else { strata.ui.gpu.FORMAT }, 0])
     d.call(params, 0, [])
     b
 }
@@ -181,7 +211,7 @@ pub fn Display.present(mut d: Display, number: u32, mut c: strata.ui.canvas.Canv
     // Buffers of another size, or another kind, go.
     let gone: Vec<Buffer> = []
     let kept: Vec<Buffer> = []
-    let hard = d.gpu.is_some() && !how.clear
+    let hard = d.gpu.is_some() && (!how.clear || !d.offered.clear_modifiers.is_empty())
     for b in move std.mem.take(mut d.wins[n].buffers) {
         if !b.busy && (b.w != c.w || b.h != c.h || b.clear != how.clear || (b.addr == 0) != hard) { gone.push(b) } else { kept.push(b) }
     }
@@ -196,22 +226,29 @@ pub fn Display.present(mut d: Display, number: u32, mut c: strata.ui.canvas.Canv
         let gpu = std.mem.replace(mut d.gpu, .None)
         if gpu is .Some(one) {
             let g = one
-            let at = d.idle(n, c, true, false)
+            let at = d.idle(n, c, true, how.clear)
             if at.is_none() {
-                let b = d.gpu_buffer(mut g, c.w, c.h)
+                let b = d.gpu_buffer(mut g, c.w, c.h, how.clear)
                 if b.id != 0 { d.wins[n].buffers.push(b); at = .Some(d.wins[n].buffers.len() - 1) }
             }
+            let fine = at.is_some()
             if at is .Some(k) {
                 damage = c.changes()
-                if !damage.is_empty() { g.paint(c, d.wins[n].buffers[k].target) }
-                d.wins[n].buffers[k].busy = !damage.is_empty()
-                d.wins[n].buffers[k].drawn = how.now
+                if !damage.is_empty() {
+                    fine = g.paint(mut c, d.wins[n].buffers[k].target)
+                    d.wins[n].buffers[k].busy = true
+                    d.wins[n].buffers[k].drawn = how.now
+                }
                 id = d.wins[n].buffers[k].id
-                d.gpu = .Some(g)
-            } else {
-                // It has no memory left: the software takes over.
-                g.close()
+            }
+            if fine { d.gpu = .Some(g) } else {
+                // It has no memory left, or the driver gave up: the software takes over, with this picture.
+                d.end_gpu(mut g)
+                d.error = "the graphics processor failed"
+                d.failed = true
                 c.repaint()
+                id = 0
+                damage = []
             }
         }
     }

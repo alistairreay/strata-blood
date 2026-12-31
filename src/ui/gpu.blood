@@ -26,6 +26,8 @@ pub extern service Gl {
     @indirect priv fn shorts_c(fp: u64, target: u32, bytes: std.ffi.CSsize, @ptr v: [u16], usage: u32) -> std.ffi.CSize
     @indirect priv fn pixels_c(fp: u64, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr v: [u8]) -> std.ffi.CSize
     @indirect priv fn storage_c(fp: u64, target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, v: std.ffi.CSize) -> std.ffi.CSize
+    /// glTexImage2D with pixels.
+    @indirect priv fn filled_c(fp: u64, target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr v: [u8]) -> std.ffi.CSize
     @indirect priv fn read_c(fp: u64, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut v: [u8]) -> std.ffi.CSize
     /// glClearColor.
     @indirect fn color(fp: u64, red: f32, green: f32, blue: f32, alpha: f32) -> std.ffi.CSize
@@ -56,10 +58,13 @@ priv fn Gl.words(fp: u64, target: u32, bytes: i64, v: [u32], usage: u32) -> u64 
 priv fn Gl.shorts(fp: u64, target: u32, bytes: i64, v: [u16], usage: u32) -> u64 needs { Gl } { Gl.shorts_c(fp, target, std.ffi.CSsize.from_i64(bytes), v, usage).to_u64() }
 priv fn Gl.pixels(fp: u64, target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, v: [u8]) -> u64 needs { Gl } { Gl.pixels_c(fp, target, level, x, y, w, h, format, kind, v).to_u64() }
 priv fn Gl.storage(fp: u64, target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, v: u64) -> u64 needs { Gl } { Gl.storage_c(fp, target, level, inner, w, h, border, format, kind, size(v)).to_u64() }
+priv fn Gl.pixels_of(fp: u64, target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, v: [u8]) -> u64 needs { Gl } { Gl.filled_c(fp, target, level, inner, w, h, border, format, kind, v).to_u64() }
 priv fn Gl.read(fp: u64, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, mut v: [u8]) -> u64 needs { Gl } { Gl.read_c(fp, x, y, w, h, format, kind, mut v).to_u64() }
 
 /// XRGB8888, as DRM calls it.
 pub const FORMAT: u32 = 0x34325258
+/// ARGB8888, for a window that lets something shine through.
+pub const CLEAR_FORMAT: u32 = 0x34325241
 /// "Whatever the driver chose": no modifier is known.
 pub const NO_MODIFIER: u64 = 0x00ff_ffff_ffff_ffff
 
@@ -79,13 +84,15 @@ priv const RGBA: u32 = 0x1908
 ///
 /// `Flat` hides what lies under it and is not blended: a processor that draws in tiles then never
 /// draws the hidden part. `Tint` is the same with a colour one can see through. A `Box` costs many
-/// times that per pixel, so only the corners of large ones are drawn as such.
+/// times that per pixel, so only the corners of large ones are drawn as such. `Soft` stretches a
+/// part of the masks' atlas; `Photo` and `Solid` show a texture of their own, and `Effect` runs a
+/// program that came with it.
 @derive(Copy, Eq)
-enum Kind { Flat, Tint, Box, Glyph, Picture, Line }
+enum Kind { Flat, Tint, Box, Glyph, Picture, Line, Soft, Photo, Solid, Effect }
 
-priv fn Kind.program(k: Kind) -> u64 { match k { .Flat | .Tint => 0, .Box => 1, .Glyph => 2, .Picture => 3, .Line => 4 } }
+priv fn Kind.program(k: Kind) -> u64 { match k { .Flat | .Tint => 0, .Box => 1, .Glyph => 2, .Picture => 3, .Line => 4, .Soft => 5, .Photo | .Solid => 6, .Effect => 0 } }
 /// Words of a corner.
-priv fn Kind.words(k: Kind) -> u64 { match k { .Flat | .Tint => 2, .Glyph | .Picture => 3, .Box => 6, .Line => 11 } }
+priv fn Kind.words(k: Kind) -> u64 { match k { .Flat | .Tint => 2, .Glyph | .Picture => 3, .Box => 6, .Line => 11, .Soft | .Photo | .Solid => 4, .Effect => 2 } }
 
 /// Colours leave the vertices multiplied by their alpha.
 priv const FLAT_VERTEX: str = "
@@ -121,6 +128,31 @@ priv const PICTURE_FRAGMENT: str = "
 varying vec2 v_from; varying mediump vec4 v_color;
 uniform sampler2D atlas;
 void main() { gl_FragColor = texture2D(atlas, v_from).bgra * v_color.a; }
+"
+/// The same with a place in the texture for each corner, in its pixels.
+priv const IMAGE_VERTEX: str = "
+attribute vec2 at; attribute vec4 color; attribute vec2 from;
+uniform vec2 size; uniform vec2 atlas_size;
+varying vec2 v_from; varying vec4 v_color;
+void main() {
+    v_from = from * atlas_size; v_color = vec4(color.bgr * color.a, color.a);
+    gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+}
+"
+/// For an effect: `v_at` is the place in its box, in interface pixels.
+priv const EFFECT_VERTEX: str = "
+attribute vec2 at; attribute vec4 color;
+uniform vec2 size; uniform vec4 place;
+varying vec2 v_at;
+void main() {
+    v_at = (at - place.xy) * place.z;
+    gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+}
+"
+priv const EFFECT_HEAD: str = "
+varying vec2 v_at;
+uniform vec4 area;
+uniform vec4 data[4];
 "
 /// `box` is where the box lies; `what` is radius, line width, and 1 for an outline.
 priv const BOX_VERTEX: str = "
@@ -189,7 +221,7 @@ priv const GBM_NAMES: [str; 7] = [
 priv const GBM_MORE: [str; 6] = [
     "gbm_bo_create_with_modifiers2", "gbm_bo_create_with_modifiers", "gbm_bo_get_plane_count", "gbm_bo_get_stride_for_plane", "gbm_bo_get_offset", "gbm_bo_get_fd_for_plane",
 ]
-priv const GL_NAMES: [str; 46] = [
+priv const GL_NAMES: [str; 49] = [
     "glCreateShader", "glShaderSource", "glCompileShader", "glGetShaderiv", "glCreateProgram", "glAttachShader", "glBindAttribLocation",
     "glLinkProgram", "glGetProgramiv", "glUseProgram", "glGetUniformLocation", "glUniform1i", "glUniform2fv", "glGenTextures",
     "glBindTexture", "glActiveTexture", "glTexParameteri", "glTexImage2D", "glTexSubImage2D", "glPixelStorei", "glGenBuffers",
@@ -197,6 +229,7 @@ priv const GL_NAMES: [str; 46] = [
     "glGenFramebuffers", "glBindFramebuffer", "glFramebufferRenderbuffer", "glCheckFramebufferStatus", "glGenRenderbuffers",
     "glBindRenderbuffer", "glDeleteRenderbuffers", "glDeleteFramebuffers", "glViewport", "glEnable", "glBlendFunc", "glFlush",
     "glFinish", "glGetString", "glRenderbufferStorage", "glReadPixels", "glDisable", "glClear", "glClearColor",
+    "glDeleteTextures", "glGetIntegerv", "glUniform4fv",
 ]
 priv const LATE_NAMES: [str; 5] = [
     "eglGetPlatformDisplayEXT", "eglCreateImageKHR", "eglDestroyImageKHR", "glEGLImageTargetRenderbufferStorageOES", "glGetError",
@@ -224,7 +257,20 @@ struct Atlas {
 /// Things of one kind that are drawn in one go: the first `used` of `words`. `bands` has a bit for
 /// each band of the window's height that one of them touches, and x0 and x1 are the columns they
 /// lie between.
-struct Run { kind: Kind, words: Vec<u32> = [], used: u64 = 0, bands: [u64; 4] = [0; 4], x0: i32 = 0, x1: i32 = 0 }
+struct Run { kind: Kind, words: Vec<u32> = [], used: u64 = 0, bands: [u64; 4] = [0; 4], x0: i32 = 0, x1: i32 = 0, of: u32 = 0 }
+
+/// A picture in a texture of its own, as large as it is shown or as it is; or the blurred ground of
+/// a pane of glass.
+@derive(Copy, Eq)
+struct Photo { id: u32, of: u32, turn: u32, w: i32, h: i32, radius: i32, smooth: bool, used: u32 }
+/// Bytes of pictures that are kept although they are not on the screen.
+priv const PHOTOS: u64 = 24_000_000
+/// In the place of a picture's number.
+priv const GLASS: u32 = 0xffff_fff0
+
+/// A program that came with an effect; 0 when the driver refuses it.
+@derive(Copy)
+struct Special { id: u32, size: i32, place: i32, area: i32, data: i32 }
 
 /// A program, and where its settings are.
 @derive(Copy)
@@ -239,6 +285,8 @@ pub struct Gpu {
     /// What drives it, for the log and the tests.
     pub renderer: str = "",
     priv modifiers: Vec<u64> = [],
+    /// The same for buffers with an alpha.
+    pub clear_modifiers: Vec<u64> = [],
     priv programs: Vec<Program> = [],
     priv vertices: u32 = 0,
     priv masks: Atlas = Atlas { each: 1 },
@@ -247,6 +295,14 @@ pub struct Gpu {
     priv places: Vec<u32> = [],
     priv generation: u32 = 0,
     priv full: bool = false,
+    /// The soft corners in the masks' atlas: how soft, how large, and where.
+    priv softs: Vec<(i32, i32, i32, u32)> = [],
+    priv photos: Vec<Photo> = [],
+    priv specials: Vec<Special> = [],
+    /// Counts pictures drawn.
+    priv turn: u32 = 0,
+    /// The largest texture.
+    priv most: i32 = 2048,
     /// The first `live` are this frame's; the others keep their room for the next.
     priv runs: Vec<Run> = [],
     priv live: u64 = 0,
@@ -344,6 +400,7 @@ priv fn Gpu.start(mut g: Gpu) -> str needs { strata.sys.Sys, strata.ui.shaping.N
         g.program(FLAT_VERTEX, FLAT_FRAGMENT, ["at", "color"]), g.program(BOX_VERTEX, BOX_FRAGMENT, ["at", "color", "box", "what"]),
         g.program(GLYPH_VERTEX, GLYPH_FRAGMENT, glyph), g.program(GLYPH_VERTEX, PICTURE_FRAGMENT, glyph),
         g.program(LINE_VERTEX, LINE_FRAGMENT, ["at", "color", "ab", "cd", "half_width"]),
+        g.program(IMAGE_VERTEX, GLYPH_FRAGMENT, ["at", "color", "from"]), g.program(IMAGE_VERTEX, PICTURE_FRAGMENT, ["at", "color", "from"]),
     ]
     for p in g.programs { if p.id == 0 { return "the driver refuses the shaders" } }
     let _ = Gl.name(g.fp("glGenBuffers"), 1, mut g.vertices)
@@ -360,8 +417,11 @@ priv fn Gpu.start(mut g: Gpu) -> str needs { strata.sys.Sys, strata.ui.shaping.N
     let _ = g.do("glBlendFunc", 1, 0x0303) // Over, premultiplied.
     g.masks.id = g.texture(0)
     g.pictures.id = g.texture(1)
-    for unit in 0u64..2u64 {
-        let program = g.programs[unit + 2].id
+    let most: u32 = 2048
+    let _ = Gl.name(g.fp("glGetIntegerv"), 0x0D33, mut most) // GL_MAX_TEXTURE_SIZE
+    g.most = std.num.clamp(most, 64, 16384).to_i32()
+    for (which, unit) in [(2u64, 0u64), (3u64, 1u64), (5u64, 0u64), (6u64, 2u64)] {
+        let program = g.programs[which].id
         let _ = g.do("glUseProgram", program.to_u64())
         let _ = g.do("glUniform1i", low(Gl.uniform(g.fp("glGetUniformLocation"), program.to_u64(), "atlas\0").to_i64().to_u64()).to_u64(), unit)
     }
@@ -418,7 +478,7 @@ priv fn Gpu.texture(g: Gpu, unit: u64) -> u32 needs { Gl } {
 
 /// A picture to draw into, and what the compositor needs to know to show it. `.None` when the
 /// driver has none to give.
-pub fn Gpu.target(mut g: Gpu, w: i32, h: i32, mut planes: Vec<Plane>, mut modifier: u64) -> Option<Target> needs { strata.sys.Sys, Gl } {
+pub fn Gpu.target(mut g: Gpu, w: i32, h: i32, mut planes: Vec<Plane>, mut modifier: u64, clear: bool = false) -> Option<Target> needs { strata.sys.Sys, Gl } {
     let t = Target {}
     planes.clear()
     modifier = NO_MODIFIER
@@ -428,9 +488,9 @@ pub fn Gpu.target(mut g: Gpu, w: i32, h: i32, mut planes: Vec<Plane>, mut modifi
         // GL_RGB565 is all that OpenGL ES 2 promises; every driver of today has GL_RGBA8 too.
         let _ = g.do("glRenderbufferStorage", RENDERBUFFER, 0x8058, w.to_u64(), h.to_u64())
     } else {
-        t.bo = g.memory(w, h)
-        if t.bo == 0 || !g.describe(t.bo, mut planes, mut modifier) { g.drop(t); return .None }
-        let what: Vec<i32> = [0x3057, w, 0x3056, h, 0x3271, FORMAT.to_i32()]
+        t.bo = g.memory(w, h, clear)
+        if t.bo == 0 || !g.describe(t.bo, clear, mut planes, mut modifier) { g.drop(t); return .None }
+        let what: Vec<i32> = [0x3057, w, 0x3056, h, 0x3271, (if clear { CLEAR_FORMAT } else { FORMAT }).to_i32()]
         for n in 0..planes.len() {
             let p = planes[n]
             // EGL_DMA_BUF_PLANEn_FD, OFFSET and PITCH; the modifier's halves. The fourth plane's
@@ -466,31 +526,44 @@ pub fn render_node(device: u64) -> i32 needs { strata.sys.Sys } {
     -1
 }
 
+/// The driver and the number of the device `device`, to know it again.
+pub fn device_name(device: u64) -> str needs { strata.sys.Sys } {
+    let major = device >> 8 & 0xfff | device >> 32 & 0xffff_f000
+    let minor = device & 0xff | device >> 12 & 0xffff_ff00
+    let driver = strata.sys.read_link(strata.sys.AT_FDCWD, "/sys/dev/char/$major:$minor/device/driver")
+    let names: Vec<str> = []
+    for n in driver.split("/") { names.push(n.clone()) }
+    "${names.try_pop() ?? ""}-$major:$minor"
+}
+
 /// Closes the descriptors of planes.
 pub fn shut(planes: Vec<Plane>) needs { strata.sys.Sys } { for p in planes { let _ = strata.sys.Sys.close(p.fd) } }
 
 priv fn signed(v: u32) -> i32 { if v < 0x8000_0000 { v.to_i32() } else { (v.to_i64() - 0x1_0000_0000).to_i32() } }
 
 /// Memory for a picture, laid out as the compositor can read it.
-priv fn Gpu.memory(g: Gpu, w: i32, h: i32) -> u64 needs { Gl } {
+priv fn Gpu.memory(g: Gpu, w: i32, h: i32, clear: bool) -> u64 needs { Gl } {
     // GBM_BO_USE_RENDERING
     let use_it: u32 = 4
     let known: Vec<u64> = []
-    for m in g.modifiers { if m != NO_MODIFIER { known.push(m) } }
+    let format = if clear { CLEAR_FORMAT } else { FORMAT }
+    for m in if clear { g.clear_modifiers.clone() } else { g.modifiers.clone() } { if m != NO_MODIFIER { known.push(m) } }
     if known.len() > 0 {
         let make = g.fp("gbm_bo_create_with_modifiers2")
         if make == 0 { make = g.fp("gbm_bo_create_with_modifiers") }
-        let bo = if make == 0 { 0u64 } else { Gl.bo(make, g.device, w.to_u32(), h.to_u32(), FORMAT, known.view_of(), known.len().to_u32(), use_it) }
+        let bo = if make == 0 { 0u64 } else { Gl.bo(make, g.device, w.to_u32(), h.to_u32(), format, known.view_of(), known.len().to_u32(), use_it) }
         if bo != 0 { return bo }
     }
     // An old driver: it picks a layout itself, and tells the compositor's driver in its own way.
-    if g.modifiers.contains(NO_MODIFIER) { return g.do("gbm_bo_create", g.device, w.to_u64(), h.to_u64(), FORMAT.to_u64(), use_it.to_u64()) }
+    if g.knows(clear, NO_MODIFIER) { return g.do("gbm_bo_create", g.device, w.to_u64(), h.to_u64(), format.to_u64(), use_it.to_u64()) }
     0
 }
 
-priv fn Gpu.describe(g: Gpu, bo: u64, mut planes: Vec<Plane>, mut modifier: u64) -> bool needs { strata.sys.Sys, Gl } {
+priv fn Gpu.knows(g: Gpu, clear: bool, modifier: u64) -> bool { if clear { g.clear_modifiers.contains(modifier) } else { g.modifiers.contains(modifier) } }
+
+priv fn Gpu.describe(g: Gpu, bo: u64, clear: bool, mut planes: Vec<Plane>, mut modifier: u64) -> bool needs { strata.sys.Sys, Gl } {
     let layout = Gl.modifier(g.fp("gbm_bo_get_modifier"), size(bo)).to_i64().cast_unsigned()
-    if g.modifiers.contains(layout) { modifier = layout }
+    if g.knows(clear, layout) { modifier = layout }
     let count = if g.fp("gbm_bo_get_plane_count") == 0 { 1u64 } else { g.do("gbm_bo_get_plane_count", bo) & 0xffff_ffff }
     for n in 0..std.num.clamp(count, 1, 4) {
         let fd = signed(low(if g.fp("gbm_bo_get_fd_for_plane") != 0 { g.do("gbm_bo_get_fd_for_plane", bo, n) } else { g.do("gbm_bo_get_fd", bo) }))
@@ -515,7 +588,9 @@ pub fn Gpu.drop(g: Gpu, t: Target) needs { Gl } {
 
 /// Paints all of what the canvas holds. A processor that draws in tiles would have to fetch what
 /// is to stay, which takes longer than drawing it, and here every part costs a walk over the items.
-pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl } {
+/// False when the driver could not do it: then nothing it draws can be relied on any more.
+pub fn Gpu.paint(mut g: Gpu, mut c: strata.ui.canvas.Canvas, t: Target) -> bool needs { strata.sys.Sys, Gl } {
+    g.turn += 1
     if g.generation != c.generation {
         g.generation = c.generation
         g.empty()
@@ -524,7 +599,7 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
     g.band = std.num.max((c.h + 255) / 256, 1)
     let first = c.first_seen(all)
     // What fills the window is not drawn: the picture starts out in that colour.
-    let ground: u32 = 0xff00_0000
+    let ground: u32 = if c.clear { 0 } else { 0xff00_0000 }
     if first < c.items.len() && c.items[first].hides(all) {
         ground = c.items[first].color
         first += 1
@@ -532,7 +607,7 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
     while true {
         g.full = false
         g.live = 0
-        g.collect(c, first, all)
+        g.collect(mut c, first, all)
         if !g.full { break }
         // A larger atlas starts empty: everything is put in again.
         g.empty()
@@ -546,7 +621,7 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
     }
     let _ = g.do("glBindFramebuffer", FRAMEBUFFER, t.frame.to_u64())
     let _ = g.do("glViewport", 0, 0, c.w.to_u64(), c.h.to_u64())
-    let _ = Gl.color(g.fp("glClearColor"), part(ground, 16), part(ground, 8), part(ground, 0), 1.0)
+    let _ = Gl.color(g.fp("glClearColor"), part(ground, 16), part(ground, 8), part(ground, 0), part(ground, 24))
     let _ = g.do("glClear", 0x4000)
     if total > 0 { let _ = Gl.words(g.fp("glBufferData"), ARRAY, (total * 4).to_i64(), g.sheet.view_of()[0..total], 0x88E0) }
     let from: u64 = 0
@@ -554,12 +629,24 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
         let r = g.runs[turn]
         let each = r.kind.words() * 4
         let p = g.programs[r.kind.program()]
+        if r.kind == .Effect {
+            let one = g.specials[c.effects[r.of.to_u64()].shader.to_u64()]
+            p = Program { id: one.id, size: one.size, atlas_size: -1 }
+        }
         let _ = g.do("glUseProgram", p.id.to_u64())
         g.pair(p.size, 2.0f32 / c.w.to_f32(), 2.0f32 / c.h.to_f32())
-        let high = if r.kind == .Picture { g.pictures.high } else { g.masks.high }
-        if p.atlas_size >= 0 { g.pair(p.atlas_size, 1.0f32 / WIDE.to_f32(), 1.0f32 / std.num.max(high, 1).to_f32()) }
-        let _ = g.do(if r.kind == .Flat { "glDisable" } else { "glEnable" }, 0x0BE2) // GL_BLEND
-        let used: u64 = match r.kind { .Flat | .Tint => 2, .Glyph | .Picture => 3, .Box => 4, .Line => 5 }
+        let (wide, high) = (WIDE, if r.kind == .Picture { g.pictures.high } else { g.masks.high })
+        if r.kind == .Photo || r.kind == .Solid {
+            let one = g.photos[r.of.to_u64()]
+            wide = one.w
+            high = one.h
+            let _ = g.do("glActiveTexture", 0x84C2)
+            let _ = g.do("glBindTexture", TEXTURE.to_u64(), one.id.to_u64())
+        }
+        if p.atlas_size >= 0 { g.pair(p.atlas_size, 1.0f32 / wide.to_f32(), 1.0f32 / std.num.max(high, 1).to_f32()) }
+        if r.kind == .Effect { g.tell(c, r.of.to_u64()) }
+        let _ = g.do(if r.kind == .Flat || r.kind == .Solid { "glDisable" } else { "glEnable" }, 0x0BE2) // GL_BLEND
+        let used: u64 = match r.kind { .Flat | .Tint | .Effect => 2, .Glyph | .Picture | .Soft | .Photo | .Solid => 3, .Box => 4, .Line => 5 }
         for n in 0u64..5u64 { let _ = g.do(if n < used { "glEnableVertexAttribArray" } else { "glDisableVertexAttribArray" }, n) }
         // As many at a time as 16 bits can number the corners of.
         let left = r.used / r.kind.words() / 4
@@ -568,7 +655,8 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
             g.input(0, 2, SHORT, false, each, from)
             g.input(1, 4, BYTE.to_u64(), true, each, from + 4)
             match r.kind {
-                .Flat | .Tint => {},
+                .Flat | .Tint | .Effect => {},
+                .Soft | .Photo | .Solid => g.input(2, 2, FLOAT, false, each, from + 8),
                 .Glyph | .Picture => g.input(2, 2, SHORT, false, each, from + 8),
                 .Box => { g.input(2, 4, SHORT, false, each, from + 8); g.input(3, 4, SHORT, false, each, from + 16) },
                 .Line => { g.input(2, 4, FLOAT, false, each, from + 8); g.input(3, 4, FLOAT, false, each, from + 24); g.input(4, 1, FLOAT, false, each, from + 40) },
@@ -579,6 +667,19 @@ pub fn Gpu.paint(mut g: Gpu, c: strata.ui.canvas.Canvas, t: Target) needs { Gl }
         }
     }
     let _ = g.do(if g.wait { "glFinish" } else { "glFlush" })
+    g.tidy()
+    !g.failed()
+}
+
+/// An effect's own numbers.
+priv fn Gpu.tell(g: Gpu, c: strata.ui.canvas.Canvas, n: u64) needs { Gl } {
+    let e: view strata.ui.canvas.Shown = c.effects[n]
+    let s = g.specials[e.shader.to_u64()]
+    let k = (1.0 / c.scale).to_f32()
+    let set = g.fp("glUniform4fv")
+    let _ = Gl.floats(set, s.place, 1, [e.x.to_f32(), e.y.to_f32(), k, 0.0])
+    let _ = Gl.floats(set, s.area, 1, [e.w.to_f32() * k, e.h.to_f32() * k, c.scale.to_f32(), e.alpha])
+    let _ = Gl.floats(set, s.data, 4, e.data)
 }
 
 /// One part of a colour, from 0 to 1.
@@ -608,6 +709,7 @@ priv fn Gpu.empty(mut g: Gpu) {
     g.masks.end = 0
     g.pictures.rows.clear()
     g.pictures.end = 0
+    g.softs.clear()
 }
 
 /// Two numbers that fit 16 bits, in a word.
@@ -624,13 +726,13 @@ priv fn two(a: i32, b: i32) -> u32 {
 
 /// The run that something of that kind joins, which lies in `r`: the last one, unless something
 /// that came after that lies under it.
-priv fn Gpu.place(mut g: Gpu, r: strata.ui.canvas.Area, kind: Kind) -> u64 {
+priv fn Gpu.place(mut g: Gpu, r: strata.ui.canvas.Area, kind: Kind, of: u32 = 0) -> u64 {
     let bands: [u64; 4] = [0; 4]
     for b in r.y0 / g.band..(r.y1 - 1) / g.band + 1 { bands[(b / 64).to_u64()] |= 1u64 << (b % 64).to_u32() }
     let n = g.live
     while n > 0 {
         n -= 1
-        if g.runs[n].kind == kind {
+        if g.runs[n].kind == kind && g.runs[n].of == of {
             for k in 0u64..4u64 { g.runs[n].bands[k] |= bands[k] }
             g.runs[n].x0 = std.num.min(g.runs[n].x0, r.x0)
             g.runs[n].x1 = std.num.max(g.runs[n].x1, r.x1)
@@ -642,6 +744,7 @@ priv fn Gpu.place(mut g: Gpu, r: strata.ui.canvas.Area, kind: Kind) -> u64 {
     g.live += 1
     if n == g.runs.len() { g.runs.push(Run { kind }) }
     g.runs[n].kind = kind
+    g.runs[n].of = of
     g.runs[n].used = 0
     g.runs[n].bands = bands
     g.runs[n].x0 = r.x0
@@ -665,9 +768,9 @@ priv fn Run.room(mut u: Run, n: u64) -> u64 {
 }
 
 /// Notes the four corners of something: its colour, and what else each of them carries.
-priv fn Gpu.add(mut g: Gpu, r: strata.ui.canvas.Area, color: u32, more: [u32], kind: Kind) {
+priv fn Gpu.add(mut g: Gpu, r: strata.ui.canvas.Area, color: u32, more: [u32], kind: Kind, of: u32 = 0) {
     if r.empty() { return }
-    let n = g.place(r, kind)
+    let n = g.place(r, kind, of)
     let at = g.runs[n].room((2 + more.len()) * 4)
     for corner in [two(r.x0, r.y0), two(r.x1, r.y0), two(r.x0, r.y1), two(r.x1, r.y1)] {
         g.runs[n].words[at] = corner
@@ -683,7 +786,7 @@ priv fn Run.touches(u: Run, bands: [u64; 4], r: strata.ui.canvas.Area) -> bool {
 }
 
 /// Everything from that item on that shows.
-priv fn Gpu.collect(mut g: Gpu, c: strata.ui.canvas.Canvas, first: u64, all: strata.ui.canvas.Area) needs { Gl } {
+priv fn Gpu.collect(mut g: Gpu, mut c: strata.ui.canvas.Canvas, first: u64, all: strata.ui.canvas.Area) needs { strata.sys.Sys, Gl } {
     for n in first..c.items.len() {
         let i = c.items[n]
         let r = i.seen.and(all)
@@ -692,7 +795,11 @@ priv fn Gpu.collect(mut g: Gpu, c: strata.ui.canvas.Canvas, first: u64, all: str
             .Fill | .Frame => g.collect_box(i, r),
             .Glyphs => if !g.collect_text(c, i, r) { return },
             .Lines => g.collect_line(c, i, r),
-            _ => {},
+            .Shadow => if !g.collect_shadow(i, r) { return },
+            .Gradient => g.collect_gradient(i, r),
+            .Picture => g.collect_picture(mut c, i, r),
+            .Frost => g.collect_frost(mut c, i, r),
+            .Effect => g.collect_effect(c, i, r),
         }
     }
 }
@@ -798,6 +905,174 @@ priv fn Gpu.collect_line(mut g: Gpu, c: strata.ui.canvas.Canvas, i: strata.ui.ca
     }
 }
 
+/// A piece of a texture stretched over `to`, as much of it as `r` shows. `from` is its left, top,
+/// right and bottom in the texture.
+priv fn Gpu.image(mut g: Gpu, to: strata.ui.canvas.Area, from: [f64; 4], r: strata.ui.canvas.Area, color: u32, kind: Kind, of: u32 = 0) {
+    let s = to.and(r)
+    if s.empty() { return }
+    let kx = (from[2] - from[0]) / (to.x1 - to.x0).to_f64()
+    let ky = (from[3] - from[1]) / (to.y1 - to.y0).to_f64()
+    let n = g.place(s, kind, of)
+    let at = g.runs[n].room(16)
+    for (x, y) in [(s.x0, s.y0), (s.x1, s.y0), (s.x0, s.y1), (s.x1, s.y1)] {
+        g.runs[n].words[at] = two(x, y)
+        g.runs[n].words[at + 1] = color
+        g.runs[n].words[at + 2] = (from[0] + (x - to.x0).to_f64() * kx).to_f32().to_bits()
+        g.runs[n].words[at + 3] = (from[1] + (y - to.y0).to_f64() * ky).to_f32().to_bits()
+        at += 4
+    }
+}
+
+/// A shadow is a soft corner four times, and its last row and column stretched between them. False
+/// when the atlas has no room.
+priv fn Gpu.collect_shadow(mut g: Gpu, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) -> bool needs { Gl } {
+    let b = i.area
+    let (w, h) = (b.x1 - b.x0, b.y1 - b.y0)
+    // Beyond that far from an edge there is all of it.
+    let n = i.line * 3 + 1
+    let (cw, ch) = (if w >= n * 2 { n } else { (w + 1) / 2 }, if h >= n * 2 { n } else { (h + 1) / 2 })
+    let spot = g.soft(i.line, w, h, cw, ch)
+    if spot == NOWHERE { return false }
+    let (u, v) = ((spot & 0xffff).to_f64(), (spot >> 16).to_f64())
+    let (eu, ev) = (u + cw.to_f64(), v + ch.to_f64())
+    // The other side; of an odd number of pixels the middle one is drawn once.
+    let (rw, rh) = (std.num.min(cw, w - cw), std.num.min(ch, h - ch))
+    let own = strata.ui.canvas.shadow_hole(i)
+    let xs: [(i32, i32, f64, f64); 3] = [(b.x0, b.x0 + cw, u, eu), (b.x0 + cw, b.x1 - cw, eu - 0.5, eu - 0.5), (b.x1 - rw, b.x1, u + rw.to_f64(), u)]
+    let ys: [(i32, i32, f64, f64); 3] = [(b.y0, b.y0 + ch, v, ev), (b.y0 + ch, b.y1 - ch, ev - 0.5, ev - 0.5), (b.y1 - rh, b.y1, v + rh.to_f64(), v)]
+    // Around what is left out: above, below, left and right.
+    let parts = if own.empty() { [r, own, own, own] } else { [
+        strata.ui.canvas.Area { x0: r.x0, y0: r.y0, x1: r.x1, y1: std.num.min(r.y1, own.y0) }, strata.ui.canvas.Area { x0: r.x0, y0: std.num.max(r.y0, own.y1), x1: r.x1, y1: r.y1 },
+        strata.ui.canvas.Area { x0: r.x0, y0: own.y0, x1: own.x0, y1: own.y1 }.and(r), strata.ui.canvas.Area { x0: own.x1, y0: own.y0, x1: r.x1, y1: own.y1 }.and(r),
+    ] }
+    for p in parts {
+        if p.empty() { continue }
+        for (y0, y1, v0, v1) in ys { for (x0, x1, u0, u1) in xs { if x1 > x0 && y1 > y0 { g.image(strata.ui.canvas.Area { x0, y0, x1, y1 }, [u0, v0, u1, v1], p, i.color, .Soft) } } }
+    }
+    true
+}
+
+/// Where the soft top left corner of a shadow lies in the masks' atlas.
+priv fn Gpu.soft(mut g: Gpu, line: i32, w: i32, h: i32, cw: i32, ch: i32) -> u32 needs { Gl } {
+    // Of a small one the other side reaches over: then its size matters.
+    let (a, b) = (if w >= line * 6 { 0 } else { w }, if h >= line * 6 { 0 } else { h })
+    for (l, x, y, spot) in g.softs { if l == line && x == a && y == b { return spot } }
+    let mask = strata.ui.canvas.soft_corner(line, w, h, cw, ch)
+    let spot = g.upload(false, cw, ch, mask.view_of())
+    if spot != NOWHERE { g.softs.push((line, a, b, spot)) }
+    spot
+}
+
+priv fn Gpu.collect_gradient(mut g: Gpu, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) {
+    let b = i.area
+    let down = i.line == 1
+    let span = (if down { b.y1 - b.y0 } else { b.x1 - b.x0 }).to_f64()
+    let from = strata.ui.canvas.mixed(i.color, i.second, (if down { r.y0 - b.y0 } else { r.x0 - b.x0 }).to_f64() / span)
+    let to = strata.ui.canvas.mixed(i.color, i.second, (if down { r.y1 - b.y0 } else { r.x1 - b.x0 }).to_f64() / span)
+    let radius = std.num.min(i.radius, std.num.min(b.x1 - b.x0, b.y1 - b.y0) / 2)
+    let kind: Kind = if radius > 0 { .Box } else if from >> 24 == 255 && to >> 24 == 255 { .Flat } else { .Tint }
+    let n = g.place(r, kind)
+    let each = kind.words()
+    let at = g.runs[n].room(each * 4)
+    for (x, y, color) in [(r.x0, r.y0, from), (r.x1, r.y0, if down { from } else { to }), (r.x0, r.y1, if down { to } else { from }), (r.x1, r.y1, to)] {
+        g.runs[n].words[at] = two(x, y)
+        g.runs[n].words[at + 1] = color
+        if kind == .Box { let more: [u32; 4] = [two(b.x0, b.y0), two(b.x1, b.y1), two(radius, 0), 0]; for k in 0u64..4 { g.runs[n].words[at + 2 + k] = more[k] } }
+        at += each
+    }
+}
+
+/// A picture that gets smaller is scaled here, once, with every pixel counted; one that gets larger
+/// is stretched by the graphics processor.
+priv fn Gpu.collect_picture(mut g: Gpu, mut c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) needs { Gl } {
+    let (w, h) = (i.area.x1 - i.area.x0, i.area.y1 - i.area.y0)
+    let (pw, ph) = c.pictures.size(i.from)
+    if pw <= 0 || ph <= 0 { return }
+    let radius = std.num.min(i.radius, std.num.min(w, h) / 2)
+    let grows = w > pw && h > ph && (radius == 0 || w.to_i64() * h.to_i64() > 1000000)
+    let (tw, th) = if grows { (pw, ph) } else { (w, h) }
+    // No larger than the driver takes.
+    let k = std.num.min(1.0, std.num.min(g.most.to_f64() / tw.to_f64(), g.most.to_f64() / th.to_f64()))
+    if k < 1.0 { tw = std.num.max((tw.to_f64() * k).to_i32(), 1); th = std.num.max((th.to_f64() * k).to_i32(), 1) }
+    if grows { radius = 0 }
+    let turn = c.pictures.turn_of(i.from)
+    let smooth = tw != w || th != h
+    let at = g.photo(i.from, turn, tw, th, radius, smooth)
+    if at == NOWHERE {
+        let made = c.pictures.pixels_in(i.from, tw, th, radius)
+        at = g.keep_photo(Photo { id: 0, of: i.from, turn, w: tw, h: th, radius, smooth, used: g.turn }, made)
+    }
+    let solid = radius == 0 && i.color >> 24 == 255 && c.pictures.is_solid(i.from)
+    g.image(i.area, [0.0, 0.0, tw.to_f64(), th.to_f64()], r, i.color, if solid { .Solid } else { .Photo }, at)
+}
+
+/// What lies under a pane of glass is drawn small and blurred by the software, and stretched here.
+priv fn Gpu.collect_frost(mut g: Gpu, mut c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) needs { Gl } {
+    let (w, h) = strata.ui.canvas.frost_size(i)
+    let at = g.photo(GLASS, i.from, w, h, 0, true)
+    if at == NOWHERE {
+        let made = c.frosted(i)
+        for n in 0..g.photos.len() { if g.photos[n].of == GLASS && g.photos[n].used != g.turn { g.photos[n].used = 0 } }
+        at = g.keep_photo(Photo { id: 0, of: GLASS, turn: i.from, w, h, radius: 0, smooth: true, used: g.turn }, made)
+    }
+    let b = i.area
+    let k = strata.ui.canvas.COARSE.to_f64()
+    let edge = 0.5 - 0.5 / k
+    let from: [f64; 4] = [edge, edge, edge + (b.x1 - b.x0).to_f64() / k, edge + (b.y1 - b.y0).to_f64() / k]
+    let radius = std.num.min(i.radius, std.num.min(b.x1 - b.x0, b.y1 - b.y0) / 2)
+    // It takes the place of what is there.
+    g.image(b, from, strata.ui.canvas.Area { x0: b.x0, y0: b.y0 + radius, x1: b.x1, y1: b.y1 - radius }.and(r), 0xffffffff, .Solid, at)
+    // Round corners, a row at a time; what is drawn over it hides the steps.
+    for n in 0..radius {
+        let y = radius.to_f64() - n.to_f64() - 0.5
+        let cut = radius - (radius.to_f64() * radius.to_f64() - y * y).sqrt().round().to_i32()
+        for top in [b.y0 + n, b.y1 - 1 - n] { g.image(b, from, strata.ui.canvas.Area { x0: b.x0 + cut, y0: top, x1: b.x1 - cut, y1: top + 1 }.and(r), 0xffffffff, .Solid, at) }
+    }
+}
+
+priv fn Gpu.collect_effect(mut g: Gpu, c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) needs { strata.sys.Sys, Gl } {
+    let which = c.effects[i.from.to_u64()].shader.to_u64()
+    while g.specials.len() <= which {
+        let p = g.program(EFFECT_VERTEX, "$EFFECT_HEAD${c.shaders[g.specials.len()]}", ["at", "color"])
+        let where = g.fp("glGetUniformLocation")
+        let id = p.id.to_u64()
+        g.specials.push(if p.id == 0 { Special { id: 0, size: -1, place: -1, area: -1, data: -1 } } else { Special { id: p.id, size: p.size, place: Gl.uniform(where, id, "place\0"), area: Gl.uniform(where, id, "area\0"), data: Gl.uniform(where, id, "data\0") } })
+    }
+    if g.specials[which].id != 0 { g.add(r, i.color, [], .Effect, i.from) }
+}
+
+priv fn Gpu.photo(mut g: Gpu, of: u32, turn: u32, w: i32, h: i32, radius: i32, smooth: bool) -> u32 {
+    for n in 0..g.photos.len() {
+        let p = g.photos[n]
+        if p.id != 0 && p.of == of && p.turn == turn && p.w == w && p.h == h && p.radius == radius && p.smooth == smooth { g.photos[n].used = g.turn; return n.to_u32() }
+    }
+    NOWHERE
+}
+/// Puts a picture into a texture. The places of others stay as they are.
+priv fn Gpu.keep_photo(mut g: Gpu, move p: Photo, pixels: std.bytes.Bytes) -> u32 needs { Gl } {
+    // Unit 2 is theirs.
+    p.id = g.texture(2)
+    if p.smooth { for what in [0x2801u64, 0x2800u64] { let _ = g.do("glTexParameteri", TEXTURE.to_u64(), what, 0x2601) } }
+    let _ = Gl.pixels_of(g.fp("glTexImage2D"), TEXTURE, 0, RGBA.to_i32(), p.w, p.h, 0, RGBA, BYTE, pixels.view_of())
+    for n in 0..g.photos.len() { if g.photos[n].id == 0 { g.photos[n] = p; return n.to_u32() } }
+    g.photos.push(p)
+    (g.photos.len() - 1).to_u32()
+}
+
+/// Lets go of pictures that are gone, or were not shown for a while.
+priv fn Gpu.tidy(mut g: Gpu) needs { Gl } {
+    let bytes: u64 = 0
+    for p in g.photos { if p.id != 0 { bytes += (p.w * p.h * 4).to_u64() } }
+    for n in 0..g.photos.len() {
+        let p = g.photos[n]
+        if p.id == 0 || p.used == g.turn || p.used != 0 && p.used + 120 > g.turn && bytes < PHOTOS { continue }
+        bytes -= (p.w * p.h * 4).to_u64()
+        let id = p.id
+        let _ = Gl.name(g.fp("glDeleteTextures"), 1, mut id)
+        g.photos[n].id = 0
+    }
+}
+
 /// Where a mask lies in its atlas, after putting it there if need be. NOWHERE: there is no room.
 priv fn Gpu.spot(mut g: Gpu, c: strata.ui.canvas.Canvas, mask: u64) -> u32 needs { Gl } {
     while g.places.len() <= mask { g.places.push(NOWHERE) }
@@ -805,23 +1080,31 @@ priv fn Gpu.spot(mut g: Gpu, c: strata.ui.canvas.Canvas, mask: u64) -> u32 needs
     let m = c.masks[mask]
     let start = m.start.to_u64()
     let bytes = (m.w * m.h * (if m.color { 4 } else { 1 })).to_u64()
-    let atlas = if m.color { std.mem.replace(mut g.pictures, Atlas { each: 4 }) } else { std.mem.replace(mut g.masks, Atlas { each: 1 }) }
-    let at = atlas.room(m.w, m.h)
-    let _ = g.do("glActiveTexture", if m.color { 0x84C1 } else { 0x84C0 })
-    let format = if m.color { RGBA } else { ALPHA }
-    if at.1 + m.h > atlas.high {
+    g.places[mask] = g.upload(m.color, m.w, m.h, c.atlas.view_of()[start..start + bytes])
+    g.places[mask]
+}
+
+/// Puts pixels into an atlas and answers where. NOWHERE: there was no room; now there is, but
+/// nothing else is in it.
+priv fn Gpu.upload(mut g: Gpu, color: bool, w: i32, h: i32, pixels: [u8]) -> u32 needs { Gl } {
+    let atlas = if color { std.mem.replace(mut g.pictures, Atlas { each: 4 }) } else { std.mem.replace(mut g.masks, Atlas { each: 1 }) }
+    let at = atlas.room(w, h)
+    let _ = g.do("glActiveTexture", if color { 0x84C1 } else { 0x84C0 })
+    let format = if color { RGBA } else { ALPHA }
+    let spot = NOWHERE
+    if at.1 + h > atlas.high {
         // Twice as high until it fits; what was in it is put in again.
         let high = std.num.max(atlas.high, 256)
-        while high < at.1 + m.h { high *= 2 }
+        while high < at.1 + h { high *= 2 }
         let _ = Gl.storage(g.fp("glTexImage2D"), TEXTURE, 0, format.to_i32(), WIDE, high, 0, format, BYTE, 0)
         atlas.high = high
         g.full = true
     } else {
-        let _ = Gl.pixels(g.fp("glTexSubImage2D"), TEXTURE, 0, at.0, at.1, m.w, m.h, format, BYTE, c.atlas.view_of()[start..start + bytes])
-        g.places[mask] = at.0.to_u32() | at.1.to_u32() << 16
+        let _ = Gl.pixels(g.fp("glTexSubImage2D"), TEXTURE, 0, at.0, at.1, w, h, format, BYTE, pixels)
+        spot = at.0.to_u32() | at.1.to_u32() << 16
     }
-    if m.color { g.pictures = move atlas } else { g.masks = move atlas }
-    g.places[mask]
+    if color { g.pictures = move atlas } else { g.masks = move atlas }
+    spot
 }
 
 /// A free place of that size, which may lie below the end.

@@ -61,6 +61,15 @@ pub struct Shell {
     /// How many pictures in a row the software took too long for.
     slow: u32 = 0,
     tried: bool = false,
+    /// The graphics processor was started for an effect only, which was last seen then.
+    lent: bool = false,
+    effect_at: i64 = 0,
+    /// Where it is noted which one works and which does not, or empty.
+    pub notes: str = "",
+    /// How many bytes this machine moves in a microsecond, and pixels it paints; 0 while unknown.
+    moves: f64 = 0.0,
+    paints: f64 = 0.0,
+    looked: i32 = 0,
     /// Why the graphics processor does not draw, if it was to.
     pub error: str = "",
     /// What the last picture cost, in microseconds.
@@ -82,6 +91,13 @@ pub fn Shell.window(mut s: Shell, spec: Spec) -> u32 needs { Kit } {
         if token.is_empty() { token = strata.sys.env("XDG_ACTIVATION_TOKEN") }
         let .Some(one) = opened else { s.error = "there is no display"; return 0 }
         let d = one
+        let wish = strata.sys.env("STRATA_RENDERER")
+        if wish == "gpu" { s.painter = .Graphics } else if wish == "software" { s.painter = .Software }
+        if s.notes.is_empty() {
+            let state = strata.sys.env("XDG_STATE_HOME")
+            if state.is_empty() && !strata.sys.env("HOME").is_empty() { state = "${strata.sys.env("HOME")}/.local/state" }
+            if !state.is_empty() { s.notes = "$state/strata/renderer" }
+        }
         d.keys = Keyboard.new(locale())
         d.home = strata.sys.env("HOME")
         let theme = strata.sys.env("XCURSOR_THEME")
@@ -269,28 +285,105 @@ pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
     s.wl[0].set_typing(n, std.mem.replace(mut s.ui.win.typing, .None))
     let (kinds, action) = std.mem.replace(mut s.ui.win.takes, .None) ?? ([], .None)
     s.wl[0].accept(n, kinds, action)
-    s.choose_painter(n)
+    s.choose_painter(now, false)
     let from = (std.perf.now_ns() / 1000).to_i64()
     let shown = s.wl[0].present(n, mut s.ui.c, strata.ui.wayland.Showing { w: s.panes[i].w, h: s.panes[i].h, clear: s.ui.look.clear, blur: s.ui.look.frosted, now })
     s.cost = (std.perf.now_ns() / 1000).to_i64() - from
     if shown {
         s.panes[i].waits = true
+        let whole = s.ui.c.painted == (s.ui.c.w * s.ui.c.h).to_u64()
+        if whole && s.cost > 0 { s.paints = s.ui.c.painted.to_f64() / s.cost.to_f64() }
         s.slow = if s.cost > 9000 { s.slow + 1 } else if s.slow > 0 && s.cost < 4000 { s.slow - 1 } else { s.slow }
     }
     s.panes[i].since = now
+    if s.wl[0].failed { s.wl[0].failed = false; s.error = s.wl[0].error.clone(); s.note("bad") } else { s.choose_painter(now, true) }
     if std.mem.replace(mut s.drag, .None) is .Some((window, g)) { s.start_drag(window, move g) }
     s.wl[0].flush()
 }
 
 /// The driver of a graphics processor takes more memory than all of this program, so the software
-/// draws unless it proves too slow for a steady movement.
-priv fn Shell.choose_painter(mut s: Shell, window: u32) needs { Kit, strata.ui.gpu.Gl } {
-    if s.tried || s.painter == .Software || s.painter == .Auto && s.slow < 6 { return }
+/// draws, unless it is too slow for that: which is found out with the first picture, not when
+/// something moves and stutters. `shown` says whether the picture is out.
+priv fn Shell.choose_painter(mut s: Shell, now: i64, shown: bool) needs { Kit, strata.ui.gpu.Gl } {
+    if !s.ui.c.effects.is_empty() { s.effect_at = now }
+    if s.lent && shown && now > s.effect_at + 3000 {
+        // The effect is over, and the software fast enough for the rest.
+        s.lent = false
+        s.tried = false
+        s.wl[0].leave_gpu()
+        s.wake_all()
+    }
+    if s.tried || s.painter == .Software { return }
+    let forced = s.painter == .Graphics
+    let effect = !s.ui.c.effects.is_empty()
+    if !forced && !effect && (!shown || !s.too_slow()) { return }
     s.tried = true
-    let why = s.wl[0].use_gpu()
-    if !why.is_empty() { s.error = why }
-    for p in s.panes { s.wl[0].repaint(p.number) }
+    let device = s.wl[0].gpu_device()
+    let (known, state) = s.noted()
+    if device.is_empty() { s.error = s.wl[0].error.clone(); return }
+    // It failed, or took the program down with it.
+    if !forced && known == device && (state == "bad" || state == "trying") { s.error = "the graphics processor failed the last time"; return }
+    s.note("trying")
+    let (w, h) = (s.ui.c.w, s.ui.c.h)
+    let why = s.wl[0].use_gpu(w, h)
+    s.note(if why.is_empty() { "good" } else { "bad" })
+    s.error = why
+    if s.error.is_empty() { s.lent = effect && !forced && !s.too_slow(); if shown { s.wake_all() } }
 }
+
+/// How long something scrolled may take in a window, in microseconds, so that the compositor has
+/// time left to show it.
+priv const ENOUGH: f64 = 7000.0
+
+/// Whether the software would keep a scrolling window waiting: from what the first picture took,
+/// and how fast memory is moved here; or from what pictures did take.
+priv fn Shell.too_slow(mut s: Shell) -> bool needs { Kit } {
+    if s.slow >= 4 { return true }
+    let pixels = s.ui.c.w * s.ui.c.h
+    if pixels == s.looked || s.paints <= 0.0 { return false }
+    s.looked = pixels
+    if s.moves <= 0.0 { s.moves = memory_speed() }
+    pixels.to_f64() * 4.0 * 0.85 / s.moves + pixels.to_f64() * 0.1 / s.paints + 1000.0 > ENOUGH
+}
+
+/// Bytes a microsecond, the best of three.
+priv fn memory_speed() -> f64 needs { Kit } {
+    let half: u64 = 1 << 20
+    let at = strata.sys.map_pages(half * 2)
+    if at == 0 { return 1000.0 }
+    let best: f64 = 1.0
+    for n in 0..4 {
+        let from = std.perf.now_ns()
+        strata.sys.Sys.memmove(at + half, at, half)
+        // The first time it is the kernel that is measured.
+        if n > 0 { best = std.num.max(best, half.to_f64() * 1000.0 / std.num.max(std.perf.now_ns() - from, 1).to_f64()) }
+    }
+    let _ = strata.sys.Sys.munmap(at, half * 2)
+    best
+}
+
+/// The device of the last time, and how it went.
+priv fn Shell.noted(s: Shell) -> (str, str) needs { Kit } {
+    let b = std.bytes.Bytes.new()
+    if s.notes.is_empty() || !strata.sys.read_path(s.notes, mut b) { return ("", "") }
+    let words: Vec<str> = []
+    for w in std.text.from_utf8_lossy(b.view_of()).split_whitespace() { words.push(w.clone()) }
+    if words.len() < 2 { return ("", "") }
+    (words[0].clone(), words[1].clone())
+}
+priv fn Shell.note(mut s: Shell, how: str) needs { Kit } {
+    let device = s.wl[0].gpu_device()
+    if s.notes.is_empty() || device.is_empty() { return }
+    let end = s.notes.rfind("/") ?? 0
+    let _ = strata.sys.Sys.mkdirat(strata.sys.AT_FDCWD, "${s.notes[0..end]}\0", 0o700) catch { std.os.Errno { .. } => 0i32 }
+    let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, "${s.notes}\0", strata.sys.O_WRONLY | strata.sys.O_CREAT | strata.sys.O_TRUNC | strata.sys.O_CLOEXEC, 0o600) catch { std.os.Errno { .. } => return }
+    let _ = strata.sys.put(fd, "$device $how\n")
+    // It must be on the disk when the driver takes the machine down.
+    if how == "trying" { let _ = strata.sys.Sys.fsync(fd) catch { std.os.Errno { .. } => 0i32 } }
+    let _ = strata.sys.Sys.close(fd)
+}
+/// How long the screen shows each picture, in microseconds; 0 if it does not say.
+pub fn Shell.period(s: Shell) -> i64 { if s.wl.is_empty() || s.wl[0].refresh <= 0 { 0 } else { 1_000_000_000 / s.wl[0].refresh.to_i64() } }
 /// What draws the windows, if not the software.
 pub fn Shell.renderer(s: Shell) -> str { if s.wl.is_empty() { "" } else { s.wl[0].renderer() } }
 
