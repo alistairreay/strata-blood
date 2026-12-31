@@ -1,0 +1,283 @@
+/// Choosing an emoji: a field to search in, the emoji by groups, and those that were used last.
+/// data/emoji.tsv has them, with English names and words; it is read when this is opened.
+namespace strata.view.ask
+
+priv struct Emoji {
+    text: str,
+    name: str,
+    /// To search in: the name and the other words, simplified as `fold_search` does.
+    folded_name: Vec<u8>,
+    folded_words: Vec<u8>,
+    group: u64,
+}
+/// The groups in their order, with what stands on their tabs.
+const EMOJI_GROUPS: [(str, str); 9] = [
+    ("Smileys & Emotion", "😀"), ("People & Body", "👋"), ("Animals & Nature", "🐻"), ("Food & Drink", "🍔"), ("Travel & Places", "✈️"),
+    ("Activities", "⚽"), ("Objects", "💡"), ("Symbols", "❤️"), ("Flags", "🏁"),
+]
+/// Newer ones are in few fonts yet.
+priv const NEWEST: f64 = 15.1
+/// How many are remembered of those that were used last.
+const RECENT: u64 = 21
+
+struct Picker {
+    all: Vec<Emoji>,
+    /// The ones that were used last, by their places in `all`.
+    recent: Vec<u32> = [],
+    /// The tab: 0 is the recent ones, n the group n - 1.
+    tab: u64 = 0,
+    query: str = "",
+    /// What is shown, by places in `all`, and the one with the cursor.
+    shown: Vec<u32> = [],
+    at: u64 = 0,
+    /// The one that the item has.
+    current: Option<u32> = .None,
+}
+
+fn read_emoji(text: str) -> Vec<Emoji> {
+    let out: Vec<Emoji> = []
+    let group: Option<u64> = .None
+    for line in std.text.lines(text) {
+        // "# " begins a remark; the keycap of # is an emoji.
+        if line.is_empty() || line.starts_with("# ") { continue }
+        if line.starts_with("@") {
+            group = .None
+            for i in 0..EMOJI_GROUPS.len() { if EMOJI_GROUPS[i].0 == line[1..] { group = .Some(i) } }
+            continue
+        }
+        let .Some(g) = group else { continue }
+        let f: Vec<str> = line.split("\t")
+        if f.len() < 3 || (std.num.parse_f64(f[1]) catch { _ => 99.0 }) > NEWEST + 0.001 { continue }
+        let words: str = if f.len() > 3 { f[3].clone() } else { "" }
+        out.push(Emoji { text: f[0].clone(), name: f[2].clone(), folded_name: strata.fs.fold_search(f[2]), folded_words: strata.fs.fold_search(words), group: g })
+    }
+    out
+}
+
+/// Two ways to write the same one: with the mark that asks for colours, and without.
+priv fn is_same(a: str, b: str) -> bool { a == b || without_mark(a) == without_mark(b) }
+priv fn without_mark(s: str) -> str { if s.ends_with("\u{fe0f}") { s[0..s.len() - 3].clone() } else { s.clone() } }
+priv fn Picker.find(p: Picker, text: str) -> Option<u32> {
+    for i in 0..p.all.len() { if p.all[i].text == text { return .Some(i.to_u32()) } }
+    for i in 0..p.all.len() { if is_same(p.all[i].text, text) { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn Picker.new(move all: Vec<Emoji>, recent: Vec<str>, current: str) -> Picker {
+    let p = Picker { all }
+    for r in recent { if p.find(r) is .Some(i) { p.recent.push(i) } }
+    if !current.is_empty() { p.current = p.find(current) }
+    p.show_tab(if p.recent.is_empty() { 1 } else { 0 })
+    p
+}
+/// The first tab is only there when it has something.
+priv fn Picker.first_tab(p: Picker) -> u64 { if p.recent.is_empty() { 1 } else { 0 } }
+fn Picker.show_tab(mut p: Picker, tab: u64) {
+    p.tab = tab
+    p.query = ""
+    p.gather()
+}
+/// The next tab, or the one before, around the ends.
+fn Picker.turn(mut p: Picker, back: bool) {
+    let first = p.first_tab()
+    let last = EMOJI_GROUPS.len()
+    p.show_tab(if back { if p.tab <= first { last } else { p.tab - 1 } } else if p.tab >= last { first } else { p.tab + 1 })
+}
+/// Collects what is shown: a tab, or what the query finds in all of them.
+fn Picker.gather(mut p: Picker) {
+    p.shown = []
+    p.at = 0
+    let words = words_in(strata.fs.fold_search(p.query))
+    if words.is_empty() {
+        if p.tab == 0 { p.shown = p.recent.clone() }
+        else { for i in 0..p.all.len() { if p.all[i].group + 1 == p.tab { p.shown.push(i.to_u32()) } } }
+        if p.current is .Some(c) { for i in 0..p.shown.len() { if p.shown[i] == c { p.at = i } } }
+        return
+    }
+    for i in 0..p.all.len() { if p.all[i].matches(words) { p.shown.push(i.to_u32()) } }
+}
+fn Picker.is_searching(p: Picker) -> bool { !words_in(strata.fs.fold_search(p.query)).is_empty() }
+
+/// Letters and digits; everything else is between words.
+priv fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 0x80 }
+priv fn words_in(d: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < d.len() {
+        if !is_letter(d[i]) { i += 1; continue }
+        let from = i
+        while i < d.len() && is_letter(d[i]) { i += 1 }
+        out.push(d[from..i].to_vec())
+    }
+    out
+}
+/// Every word begins one of the name, or every one begins one of the other words.
+priv fn Emoji.matches(e: Emoji, words: Vec<Vec<u8>>) -> bool {
+    words.all(|w| has_start(e.folded_name, w, false)) || words.all(|w| has_start(e.folded_words, w, true))
+}
+/// `listed` are whole entries between bars, which only match from their beginnings.
+priv fn has_start(d: [u8], w: [u8], listed: bool) -> bool {
+    let i: u64 = 0
+    while i + w.len() <= d.len() {
+        let begins = i == 0 || if listed { d[i - 1] == '|' } else { !is_letter(d[i - 1]) }
+        if begins && strata.sys.parse.same(d[i..i + w.len()], w) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Puts one in front of those that were used last.
+fn remember_emoji(mut recent: Vec<str>, text: str) {
+    recent.retain { r => r != text }
+    recent.insert(0, text.clone()) catch { std.NotFound { .. } => () }
+    recent.truncate(RECENT)
+}
+
+// ---- how it looks
+
+priv const COLUMNS: u64 = 8
+priv const ROWS: f64 = 6.0
+priv const WIDEST: f64 = 320.0
+
+/// The measures of a cell: its tile, and that with the room around it.
+priv fn cells(l: strata.ui.Look) -> (f64, f64) { let tile = l.icon_lg + 2.0 * l.md + 2.0; (tile, tile + l.sm) }
+
+/// The panel below the button `id` that was opened there. Answers the one that was chosen.
+fn show_emoji(mut ui: strata.ui.Ui, id: strata.ui.Id, mut p: Picker, fresh: bool) -> Option<str> needs { strata.ui.Kit } {
+    let l = ui.look
+    let (tile, cell) = cells(l)
+    let columns = std.num.clamp(((WIDEST - 2.0 * l.lg - 2.0 * l.xxs) / cell).floor().to_u64(), 1, COLUMNS)
+    let wide = columns.to_f64() * cell + 2.0 * l.xxs
+    let .Some(q) = ui.popover(id, wide + 2.0 * l.lg + 2.0, false, l.lg) else { return .None }
+    let out: Option<str> = .None
+    let field = id.with("field")
+    let grid = id.with("grid")
+    if ui.key("Ctrl+N") { p.turn(false); ui.scroll_to(grid, 0.0, 0.0) } else if ui.key("Ctrl+P") { p.turn(true); ui.scroll_to(grid, 0.0, 0.0) }
+
+    // The keys of the field and the grid come before those two look at them.
+    let down = ui.own_key(field, "Down")
+    if ui.own_key(field, "Enter") && p.at < p.shown.len() { out = .Some(p.all[p.shown[p.at].to_u64()].text.clone()) }
+    if down && !p.shown.is_empty() { ui.focus(grid, true) }
+    let typed = search_field(mut ui, field, q.body.cut_top(l.control, l.sm), mut p.query)
+    if fresh { ui.focus(field) }
+    if typed { p.gather(); ui.scroll_to(grid, 0.0, 0.0) }
+
+    let b = q.body.cut_top(ROWS * cell, l.sm)
+    let n = p.shown.len()
+    let lines = (n + columns - 1) / columns
+    if ui.focusable(grid, false) && n > 0 {
+        let page = columns * (ROWS.to_u64() - 1)
+        let to = p.at
+        if ui.own_key(grid, "Left") { to = p.at.saturating_sub(1) }
+        else if ui.own_key(grid, "Right") { to = p.at + 1 }
+        else if ui.own_key(grid, "Up") { if p.at >= columns { to = p.at - columns } }
+        else if ui.own_key(grid, "Down") { if p.at / columns + 1 < lines { to = p.at + columns } }
+        else if ui.own_key(grid, "Home") { to = 0 }
+        else if ui.own_key(grid, "End") { to = n - 1 }
+        else if ui.own_key(grid, "PageUp") { to = p.at.saturating_sub(page) }
+        else if ui.own_key(grid, "PageDown") { to = p.at + page }
+        else if ui.own_key(grid, "Enter|Space") { out = .Some(p.all[p.shown[p.at].to_u64()].text.clone()) }
+        if to != p.at { p.at = std.num.min(to, n - 1); ui.reveal_row(grid, p.at / columns, cell) }
+    }
+    let searching = p.is_searching()
+    ui.say(grid, .List, strata.words.t(if searching { "Search results" } else { "Emoji" }), b, 0, if p.at < n { p.all[p.shown[p.at].to_u64()].name.clone() } else { "" })
+    let r = ui.list(grid, b, lines, cell, 0.0, .Plain)
+    for row in r.first..r.end {
+        let line = r.row(row).trim(left: l.xxs)
+        for c in 0..columns {
+            let i = row * columns + c
+            if i >= n { break }
+            let one = p.shown[i]
+            let place = strata.ui.box(line.x + c.to_f64() * cell, line.y, cell, cell).center(tile, tile)
+            let own = grid.at(one.to_u64())
+            let t = ui.area(own, place)
+            ui.say(own, .Button, p.all[one.to_u64()].name, place, if p.current is .Some(k) && k == one { strata.ui.SELECTED } else { 0 })
+            let is_current = p.current is .Some(k) && k == one
+            if is_current { ui.fill(place, strata.ui.color.fade(l.text_accent, 0.2), l.radius_md) }
+            if t.hovered { ui.fill(place, l.hover, l.radius_md) }
+            if ui.ring(grid) && i == p.at { ui.frame(place, l.border_focus, l.radius_md, 2.0) } else if is_current { ui.frame(place, l.text_accent, l.radius_md) }
+            draw_emoji(mut ui, place, p.all[one.to_u64()].text, l.icon_lg + l.xs)
+            if t.clicked { p.at = i; out = .Some(p.all[one.to_u64()].text.clone()) }
+        }
+    }
+    ui.list_end(r)
+    if n == 0 && searching {
+        let _ = ui.label(b, strata.words.t("No results"), l.ui.in_color(l.text_muted), .Center)
+        ui.say(id.with("none"), .Label, strata.words.t("No results"), b)
+    } else if searching { ui.say(id.with("found"), .Label, strata.words.count("results", n), strata.ui.box(b.x, b.y, 0.0, 0.0)) }
+
+    // Which one the cursor is on, in words.
+    let line = q.body.cut_top(tile, l.sm)
+    if p.at < n {
+        let one = p.shown[p.at].to_u64()
+        draw_emoji(mut ui, line.cut_left(l.icon_lg + l.xs, l.sm), p.all[one].text, l.icon_lg + l.xs)
+        let _ = ui.label(line, p.all[one].name, l.ui)
+    }
+    tabs(mut ui, id.with("tabs"), q.body.cut_top(tile + 1.0, 0.0), mut p, grid)
+    ui.popover_end(move q)
+    if out is .Some(_) { ui.close(id); ui.again() }
+    out
+}
+
+/// Answers whether the text is another one.
+priv fn search_field(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, mut query: str) -> bool needs { strata.ui.Kit } {
+    let l = ui.look
+    let focused = ui.has_focus(id)
+    ui.fill(b, l.bg_base, l.radius_md)
+    ui.frame(b, if focused { l.border_focus } else { l.border_base }, l.radius_md)
+    let inner = b.trim(left: l.sm, right: l.sm)
+    ui.icon(inner.cut_left(l.icon_sm, l.xs), "search", l.icon_muted, l.icon_sm)
+    let cleared = false
+    if !query.is_empty() {
+        let shut = inner.cut_right(l.icon_md + l.xs, l.xs)
+        let own = id.with("clear")
+        // The keyboard stays in the field.
+        let t = ui.area(own, shut)
+        ui.say(own, .Button, strata.words.t("Clear search"), shut)
+        ui.icon(shut, "x", if t.hovered { l.text_base } else { l.icon_muted }, l.icon_sm)
+        if t.clicked { cleared = true; ui.focus(id) }
+    }
+    let name = strata.words.t("Search")
+    let e = ui.field(id, inner, mut query, name, hint: name.clone(), style: .Some(l.ui), pad: 0.0)
+    if cleared { query = "" }
+    e.changed || cleared
+}
+
+/// One picture for each group, over a line; the one that is shown is underlined.
+priv fn tabs(mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, mut p: Picker, grid: strata.ui.Id) needs { strata.ui.Kit } {
+    let l = ui.look
+    let first = p.first_tab()
+    let count = EMOJI_GROUPS.len() + 1 - first
+    let to = p.tab
+    let hit = false
+    let on = !p.is_searching()
+    // One stop for Tab; the arrows go from one to the next and show it.
+    if ui.focusable(id, false) {
+        if ui.own_key(id, "Left") { if p.tab > first { to = p.tab - 1 } } else if ui.own_key(id, "Right") { if p.tab < EMOJI_GROUPS.len() { to = p.tab + 1 } }
+        else if ui.own_key(id, "Home") { to = first } else if ui.own_key(id, "End") { to = EMOJI_GROUPS.len() }
+    }
+    ui.fill(strata.ui.box(b.x, b.y, b.w, 1.0), strata.ui.color.fade(l.border_base, 0.35))
+    let w = b.w / count.to_f64()
+    for i in 0..count {
+        let tab = first + i
+        let place = strata.ui.box(b.x + i.to_f64() * w, b.y + 1.0, w, b.h - 1.0)
+        let name = strata.words.t(if tab == 0 { "Recently used" } else { EMOJI_GROUPS[tab - 1].0 })
+        let own = id.at(tab)
+        let t = ui.area(own, place)
+        ui.tip(own, place, name)
+        let shown = on && tab == p.tab
+        ui.say(own, .Tab, name, place, if shown { strata.ui.SELECTED } else { 0 })
+        if t.hovered { ui.fill(place, l.hover, l.radius_sm) }
+        if tab == 0 { ui.icon(place, "clock", l.icon_accent, l.icon_lg) } else { draw_emoji(mut ui, place, EMOJI_GROUPS[tab - 1].1, l.icon_lg) }
+        if shown { ui.fill(strata.ui.box(place.x, place.bottom() - 2.0, place.w, 2.0), l.text_accent) }
+        if ui.ring(id) && tab == p.tab { ui.frame(place, l.text_accent, l.radius_sm, 2.0) }
+        if t.clicked { to = tab; hit = true }
+    }
+    if to != p.tab || hit && !on { p.show_tab(to); ui.scroll_to(grid, 0.0, 0.0); ui.again() }
+}
+priv fn draw_emoji(mut ui: strata.ui.Ui, b: strata.ui.Box, text: str, size: f64) needs { strata.ui.Kit } {
+    let st = ui.look.ui
+    st.size = size
+    st.line = size
+    let _ = ui.label(b, text, st, .Center)
+}
