@@ -96,3 +96,189 @@ test "a clip by hand" {
         helper.stop()
     } }
 }
+
+/// Plays a file and says in short what happened: how large the pictures are and how many came, where it stood at the end and why.
+priv fn seen_through(mut helper: strata.preview.Previews, path: str, whole: bool = true) -> str needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let begun = strata.sys.now_ms()
+    let p = Player.open(Wish { path: std.bytes.of_str(path), w: 640, h: 360, plays: true }, begun)
+    let size = "no picture"
+    let frames: u32 = 0
+    while strata.sys.now_ms() < begun + 15000 && p.state() != .Ended {
+        let _ = step(mut p, mut helper, 200)
+        if p.picture() is .Some(f) { size = "${f.w}x${f.h}"; frames += 1; assert f.words.len() == f.w.to_u64() * f.h.to_u64() }
+        if p.trouble.is_some() { break }
+    }
+    let took = strata.sys.now_ms() - begun
+    let at = p.position(strata.sys.now_ms())
+    let out = "$size $frames, ${(at + 50_000) / 100_000}, ${if p.state() == .Ended { "ended" } else { why(p) }}"
+    // It takes as long as it is, and a little to begin.
+    if p.state() == .Ended { assert !whole || (took >= at / 1000 - 50 && took < at / 1000 + 4000) }
+    p.close(mut helper)
+    out
+}
+
+test "all kinds of files" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let .Some(helper) = helped() else { return }
+        let own = place_for_clips()
+        if !clip(own, "a.mp4", "-f lavfi -i testsrc2=s=640x360:r=30:d=1.5 -f lavfi -i sine=d=1.5 -c:v libx264 -preset ultrafast -c:a aac") { helper.stop(); return }
+        let kinds: [(str, str, str); 16] = [
+            ("a.mp4", "", "640x360 45, 15, ended"),
+            ("only-video.webm", "-f lavfi -i testsrc2=s=320x200:r=25:d=1 -c:v libvpx -deadline realtime", "320x200 25, 10, ended"),
+            ("only-sound.ogg", "-f lavfi -i sine=d=1.2 -c:a libvorbis", "no picture 0, 12, ended"),
+            ("short-sound.mkv", "-f lavfi -i testsrc2=s=160x90:r=30:d=2 -f lavfi -i sine=d=0.6 -c:v libx264 -preset ultrafast -c:a aac", "160x90 61, 20, ended"),
+            ("short-video.mkv", "-f lavfi -i testsrc2=s=160x90:r=30:d=0.5 -f lavfi -i sine=d=1.5 -c:v libx264 -preset ultrafast -c:a aac", "160x90 16, 15, ended"),
+            ("turned.mp4", "-display_rotation 90 -i $own/a.mp4 -c copy", "202x360 45, 15, ended"),
+            ("odd.mkv", "-f lavfi -i testsrc2=s=321x181:r=30:d=0.5,format=yuv444p -c:v ffv1", "321x181 15, 5, ended"),
+            ("wide.mkv", "-f lavfi -i testsrc2=s=360x288:r=25:d=0.6,setsar=16/15 -c:v mpeg4", "384x288 15, 6, ended"),
+            ("fast.mp4", "-f lavfi -i testsrc2=s=320x180:r=120:d=1 -c:v libx264 -preset ultrafast", "320x180 60, 10, ended"),
+            ("hdr.mkv", "-f lavfi -i testsrc2=s=320x180:r=30:d=0.5,format=yuv420p10le -c:v ffv1 -color_trc smpte2084 -color_primaries bt2020 -colorspace bt2020nc", "320x180 15, 5, ended"),
+            ("no-length.webm", "-f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libvpx -deadline realtime -live 1", "320x180 30, 10, ended"),
+            ("bare.h264", "-i $own/a.mp4 -c copy -an -f h264", "640x360 45, 15, ended"),
+            ("one.mp4", "-f lavfi -i testsrc2=s=320x180:r=30 -frames:v 1 -c:v libx264", "320x180 1, 0, ended"),
+            ("clear.webm", "-f lavfi -i color=red@0.5:s=64x64:r=10:d=0.5,format=yuva420p -c:v libvpx -auto-alt-ref 0", "64x64 5, 5, ended"),
+            ("text.mp4", "", "no picture 0, 0, no decoder"),
+            ("cut.mp4", "", "no picture 0, 0, no decoder"),
+        ]
+        assert strata.sys.replace_file("$own/text.mp4", b"This is no video at all, whatever it calls itself.")
+        assert strata.sys.replace_file("$own/cut.mp4", b"\0\0\0 ftypisom\0\0\x02\0isomiso2avc1mp41\0\0\0\x08free\0\0\xff\xff")
+        let wrong: Vec<str> = []
+        for (name, how, what) in kinds {
+            if !how.is_empty() { assert clip(own, name, how) }
+            let got = seen_through(mut helper, "$own/$name")
+            if got != what { wrong.push("$name: $got, not $what"); tell("$name: $got, not $what") }
+        }
+        assert wrong.is_empty()
+        helper.stop()
+        clear(own)
+    } }
+}
+
+/// Goes on until `p` is in a state, or for some seconds. How many pictures came.
+priv fn until_it(mut p: Player, mut helper: strata.preview.Previews, state: State, most: i64 = 8000) -> u32 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let until = strata.sys.now_ms() + most
+    let n: u32 = 0
+    while strata.sys.now_ms() < until && p.state() != state && !p.is_broken() {
+        let _ = step(mut p, mut helper, 100)
+        if p.picture() is .Some(_) { n += 1 }
+    }
+    n
+}
+priv fn for_ms(mut p: Player, mut helper: strata.preview.Previews, ms: i64) -> u32 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let until = strata.sys.now_ms() + ms
+    let n: u32 = 0
+    while strata.sys.now_ms() < until { let _ = step(mut p, mut helper, until - strata.sys.now_ms()); if p.picture() is .Some(_) { n += 1 } }
+    n
+}
+priv fn Player.is_broken(p: Player) -> bool { p.trouble.is_some() }
+
+test "it is told to stop, to go on, and to go elsewhere" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let .Some(helper) = helped() else { return }
+        let own = place_for_clips()
+        // Its brightness is its place: 10 more for each second.
+        if !clip(own, "a.mp4", "-f lavfi -i color=black:s=64x64:r=30:d=20,format=gray,geq=lum='10*floor(T)' -f lavfi -i sine=d=20 -c:v libx264 -preset ultrafast -g 90 -pix_fmt yuvj420p -c:a aac") { helper.stop(); return }
+        let p = Player.open(Wish { path: std.bytes.of_str("$own/a.mp4"), w: 64, h: 64, start: .Percent(50) }, strata.sys.now_ms())
+        // Paused at first, with one picture, from the middle.
+        assert until_it(mut p, mut helper, .Paused) == 1
+        assert p.position(strata.sys.now_ms()) == 10_000_000 && !p.plays() && p.length() == 20_000_000
+        assert for_ms(mut p, mut helper, 300) == 0
+        // It goes on from there.
+        p.play(strata.sys.now_ms())
+        let n = for_ms(mut p, mut helper, 1000)
+        let at = p.position(strata.sys.now_ms())
+        assert n > 20 && n < 32 && at > 10_600_000 && at < 11_050_000
+        // It stands still, exactly where it was heard last, and costs nothing.
+        p.pause(strata.sys.now_ms())
+        let at = p.position(strata.sys.now_ms())
+        assert for_ms(mut p, mut helper, 400) == 0
+        assert p.position(strata.sys.now_ms()) == at && p.state() == .Paused
+        // Many places in a row become few: the last one is what counts.
+        for i in 0..20i64 { p.seek(i * 1_000_000 + 500_000, strata.sys.now_ms()); let _ = for_ms(mut p, mut helper, 10); assert p.state() == .Seeking }
+        let level: i64 = -1
+        let turns = p.turn
+        let until = strata.sys.now_ms() + 5000
+        while p.state() == .Seeking && strata.sys.now_ms() < until { let _ = step(mut p, mut helper, 100); if p.picture() is .Some(f) { level = (f.words[100] & 255).to_i64() } }
+        assert turns < 10 && p.state() == .Paused && p.position(strata.sys.now_ms()) == 19_500_000
+        assert (level - 190).abs() < 8
+        // To its end, and from its beginning again.
+        p.play(strata.sys.now_ms())
+        let _ = until_it(mut p, mut helper, .Ended)
+        assert p.state() == .Ended && !p.plays() && p.position(strata.sys.now_ms()) == 20_000_000 && p.fds().is_empty() && helper.players == 0
+        p.play(strata.sys.now_ms())
+        let _ = until_it(mut p, mut helper, .Playing)
+        assert for_ms(mut p, mut helper, 500) > 5
+        let at = p.position(strata.sys.now_ms())
+        assert at > 200_000 && at < 700_000
+        // Nobody sees it.
+        p.hide(true, strata.sys.now_ms())
+        let _ = for_ms(mut p, mut helper, 100)
+        assert p.fds().is_empty() && helper.players == 0 && p.due() == std.i64.MAX
+        p.hide(false, strata.sys.now_ms())
+        let _ = until_it(mut p, mut helper, .Playing)
+        assert p.state() == .Playing && p.position(strata.sys.now_ms()) >= at
+        p.close(mut helper)
+        helper.stop()
+        clear(own)
+    } }
+}
+
+test "files that break off, grow, or are taken away, and too many at once" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads.Live } {
+        let .Some(helper) = helped() else { return }
+        let own = place_for_clips()
+        if !clip(own, "a.mkv", "-f lavfi -i testsrc2=s=320x180:r=30:d=4 -f lavfi -i sine=d=4 -c:v libx264 -preset ultrafast -g 15 -c:a aac") { helper.stop(); return }
+        let whole = std.bytes.Bytes.new()
+        assert strata.sys.read_path("$own/a.mkv", mut whole)
+        // The second half is missing: it stops there, or a little later.
+        let half = whole.len() / 2
+        assert strata.sys.replace_file("$own/half.mkv", whole.view_of()[0..half])
+        let got = seen_through(mut helper, "$own/half.mkv", false)
+        tell("half: $got")
+        assert got.ends_with("ended")
+        // A hole in the middle: on it goes.
+        let holed = whole.view_of().to_vec()
+        for i in half..half + 20_000 { holed[i] = 0 }
+        assert strata.sys.replace_file("$own/hole.mkv", holed)
+        let got = seen_through(mut helper, "$own/hole.mkv", false)
+        tell("hole: $got")
+        assert got.ends_with("ended")
+        // Something is written behind it while it plays.
+        let begun = strata.sys.now_ms()
+        let wish = Wish { path: std.bytes.of_str("$own/half.mkv"), w: 64, h: 64, plays: true }
+        let p = Player.open(wish, begun)
+        let _ = until_it(mut p, mut helper, .Playing)
+        assert strata.sys.replace_file("$own/half.mkv", whole.view_of())
+        let _ = until_it(mut p, mut helper, .Ended)
+        tell("grown: ${p.position(strata.sys.now_ms())} ${why(p)}")
+        assert p.state() == .Ended
+        p.close(mut helper)
+        // An operation wants the file: it lets go, and goes on where it was once that is over.
+        let p = Player.open(Wish { path: std.bytes.of_str("$own/a.mkv"), w: 64, h: 64, plays: true }, strata.sys.now_ms())
+        let _ = until_it(mut p, mut helper, .Playing)
+        let _ = for_ms(mut p, mut helper, 700)
+        let fence = helper.activity.fence([std.bytes.of_str(own)])
+        let _ = for_ms(mut p, mut helper, 300)
+        assert p.trouble is .Some(.Changing) && p.fds().is_empty() && helper.activity.drained(fence)
+        helper.activity.lift(fence)
+        let _ = for_ms(mut p, mut helper, 1500)
+        let at = p.position(strata.sys.now_ms())
+        tell("changed: $at ${p.state()} ${why(p)}")
+        assert p.trouble is .None && p.state() == .Playing && at > 900_000 && at < 3_000_000
+        p.close(mut helper)
+        // Four at once; the fifth waits until one goes.
+        let all: Vec<Player> = []
+        for _ in 0..5 { all.push(Player.open(Wish { path: std.bytes.of_str("$own/a.mkv"), w: 64, h: 64, plays: true }, strata.sys.now_ms())) }
+        for i in 0..5u64 { let _ = until_it(mut all[i], mut helper, .Playing, 1500) }
+        assert all[4].trouble is .Some(.Busy) && all[3].state() == .Playing
+        all[0].close(mut helper)
+        let _ = until_it(mut all[4], mut helper, .Loading, 0)
+        let until = strata.sys.now_ms() + 3000
+        while all[4].state() != .Playing && strata.sys.now_ms() < until { let _ = step(mut all[4], mut helper, 100) }
+        assert all[4].state() == .Playing && all[4].trouble is .None
+        for i in 0..5u64 { all[i].close(mut helper) }
+        assert helper.players == 0
+        helper.stop()
+        clear(own)
+    } }
+}
