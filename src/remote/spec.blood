@@ -1,0 +1,207 @@
+/// GVfs names a mount by some key words and a path, its "mount spec". These are the ways between that and the
+/// URI that people and GIO use, the same as in GVfs's own module for GIO: two texts for one mount would
+/// start two mounts.
+namespace strata.remote
+
+struct Spec { kind: str = "", prefix: Vec<u8> = [], words: Vec<(str, str)> = [] }
+
+/// What GVfs can open: a line of its `ListMountableInfo`.
+struct Backend {
+    kind: str,
+    scheme: str,
+    aliases: Vec<str>,
+    port: u32,
+    /// Its hosts are names of the network, where capitals don't count.
+    inet: bool,
+}
+
+fn read_backends(d: [u8]) -> Vec<Backend> {
+    let out: Vec<Backend> = []
+    let at: u64 = 0
+    let end = strata.bus.items(d, mut at, '(')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let kind = strata.bus.text(d, mut at)
+        let scheme = strata.bus.text(d, mut at)
+        let aliases = strata.bus.texts(d, mut at)
+        let port = strata.bus.int(d, mut at)
+        out.push(Backend { kind, scheme, aliases, port: std.num.max(port, 0).to_u32(), inet: strata.bus.flag(d, mut at) })
+    }
+    out
+}
+
+fn read_spec(d: [u8], mut at: u64) -> Spec {
+    let s = Spec {}
+    strata.bus.pad(d, mut at, 8)
+    s.prefix = strata.bus.path_bytes(d, mut at)
+    let end = strata.bus.items(d, mut at, '(')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let raw = strata.bus.value(d, mut at).bytes()
+        if raw.len() > 0 && raw[raw.len() - 1] == 0 { raw.truncate(raw.len() - 1) }
+        let word = std.text.from_utf8_lossy(raw)
+        if key == "type" { s.kind = word } else { s.words.push((key, word)) }
+    }
+    s
+}
+
+/// As "(aya{sv})".
+fn Spec.write(s: Spec, mut o: strata.bus.Body) {
+    o.align(8)
+    o.bytes(s.prefix, true)
+    let list = o.open(8)
+    o.entry("type", "ay")
+    o.bytes(s.kind, true)
+    for w in s.words {
+        o.entry(w.0, "ay")
+        o.bytes(w.1, true)
+    }
+    o.close(list)
+}
+
+fn Spec.word(s: Spec, key: str) -> str {
+    for w in s.words { if w.0 == key { return w.1.clone() } }
+    ""
+}
+priv fn Spec.put(mut s: Spec, key: str, word: str) { if !word.is_empty() { s.words.push((key.clone(), word.clone())) } }
+
+/// SMB doesn't tell capitals from small letters.
+priv fn smb_name(s: str) -> str { std.text.lower(s) }
+
+/// The mount that a location belongs to; its path is `prefix`. `.None` for what isn't a URI with a host where one is
+/// needed.
+fn Spec.of(l: strata.fs.Location, backends: [Backend]) -> Option<Spec> {
+    let .Some(u) = strata.fs.Uri.parse(l.uri_text()) else { return .None }
+    let path = strata.fs.unescape(u.path) ?? []
+    if path.is_empty() { path.push('/') }
+    let host = std.text.from_utf8_lossy(strata.fs.unescape(u.host) ?? [])
+    let user = u.user.clone() ?? ""
+    if u.params is .Some(p) { user = "$user;$p" }
+    let s = Spec {}
+    if u.scheme == "smb" || u.scheme == "afp" {
+        let smb = u.scheme == "smb"
+        if host.is_empty() {
+            if !smb { return .None }
+            s.kind = "smb-network"
+            s.prefix = path
+            return .Some(s)
+        }
+        // /share/rest, however many slashes are between them.
+        let from: u64 = 0
+        while from < path.len() && path[from] == '/' { from += 1 }
+        let end = std.bytes.find_byte(path, from, path.len(), '/')
+        let share = std.text.from_utf8_lossy(path.view_range(from, end))
+        let rest = end
+        while rest < path.len() && path[rest] == '/' { rest += 1 }
+        s.prefix = [47]
+        let listed = rest == path.len() && share.starts_with("._")
+        if share.is_empty() || listed {
+            s.kind = if smb { "smb-server" } else { "afp-server" }
+            let name = if listed { share[2..share.len()].clone() } else { "" }
+            s.prefix.push_bytes(if smb { smb_name(name) } else { name })
+        } else {
+            s.kind = if smb { "smb-share" } else { "afp-volume" }
+            s.prefix.push_bytes(path.view_range(rest, path.len()))
+        }
+        s.put(if smb { "server" } else { "host" }, if smb { smb_name(host) } else { host })
+        if !share.is_empty() && !listed { s.put(if smb { "share" } else { "volume" }, if smb { smb_name(share) } else { share }) }
+        if smb && !u.port.is_empty() && u.port != "445" { s.put("port", u.port) }
+        let semicolon = std.bytes.find_byte(user, 0, user.len(), ';')
+        if smb && semicolon < user.len() {
+            s.put("domain", user[0..semicolon].clone())
+            user = user[semicolon + 1..user.len()].clone()
+        }
+        s.put("user", user)
+        return .Some(s)
+    }
+    s.prefix = path
+    if u.scheme == "dav" || u.scheme == "davs" {
+        let safe = u.scheme == "davs"
+        s.kind = "dav"
+        s.put("ssl", if safe { "true" } else { "false" })
+        s.put("host", host)
+        s.put("user", user)
+        if !u.port.is_empty() && u.port != (if safe { "443" } else { "80" }) { s.put("port", u.port) }
+        return .Some(s)
+    }
+    s.kind = u.scheme.clone()
+    let port = ""
+    for b in backends {
+        let is = b.scheme == u.scheme
+        for a in b.aliases { is = is || a == u.scheme }
+        if !is { continue }
+        s.kind = b.kind.clone()
+        if b.port != 0 { port = "${b.port}" }
+        if b.inet {
+            host = std.text.ascii_lower_str(host)
+            if host.starts_with("[") && host.ends_with("]") { host = host[1..host.len() - 1].clone() }
+        }
+        break
+    }
+    s.put("host", host)
+    s.put("user", user)
+    if !u.port.is_empty() && u.port != port { s.put("port", u.port) }
+    .Some(s)
+}
+
+/// Whether GVfs has a program for this scheme.
+fn supports(backends: [Backend], scheme: str) -> bool {
+    for b in backends {
+        if b.scheme == scheme { return true }
+        for a in b.aliases { if a == scheme { return true } }
+        // These name their mounts otherwise than by a scheme.
+        if (scheme == "smb" && b.kind.starts_with("smb-")) || (scheme == "afp" && b.kind.starts_with("afp-")) || ((scheme == "dav" || scheme == "davs") && b.kind == "dav") { return true }
+        if b.kind == scheme { return true }
+    }
+    false
+}
+
+priv fn put_escaped(mut out: std.bytes.Bytes, s: str, also: str) {
+    let plain: [u8] = also
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || std.bytes.find_byte("-._~!$$&'()*+,;=", 0, 15, b) < 15 || std.bytes.find_byte(plain, 0, plain.len(), b) < plain.len() { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// As GVfs writes it, so that it is the same text wherever a location of the mount comes from.
+fn Spec.uri(s: Spec, path: [u8]) -> str {
+    let scheme = s.kind.clone()
+    let host = s.word("host")
+    let user = s.word("user")
+    let before = "" // what stands before the path of the mount
+    let inside = path
+    if s.kind.starts_with("smb-") {
+        scheme = "smb"
+        host = s.word("server")
+        let domain = s.word("domain")
+        if !user.is_empty() && !domain.is_empty() { user = "$domain;$user" }
+        if s.kind == "smb-share" { before = "/${s.word("share")}" } else if s.kind == "smb-server" { user = "" }
+    } else if s.kind.starts_with("afp-") {
+        scheme = "afp"
+        if s.kind == "afp-volume" { before = "/${s.word("volume")}" }
+    } else if s.kind == "dav" && s.word("ssl") == "true" { scheme = "davs" } else if s.kind == "http" { return s.word("uri") }
+    // What a server lists isn't the share itself, which has the plain name.
+    if (s.kind == "smb-server" || s.kind == "afp-server") && path.len() > 1 { before = "/._"; inside = path[1..path.len()] }
+    let out = std.bytes.Bytes.new()
+    out.push_str(scheme)
+    out.push_str("://")
+    if !host.is_empty() {
+        if !user.is_empty() {
+            put_escaped(mut out, user, ":")
+            out.push_byte('@')
+        }
+        if host.contains(":") && !host.starts_with("[") { out.push_str("[$host]") } else { put_escaped(mut out, host, if host.starts_with("[") { "[]:" } else { "" }) }
+        let port = s.word("port")
+        if !port.is_empty() && port != "0" { out.push_str(":$port") }
+    }
+    let tail: Vec<u8> = []
+    strata.fs.escape_path(mut tail, before, false)
+    if before != "/._" && (inside.len() == 0 || inside[0] != '/') { tail.push('/') }
+    strata.fs.escape_path(mut tail, inside, false)
+    out.push_bytes(tail)
+    std.text.from_utf8_lossy(out.view_of())
+}

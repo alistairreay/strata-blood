@@ -1,0 +1,97 @@
+/// Connects locations of GVfs: servers, phones, cameras. GVfs is asked over the bus, and asks back for passwords
+/// and about keys and certificates through an object of ours. Reading what is there is the work of
+/// `Files`.
+namespace strata.remote
+
+/// Mounts what `at` is on and answers the number: `Opened` comes with `at`, or `Failed`, and between
+/// them the questions. The number is that of an earlier call if that is still at it. `with` is used
+/// once, for the first question.
+pub fn Devices.connect(mut d: Devices, at: strata.fs.Location, move with: Option<Credentials> = .None, open: bool = true) -> u32 needs { strata.sys.Sys } {
+    if !at.remote { return 0 }
+    let root = at.mount_root() ?? at.clone()
+    let row = Row { id: "at ${root.uri_text()}", name: at.display(), source: .Address }
+    for i in 0..d.ops.len() {
+        if d.ops[i].over || !(d.ops[i].kind is .Connect) || d.ops[i].row.id != row.id { continue }
+        d.ops[i].open = d.ops[i].open || open
+        return d.ops[i].id
+    }
+    d.connect_row(row, row.name, at, move with, open)
+}
+
+fn Devices.connect_row(mut d: Devices, row: Row, name: str, at: strata.fs.Location, move with: Option<Credentials>, open: bool) -> u32 needs { strata.sys.Sys } {
+    let i = d.begin(.Connect, row, name)
+    if i == d.ops.len() { return 0 }
+    let id = d.ops[i].id
+    d.ops[i].at = .Some(at.clone())
+    d.ops[i].open = open
+    d.ops[i].talk = Talk.new(false, question_kind(at), move with)
+    d.out.push(.Began { op: id, text: say("Connecting…") })
+    let endpoint = plaintext_endpoint(at)
+    let agreed = endpoint.is_empty()
+    for p in d.plain { agreed = agreed || p == endpoint }
+    if agreed { d.start_connecting(i) } else {
+        d.ops[i].step = .AskPlain
+        d.ask(i, plaintext_question(endpoint))
+    }
+    d.bus.flush()
+    id
+}
+
+/// Whether the names, passwords and files may be sent unencrypted.
+fn Devices.agreed(mut d: Devices, i: u64, yes: bool) {
+    let .Some(at) = d.ops[i].at else { return }
+    if !yes { d.finish(i); return }
+    d.plain.push(plaintext_endpoint(at))
+    d.start_connecting(i)
+}
+
+fn Devices.start_connecting(mut d: Devices, i: u64) {
+    // Asked each time: a backend may have been installed since.
+    d.ops[i].step = .Backends
+    d.ops[i].call = d.bus.call(GVFS, TRACKER_PATH, TRACKER, "ListMountableInfo", "", strata.bus.Body.new(), 0, strata.bus.USUAL_WAIT)
+}
+
+fn Devices.heard_backends(mut d: Devices, i: u64, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let .Some(at) = d.ops[i].at.clone() else { return }
+    if m.kind != strata.bus.ANSWER {
+        // Without GVfs nothing can be opened.
+        let f = Failure.of(m)
+        d.connected(i, .Some(if f.domain is .Io { f } else { Failure.new(NOT_SUPPORTED, "") }))
+        return
+    }
+    let backends = read_backends(m.body.view_of())
+    d.ops[i].has_backend = supports(backends, at.scheme())
+    let spec: Option<Spec> = if d.ops[i].has_backend { Spec.of(at, backends) } else { .None }
+    let .Some(s) = spec else { d.connected(i, .Some(Failure.new(NOT_SUPPORTED, ""))); return }
+    let o = strata.bus.Body.new()
+    s.write(mut o)
+    o.align(8)
+    o.text(d.bus.name)
+    o.text("$ASK_PATH/${d.ops[i].id}")
+    d.ops[i].step = .Working
+    // As long as people take to answer.
+    d.ops[i].call = d.bus.call(GVFS, TRACKER_PATH, TRACKER, "MountLocation", "(aya{sv})(so)", o, 0, 0)
+}
+
+fn Devices.connected(mut d: Devices, i: u64, f: Option<Failure>) needs { strata.sys.Sys } {
+    let .Some(at) = d.ops[i].at.clone() else { return }
+    let id = d.ops[i].id
+    let good = match f { .Some(e) => e.is_code(ALREADY_MOUNTED), .None => true }
+    if good {
+        let row = if d.ops[i].row.source is .Address { "" } else { d.ops[i].row.id.clone() }
+        d.out.push(.Opened { op: id, row, at, open: d.ops[i].open })
+        d.finish(i)
+        return
+    }
+    let .Some(e) = f else { return }
+    // Whoever refused a key or a certificate knows why it didn't work.
+    if d.ops[i].talk.declined { d.finish(i); return }
+    if !e.is_cancelled() && e.wants_sign_in(at) {
+        let s = d.ops[i].talk.ask_again(strata.sys.env("USER"), at)
+        d.ops[i].step = .Again
+        d.ask(i, .SignIn(s))
+        return
+    }
+    if e.mount_message(at, d.ops[i].has_backend) is .Some(text) { d.fail(i, say(d.ops[i].error_title()), text) }
+    d.finish(i)
+}

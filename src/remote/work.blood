@@ -1,8 +1,9 @@
 /// What people do with devices, step by step: mount, unlock, unmount, eject, switch off, lock,
-/// disconnect, format. Every step waits for one message, and nothing else waits for it.
+/// disconnect, format. Every step waits for one message, and nothing else waits for it. What connects
+/// locations is in `connect.blood`.
 namespace strata.remote
 
-enum Kind { Mount, Release, Lock, Disconnect, Format }
+enum Kind { Mount, Release, Lock, Disconnect, Format, Connect }
 
 enum Step {
     /// What the file system holds back is being written.
@@ -19,6 +20,8 @@ enum Step {
     SearchSaved, AskForget, Forget,
     // UDisks itself.
     Resolve, Backing, Clear, LockNow, FormatNow, UnmountNow,
+    // Connecting: may it go unencrypted, and what can GVfs open?
+    AskPlain, Backends,
 }
 
 struct Op {
@@ -59,6 +62,9 @@ struct Op {
     system: FileSystem = .Fat32,
     label: str = "",
     quick: bool = true,
+    /// What is being connected, and whether GVfs has a program for it.
+    at: Option<strata.fs.Location> = .None,
+    has_backend: bool = false,
     over: bool = false,
 }
 
@@ -73,7 +79,7 @@ priv const SECRETS: str = "org.freedesktop.secrets"
 /// The Secret Service answers from memory; without it there are no saved passwords.
 priv const SECRET_WAIT: i64 = 2000
 /// Where the questions of a busy share arrive.
-priv const ASK_PATH: str = "/io/github/lgse/Strata/ask"
+const ASK_PATH: str = "/io/github/lgse/Strata/ask"
 
 fn Op.waits_for_people(o: Op) -> bool { o.step is .SearchSaved || o.step is .AskForget || o.step is .Forget }
 
@@ -107,7 +113,7 @@ pub fn Devices.is_busy(d: Devices, row: Row) -> bool {
     false
 }
 
-priv fn Devices.begin(mut d: Devices, move kind: Kind, row: Row, name: str) -> u64 {
+fn Devices.begin(mut d: Devices, move kind: Kind, row: Row, name: str) -> u64 {
     if d.is_busy(row) { return d.ops.len() }
     let id = d.number()
     let encrypted = !(row.lock is .None)
@@ -129,9 +135,7 @@ pub fn Devices.mount(mut d: Devices, row: Row, name: str, open: bool, now: i64) 
         let v: view Volume = d.monitors.volumes[k]
         if !v.activation.is_empty() {
             let at = strata.fs.Location.from_text(v.activation)
-            let op = d.number()
-            d.out.push(.Connect { op, row: row.id.clone(), at, open })
-            return op
+            return d.connect_row(row, name, at, .None, open)
         }
     }
     let i = d.begin(.Mount, row, name)
@@ -231,11 +235,12 @@ priv fn Devices.mount_done(mut d: Devices, i: u64, f: Option<Failure>, now: i64)
 // Letting go.
 
 priv fn Release.title(r: Release) -> str { match r { .PowerOff => "Powering off", .Unmount => "Unmounting", _ => "Ejecting" } }
-priv fn Op.error_title(o: Op) -> str {
+fn Op.error_title(o: Op) -> str {
     match o.kind {
         .Mount => "Unable to mount volume",
         .Lock => "Unable to lock device",
         .Disconnect => "Unable to disconnect",
+        .Connect => if o.row.source is .Address { "Unable to connect" } else { "Unable to mount volume" },
         _ => match o.row.release { .PowerOff => "Unable to power off device", .Unmount => "Unable to unmount device", _ => "Unable to eject device" },
     }
 }
@@ -660,12 +665,17 @@ pub fn Devices.reply(mut d: Devices, op: u32, move r: Reply, now: i64) needs { s
         d.bus.flush()
         return
     }
+    if d.ops[i].step is .AskPlain {
+        d.agreed(i, r is .Choice(0))
+        d.bus.flush()
+        return
+    }
     let again = d.ops[i].step is .Again
     if again && (r is .Abort || r is .Choice(_)) { d.finish(i); return }
     let a = d.ops[i].talk.answer(move r)
     if again {
         d.ops[i].talk.supplied = .Some(a.with)
-        d.start_mount(i, now)
+        if d.ops[i].kind is .Connect { d.start_connecting(i) } else { d.start_mount(i, now) }
     } else {
         // Unlocking and writing take a while after the answer.
         let card = d.ops[i].is_unlock() || d.ops[i].kind is .Release || d.ops[i].kind is .Lock
@@ -675,9 +685,16 @@ pub fn Devices.reply(mut d: Devices, op: u32, move r: Reply, now: i64) needs { s
     d.bus.flush()
 }
 
-/// Stops mounting. What unmounts or formats goes on.
+/// Stops mounting. What unmounts or formats goes on. GVfs can't be told to stop, but nobody hears of
+/// it any more.
 pub fn Devices.cancel(mut d: Devices, op: u32) needs { strata.sys.Sys } {
     let i = d.op_at(op)
+    if i < d.ops.len() && d.ops[i].kind is .Connect {
+        d.answer_share(i, Answer { result: ABORTED })
+        d.finish(i)
+        d.bus.flush()
+        return
+    }
     if i == d.ops.len() || !(d.ops[i].kind is .Mount) { return }
     let name = op_name(op)
     cancel(mut d.bus, d.ops[i].monitor, name)
@@ -693,6 +710,14 @@ fn Devices.asked_by_share(mut d: Devices, m: strata.bus.Message) needs { strata.
     let b = m.body.view_of()
     let at: u64 = 0
     match m.member {
+        "AskPassword" => {
+            let message = strata.bus.text(b, mut at)
+            let user = strata.bus.text(b, mut at)
+            let domain = strata.bus.text(b, mut at)
+            d.answer_share(i, Answer { result: UNHANDLED })
+            d.ops[i].share_ask = .Some(m.clone())
+            d.heard_password(i, Asked { message, user, domain, flags: strata.bus.number(b, mut at) })
+        },
         "ShowProcesses" | "AskQuestion" => {
             let message = strata.bus.text(b, mut at)
             let labels = strata.bus.texts(b, mut at)
@@ -710,11 +735,21 @@ fn Devices.asked_by_share(mut d: Devices, m: strata.bus.Message) needs { strata.
         _ => d.bus.refuse(m),
     }
 }
-priv fn Devices.answer_share(mut d: Devices, i: u64, a: Answer) {
+fn Devices.answer_share(mut d: Devices, i: u64, move a: Answer) {
     let .Some(m) = std.mem.replace(mut d.ops[i].share_ask, .None) else { return }
     let o = strata.bus.Body.new()
     o.flag(a.result != UNHANDLED)
     o.flag(a.result == ABORTED)
+    if m.member == "AskPassword" {
+        o.text(std.text.from_utf8_lossy(a.with.password))
+        wipe(mut a.with.password)
+        o.text(a.with.user)
+        o.text(a.with.domain)
+        o.flag(a.with.anonymous)
+        o.number(remember_number(a.with.remember).to_u32())
+        d.bus.answer(m, "bbsssbu", o)
+        return
+    }
     o.number(a.choice.to_u32())
     d.bus.answer(m, "bbu", o)
 }
@@ -765,7 +800,7 @@ fn Devices.tick(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys } {
     }
 }
 
-priv fn Devices.fail(mut d: Devices, i: u64, title: str, message: str) { d.out.push(.Failed { op: d.ops[i].id, title: title.clone(), message: message.clone() }) }
+fn Devices.fail(mut d: Devices, i: u64, title: str, message: str) { d.out.push(.Failed { op: d.ops[i].id, title: title.clone(), message: message.clone() }) }
 
 fn Devices.finish(mut d: Devices, i: u64) {
     if d.ops[i].over { return }
@@ -816,9 +851,11 @@ fn Devices.replied(mut d: Devices, m: strata.bus.Message, system: bool, now: i64
         },
         _ => {},
     }
+    if d.ops[i].step is .Backends { d.heard_backends(i, m); return true }
     d.settle(i)
     let f: Option<Failure> = if m.kind == strata.bus.ANSWER { .None } else { .Some(Failure.of(m)) }
     match d.ops[i].kind {
+        .Connect => d.connected(i, f),
         .Mount => d.mount_done(i, f, now),
         .Release | .Disconnect => d.release_done(i, f),
         .Lock => if f is .None && !(d.ops[i].step is .LockNow) { d.unmounted(i) } else { d.release_done(i, f) },
