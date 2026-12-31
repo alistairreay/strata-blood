@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Turns data/interface-icons/**/*.svg into data/interface-icons/icons.bin, which
+src/ui/icons.blood draws from. Run it after an icon changed; the result is checked in.
+
+The file: "SICN", number of colours n and of icons m (2 bytes each, little endian); n colours of
+the Mocha palette and n of the Latte one, 3 bytes each; m pairs of 4 bytes, sorted: the hash of a
+name (FNV-1a, 31 bits) and where its shapes begin; then the shapes. A name is the file's stem
+without "strata-" or "strata-kit-".
+
+An icon is a run of shapes and a 0. A shape: 1 if filled, 2 if stroked, 4 if something is said of
+opacity; then for each of the two its colour (0: whatever the icon is tinted with); the stroke's
+width; the opacity of the fill, of 255; and the path. A path is a run of steps and a 0. The upper
+two bits of a step say what it does (1 move, 2 line, 3 curve), the others how often; 0x7f closes the
+line. Its points follow, each as its distance from the last one in 1/960 of the icon's side, in
+zigzag varints.
+"""
+import math, re, struct, sys, xml.etree.ElementTree as ET
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent.parent / "data/interface-icons"
+UNIT = 960
+MOCHA = dict(rosewater="f5e0dc", flamingo="f2cdcd", pink="f5c2e7", mauve="cba6f7", red="f38ba8", maroon="eba0ac", peach="fab387", yellow="f9e2af",
+             green="a6e3a1", teal="94e2d5", sky="89dceb", sapphire="74c7ec", blue="89b4fa", lavender="b4befe", text="cdd6f4", overlay1="7f849c")
+LATTE = dict(rosewater="dc8a78", flamingo="dd7878", pink="ea76cb", mauve="8839ef", red="d20f39", maroon="e64553", peach="fe640b", yellow="df8e1d",
+             green="40a02b", teal="179299", sky="04a5e5", sapphire="209fb5", blue="1e66f5", lavender="7287fd", text="4c4f69", overlay1="8c8fa1")
+NAMES = list(MOCHA)
+TINTS = {"#8bc9eb", "#22d3ee", "#2e3436", "#ffffff", "currentcolor"}
+
+def color(v):
+    """0 for the tint, a palette place from 1, None for no paint."""
+    v = v.strip().lower()
+    if v == "none": return None
+    if v in TINTS: return 0
+    m = re.fullmatch(r"var\(--vscode-ctp-(\w+)\)", v)
+    if m: return NAMES.index(m[1]) + 1
+    if v == "url(#a)": return NAMES.index("overlay1") + 1  # the one gradient: white to black, 0.15 wide
+    raise SystemExit(f"a colour this can't draw: {v}")
+
+def mul(a, b): return (a[0]*b[0]+a[2]*b[1], a[1]*b[0]+a[3]*b[1], a[0]*b[2]+a[2]*b[3], a[1]*b[2]+a[3]*b[3], a[0]*b[4]+a[2]*b[5]+a[4], a[1]*b[4]+a[3]*b[5]+a[5])
+
+def transform(s):
+    m = (1, 0, 0, 1, 0, 0)
+    for name, args in re.findall(r"(\w+)\(([^)]*)\)", s or ""):
+        v = [float(x) for x in re.findall(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?", args)]
+        if name == "matrix": t = tuple(v)
+        elif name == "translate": t = (1, 0, 0, 1, v[0], v[1] if len(v) > 1 else 0)
+        elif name == "scale": t = (v[0], 0, 0, v[1] if len(v) > 1 else v[0], 0, 0)
+        elif name == "rotate":
+            a = math.radians(v[0]); c, s_ = math.cos(a), math.sin(a); t = (c, s_, -s_, c, 0, 0)
+            if len(v) == 3: t = mul(mul((1, 0, 0, 1, v[1], v[2]), t), (1, 0, 0, 1, -v[1], -v[2]))
+        else: raise SystemExit(f"a transform this can't do: {name}")
+        m = mul(m, t)
+    return m
+
+def arc(x0, y0, rx, ry, turn, large, sweep, x, y):
+    """An SVG arc as cubic curves."""
+    if (x0, y0) == (x, y): return []
+    if rx == 0 or ry == 0: return [("L", [(x, y)])]
+    rx, ry = abs(rx), abs(ry); p = math.radians(turn); c, s = math.cos(p), math.sin(p)
+    dx, dy = (x0-x)/2, (y0-y)/2; x1, y1 = c*dx+s*dy, -s*dx+c*dy
+    k = x1*x1/(rx*rx)+y1*y1/(ry*ry)
+    if k > 1: rx *= math.sqrt(k); ry *= math.sqrt(k)
+    q = max(0, (rx*rx*ry*ry-rx*rx*y1*y1-ry*ry*x1*x1)/(rx*rx*y1*y1+ry*ry*x1*x1))
+    f = math.sqrt(q) * (-1 if large == sweep else 1)
+    cx1, cy1 = f*rx*y1/ry, -f*ry*x1/rx
+    cx, cy = c*cx1-s*cy1+(x0+x)/2, s*cx1+c*cy1+(y0+y)/2
+    a = math.atan2((y1-cy1)/ry, (x1-cx1)/rx); b = math.atan2((-y1-cy1)/ry, (-x1-cx1)/rx); d = b-a
+    if sweep and d < 0: d += 2*math.pi
+    if not sweep and d > 0: d -= 2*math.pi
+    n = max(1, math.ceil(abs(d)/(math.pi/2)-1e-9)); out = []; h = d/n; t = 4/3*math.tan(h/4)
+    at = lambda u, v: (cx+c*u*rx-s*v*ry, cy+s*u*rx+c*v*ry)
+    for i in range(n):
+        u, w = a+i*h, a+(i+1)*h
+        out.append(("C", [at(math.cos(u)-t*math.sin(u), math.sin(u)+t*math.cos(u)), at(math.cos(w)+t*math.sin(w), math.sin(w)-t*math.cos(w)), at(math.cos(w), math.sin(w))]))
+    out[-1][1][2] = (x, y)
+    return out
+
+def path(d):
+    """[(M|L|C|Z, points)], all absolute."""
+    out, x, y, sx, sy, op, last = [], 0, 0, 0, 0, "", None
+    pos = 0
+    number = re.compile(r"[\s,]*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)"); flag = re.compile(r"[\s,]*([01])"); letter = re.compile(r"[\s,]*([a-zA-Z])")
+    def num():
+        nonlocal pos
+        m = number.match(d, pos); assert m, d[pos:pos+20]; pos = m.end(); return float(m[1])
+    def bit():
+        nonlocal pos
+        m = flag.match(d, pos); assert m, d[pos:pos+20]; pos = m.end(); return m[1] == "1"
+    while d[pos:].strip(" \n\t,"):
+        m = letter.match(d, pos)
+        if m: op = m[1]; pos = m.end()
+        elif op in "Mm": op = "L" if op == "M" else "l"
+        o = op.upper(); r = op.islower(); ox, oy = (x, y) if r else (0, 0); had = last; last = None
+        if o == "Z": out.append(("Z", [])); x, y = sx, sy
+        elif o == "M": x, y = ox+num(), oy+num(); sx, sy = x, y; out.append(("M", [(x, y)]))
+        elif o == "L": x, y = ox+num(), oy+num(); out.append(("L", [(x, y)]))
+        elif o == "H": x = ox+num(); out.append(("L", [(x, y)]))
+        elif o == "V": y = oy+num(); out.append(("L", [(x, y)]))
+        elif o in "CS":
+            if o == "C": a = (ox+num(), oy+num())
+            else: a = (2*x-had[1][0], 2*y-had[1][1]) if had and had[0] == "C" else (x, y)
+            b = (ox+num(), oy+num()); x, y = ox+num(), oy+num(); out.append(("C", [a, b, (x, y)])); last = ("C", b)
+        elif o in "QT":
+            if o == "Q": q = (ox+num(), oy+num())
+            else: q = (2*x-had[1][0], 2*y-had[1][1]) if had and had[0] == "Q" else (x, y)
+            nx, ny = ox+num(), oy+num()
+            out.append(("C", [(x+2/3*(q[0]-x), y+2/3*(q[1]-y)), (nx+2/3*(q[0]-nx), ny+2/3*(q[1]-ny)), (nx, ny)])); x, y = nx, ny; last = ("Q", q)
+        elif o == "A":
+            rx, ry, turn = num(), num(), num(); large, sweep = bit(), bit(); nx, ny = ox+num(), oy+num()
+            out += arc(x, y, rx, ry, turn, large, sweep, nx, ny); x, y = nx, ny
+        else: raise SystemExit(f"a path step this can't do: {op}")
+    return out
+
+def ellipse(cx, cy, rx, ry): return [("M", [(cx+rx, cy)])]+arc(cx+rx, cy, rx, ry, 0, False, True, cx-rx, cy)+arc(cx-rx, cy, rx, ry, 0, False, True, cx+rx, cy)+[("Z", [])]
+
+def shape(e):
+    g = lambda k, d=0.0: float(e.get(k, d)); t = e.tag.split("}")[1]
+    if t == "path": return path(e.get("d"))
+    if t == "circle": return ellipse(g("cx"), g("cy"), g("r"), g("r"))
+    if t == "ellipse": return ellipse(g("cx"), g("cy"), g("rx"), g("ry"))
+    if t == "line": return [("M", [(g("x1"), g("y1"))]), ("L", [(g("x2"), g("y2"))])]
+    if t == "polyline":
+        v = [float(x) for x in re.findall(r"[-+]?[\d.]+", e.get("points"))]; p = list(zip(v[::2], v[1::2]))
+        return [("M", [p[0]])]+[("L", [q]) for q in p[1:]]
+    if t == "rect":
+        x, y, w, h = g("x"), g("y"), g("width"), g("height"); rx = e.get("rx"); ry = e.get("ry")
+        rx = float(rx if rx is not None else ry or 0); ry = float(ry if ry is not None else rx); rx, ry = min(rx, w/2), min(ry, h/2)
+        if rx == 0: return path(f"M{x} {y}h{w}v{h}h{-w}Z")
+        return path(f"M{x+rx} {y}h{w-2*rx}a{rx} {ry} 0 0 1 {rx} {ry}v{h-2*ry}a{rx} {ry} 0 0 1 {-rx} {ry}h{-(w-2*rx)}a{rx} {ry} 0 0 1 {-rx} {-ry}v{-(h-2*ry)}a{rx} {ry} 0 0 1 {rx} {-ry}Z")
+    raise SystemExit(f"an element this can't draw: {t}")
+
+def flat(steps):
+    """Contours as lists of points, and whether they are closed."""
+    out, x, y = [], 0, 0
+    for op, p in steps:
+        if op == "M": out.append([[p[0]], False])
+        elif op == "Z": out[-1][1] = True; start = out[-1][0][0]; out.append([[start], False]); x, y = start; continue
+        elif op == "L": out[-1][0].append(p[0])
+        else:
+            for i in range(1, 17):
+                t = i/16; u = 1-t
+                out[-1][0].append(tuple(u**3*a+3*u*u*t*b+3*u*t*t*c+t**3*d for a, b, c, d in zip((x, y), *p)))
+        x, y = p[-1]
+    return [c for c in out if len(c[0]) > 1]
+
+def dashed(steps, on, off):
+    out = []
+    for points, closed in flat(steps):
+        if closed: points = points+[points[0]]
+        left, pen = on, True; out.append(("M", [points[0]]))
+        for a, b in zip(points, points[1:]):
+            n = math.dist(a, b); at = 0
+            while n-at > left:
+                at += left; p = tuple(u+(v-u)*at/n for u, v in zip(a, b)); out.append(("L" if pen else "M", [p])); pen = not pen; left = on if pen else off
+            left -= n-at
+            if pen: out.append(("L", [b]))
+    return out
+
+def blunt(steps, by):
+    """Ends of open lines that aren't round are drawn round here, so they stop that much sooner."""
+    out = list(steps); starts = [i for i, s in enumerate(out) if s[0] == "M"]+[len(out)]
+    for a, b in zip(starts, starts[1:]):
+        if b-a < 2 or out[b-1][0] == "Z": continue
+        def cut(p, q):
+            n = math.dist(p, q); return p if n <= by*1.5 else tuple(u+(v-u)*by/n for u, v in zip(p, q))
+        if out[a+1][0] == "L": out[a] = ("M", [cut(out[a][1][0], out[a+1][1][0])])
+        if out[b-1][0] == "L": out[b-1] = ("L", [cut(out[b-1][1][0], out[b-2][1][-1])])
+    return out
+
+def holes(steps):
+    """Turns contours that lie in others the other way, so that they stay empty."""
+    parts, now = [], []
+    for s in steps:
+        if s[0] == "M" and now: parts.append(now); now = []
+        now.append(s)
+    parts.append(now); polys = [flat(p)[0][0] if flat(p) else [] for p in parts]
+    area = lambda p: sum(a[0]*b[1]-b[0]*a[1] for a, b in zip(p, p[1:]+p[:1]))
+    def within(q, p):
+        c = False
+        for a, b in zip(p, p[1:]+p[:1]):
+            if (a[1] > q[1]) != (b[1] > q[1]) and q[0] < (b[0]-a[0])*(q[1]-a[1])/(b[1]-a[1])+a[0]: c = not c
+        return c
+    out = []
+    for i, p in enumerate(parts):
+        if not polys[i]: continue
+        depth = sum(within(polys[i][0], q) for j, q in enumerate(polys) if j != i and q)
+        if (area(polys[i]) > 0) == (depth % 2 == 1): out += [("M", [polys[i][-1]])]+[("L", [q]) for q in polys[i][-2::-1]]+[("Z", [])]
+        else: out += p
+    return out
+
+def zig(v): v = (v << 1) ^ (v >> 63); return plain(v)
+def plain(v):
+    out = bytearray()
+    while v > 127: out.append(v & 127 | 128); v >>= 7
+    out.append(v); return bytes(out)
+
+def pack(steps, m, k, ox, oy):
+    out, x, y, runs = bytearray(), 0, 0, []
+    for op, p in steps:
+        q = [(round(((m[0]*a+m[2]*b+m[4])-ox)*k), round(((m[1]*a+m[3]*b+m[5])-oy)*k)) for a, b in p]
+        if runs and runs[-1][0] == op and op in "LC" and len(runs[-1][1]) < 63: runs[-1][1].append(q)
+        else: runs.append((op, [q]))
+    for op, items in runs:
+        out.append((" MLCZ".index(op) << 6 & 0xff) | len(items) if op != "Z" else 0x40 | 0x3f)
+        for q in items:
+            for a, b in q: out += zig(a-x)+zig(b-y); x, y = a, b
+    return bytes(out)+b"\0"
+
+def icon(file):
+    root = ET.fromstring(re.sub(r"<!--.*?-->", "", file.read_text(), flags=re.S)); vb = [float(v) for v in root.get("viewBox").split()]
+    k = UNIT/max(vb[2], vb[3]); ox, oy = vb[0]-(max(vb[2:])-vb[2])/2, vb[1]-(max(vb[2:])-vb[3])/2; out = bytearray(); folder = file.stem == "strata-folder"
+    def walk(e, had, m):
+        a = dict(had); tag = e.tag.split("}")[1]
+        for n in ("fill", "stroke", "stroke-width", "stroke-linecap", "fill-opacity", "fill-rule", "stroke-dasharray"):
+            if e.get(n) is not None: a[n] = e.get(n)
+        m = mul(m, transform(e.get("transform")))
+        if tag == "defs": return
+        if tag in ("svg", "g"):
+            for c in e: walk(c, a, m)
+            return
+        steps = shape(e); fill, stroke = color(a.get("fill", "#2e3436")), color(a.get("stroke", "none"))
+        if "fill" not in a: fill = None if stroke is not None else 0
+        opacity = round(255*float(a.get("fill-opacity", 1)))
+        if a.get("fill") == "url(#a)": opacity = 90
+        if folder: fill, opacity = 0, 38
+        width = float(a.get("stroke-width", 1))*math.sqrt(abs(m[0]*m[3]-m[1]*m[2]))
+        if stroke is not None and a.get("stroke-linecap", "butt") == "butt": inner = blunt(steps, float(a.get("stroke-width", 1))/2)
+        else: inner = steps
+        if a.get("stroke-dasharray"): on, off = map(float, a["stroke-dasharray"].split()); inner = dashed(steps, on, off)
+        if fill is not None and a.get("fill-rule") == "evenodd": steps = holes(steps)
+        both = fill is not None and stroke is not None and inner == steps
+        def write(fill, stroke, steps):
+            out.append((fill is not None)*1 | (stroke is not None)*2 | (fill is not None and opacity != 255)*4)
+            if fill is not None: out.append(fill)
+            if stroke is not None: out.append(stroke); out.extend(plain(round(width*k)))
+            if fill is not None and opacity != 255: out.append(opacity)
+            out.extend(pack(steps, m, k, ox, oy))
+        if both: write(fill, stroke, steps)
+        else:
+            if fill is not None: write(fill, None, steps)
+            if stroke is not None: write(None, stroke, inner)
+    walk(root, {}, (1, 0, 0, 1, 0, 0)); return bytes(out)+b"\0"
+
+def fnv(s):
+    h = 0x811c9dc5
+    for b in s.encode(): h = (h ^ b)*0x01000193 & 0xffffffff
+    return h & 0x7fffffff
+
+icons = {}
+for f in sorted(HERE.glob("*/*.svg")):
+    name = f.stem.removeprefix("strata-").removeprefix("kit-")
+    if fnv(name) in icons: raise SystemExit(f"two icons with the name {name}, or its hash")
+    icons[fnv(name)] = icon(f)
+head = b"SICN"+struct.pack("<HH", len(NAMES), len(icons))
+for p in (MOCHA, LATTE): head += b"".join(bytes.fromhex(p[n]) for n in NAMES)
+at, table, body = len(head)+8*len(icons), b"", b""
+for h in sorted(icons): table += struct.pack("<II", h, at+len(body)); body += icons[h]
+(HERE / "icons.bin").write_bytes(head+table+body)
+print(len(icons), "icons,", len(head+table+body), "bytes", file=sys.stderr)
