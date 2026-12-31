@@ -1,0 +1,161 @@
+/// Writing the program's own files: whole or not at all, and never through something that isn't
+/// what it looks like.
+namespace strata.fs
+
+/// Which version of a file this is.
+@derive(Copy, Eq)
+pub struct FileStamp { pub ino: u64 = 0, pub modified: strata.sys.StatTime = strata.sys.StatTime {}, pub size: u64 = 0 }
+pub fn FileStamp.of(s: strata.sys.Stat) -> FileStamp { FileStamp { ino: s.ino, modified: s.mtime, size: s.size } }
+
+pub enum Links {
+    /// A link in the file's place is an error: for state and caches.
+    Refuse
+    /// A link that the user made is followed, as people have for their settings; the file
+    /// keeps its permissions.
+    Follow
+}
+
+pub enum SaveError {
+    NotRegular(Vec<u8>)
+    NoTarget { link: Vec<u8>, target: Vec<u8> }
+    TooManyLinks(Vec<u8>)
+    NotOwned { link: bool, path: Vec<u8> }
+    /// `target` when the file is behind a link.
+    Failed { code: i32, target: Option<Vec<u8>> }
+}
+/// In words, for people.
+pub fn SaveError.message(e: SaveError) -> str needs { strata.sys.Sys } {
+    match e {
+        .NotRegular(p) => strata.words.t1("The destination “%{path}” is not a regular file", "path", std.text.from_utf8_lossy(p)),
+        .NoTarget { link, target } => strata.words.t2("The symlink “%{link}” points to a missing target “%{target}”", "link", std.text.from_utf8_lossy(link), "target", std.text.from_utf8_lossy(target)),
+        .TooManyLinks(p) => strata.words.t1("There are too many levels of symbolic links in “%{path}”", "path", std.text.from_utf8_lossy(p)),
+        .NotOwned { link, path } => strata.words.t1(if link { "The symlink “%{path}” belongs to another user" } else { "The file “%{path}” belongs to another user" }, "path", std.text.from_utf8_lossy(path)),
+        .Failed { code, target } => match target {
+            .Some(p) => strata.words.t2("Could not write the symlink target “%{path}”: %{error}", "path", std.text.from_utf8_lossy(p), "error", strata.words.detail(strata.words.error(code))),
+            .None => strata.words.error(code),
+        },
+    }
+}
+
+pub enum Saved {
+    Done(FileStamp)
+    /// Someone else wrote it in the meantime; nothing was done.
+    Changed
+    Failed(SaveError)
+}
+
+/// The version of the file, `.None` when there is none.
+pub fn stamp_file(path: [u8]) -> Option<FileStamp> needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) != 0 { .None } else { .Some(FileStamp.of(s)) }
+}
+
+/// A whole file with its version. A file that isn't there is empty and has none.
+pub fn read_file(path: [u8], mut out: std.bytes.Bytes) -> (i32, Option<FileStamp>) needs { strata.sys.Sys } {
+    out.clear()
+    let none: Option<FileStamp> = .None
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_NONBLOCK)
+    if fd < 0 { return (if fd == -strata.sys.ENOENT { 0 } else { -fd }, none) }
+    let s = strata.sys.Stat.empty()
+    let code = strata.sys.stat(fd, "", strata.sys.AT_EMPTY_PATH, mut s)
+    if code == 0 { code = strata.sys.drain(fd, mut out) }
+    let _ = strata.sys.Sys.close(fd)
+    (code, if code == 0 { .Some(FileStamp.of(s)) } else { none })
+}
+
+priv struct Destination { path: Vec<u8>, mode: Option<u32>, hops: u64 }
+priv fn destination(path: [u8], links: Links) -> std.Result<Destination, SaveError> needs { strata.sys.Sys } {
+    let owner = strata.sys.Sys.geteuid()
+    let now = path.to_vec()
+    let hops: u64 = 0
+    while true {
+        let s = strata.sys.Stat.empty()
+        let code = strata.sys.stat(strata.sys.AT_FDCWD, now, strata.sys.AT_SYMLINK_NOFOLLOW, mut s)
+        if code == strata.sys.ENOENT {
+            return if hops == 0 { .Ok(Destination { path: now, mode: .None, hops }) } else { .Err(.NoTarget { link: path.to_vec(), target: now }) }
+        }
+        if code != 0 { return .Err(.Failed { code, target: .None }) }
+        let kind = s.mode & 0o170000
+        if kind == 0o100000 {
+            if hops > 0 && s.uid != owner { return .Err(.NotOwned { link: false, path: now }) }
+            return .Ok(Destination { path: now, mode: .Some(s.mode.to_u32() & 0o777), hops })
+        }
+        if kind != 0o120000 || links is .Refuse { return .Err(.NotRegular(now)) }
+        if hops == 8 { return .Err(.TooManyLinks(path.to_vec())) }
+        if s.uid != owner { return .Err(.NotOwned { link: true, path: now }) }
+        let to = read_target(now)
+        if to.is_empty() { return .Err(.NotRegular(now)) }
+        now = if to[0] == '/' { to } else { join_path((parent_path(now) ?? now.view_of()).to_vec(), to) }
+        hops += 1
+    }
+    .Err(.TooManyLinks(path.to_vec()))
+}
+
+/// Writes a file beside `path` and puts it in its place. With `expected`, only when the file still
+/// is that version (`.Some(.None)`: still isn't there).
+pub fn save_file(path: [u8], data: [u8], links: Links = .Refuse, expected: Option<Option<FileStamp>> = .None) -> Saved needs { strata.sys.Sys } {
+    let d = match destination(path, links) { .Ok(d) => d, .Err(e) => return .Failed(e) }
+    let beyond: Option<Vec<u8>> = if d.hops > 0 { .Some(d.path.clone()) } else { .None }
+    let folder = (parent_path(d.path) ?? b"/").to_vec()
+    let temporary: Vec<u8> = []
+    let fd = -1i32
+    let n: u64 = 0
+    while fd < 0 {
+        temporary = join_path(folder, ".strata-write-${strata.sys.Sys.getpid()}-${std.perf.now_ns()}-$n.tmp")
+        temporary.push(0)
+        // O_EXCL
+        fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, temporary, strata.sys.O_WRONLY | strata.sys.O_CREAT | 0o200 | strata.sys.O_CLOEXEC, 0o600) catch { std.os.Errno { code } => -code }
+        n += 1
+        if fd < 0 && (fd != -17 || n > 100) { return .Failed(.Failed { code: -fd, target: beyond }) }
+    }
+    let result = write_and_place(fd, d, links, temporary, data, expected)
+    if !(result is .Done(_)) { let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, temporary, 0) catch { std.os.Errno { .. } => 0i32 } }
+    match result { .Failed(.Failed { code, .. }) => .Failed(.Failed { code, target: beyond }), r => r }
+}
+priv fn write_and_place(fd: i32, d: Destination, links: Links, temporary: [u8], data: [u8], expected: Option<Option<FileStamp>>) -> Saved needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    let code = write_all(fd, data)
+    if code == 0 && links is .Follow && d.mode is .Some(m) { code = change_mode(fd, m) }
+    if code == 0 { code = flush(fd) }
+    // Before the file gets its name: later it could be someone else's.
+    if code == 0 { code = strata.sys.stat(fd, "", strata.sys.AT_EMPTY_PATH, mut s) }
+    let _ = strata.sys.Sys.close(fd)
+    if code != 0 { return failed(code) }
+    let now = strata.sys.Stat.empty()
+    code = strata.sys.stat(strata.sys.AT_FDCWD, d.path, strata.sys.AT_SYMLINK_NOFOLLOW, mut now)
+    if code == 0 && now.mode & 0o170000 != 0o100000 { return .Failed(.NotRegular(d.path.clone())) }
+    if code != 0 && code != strata.sys.ENOENT { return failed(code) }
+    if expected is .Some(e) {
+        let is: Option<FileStamp> = if code == 0 { .Some(FileStamp.of(now)) } else { .None }
+        if is != e { return .Changed }
+    }
+    let to = d.path.clone()
+    to.push(0)
+    let _ = strata.sys.Sys.renameat(strata.sys.AT_FDCWD, temporary, strata.sys.AT_FDCWD, to) catch { std.os.Errno { code } => return failed(code) }
+    .Done(FileStamp.of(s))
+}
+priv fn failed(code: i32) -> Saved { .Failed(.Failed { code, target: .None }) }
+priv fn write_all(fd: i32, data: [u8]) -> i32 needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = strata.sys.Sys.write(fd, data[at..data.len()]) catch { std.os.Errno { code } => if code == strata.sys.EINTR { 0i64 } else { return code } }
+        at += n.to_u64()
+    }
+    0
+}
+priv fn change_mode(fd: i32, mode: u32) -> i32 needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.fchmod(fd, mode) catch { std.os.Errno { code } => return code }
+    0
+}
+priv fn flush(fd: i32) -> i32 needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.fsync(fd) catch { std.os.Errno { code } => return code }
+    0
+}
+/// Where a link points, or nothing.
+priv fn read_target(path: [u8]) -> Vec<u8> needs { strata.sys.Sys } {
+    let c = path.to_vec()
+    c.push(0)
+    let buf: Vec<u8> = Vec.filled(4096, 0)
+    let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, c, mut buf.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+    buf[0..std.num.max(n, 0).to_u64()].to_vec()
+}

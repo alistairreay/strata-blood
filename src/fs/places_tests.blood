@@ -1,0 +1,159 @@
+namespace strata.fs
+
+test "folders of the user, from user-dirs.dirs" {
+    let text = b"# comment\nXDG_DESKTOP_DIR=\"$HOME/Desk top\"\n XDG_DOWNLOAD_DIR = \"$HOME/\"\nXDG_MUSIC_DIR=\"/srv/music/\"\nXDG_PICTURES_DIR=\"relative\"\nXDG_VIDEOS_DIR=\"$HOME/a\\\"b\"\nXDG_DOCUMENTS_DIR=\"$HOME/one\"\nXDG_DOCUMENTS_DIR=\"$HOME/two\"\n"
+    let home = b"/home/x".to_vec()
+    for (key, path) in [("DESKTOP", "/home/x/Desk top"), ("DOWNLOAD", ""), ("MUSIC", "/srv/music"), ("PICTURES", ""), ("VIDEOS", "/home/x/a\"b"), ("DOCUMENTS", "/home/x/two"), ("TEMPLATES", "")] {
+        let got = std.text.from_utf8_lossy(user_dir_in(text, key, home) ?? [])
+        assert "$key $got" == "$key $path"
+    }
+}
+
+test "the table of mounts" {
+    let m = Mounts.parse(b"21 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n30 21 0:25 / /mnt/a\\040b rw,nosuid master:2 shared:3 - fuse.sshfs me@host:/x rw,user_id=0\n31 30 8:2 /sub /mnt/a\\040b/in ro - vfat /dev/sdb1 rw\n32 21 0:5 / /proc rw - proc proc rw\n33 21 0:26 / /mnt/a\\040b rw - nfs4 srv:/e rw\n")
+    assert m.all.len() == 5 && m.of("/etc/x").get()?.id == 21 && m.of("/mnt/a b/in/deep").get()?.id == 31 && m.of("/mnt/a bc").get()?.id == 21
+    // What was mounted last over the same place hides the other.
+    assert m.of("/mnt/a b/x").get()?.id == 33 && m.of("/mnt/a b").get()?.kind == "nfs4" && m.by_id(30).get()?.kind == "fuse.sshfs"
+    assert m.is_point("/mnt/a b/in") && !m.is_point("/mnt") && m.has_inside("/mnt") && !m.has_inside("/etc")
+    assert is_remote_kind("nfs4") && is_remote_kind("fuse.sshfs") && is_remote_kind("cifs") && !is_remote_kind("ext4") && is_pseudo("proc") && !is_pseudo("vfat")
+}
+
+test "descriptions of what is in the trash" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let t = TrashInfo.parse(b"[Trash Info]\nPath=/home/x/a%20b%FF\nDeletionDate=2024-05-01T12:34:56\nPath=/second\n", "/").get()?
+        assert t.origin == b"/home/x/a b\xff"
+        let l = strata.sys.local_time(t.deleted.get()?)
+        assert l.year == 2024 && l.month == 4 && l.day == 1 && l.hour == 12 && l.minute == 34 && l.second == 56
+        assert TrashInfo.parse(b"[Trash Info]\nPath=dir/x\n", "/mnt/disk").get()?.origin == b"/mnt/disk/dir/x" && TrashInfo.parse(b"[Trash Info]\nPath=dir/x\n", "/mnt/disk").get()?.deleted is .None
+        assert TrashInfo.parse(b"Path=/x\n", "/") is .None && TrashInfo.parse(b"[Trash Info]\nDeletionDate=2024-05-01T12:34:56\n", "/") is .None
+        assert TrashInfo.parse(b"[Trash Info]\nPath=/x\nDeletionDate=yesterday\n", "/").get()?.deleted is .None
+        assert civil_seconds("1970-01-02T00:00:01") == .Some(86401) && civil_seconds("2000-03-01T00:00:00") == .Some(951868800) && civil_seconds("2024-13-01T00:00:00") is .None
+    }
+}
+
+test "names in the trash and back" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let home = home_trash()
+        for name in ["a", "a b", "\\x", "`x", "x\\`y", ".hidden"] {
+            let shown = trash_name(home, name)
+            assert trash_path(shown) == join_path(join_path(home.path, "files"), name)
+        }
+        let disk = TrashDir { path: b"/mnt/d`k/.Trash-1000".to_vec(), top: b"/mnt/d`k".to_vec() }
+        assert trash_name(disk, "a\\b") == b"\\mnt\\d``k\\.Trash-1000\\files\\a`\\b" && trash_path(trash_name(disk, "a\\b")) == b"/mnt/d`k/.Trash-1000/files/a\\b"
+        assert Location.uri("trash:///").in_trash() is .None && Location.local("/x").in_trash() is .None
+        assert Location.uri("trash:///a%20b/c").in_trash() == .Some(join_path(home.path, "files/a b/c"))
+    }
+}
+
+test "the list of recent files is read, and items are taken out without a trace" {
+    let d = b"<?xml version=\"1.0\"?>\n<xbel version=\"1.0\">\n  <bookmark href=\"file:///a%20b&amp;c\" added=\"2024-01-01T00:00:00Z\" modified=\"2024-05-01T12:34:56.123Z\" visited=\"x\">\n    <info/>\n  </bookmark>\n  <bookmark modified='1970-01-01T00:01:00Z' href='sftp://h/x'>\n    <info><metadata><bookmark:private/></metadata></info>\n  </bookmark>\n  <bookmark href=\"file:///last\"/>\n</xbel>\n"
+    let all = parse_recent(d)
+    assert all.len() == 3 && all[0].uri == "file:///a%20b&c" && all[0].used == .Some(1714566896) && !all[0].private
+    assert all[1].uri == "sftp://h/x" && all[1].used == .Some(60) && all[1].private && all[2].uri == "file:///last" && all[2].used is .None
+    assert without_recent(d, ["file:///other"]) is .None
+    let less = without_recent(d, ["file:///a%20b&c", "file:///last"]).get()?
+    assert std.text.from_utf8_lossy(less) == "<?xml version=\"1.0\"?>\n<xbel version=\"1.0\">\n  <bookmark modified='1970-01-01T00:01:00Z' href='sftp://h/x'>\n    <info><metadata><bookmark:private/></metadata></info>\n  </bookmark>\n</xbel>\n"
+}
+
+test "the trash and recent files as folders" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let dir = t_dir()
+        let old = strata.sys.env("XDG_DATA_HOME")
+        t_env("XDG_DATA_HOME", dir)
+        for d in ["Trash", "Trash/files", "Trash/info", "Trash/files/folder"] { strata.sys.make_dirs("$dir/$d") }
+        t_write("$dir/Trash/files/one.2", "one")
+        t_write("$dir/Trash/info/one.2.trashinfo", "[Trash Info]\nPath=/home/x/one\nDeletionDate=2024-05-01T12:34:56\n")
+        t_write("$dir/Trash/info/folder.trashinfo", "[Trash Info]\nPath=/home/x/folder\nDeletionDate=2024-05-02T12:34:56\n")
+        t_write("$dir/Trash/files/folder/inner", "")
+        t_write("$dir/there", "there")
+        t_write("$dir/recently-used.xbel", "<xbel><bookmark href=\"file://$dir/there\" modified=\"2024-05-01T12:34:56Z\"/><bookmark href=\"file://$dir/gone\"/><bookmark href=\"file://$dir/there\"/></xbel>")
+        let f = Files.new(Types.none())
+        f.mounts = Mounts { all: [] }
+        assert !trash_is_empty(f.mounts)
+        let trash = Listing.new(Location.uri("trash:///"))
+        for e in move t_events(mut f, f.load(Location.uri("trash:///"))) { match move e { .Batch { listing, .. } => trash.append(listing), .Done { loaded, .. } => { assert loaded.can_delete && !loaded.can_write }, _ => { assert false } } }
+        assert t_names(trash) == "folder one.2" && t_at(trash, "one.2").size == 3
+        let x = trash.extra(1) ?? Extra {}
+        assert x.origin == b"/home/x/one" && (x.used ?? 0) > 1714435200 && trash.location(1).in_trash() == .Some(std.bytes.of_str("$dir/Trash/files/one.2"))
+        let inner = Listing.new(Location.uri("trash:///folder"))
+        for e in move t_events(mut f, f.load(Location.uri("trash:///folder"))) { match move e { .Batch { listing, .. } => inner.append(listing), .Done { .. } => {}, _ => { assert false } } }
+        assert t_names(inner) == "inner"
+        let recent = Listing.new(Location.uri("recent:///"))
+        for e in move t_events(mut f, f.load(Location.uri("recent:///"))) { match move e { .Batch { listing, .. } => recent.append(listing), .Done { .. } => {}, _ => { assert false } } }
+        assert t_names(recent) == "there" && recent.location(0) == Location.local("$dir/there") && (recent.extra(0) ?? Extra {}).used == .Some(1714566896)
+        f.close()
+        t_env("XDG_DATA_HOME", old)
+        t_clean(dir)
+    }
+}
+priv fn t_env(name: str, value: str) needs { strata.sys.Sys } {
+    let c = strata.sys.library(["libc.so.6"])
+    let v = "$value\0"
+    let at = strata.sys.map_pages(4096)
+    let _ = strata.sys.Sys.copy_to(at, v, v.len())
+    if value == "" { let _ = strata.sys.call_text(strata.sys.function(c, "unsetenv"), name) } else { let _ = strata.sys.call_text(strata.sys.function(c, "setenv"), name, at, 1) }
+    let _ = strata.sys.Sys.munmap(at, 4096)
+}
+
+test "an operation gets files back from those who read them" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let a = Activity.new()
+        let below = (a.hold("/t/item/inside") ?? 0)
+        let beside = (a.hold("/t/item 2") ?? 0)
+        let fence = a.fence([b"/t/item".to_vec()])
+        assert a.wanted(below) && !a.wanted(beside) && !a.drained(fence) && a.hold("/t/item/other") is .None && a.is_changing("/t/item/x")
+        assert !a.wait(fence, 5)
+        a.let_go(below)
+        assert a.drained(fence) && a.wait(fence, 5)
+        // The outer fence, a second one inside, and one more on the same item.
+        let outer = a.fence([b"/t".to_vec()])
+        assert a.wanted(beside) && a.hold("/t/other") is .None && a.hold("/else") is .Some(_)
+        a.lift(outer)
+        let other = (a.hold("/t/other") ?? 0)
+        a.let_go(other)
+        let again = a.fence([b"/t/item".to_vec()])
+        a.lift(fence)
+        assert a.hold("/t/item/child") is .None
+        a.lift(again)
+        assert a.hold("/t/item/child") is .Some(_)
+        a.release()
+    }
+}
+
+test "a file read through a link is found where it really is" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        strata.sys.make_dirs("$dir/real")
+        t_write("$dir/real/song", "x")
+        t_link("real", "$dir/link")
+        let a = Activity.new()
+        let song = (a.hold("$dir/link/song") ?? 0)
+        let fence = a.fence([std.bytes.of_str("$dir/real")])
+        assert a.wanted(song) && !a.drained(fence)
+        a.let_go(song)
+        assert a.drained(fence) && a.hold("$dir/link/song") is .None
+        a.release()
+        t_clean(dir)
+    }
+}
+
+test "running operations answer for their files and folders until they end" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let a = Activity.new()
+        let one = a.begin([b"/t/folder/item".to_vec()], [Location.local("/t/folder")])
+        assert a.is_changing("/t/folder/item") && a.is_changing("/t/folder/item/below") && !a.is_changing("/t/folder")
+        assert a.is_active_at(Location.local("/t/folder")) && !a.is_active_at(Location.local("/t/folder/item")) && !a.is_active_at(Location.local("/t"))
+        let two = a.begin([], [Location.local("/t/folder")])
+        a.include(two, [b"/t/other".to_vec()], [Location.uri("sftp://host/share/dir")], [Location.local("/t/merged"), Location.uri("sftp://host/share/merged")])
+        let fence = a.fence([b"/t/folder/original".to_vec()])
+        assert a.is_changing("/t/other") && a.is_changing("/t/folder/original")
+        for l in [Location.local("/t/merged"), Location.local("/t/merged/sub/deep"), Location.uri("sftp://host/share/dir"), Location.uri("sftp://host/share/merged"), Location.uri("sftp://host/share/merged/sub")] { assert a.is_active_at(l) }
+        for l in [Location.local("/t"), Location.local("/t/merged-too"), Location.uri("sftp://host/share/dir/sub"), Location.uri("sftp://host/share"), Location.uri("sftp://other/share/dir")] { assert !a.is_active_at(l) }
+        a.end(one)
+        assert !a.is_changing("/t/folder/item") && a.is_active_at(Location.local("/t/folder"))
+        a.lift(fence)
+        a.end(two)
+        assert !a.is_changing("/t/folder/original") && !a.is_changing("/t/other") && !a.is_active_at(Location.local("/t/folder")) && !a.is_active_at(Location.local("/t/merged"))
+        a.release()
+    }
+}

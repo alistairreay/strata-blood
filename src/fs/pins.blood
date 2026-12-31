@@ -1,0 +1,224 @@
+/// Pinned folders: `gtk-3.0/bookmarks`, which other programs read and write as well.
+namespace strata.fs
+
+@derive(Eq)
+pub struct Pin { pub location: Location, pub name: str }
+
+/// A change that is made to the file as it is by then.
+pub enum PinEdit {
+    /// Read it again.
+    None
+    /// Puts folders between two others (`.None, .None`: at the end), leaving out those that are pinned.
+    Add { pins: Vec<Pin>, after: Option<Location>, before: Option<Location> }
+    Remove { locations: Vec<Location> }
+    Move { location: Location, after: Option<Location>, before: Option<Location> }
+    /// These folders are gone, with everything in them.
+    Forget { deleted: Vec<Location> }
+}
+
+pub fn pins_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(config_home(), "gtk-3.0/bookmarks") }
+
+/// Calls `visit` with the place of every line, its end left out, and of the next one.
+priv fn next_line(d: [u8], at: u64) -> (u64, u64) {
+    let end = std.bytes.find_byte(d, at, d.len(), '\n')
+    let next = std.num.min(end + 1, d.len())
+    (if end > at && d[end - 1] == '\r' { end - 1 } else { end }, next)
+}
+
+/// The location that a URI in the file stands for.
+priv fn pinned(uri: [u8]) -> Option<Location> {
+    let text = std.text.from_utf8(uri.to_vec()) catch { std.Malformed { .. } => return .None }
+    if scheme_of(text).is_empty() { return .None }
+    if path_of_uri(text) is .Some(p) { return .Some(Location.local(normal_path(p))) }
+    .Some(Location.uri(text))
+}
+
+pub fn parse_pins(d: [u8]) -> Vec<Pin> needs { strata.sys.Sys } {
+    let out: Vec<Pin> = []
+    let at: u64 = 0
+    while at < d.len() {
+        let (end, next) = next_line(d, at)
+        let space = std.bytes.find_byte(d, at, end, ' ')
+        if pinned(d[at..space]) is .Some(location) {
+            if !out.any(|p| p.location == location) {
+                let name = if space + 1 < end { std.text.from_utf8_lossy(d[space + 1..end]) } else { location.display_name() }
+                out.push(Pin { location, name })
+            }
+        }
+        at = next
+    }
+    out
+}
+
+/// The file with these pins. No address in it has a password.
+pub fn pins_text(pins: [Pin]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in pins {
+        let uri = p.location.to_uri()
+        if p.location.remote {
+            let .Some(u) = Uri.parse(uri) else { continue }
+            if u.has_credentials() { uri = u.without_secrets() }
+        }
+        out.push_str(uri)
+        out.push_str(" ")
+        for b in std.bytes.of_str(p.name) { out.push(if b == '\n' || b == '\r' { ' ' } else { b }) }
+        out.push('\n')
+    }
+    out
+}
+
+/// The file without the lines for `deleted` and what was in them. Everything else stays as it is,
+/// down to lines nobody understands. `.None` when nothing changes.
+pub fn forget_pins(d: [u8], deleted: [Location]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let at: u64 = 0
+    while at < d.len() {
+        let (end, next) = next_line(d, at)
+        let gone = false
+        if pinned(d[at..std.bytes.find_byte(d, at, end, ' ')]) is .Some(l) { gone = deleted.any(|x| l.within(x)) }
+        if !gone { out.push_bytes(d[at..next]) }
+        at = next
+    }
+    if out.len() == d.len() { .None } else { .Some(out) }
+}
+
+/// The place between two pins; when one isn't there any more, next to the other.
+priv fn gap(pins: [Pin], after: Option<Location>, before: Option<Location>) -> Option<u64> {
+    if before is .Some(b) { for i in 0..pins.len() { if pins[i].location == b { return .Some(i) } } }
+    if after is .Some(a) { for i in 0..pins.len() { if pins[i].location == a { return .Some(i + 1) } } }
+    if before is .None { .Some(pins.len()) } else { .None }
+}
+
+priv fn put_in(mut pins: Vec<Pin>, at: u64, move p: Pin) {
+    pins.push(p)
+    let i = pins.len() - 1
+    while i > at { pins.swap(i, i - 1); i -= 1 }
+}
+/// Changes the list. False when that leaves it as it was.
+pub fn edit_pins(mut pins: Vec<Pin>, edit: PinEdit) -> bool {
+    match edit {
+        .None => false,
+        .Add { pins: more, after, before } => {
+            let .Some(at) = gap(pins, after, before) else { return false }
+            let from = at
+            for p in more {
+                if pins.any(|x| x.location == p.location) { continue }
+                put_in(mut pins, at, p.clone())
+                at += 1
+            }
+            at > from
+        },
+        .Remove { locations } => {
+            let n = pins.len()
+            pins.retain(|p| !locations.any(|l| p.location == l))
+            pins.len() != n
+        },
+        .Move { location, after, before } => {
+            let from: u64 = 0
+            while from < pins.len() && pins[from].location != location { from += 1 }
+            if from == pins.len() { return false }
+            let .Some(to) = gap(pins, after, before) else { return false }
+            if to == from || to == from + 1 { return false }
+            let p = pins.remove(from) catch { std.NotFound { .. } => return false }
+            put_in(mut pins, if to > from { to - 1 } else { to }, p)
+            true
+        },
+        .Forget { deleted } => {
+            let n = pins.len()
+            pins.retain(|p| !deleted.any(|d| p.location.within(d)))
+            pins.len() != n
+        },
+    }
+}
+
+/// Changes the file. When another program writes it at the same time, once more from the start.
+/// Answers what is pinned now, whether that wrote the file, and what went wrong.
+pub fn update_pins(path: [u8], edit: PinEdit) -> (Vec<Pin>, bool, Option<SaveError>) needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        let (code, stamp) = read_file(path, mut d)
+        if code != 0 { return ([], false, .Some(.Failed { code, target: .None })) }
+        let pins = parse_pins(d.view_of())
+        let text: Vec<u8> = if edit is .Forget { deleted } {
+            let .Some(t) = forget_pins(d.view_of(), deleted) else { return (pins, false, .None) }
+            t
+        } else {
+            if !edit_pins(mut pins, edit) { return (pins, false, .None) }
+            pins_text(pins)
+        }
+        if parent_path(path) is .Some(folder) { strata.sys.make_dirs(std.text.from_utf8_lossy(folder)) }
+        match save_file(path, text, .Follow, .Some(stamp)) {
+            .Done(_) => return (parse_pins(text), true, .None),
+            .Changed => {},
+            .Failed(e) => return (pins, false, .Some(e)),
+        }
+    }
+    let (_, _) = read_file(path, mut d)
+    (parse_pins(d.view_of()), false, .Some(.Failed { code: 16, target: .None }))
+}
+
+/// Which pins go where: first those that no section has, then each section's. `sections` holds
+/// the URIs of each, as the settings have them; `hidden` are the folders that are listed anyway.
+pub fn group_pins(pins: [Pin], sections: Vec<Vec<str>>, hidden: [Location], local_only: bool = false) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for _ in 0..sections.len() + 1 { out.push([]) }
+    for i in 0..pins.len() {
+        let l: view Location = pins[i].location
+        if (local_only && l.remote) || hidden.any(|h| h == l) { continue }
+        let uri = l.to_uri()
+        let at: u64 = 0
+        for s in 0..sections.len() { if sections[s].any(|u| u == uri) { at = s + 1; break } }
+        out[at].push(i)
+    }
+    out
+}
+
+// ---- folders by letter, for 10xer mode
+
+pub fn letters_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(data_home(), "strata/letter-bookmarks.json") }
+
+/// The folders for the letters a to z. Fails with an errno, or 22 when the file is no JSON.
+pub fn read_letters(path: [u8]) -> std.Result<Vec<(u8, Vec<u8>)>, i32> needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    let (code, stamp) = read_file(path, mut d)
+    if code != 0 { return .Err(code) }
+    if stamp is .None { return .Ok([]) }
+    parse_letters(d.view_of())
+}
+priv fn parse_letters(d: [u8]) -> std.Result<Vec<(u8, Vec<u8>)>, i32> {
+    let out: Vec<(u8, Vec<u8>)> = letter_entries(d) catch { _ => return .Err(22) }
+    out.sort_by(|a, b| a.0.cmp(b.0))
+    .Ok(out)
+}
+priv fn letter_entries(d: [u8]) -> Vec<(u8, Vec<u8>)> fails { std.json.Bad } {
+    let out: Vec<(u8, Vec<u8>)> = []
+    if std.json.Cursor.new(d).opt_field("entries")? is .Some(at) {
+        let c = at
+        while c.next_field()? is .Some(f) {
+            let key: [u8] = f.key_str()?
+            let uri = f.value.as_str()?
+            if key.len() == 1 && key[0] >= 'a' && key[0] <= 'z' && path_of_uri(uri) is .Some(p) { out.push((key[0], p)) }
+        }
+    }
+    out
+}
+/// Gives a folder a letter. A file that makes no sense is replaced, so that it can't be in the way for ever.
+pub fn set_letter(path: [u8], letter: u8, folder: [u8]) -> Option<SaveError> needs { strata.sys.Sys } {
+    if letter < 'a' || letter > 'z' || folder.is_empty() || folder[0] != '/' { return .Some(.Failed { code: 22, target: .None }) }
+    let all: Vec<(u8, Vec<u8>)> = match read_letters(path) {
+        .Ok(l) => l,
+        .Err(code) => if code == 22 { [] } else { return .Some(.Failed { code, target: .None }) },
+    }
+    all.retain(|e| e.0 != letter)
+    all.push((letter, folder.to_vec()))
+    all.sort_by(|a, b| a.0.cmp(b.0))
+    let out = "{\n  \"entries\": {"
+    for i in 0..all.len() {
+        let sign = std.text.from_utf8_lossy([all[i].0])
+        // A URI has nothing in it that JSON escapes.
+        out.push("${if i > 0 { "," } else { "" }}\n    \"$sign\": \"${file_uri(all[i].1)}\"")
+    }
+    out.push("\n  }\n}")
+    if parent_path(path) is .Some(p) { strata.sys.make_dirs(std.text.from_utf8_lossy(p)) }
+    match save_file(path, out) { .Failed(e) => .Some(e), _ => .None }
+}

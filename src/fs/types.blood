@@ -1,27 +1,573 @@
-/// What kind of file a name stands for.
+/// What kind of file a name stands for, by the shared-mime-info database: its binary cache for the
+/// types, and its XML for what they are called.
 namespace strata.fs
 
 pub const FOLDER_LABEL: str = "Folder"
 pub const BROKEN_LABEL: str = "Broken link"
 pub const OTHER_LABEL: str = "Other"
 
-/// The shared-mime-info database. It never changes once it is loaded, so threads may share it.
-pub struct Types { priv nothing: u8 = 0 }
+/// The type of what nobody knows.
+pub const UNKNOWN_TYPE: str = "application/octet-stream"
+
+/// The database. It only changes in `describe`, so a clone can go to a thread.
+pub struct Types {
+    /// The `mime.cache` files, the user's own first.
+    priv caches: Vec<Vec<u8>> = [],
+    /// All types that a name can have.
+    priv names: Vec<str> = [],
+    /// For each cache, where the names of types are in it, and their numbers in `names`.
+    priv places: Vec<Vec<(u32, u32)>> = [],
+    /// Texts for people. The first three are for folders, broken links and everything else.
+    priv labels: Vec<str> = [],
+    /// For each of `names` its number in `labels`.
+    priv label_of: Vec<u32> = [],
+    /// `labels` are texts, not yet the names of types.
+    pub described: bool = false,
+}
 
 /// Without a database: every file is "Other".
-pub fn Types.none() -> Types { Types {} }
+pub fn Types.none() -> Types { Types { labels: [FOLDER_LABEL, BROKEN_LABEL, OTHER_LABEL], described: true } }
+
+/// Films without a container; the database doesn't name them.
+priv const STREAMS: [(str, str); 5] = [("h264", "video/h264"), ("264", "video/h264"), ("h265", "video/h265"), ("265", "video/h265"), ("hevc", "video/h265")]
+/// What cameras write. Only some of these are in the database.
+priv const RAW: str = " 3fr ari arq arw bay cr2 cr3 crw dc2 dcr dng erf fff gpr iiq k25 kc2 kdc mdc mef mos mrw nef nrw orf ori pef pxn qtk raf raw rdc rw2 rwl rwz sr2 srf srw x3f "
+priv const RAW_TYPE: str = "image/x-dcraw"
+
+/// The database of this user and this machine. Quick enough to do at the start.
+pub fn Types.read() -> Types needs { strata.sys.Sys } { Types.open(data_dirs()) }
+/// Reads the caches in these folders, the most important first.
+pub fn Types.open(dirs: Vec<Vec<u8>>) -> Types needs { strata.sys.Sys } {
+    let caches: Vec<Vec<u8>> = []
+    for dir in dirs {
+        let d: std.bytes.Bytes = std.bytes.Bytes.new()
+        if strata.sys.read_at(strata.sys.AT_FDCWD, join_path(dir, "mime/mime.cache"), mut d) != 0 { continue }
+        // Version 1.2 is the one with weights.
+        if d.len() < 40 || std.bytes.load_u16_be(d.view_of(), 0) != 1 || std.bytes.load_u16_be(d.view_of(), 2) < 1 { continue }
+        caches.push(d.view_of().to_vec())
+    }
+    Types.of(caches)
+}
+
+pub fn Types.of(move caches: Vec<Vec<u8>>) -> Types {
+    let t = Types { caches }
+    let found: std.Map<str, u32> = std.Map.new()
+    for c in 0..t.caches.len() {
+        let at: Vec<u32> = []
+        let d = t.caches[c].view_of()
+        for list in [word(d, LITERALS), word(d, GLOBS)] { for i in 0..count(d, list, 12) { at.push(word(d, list + 4 + i * 12 + 4).to_u32()) } }
+        let tree = word(d, SUFFIXES)
+        leaves(d, word(d, tree + 4), count(d, tree, 12), 0, mut at)
+        let magic = word(d, MAGIC)
+        for i in 0..count(d, magic, 16) { at.push(word(d, word(d, magic + 8) + i * 16 + 4).to_u32()) }
+        at.sort()
+        at.dedup()
+        let places: Vec<(u32, u32)> = Vec.with_capacity(at.len())
+        for p in at {
+            let name = std.text.from_utf8_lossy(c_text(d, p.to_u64()))
+            places.push((p, t.number(mut found, name)))
+        }
+        t.places.push(places)
+    }
+    for s in STREAMS { let _ = t.number(mut found, s.1) }
+    let _ = t.number(mut found, RAW_TYPE)
+    t.labels = [FOLDER_LABEL, BROKEN_LABEL, OTHER_LABEL]
+    for i in 0..t.names.len() { t.labels.push(t.names[i].clone()); t.label_of.push((i + 3).to_u32()) }
+    t
+}
+priv fn Types.number(mut t: Types, mut found: std.Map<str, u32>, name: str) -> u32 {
+    if found.get_view_str(name) is .Some(n) { return n }
+    let n = t.names.len().to_u32()
+    t.names.push(name.clone())
+    found.insert(name.clone(), n)
+    n
+}
+
+
+// ---- the cache: a file of big-endian numbers that point to each other
+
+priv const ALIASES: u64 = 4
+priv const PARENTS: u64 = 8
+priv const LITERALS: u64 = 12
+priv const SUFFIXES: u64 = 16
+priv const GLOBS: u64 = 20
+priv const MAGIC: u64 = 24
+priv const ICONS: u64 = 32
+priv const GENERIC_ICONS: u64 = 36
+
+/// A number of the file, or 0 beyond its end.
+@inline
+priv fn word(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { 0 } else { std.bytes.load_u32_be(d, at).to_u64() } }
+/// How many entries a list has, never more than fit in the file.
+priv fn count(d: [u8], list: u64, size: u64) -> u64 { if list == 0 { 0 } else { std.num.min(word(d, list), d.len() / size) } }
+priv fn c_text(d: [u8], at: u64) -> [u8] from { d } { if at >= d.len() { d[0..0] } else { d[at..std.bytes.find_byte(d, at, d.len(), 0)] } }
+
+priv fn leaves(d: [u8], at: u64, n: u64, depth: u64, mut out: Vec<u32>) {
+    if depth > 64 { return }
+    for i in 0..std.num.min(n, d.len() / 12) {
+        let node = at + i * 12
+        if word(d, node) == 0 { out.push(word(d, node + 4).to_u32()) } else { leaves(d, word(d, node + 8), word(d, node + 4), depth + 1, mut out) }
+    }
+}
+
+/// A type that a name may have: where its name is in the cache, and how much that counts.
+@derive(Copy)
+priv struct Match { cache: u32, at: u32, weight: u32 }
+
+/// How `name`, in lower case when `lower`, compares with the text at `at`.
+priv fn compare_text(d: [u8], at: u64, name: [u8], lower: bool) -> Ordering {
+    for i in 0..name.len() {
+        let a = if at + i < d.len() { d[at + i] } else { 0 }
+        let b = if lower { lower_ascii(name[i]) } else { name[i] }
+        if a != b { return if b < a { .Less } else { .Greater } }
+    }
+    if at + name.len() < d.len() && d[at + name.len()] != 0 { .Less } else { .Equal }
+}
+@inline
+priv fn lower_ascii(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn Types.whole_name(t: Types, name: [u8], lower: bool, mut out: Vec<Match>) {
+    for c in 0..t.caches.len() {
+        let d = t.caches[c].view_of()
+        let list = word(d, LITERALS)
+        let low: u64 = 0
+        let high = count(d, list, 12)
+        while low < high {
+            let mid = (low + high) / 2
+            let e = list + 4 + mid * 12
+            match compare_text(d, word(d, e), name, lower) {
+                .Less => high = mid,
+                .Greater => low = mid + 1,
+                .Equal => {
+                    let w = word(d, e + 8)
+                    if lower && w & 0x100 != 0 { break }
+                    out.push(Match { cache: c.to_u32(), at: word(d, e + 4).to_u32(), weight: (w & 0xff).to_u32() })
+                    return
+                },
+            }
+        }
+    }
+}
+
+/// The longest suffix there is; the tree goes from the last letter to the first.
+priv fn suffix(d: [u8], cache: u32, at: u64, n: u64, name: [u8], len: u64, exact: bool, mut out: Vec<Match>) -> bool {
+    if len == 0 { return false }
+    let c = (if exact { name[len - 1] } else { lower_ascii(name[len - 1]) }).to_u64()
+    let low: u64 = 0
+    let high = std.num.min(n, d.len() / 12)
+    while low < high {
+        let mid = (low + high) / 2
+        let node = at + mid * 12
+        let x = word(d, node)
+        if x < c { low = mid + 1; continue }
+        if x > c { high = mid; continue }
+        let children = word(d, node + 4)
+        let first = word(d, node + 8)
+        if suffix(d, cache, first, children, name, len - 1, exact, mut out) { return true }
+        let any = false
+        for i in 0..std.num.min(children, 16) {
+            let leaf = first + i * 12
+            if word(d, leaf) != 0 { break }
+            let w = word(d, leaf + 8)
+            if !exact && w & 0x100 != 0 { continue }
+            out.push(Match { cache, at: word(d, leaf + 4).to_u32(), weight: (w & 0xff).to_u32() })
+            any = true
+        }
+        return any
+    }
+    false
+}
+
+priv fn Types.patterns(t: Types, name: [u8], exact: bool, mut out: Vec<Match>) {
+    for c in 0..t.caches.len() {
+        let d = t.caches[c].view_of()
+        let list = word(d, GLOBS)
+        for i in 0..count(d, list, 12) {
+            let e = list + 4 + i * 12
+            let w = word(d, e + 8)
+            if !exact && w & 0x100 != 0 { continue }
+            if glob_matches(c_text(d, word(d, e)), name, !exact) { out.push(Match { cache: c.to_u32(), at: word(d, e + 4).to_u32(), weight: (w & 0xff).to_u32() }) }
+        }
+    }
+}
+
+/// Matches `*`, `?` and `[a-z]`. With `lower`, the name is taken in lower case.
+priv fn glob_matches(pattern: [u8], name: [u8], lower: bool) -> bool {
+    let p: u64 = 0
+    let i: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while i < name.len() {
+        if p < pattern.len() && pattern[p] == '*' { star = .Some((p, i)); p += 1; continue }
+        let next = atom_end(pattern, p, if lower { lower_ascii(name[i]) } else { name[i] })
+        if next != 0 { p = next; i += 1; continue }
+        let .Some(s) = star else { return false }
+        star = .Some((s.0, s.1 + 1))
+        p = s.0 + 1
+        i = s.1 + 1
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+/// Where the pattern goes on after one that matches `c`, or 0.
+priv fn atom_end(pattern: [u8], p: u64, c: u8) -> u64 {
+    if p >= pattern.len() { return 0 }
+    if pattern[p] == '?' { return p + 1 }
+    if pattern[p] == '\\' && p + 1 < pattern.len() { return if pattern[p + 1] == c { p + 2 } else { 0 } }
+    if pattern[p] != '[' { return if pattern[p] == c { p + 1 } else { 0 } }
+    let i = p + 1
+    let not = i < pattern.len() && (pattern[i] == '!' || pattern[i] == '^')
+    if not { i += 1 }
+    let hit = false
+    let first = i
+    while i < pattern.len() && (pattern[i] != ']' || i == first) {
+        if i + 2 < pattern.len() && pattern[i + 1] == '-' && pattern[i + 2] != ']' {
+            if c >= pattern[i] && c <= pattern[i + 2] { hit = true }
+            i += 3
+        } else { if pattern[i] == c { hit = true }; i += 1 }
+    }
+    if i < pattern.len() && hit != not { i + 1 } else { 0 }
+}
+
+/// The types that a name can have, the likeliest first, as xdgmime finds them.
+priv fn Types.matches(t: Types, name: [u8]) -> Vec<Match> {
+    let out: Vec<Match> = []
+    if name.is_empty() { return out }
+    t.whole_name(name, true, mut out)
+    if out.is_empty() { t.whole_name(name, false, mut out) }
+    if !out.is_empty() { return out }
+    for c in 0..t.caches.len() {
+        let d = t.caches[c].view_of()
+        let tree = word(d, SUFFIXES)
+        let _ = suffix(d, c.to_u32(), word(d, tree + 4), word(d, tree), name, name.len(), false, mut out)
+    }
+    if out.len() < 2 {
+        for c in 0..t.caches.len() {
+            let d = t.caches[c].view_of()
+            let tree = word(d, SUFFIXES)
+            let _ = suffix(d, c.to_u32(), word(d, tree + 4), word(d, tree), name, name.len(), true, mut out)
+        }
+    }
+    if out.is_empty() { t.patterns(name, false, mut out) }
+    if out.len() < 2 { t.patterns(name, true, mut out) }
+    if out.len() < 2 { return out }
+    // Found twice is one.
+    let i: u64 = 1
+    while i < out.len() {
+        let same = false
+        for k in 0..i { if t.name_at(out[k]).eq(t.name_at(out[i])) { same = true } }
+        if same { let _ = out.remove(i) catch { std.NotFound { .. } => return out } } else { i += 1 }
+    }
+    // The heaviest first; among equals the order they were found in.
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && out[k].weight > out[k - 1].weight { out.swap(k, k - 1); k -= 1 }
+    }
+    out
+}
+priv fn Types.name_at(t: Types, m: Match) -> [u8] from { t } { c_text(t.caches[m.cache.to_u64()], m.at.to_u64()) }
+
+/// The number of the type of a file in `names`, or `NO_TYPE`.
+priv const NO_TYPE: u32 = 0xffff_ffff
+priv fn Types.index(t: Types, name: [u8]) -> u32 {
+    let ext = file_extension(name)
+    if t.caches.is_empty() && t.names.is_empty() { return NO_TYPE }
+    for s in STREAMS { if same_ascii(ext, s.0) { return t.index_of(s.1) } }
+    let m = t.matches(name)
+    if m.len() > 0 && strata.sys.parse.starts(t.name_at(m[0]), b"image/") || !is_raw_name(ext) {
+        if m.is_empty() { return NO_TYPE }
+        let places: view Vec<(u32, u32)> = t.places[m[0].cache.to_u64()]
+        let low: u64 = 0
+        let high = places.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if places[mid].0 < m[0].at { low = mid + 1 } else { high = mid }
+        }
+        return if low < places.len() && places[low].0 == m[0].at { places[low].1 } else { NO_TYPE }
+    }
+    t.index_of(RAW_TYPE)
+}
+priv fn Types.index_of(t: Types, name: str) -> u32 {
+    for i in 0..t.names.len() { if t.names[i] == name { return i.to_u32() } }
+    NO_TYPE
+}
+/// What follows the last dot, when something comes before it.
+priv fn file_extension(name: [u8]) -> [u8] from { name } {
+    let i = name.len()
+    while i > 1 { i -= 1; if name[i] == '.' { return name[i + 1..name.len()] } }
+    name[name.len()..name.len()]
+}
+priv fn same_ascii(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower_ascii(a[i]) != b[i] { return false } }
+    true
+}
+priv fn is_raw_name(ext: [u8]) -> bool {
+    if ext.len() < 3 || ext.len() > 3 { return false }
+    let all: [u8] = RAW
+    let i: u64 = 0
+    while i + 4 < all.len() { if same_ascii(ext, all[i + 1..i + 4]) { return true }; i += 4 }
+    false
+}
+
+// ---- answers
+
+/// The MIME type that a file has by its name.
+pub fn Types.of_name(t: Types, name: [u8]) -> str {
+    let i = t.index(name)
+    if i == NO_TYPE { UNKNOWN_TYPE } else { t.names[i.to_u64()].clone() }
+}
+/// The MIME type of an entry of a folder, with GIO's names for what isn't a file.
+pub fn Types.of_entry(t: Types, kind: Kind, name: [u8]) -> str {
+    match kind {
+        .Folder | .FolderLink => "inode/directory",
+        .File | .FileLink => t.of_name(name),
+        .BrokenLink => "inode/symlink",
+        .Other => "inode/x-empty",
+    }
+}
 
 /// A number for each description of a type: 0 for folders, 1 for broken links, 2 for "Other".
-/// It is the same for the same description as long as the program runs.
+/// It is the same for the same description until `describe`.
 pub fn Types.id(t: Types, kind: Kind, name: [u8]) -> u32 {
     match kind {
         .Folder | .FolderLink => 0,
         .BrokenLink => 1,
-        _ => 2,
+        .Other => 2,
+        .File | .FileLink => {
+            let i = t.index(name)
+            if i == NO_TYPE { 2 } else { t.label_of[i.to_u64()] }
+        },
     }
 }
 /// The description for a number.
-pub fn Types.text(t: Types, id: u32) -> str { if id == 0 { FOLDER_LABEL } else if id == 1 { BROKEN_LABEL } else { OTHER_LABEL } }
+pub fn Types.text(t: Types, id: u32) -> str { if id.to_u64() < t.labels.len() { t.labels[id.to_u64()].clone() } else { OTHER_LABEL } }
+
+/// The order of descriptions by their numbers: by name, with "Other" last.
+pub fn Types.compare(t: Types, a: u32, b: u32) -> Ordering {
+    if a == b { return .Equal }
+    if a == 2 { return .Greater }
+    if b == 2 { return .Less }
+    compare_names(t.labels[a.to_u64()], t.labels[b.to_u64()])
+}
 
 /// "Folder", "PNG image", "Other": what the column Type shows and groups are named by.
 pub fn Types.label(t: Types, kind: Kind, name: [u8]) -> str { t.text(t.id(kind, name)) }
+
+/// The real name of a type that has several.
+pub fn Types.unalias(t: Types, mime: str) -> str {
+    for d in t.caches {
+        let list = word(d, ALIASES)
+        let low: u64 = 0
+        let high = count(d, list, 8)
+        while low < high {
+            let mid = (low + high) / 2
+            match compare_text(d, word(d, list + 4 + mid * 8), mime, false) {
+                .Less => high = mid,
+                .Greater => low = mid + 1,
+                .Equal => return std.text.from_utf8_lossy(c_text(d, word(d, list + 4 + mid * 8 + 4))),
+            }
+        }
+    }
+    mime.clone()
+}
+/// What a type is a special kind of, directly: `text/x-python` is `text/plain`.
+pub fn Types.parents(t: Types, mime: str) -> Vec<str> {
+    let name = t.unalias(mime)
+    let out: Vec<str> = []
+    for d in t.caches {
+        let list = word(d, PARENTS)
+        let low: u64 = 0
+        let high = count(d, list, 8)
+        while low < high {
+            let mid = (low + high) / 2
+            match compare_text(d, word(d, list + 4 + mid * 8), name, false) {
+                .Less => high = mid,
+                .Greater => low = mid + 1,
+                .Equal => {
+                    let all = word(d, list + 4 + mid * 8 + 4)
+                    for i in 0..count(d, all, 4) { out.push(std.text.from_utf8_lossy(c_text(d, word(d, all + 4 + i * 4)))) }
+                    break
+                },
+            }
+        }
+    }
+    out
+}
+/// Whether a program for `base` can open a file of type `mime`. `image/*` stands for all of them.
+pub fn Types.is_a(t: Types, mime: str, base: str) -> bool { t.is_a_within(t.unalias(mime), t.unalias(base), 16) }
+priv fn Types.is_a_within(t: Types, mime: str, base: str, depth: u64) -> bool {
+    if mime == base { return true }
+    if base.ends_with("/*") && mime.starts_with(base[0..base.len() - 1]) { return true }
+    if base == "text/plain" && mime.starts_with("text/") { return true }
+    if base == UNKNOWN_TYPE && !mime.starts_with("inode/") { return true }
+    if depth == 0 { return false }
+    for p in t.parents(mime) { if t.is_a_within(t.unalias(p), base, depth - 1) { return true } }
+    false
+}
+
+/// Names of icons for a type, the best first.
+pub fn Types.icons(t: Types, mime: str) -> Vec<str> {
+    let name = t.unalias(mime)
+    let out: Vec<str> = []
+    for d in t.caches { if find_pair(d, word(d, ICONS), name) is .Some(s) { out.push(s); break } }
+    out.push(std.text.replace(name, "/", "-"))
+    let generic: Option<str> = .None
+    for d in t.caches { if find_pair(d, word(d, GENERIC_ICONS), name) is .Some(s) { generic = .Some(s); break } }
+    let slash = name.find("/") ?? name.len()
+    out.push(generic ?? "${name[0..slash]}-x-generic")
+    out
+}
+priv fn find_pair(d: [u8], list: u64, name: [u8]) -> Option<str> {
+    let low: u64 = 0
+    let high = count(d, list, 8)
+    while low < high {
+        let mid = (low + high) / 2
+        match compare_text(d, word(d, list + 4 + mid * 8), name, false) {
+            .Less => high = mid,
+            .Greater => low = mid + 1,
+            .Equal => return .Some(std.text.from_utf8_lossy(c_text(d, word(d, list + 4 + mid * 8 + 4)))),
+        }
+    }
+    .None
+}
+
+// ---- looking into files
+
+/// So many bytes at the start of a file are enough for every rule.
+pub fn Types.reach(t: Types) -> u64 {
+    let most: u64 = 0
+    for d in t.caches { most = std.num.max(most, word(d, word(d, MAGIC) + 4)) }
+    std.num.min(most, 65536)
+}
+
+/// The type that the first bytes of a file show, and how sure that is, from 0 to 100.
+pub fn Types.sniff(t: Types, head: [u8]) -> (str, u32) {
+    if head.is_empty() { return ("application/x-zerosize", 100) }
+    let best: (str, u32) = ("", 0)
+    for d in t.caches {
+        let list = word(d, MAGIC)
+        for i in 0..count(d, list, 16) {
+            let e = word(d, list + 8) + i * 16
+            let any = false
+            for m in 0..std.num.min(word(d, e + 8), 4096) { if rule_matches(d, word(d, e + 12) + m * 32, head, 0) { any = true; break } }
+            // They come with the surest first.
+            if any { if word(d, e).to_u32() > best.1 { best = (std.text.from_utf8_lossy(c_text(d, word(d, e + 4))), word(d, e).to_u32()) }; break }
+        }
+    }
+    if best.1 > 0 { return best }
+    for b in head { if (b < 32 && !(b >= 8 && b <= 13)) || b == 127 { return (UNKNOWN_TYPE, 0) } }
+    ("text/plain", 0)
+}
+priv fn rule_matches(d: [u8], at: u64, head: [u8], depth: u64) -> bool {
+    let start = word(d, at)
+    let range = word(d, at + 4)
+    let len = word(d, at + 12)
+    let value = word(d, at + 16)
+    let mask = word(d, at + 20)
+    if len == 0 || value + len > d.len() || mask + len > d.len() || depth > 16 { return false }
+    let hit = false
+    let i = start
+    while i < start + range && i + len <= head.len() {
+        if mask == 0 {
+            i = std.bytes.find_byte(head, i, std.num.min(start + range, head.len()), d[value])
+            if i + len > head.len() || i >= start + range { break }
+            hit = head[i..i + len].eq(d[value..value + len])
+        } else {
+            hit = true
+            for k in 0..len { if d[value + k] & d[mask + k] != head[i + k] & d[mask + k] { hit = false; break } }
+        }
+        if hit { break }
+        i += 1
+    }
+    if !hit { return false }
+    let n = word(d, at + 24)
+    if n == 0 { return true }
+    for i in 0..std.num.min(n, 4096) { if rule_matches(d, word(d, at + 28) + i * 32, head, depth + 1) { return true } }
+    false
+}
+
+/// The type by name and first bytes, as GIO decides it, and whether it is a guess.
+pub fn Types.guess(t: Types, name: [u8], head: [u8]) -> (str, bool) {
+    let ext = file_extension(name)
+    for s in STREAMS { if same_ascii(ext, s.0) { return (s.1.clone(), false) } }
+    let m = t.matches(name)
+    if m.len() == 1 { return (std.text.from_utf8_lossy(t.name_at(m[0])), false) }
+    let (seen, sure) = t.sniff(head)
+    if m.is_empty() { return if is_raw_name(ext) { (RAW_TYPE, false) } else { (seen.clone(), seen == UNKNOWN_TYPE || sure == 0) } }
+    if seen != UNKNOWN_TYPE {
+        if sure >= 80 { return (seen, false) }
+        for x in m { let n = std.text.from_utf8_lossy(t.name_at(x)); if t.is_a(n, seen) { return (n, false) } }
+    }
+    (std.text.from_utf8_lossy(t.name_at(m[0])), true)
+}
+
+// ---- what types are called
+
+/// Reads what the types are called in a language (`nl`, `pt_BR`; English for an empty one), and
+/// gives `words` for folders, broken links and the rest. Takes some milliseconds: for a thread.
+pub fn Types.describe(mut t: Types, dirs: Vec<Vec<u8>>, language: str, words: (str, str, str)) needs { strata.sys.Sys } {
+    let numbers: std.Map<str, u32> = std.Map.new()
+    for i in 0..t.names.len() { numbers.insert(t.names[i].clone(), i.to_u32()) }
+    let texts: Vec<str> = Vec.filled(t.names.len(), "")
+    // The least important first, so that the others write over them.
+    let k = dirs.len()
+    while k > 0 {
+        k -= 1
+        let folder = join_path(dirs[k], "mime/packages")
+        let files: Vec<str> = []
+        if !strata.sys.list_dir(strata.sys.AT_FDCWD, folder, mut files) { continue }
+        files.sort()
+        let ranks: Vec<u8> = Vec.filled(t.names.len(), 0)
+        for name in files {
+            if !name.ends_with(".xml") { continue }
+            let d: std.bytes.Bytes = std.bytes.Bytes.new()
+            if strata.sys.read_at(strata.sys.AT_FDCWD, join_path(folder, name), mut d) == 0 { read_comments(d.view_of(), language, numbers, mut texts, mut ranks) }
+        }
+    }
+    let found: std.Map<str, u32> = std.Map.new()
+    t.labels = [words.0.clone(), words.1.clone(), words.2.clone()]
+    t.label_of.clear()
+    for i in 0..t.names.len() {
+        let text = if texts[i].is_empty() { t.names[i].clone() } else { texts[i].clone() }
+        if text == words.2 { t.label_of.push(2); continue }
+        if found.get_view_str(text) is .Some(n) { t.label_of.push(n); continue }
+        let n = t.labels.len().to_u32()
+        found.insert(text.clone(), n)
+        t.labels.push(text)
+        t.label_of.push(n)
+    }
+    t.described = true
+}
+
+/// Takes the `<comment>`s of all `<mime-type>`s. A comment in the language counts 3, in its main
+/// language 2, and one in English 1.
+priv fn read_comments(d: [u8], language: str, numbers: std.Map<str, u32>, mut texts: Vec<str>, mut ranks: Vec<u8>) {
+    let main = language[0..language.find("_") ?? language.len()]
+    let now = NO_TYPE
+    let at: u64 = 0
+    while true {
+        at = std.bytes.find_byte(d, at, d.len(), '<')
+        if at + 9 >= d.len() { return }
+        if d[at + 1] == 'm' && d[at..std.num.min(at + 11, d.len())].eq(b"<mime-type ") {
+            let end = std.bytes.find_byte(d, at, d.len(), '>')
+            let name = attribute(d[at..end], b"type") ?? ""
+            now = if numbers.get_view_str(name) is .Some(n) { n } else { NO_TYPE }
+            at = end
+            continue
+        }
+        if d[at + 1] != 'c' || now == NO_TYPE || !d[at..at + 8].eq(b"<comment") { at += 1; continue }
+        let end = std.bytes.find_byte(d, at, d.len(), '>')
+        let tag = d[at..end]
+        at = end
+        let rank: u8 = 1
+        if tag.len() > 8 {
+            let lang = attribute(tag, b"xml:lang") ?? ""
+            rank = if lang == language { 3 } else if lang == main { 2 } else { 0 }
+        }
+        let i = now.to_u64()
+        if rank == 0 || rank < ranks[i] || end >= d.len() { continue }
+        let stop = std.bytes.find_byte(d, end, d.len(), '<')
+        texts[i] = std.text.from_utf8_lossy(resolve_entities(d[end + 1..stop]))
+        ranks[i] = rank
+    }
+}

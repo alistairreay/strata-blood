@@ -1,0 +1,108 @@
+namespace strata.fs
+
+priv fn t_pin(path: str, name: str) -> Pin { Pin { location: Location.from_text(path), name: name.clone() } }
+priv fn t_place(path: str) -> Option<Location> { .Some(Location.local(path)) }
+priv fn t_pins(pins: [Pin]) -> str {
+    let out: Vec<str> = []
+    for p in pins { out.push("${p.location.to_uri()} ${p.name}") }
+    std.text.join(out, "|")
+}
+priv fn t_read(path: str) -> Vec<u8> needs { strata.sys.Sys } {
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = strata.sys.read_at(strata.sys.AT_FDCWD, path, mut d)
+    d.view_of().to_vec()
+}
+
+test "the bookmarks file is read as GTK writes it" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let d = b"file:///home/x/Music My music\r\nsftp://host/srv\nfile:///home/x/a%20b\nfile:///home/x/Music Twice\n\nnonsense\n\xff\xfe x\nfile:///r%FFw raw\xff\nsmb://h/s Two words"
+        assert t_pins(parse_pins(d)) == "file:///home/x/Music My music|sftp://host/srv srv|file:///home/x/a%20b a b|file:///r%FFw raw\u{fffd}|smb://h/s Two words"
+        assert pins_text([t_pin("/a b", "x\ny"), t_pin("ftp://me:word@host/x", "z"), t_pin("smb://WG;me:word@host/x", "w")]) == b"file:///a%20b x y\nftp://me@host/x z\nsmb://WG;me@host/x w\n"
+    }
+}
+
+test "deleted folders and what was in them lose their pins, and nothing else changes" {
+    let d = b"file:///fixture/gone Gone\r\nfile:///fixture/gone/child Child\nfile:///fixture/gone%20too Keep\nfile:///fixture/gone-sibling Sibling\nfile:///disconnected/drive Offline\nsmb://unavailable/share Network\nfile:///fixture/keep Raw\xff\r\n\xffinvalid\n\nfile:///fixture/final No newline"
+    let kept = b"file:///fixture/gone%20too Keep\nfile:///fixture/gone-sibling Sibling\nfile:///disconnected/drive Offline\nsmb://unavailable/share Network\nfile:///fixture/keep Raw\xff\r\n\xffinvalid\n\nfile:///fixture/final No newline"
+    assert forget_pins(d, [Location.local("/fixture/gone")]) == .Some(kept.to_vec()) && forget_pins(kept, [Location.local("/fixture/gone")]) is .None
+    assert forget_pins(b"file:///t/gone%FF Pin\nfile:///t/keep Pin\n", [Location.local(b"/t/gone\xff")]) == .Some(b"file:///t/keep Pin\n".to_vec())
+}
+
+test "pins are added, moved and removed between their neighbours" {
+    let pins: Vec<Pin> = [t_pin("/a", "a"), t_pin("/b", "b"), t_pin("/c", "c")]
+    assert edit_pins(mut pins, .Add { pins: [t_pin("/b", "again"), t_pin("/x", "x"), t_pin("/y", "y")], after: t_place("/a"), before: t_place("/b") })
+    assert t_pins(pins) == "file:///a a|file:///x x|file:///y y|file:///b b|file:///c c"
+    // A neighbour that is gone: next to the other one, or not at all.
+    assert edit_pins(mut pins, .Add { pins: [t_pin("/z", "z")], after: t_place("/a"), before: t_place("/gone") }) && pins[1].name == "z"
+    assert !edit_pins(mut pins, .Add { pins: [t_pin("/w", "w")], after: .None, before: t_place("/gone") })
+    assert edit_pins(mut pins, .Remove { locations: [Location.local("/x"), Location.local("/y"), Location.local("/z")] }) && !edit_pins(mut pins, .Remove { locations: [Location.local("/x")] })
+    assert edit_pins(mut pins, .Move { location: Location.local("/a"), after: t_place("/c"), before: .None }) && t_pins(pins) == "file:///b b|file:///c c|file:///a a"
+    assert edit_pins(mut pins, .Move { location: Location.local("/a"), after: t_place("/b"), before: t_place("/c") }) && t_pins(pins) == "file:///b b|file:///a a|file:///c c"
+    assert !edit_pins(mut pins, .Move { location: Location.local("/a"), after: t_place("/b"), before: t_place("/c") }) && !edit_pins(mut pins, .Move { location: Location.local("/q"), after: .None, before: .None })
+    assert edit_pins(mut pins, .Forget { deleted: [Location.local("/b")] }) && pins.len() == 2
+}
+
+test "pins are grouped by section" {
+    let pins = [t_pin("/a", "a"), t_pin("/home", "h"), t_pin("sftp://h/x", "x"), t_pin("/c", "c")]
+    assert "${group_pins(pins, [["file:///c", "file:///gone"], []], [Location.local("/home")])}" == "[[0, 2], [3], []]"
+    assert "${group_pins(pins, [["sftp://h/x"]], [], true)}" == "[[0, 1, 3], []]"
+}
+
+test "the bookmarks file is changed as it is by then, and a missing one stays missing" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        let path = "$dir/gtk-3.0/bookmarks"
+        let (none, changed, trouble) = update_pins(path, .Forget { deleted: [Location.local("/fixture/gone")] })
+        assert none.is_empty() && !changed && trouble is .None && !strata.sys.exists(path)
+        let (one, made, _) = update_pins(path, .Add { pins: [t_pin("/fixture/gone", "Gone")], after: .None, before: .None })
+        assert one.len() == 1 && made && t_read(path) == b"file:///fixture/gone Gone\n"
+        t_write(path, b"file:///fixture/gone Gone\nfile:///fixture/added External\xff\n")
+        let (left, forgot, _) = update_pins(path, .Forget { deleted: [Location.local("/fixture/gone")] })
+        assert forgot && t_pins(left) == "file:///fixture/added External\u{fffd}" && t_read(path) == b"file:///fixture/added External\xff\n"
+        // A link to a file elsewhere, as people have for their settings.
+        t_move(path, "$dir/real")
+        t_link("../real", path)
+        let (_, linked, _) = update_pins(path, .Remove { locations: [Location.local("/fixture/added")] })
+        assert linked && t_read("$dir/real").is_empty() && strata.sys.read_link(strata.sys.AT_FDCWD, path) == "../real"
+        t_delete("$dir/real")
+        let (_, _, missing) = update_pins(path, .Add { pins: [t_pin("/x", "x")], after: .None, before: .None })
+        assert missing is .Some(.NoTarget { .. })
+        t_clean(dir)
+    }
+}
+
+test "a file is saved only over the version that was read, and never over something else" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        let path = "$dir/state"
+        assert save_file(path, "one", .Refuse, .Some(.None)) is .Done(_) && save_file(path, "two", .Refuse, .Some(.None)) is .Changed
+        let stamp = stamp_file(path)
+        assert save_file(path, "two", .Refuse, .Some(stamp)) is .Done(_) && save_file(path, "three", .Refuse, .Some(stamp)) is .Changed && t_read(path) == b"two"
+        t_link("state", "$dir/link")
+        assert save_file("$dir/link", "x") is .Failed(.NotRegular(_)) && save_file("$dir/link", "x", .Follow) is .Done(_) && t_read(path) == b"x"
+        t_link("loop", "$dir/loop")
+        assert save_file("$dir/loop", "x", .Follow) is .Failed(.TooManyLinks(_)) && save_file(dir, "x", .Follow) is .Failed(.NotRegular(_))
+        assert save_file("$dir/none/x", "x") is .Failed(.Failed { code: 2, .. })
+        let names: Vec<str> = []
+        let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, dir, mut names)
+        assert names.len() == 3
+        t_clean(dir)
+    }
+}
+
+test "folders by letter" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        let path = "$dir/strata/letters.json"
+        assert read_letters(path) == .Ok([])
+        assert set_letter(path, 'm', "/home/x/a b") is .None && set_letter(path, 'a', b"/r\xffw") is .None && set_letter(path, 'm', "/m") is .None
+        assert t_read(path) == b"{\n  \"entries\": {\n    \"a\": \"file:///r%FFw\",\n    \"m\": \"file:///m\"\n  }\n}"
+        assert read_letters(path) == .Ok([('a', b"/r\xffw".to_vec()), ('m', b"/m".to_vec())])
+        assert set_letter(path, 'A', "/x") is .Some(_) && set_letter(path, 'a', "x") is .Some(_)
+        t_write(path, "{\"entries\":{\"a\":\"file:///a\",\"bb\":\"file:///b\",\"c\":\"sftp://x/\"}}")
+        assert read_letters(path) == .Ok([('a', b"/a".to_vec())])
+        t_write(path, "nonsense")
+        assert read_letters(path) == .Err(22) && set_letter(path, 'z', "/z") is .None && read_letters(path) == .Ok([('z', b"/z".to_vec())])
+        t_clean(dir)
+    }
+}

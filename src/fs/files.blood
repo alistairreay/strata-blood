@@ -27,6 +27,10 @@ pub enum Event {
     Blind { id: u64 }
     /// Something was mounted or unmounted: `Files.mounts` is new.
     Mounted
+    /// What is pinned now, `changed` when this request did that, and what went wrong.
+    Pinned { id: u64, pins: Vec<Pin>, changed: bool, trouble: Option<SaveError> }
+    /// `Files.types` knows what types are called: labels and their numbers are new.
+    Typed
 }
 
 pub struct Loaded {
@@ -85,6 +89,8 @@ priv enum Task {
     Sum { paths: Vec<Vec<u8>>, limits: SumLimits, mounts: Mounts }
     Look { work: LookWork }
     Watch { path: Vec<u8>, inotify: i32, mounts: Mounts }
+    Describe { types: Types, language: str }
+    Pins { path: Vec<u8>, edit: PinEdit }
 }
 
 /// What a thread sends.
@@ -94,6 +100,7 @@ pub enum Post {
     Looked { id: u64, changes: Vec<Change> }
     /// A folder is watched from now on; `wd` is negative when it can't be.
     Watching { id: u64, wd: i32, stamp: Stamp }
+    Described { types: Types }
     /// The last thing a thread does.
     End { job: u64 }
 }
@@ -180,6 +187,9 @@ pub linear struct Files {
     /// Tells when the table of mounts changes.
     priv mount_file: i32 = -1,
     priv mount_poll: i32 = -1,
+    /// Changes to the pinned folders that wait for the one that is being made.
+    priv edits: Vec<(u64, PinEdit)> = [],
+    priv editing: u64 = 0,
     pub mounts: Mounts,
     pub types: Types,
     pub activity: Activity,
@@ -219,6 +229,10 @@ pub fn Files.due(f: Files) -> i64 {
 priv fn Files.start(mut f: Files, move task: Task, waits: bool, mount: u64) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
     f.last += 1
     let id = f.last
+    f.begin(id, task, waits, mount)
+    id
+}
+priv fn Files.begin(mut f: Files, id: u64, move task: Task, waits: bool, mount: u64) needs { strata.sys.Sys, std.sys.Threads } {
     let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic(0u32)
     let pipe = Pipe { mail: f.mail.share(), ready: f.ready, stop: stop.share(), activity: f.activity.share() }
     let options = std.sys.Thread.Options { name: .Some("files"), stack_bytes: .Some(262144) }
@@ -231,7 +245,6 @@ priv fn Files.start(mut f: Files, move task: Task, waits: bool, mount: u64) -> u
             work(move arg)
         },
     }
-    id
 }
 
 priv linear struct Order_ { id: u64, pipe: Pipe, task: Task }
@@ -249,6 +262,14 @@ priv fn work(move w: Order_) needs { strata.sys.Sys, std.sys.Threads } {
         },
         .Sum { paths, limits, mounts } => sum(pipe, id, paths, limits, mounts),
         .Look { work } => look(pipe, work),
+        .Describe { types, language } => {
+            types.describe(data_dirs(), language, (strata.words.t("Folder"), strata.words.t("Broken link"), strata.words.t("Other")))
+            pipe.post(.Described { types })
+        },
+        .Pins { path, edit } => {
+            let (pins, changed, trouble) = update_pins(path, edit)
+            pipe.tell(.Pinned { id, pins, changed, trouble })
+        },
         .Watch { path, inotify, mounts } => {
             let dir = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_directory())
             watch_folder(pipe, id, inotify, dir, mounts)
@@ -324,12 +345,34 @@ pub fn Files.watch(mut f: Files, path: [u8]) -> u64 needs { strata.sys.Sys, std.
 }
 pub fn Files.unwatch(mut f: Files, id: u64) needs { strata.sys.Sys } { f.watcher.remove(id) }
 
-/// The number of the request it answers; 0 for `Mounted`.
+/// Reads the pinned folders, or changes them. `Pinned` comes. Changes are made one after the
+/// other, and none is lost when the program ends.
+pub fn Files.pins(mut f: Files, move edit: PinEdit = .None) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    f.last += 1
+    f.edits.push((f.last, edit))
+    let id = f.last
+    f.next_edit()
+    id
+}
+priv fn Files.next_edit(mut f: Files) needs { strata.sys.Sys, std.sys.Threads } {
+    if f.editing != 0 || f.edits.is_empty() { return }
+    let (id, edit) = f.edits.remove(0) catch { std.NotFound { .. } => return }
+    f.editing = id
+    f.begin(id, .Pins { path: pins_file(), edit }, false, 0)
+}
+
+/// Reads what types of files are called in the program's language; `Typed` comes when that is done.
+/// Not needed for the first picture, so ask after it.
+pub fn Files.describe(mut f: Files) needs { strata.sys.Sys, std.sys.Threads } {
+    let _ = f.start(.Describe { types: f.types.clone(), language: std.text.replace(strata.words.here().language.code(), "-", "_") }, false, 0)
+}
+
+/// The number of the request it answers; 0 for `Mounted` and `Typed`.
 pub fn Event.id(e: Event) -> u64 {
     match e {
         .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Blind { id } | .Filled { id, .. } | .FillDone { id, .. } | .Changed { id, .. }
-            | .Checked { id, .. } | .Summed { id, .. } => id,
-        .Mounted => 0,
+            | .Checked { id, .. } | .Summed { id, .. } | .Pinned { id, .. } => id,
+        .Mounted | .Typed => 0,
     }
 }
 
@@ -358,6 +401,7 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<Event> needs { strata.sys.Sys, 
                 f.watcher.added(id, wd, stamp)
                 if wd < 0 { out.push(.Blind { id }) }
             },
+            .Described { types } => { f.types = types; out.push(.Typed) },
             .End { job } => {
                 for i in 0..f.jobs.len_linear() {
                     if f.jobs[i].id != job { continue }
@@ -388,6 +432,7 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<Event> needs { strata.sys.Sys, 
         f.mounts = Mounts.read()
         out.push(.Mounted)
     }
+    if f.editing != 0 && !f.jobs.view_linear().any(|j| j.id == f.editing) { f.editing = 0; f.next_edit() }
     for w in move f.watcher.take(now) { let _ = f.start(.Look { work: w }, false, 0) }
     out
 }
@@ -398,20 +443,22 @@ priv fn Job.finish(move j: Job) {
     std.sync.Shared.release_atomic(move stop)
 }
 
-/// Ends all work. A thread that waits for a disk is left behind.
+/// Ends all work. A thread that waits for a disk is left behind, except for a change to the pinned
+/// folders.
 pub fn Files.close(move f: Files) needs { strata.sys.Sys } {
-    let Files { mail, ready, jobs, watcher, mount_file, mount_poll, activity, .. } = move f
+    let Files { mail, ready, jobs, watcher, mount_file, mount_poll, activity, edits, editing, .. } = move f
     for i in 0..jobs.len_linear() { std.sync.Shared.with(jobs[i].stop, { a => a.store(1, .Relaxed) }) }
     let end = strata.sys.now_ms() + 300
     while true {
         let j = jobs.pop_linear() catch { _ => break }
-        while !j.thread.is_finished() && strata.sys.now_ms() < end { let _ = strata.sys.wait(ready, 5, strata.sys.POLLIN); hush(ready) }
-        if j.thread.is_finished() { j.finish(); continue }
+        while j.id != editing && !j.thread.is_finished() && strata.sys.now_ms() < end { let _ = strata.sys.wait(ready, 5, strata.sys.POLLIN); hush(ready) }
+        if j.id == editing || j.thread.is_finished() { j.finish(); continue }
         let Job { thread, stop, .. } = move j
         std.sync.Shared.release_atomic(move stop)
         std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move thread) })
     }
     jobs.drain_with({ move j => j.finish() })
+    for e in edits { let _ = update_pins(pins_file(), e.1) }
     for fd in [mount_file, mount_poll] { if fd >= 0 { let _ = strata.sys.Sys.close(fd) } }
     watcher.close()
     activity.release()
