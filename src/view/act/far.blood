@@ -1,0 +1,98 @@
+/// Operations in which a server takes part: `strata.remote` does those, as `strata.ops` does the others.
+namespace strata.view.act
+
+/// The place that a path or an address stands for.
+fn place_of(text: [u8]) -> strata.fs.Location { strata.fs.Location.from_text(text) }
+priv fn away(text: [u8]) -> bool { place_of(text).remote }
+/// Its last name, as it is on the disk.
+fn name_in(text: [u8]) -> Vec<u8> { if away(text) { place_of(text).name() ?? strata.fs.base_name(text).to_vec() } else { strata.fs.base_name(text).to_vec() } }
+fn local_only(all: [Vec<u8>]) -> Vec<Vec<u8>> { let out: Vec<Vec<u8>> = []; for p in all { if !away(p) { out.push(p.clone()) } }; out }
+
+/// Whether not all of it is on this machine.
+fn Work.is_far(w: Work) -> bool {
+    match w {
+        .Put(p) => away(p.to) || p.items.any(|i| away(i)),
+        .Throw(items) | .Erase(items) | .Group { items, .. } => items.any(|i| away(i)),
+        .Make { parent, .. } => away(parent),
+        .Name { from, to, .. } => away(from) || away(to),
+        .Back { undo, .. } => strata.remote.needs_server(undo),
+        _ => false,
+    }
+}
+
+priv fn places(all: [Vec<u8>]) -> Vec<strata.fs.Location> { let out: Vec<strata.fs.Location> = []; for p in all { out.push(place_of(p)) }; out }
+
+/// Does it, on the thread of an operation.
+fn run_far(move w: Work, bins: strata.ops.Bins, board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>>, mounts: std.sync.Shared<std.sync.Mutex<strata.ops.Mounts>>) -> strata.ops.Report needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Files, std.tasks.Tasks, std.sys.Threads } {
+    match move w {
+        .Put(p) => {
+            // Links to a server aren't made at all.
+            if p.how == .Link { return strata.ops.Report { left: p.items, why: strata.words.t("Symlinks can only be created for local files and folders.") } }
+            strata.remote.run_errand(.Transfer { items: places(p.items), to: place_of(p.to), moves: p.how == .Move, choice: .Ask }, board, mounts)
+        },
+        .Throw(items) => {
+            let here = local_only(items)
+            let r = if here.is_empty() { strata.ops.Report {} } else { provide { strata.ops.Job.Live(board.share(), mounts.share()) } { strata.ops.throw_away(here, bins.clone()) } }
+            remove_far(r, items, true, board, mounts)
+        },
+        .Erase(items) => {
+            let here = local_only(items)
+            let r = if here.is_empty() { strata.ops.Report {} } else { provide { strata.ops.Job.Live(board.share(), mounts.share()) } { strata.ops.erase(here) } }
+            remove_far(r, items, false, board, mounts)
+        },
+        .Make { parent, name, folder, like, exact } => {
+            let (up, name) = (place_of(parent), strata.ops.seen(name))
+            strata.remote.run_errand(if folder { .Folder { parent: up, name, exact } } else { .File { parent: up, name, exact, like: if like.is_empty() { .None } else { .Some(place_of(like)) } } }, board, mounts)
+        },
+        .Name { from, to, folder, fresh } => {
+            let (old, new) = (place_of(from), place_of(to))
+            if folder || old.parent() != new.parent() { return strata.ops.Report { failed: [from], why: strata.words.t("Invalid move destination") } }
+            let r = strata.remote.run_errand(.Rename { at: old, name: strata.ops.seen(new.name() ?? []) }, board, mounts)
+            // It counts as made with the name that it got.
+            if fresh && r.undo is .Some(_) { r.undo = .Some(strata.ops.Undo { deed: .Copy, made: r.made.clone() }) }
+            r
+        },
+        .Group { items, name } => {
+            let up = place_of(items[0]).parent() ?? return strata.ops.Report { left: items }
+            let r = strata.remote.run_errand(.Folder { parent: up, name: strata.ops.seen(name), exact: false }, board, mounts)
+            if r.made.is_empty() { r.left = items; return r }
+            let folder = r.made[0].clone()
+            let out = strata.remote.run_errand(.Transfer { items: places(items), to: place_of(folder), moves: true, choice: .Ask }, board, mounts)
+            grouped(out, folder)
+        },
+        .Back { undo, again } => strata.remote.run_errand(.Turn { undo, again }, board, mounts),
+        _ => strata.ops.Report {},
+    }
+}
+
+/// `r` is what became of those on this machine.
+priv fn remove_far(move r: strata.ops.Report, items: Vec<Vec<u8>>, trash: bool, board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>>, mounts: std.sync.Shared<std.sync.Mutex<strata.ops.Mounts>>) -> strata.ops.Report needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Files, std.tasks.Tasks, std.sys.Threads } {
+    let rest: Vec<Vec<u8>> = []
+    for i in items { if away(i) { rest.push(i.clone()) } }
+    if r.cancelled { r.left.append_cloned(rest); return r }
+    let all = places(rest)
+    r.added(strata.remote.run_errand(if trash { .Trash { items: all } } else { .Delete { items: all } }, board, mounts))
+    r
+}
+/// Two parts of one operation tell of themselves as one. Servers have no trash to bring things back from.
+fn strata.ops.Report.added(mut r: strata.ops.Report, move other: strata.ops.Report) needs { strata.sys.Sys } {
+    r.done.append_cloned(other.done)
+    r.failed.append_cloned(other.failed)
+    r.left.append_cloned(other.left)
+    r.made.append_cloned(other.made)
+    r.retry.append_cloned(other.retry)
+    r.cancelled = other.cancelled
+    r.why = if r.why.is_empty() { other.why } else if other.why.is_empty() { r.why.clone() } else { "${r.why}\n\n${other.why}" }
+}
+/// The folder was made for what was then moved into it: one step.
+fn grouped(move r: strata.ops.Report, folder: Vec<u8>) -> strata.ops.Report {
+    let all: Vec<Vec<u8>> = [folder.clone()]
+    all.append_cloned(r.made)
+    r.made = all
+    r.undo = match r.undo.take() {
+        .Some(u) => strata.ops.Undo.into_folder(u, folder),
+        // Nothing went in: what is left to undo is the folder.
+        .None => .Some(strata.ops.Undo { deed: .Copy, made: [folder.clone()] }),
+    }
+    r
+}
