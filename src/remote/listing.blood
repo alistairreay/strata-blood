@@ -1,0 +1,284 @@
+/// Reading folders on servers and devices. All of this runs on threads of `Files`.
+namespace strata.remote
+
+/// A folder shows what it has after so long, then each time twice as long has passed, up to `LONGEST_GAP`.
+priv const FIRST_AFTER: i64 = 40
+priv const LONGEST_GAP: i64 = 1000
+/// GVfs answers the first look at the Network folder before any device replied to it, so an empty one is
+/// read again for a moment.
+priv const SEARCH_WINDOW: i64 = 1500
+priv const SEARCH_EVERY: i32 = 150
+
+/// A location that GVfs names; nothing that comes from there may bring a password along.
+fn place_of(uri: [u8]) -> strata.fs.Location {
+    let l = strata.fs.Location.from_text(uri)
+    if !l.remote { return l }
+    let .Some(u) = strata.fs.Uri.parse(l.uri_text()) else { return l }
+    if u.has_credentials() { strata.fs.Location.uri(u.without_secrets()) } else { l }
+}
+
+/// What GIO tells of an item, and where it leads when it only points to another place: a server in Network, a
+/// share in a list of shares.
+fn read_entry(g: Gio, info: u64) -> (strata.fs.Entry, Option<strata.fs.Location>) needs { strata.sys.Sys, Glib } {
+    let what = g.number(info, KIND) ?? 0
+    let link = g.flag(info, IS_LINK) ?? false
+    let place: Option<strata.fs.Location> = .None
+    if what == IS_SHORTCUT || what == IS_MOUNTABLE {
+        let to = g.text(info, TARGET)
+        if !to.is_empty() { place = .Some(place_of(to)) }
+    }
+    let kind: strata.fs.Kind = match what {
+        IS_FOLDER => if link { .FolderLink } else { .Folder },
+        IS_SHORTCUT | IS_MOUNTABLE => if link { .Other } else { .Folder },
+        IS_FILE => if link { .FileLink } else { .File },
+        IS_SYMLINK => .BrokenLink,
+        _ => .Other,
+    }
+    let e = strata.fs.Entry { at: 0, len: 0, kind }
+    if !kind.is_folder() { match g.number(info, SIZE) { .Some(n) => e.set_size(n), .None => e.set_size(0, .Never) } }
+    match g.number(info, MODIFIED) { .Some(t) => e.set_modified(seconds(t)), .None => e.set_modified(0, .Never) }
+    match g.number(info, CREATED) { .Some(t) => e.set_created(seconds(t)), .None => e.set_created(0, .Never) }
+    e.mode = ((g.number(info, MODE) ?? 0) & 0xffff).to_u16()
+    e.set_hidden(g.flag(info, IS_HIDDEN) ?? false)
+    (e, place)
+}
+priv fn seconds(t: u64) -> i64 { std.num.min(t, 1 << 60).to_i64() }
+
+/// Names are shown as the server wants them shown. Where that isn't the name in the address, or the item is
+/// somewhere else, the entry says where it is.
+fn read_item(g: Gio, folder: strata.fs.Location, info: u64) -> Option<(strata.fs.Entry, Vec<u8>, Option<strata.fs.Extra>)> needs { strata.sys.Sys, Glib } {
+    let name = g.name(info)
+    let (e, place) = read_entry(g, info)
+    let shown = g.text(info, SHOWN)
+    if shown.is_empty() { shown = name.clone() }
+    if place.is_none() {
+        let .Some(here) = folder.child(name) else { return .None }
+        if shown.view_of().eq(name) { return .Some((e, name, .None)) }
+        place = .Some(here)
+    }
+    .Some((e, shown, .Some(strata.fs.Extra { place })))
+}
+
+fn read_stamp(g: Gio, at: strata.fs.Location, info: u64) -> strata.fs.Stamp needs { strata.sys.Sys, Glib } {
+    let s = strata.fs.Stamp { read_at: strata.sys.epoch_ms() }
+    s.modified = strata.sys.StatTime { sec: seconds(g.number(info, MODIFIED) ?? 0), nsec: (g.number(info, MODIFIED_PART) ?? 0).to_u32() * 1000 }
+    s.changed = strata.sys.StatTime { sec: seconds(g.number(info, CHANGED) ?? 0), nsec: (g.number(info, CHANGED_PART) ?? 0).to_u32() * 1000 }
+    if s.modified.nsec == 0 { s.coarse = 1000 }
+    s.shared = !(at.scheme() is "admin" | "mtp" | "gphoto2")
+    s
+}
+
+/// Whether the folder is there, and when it changed.
+fn check(p: Pipe, g: Gio, id: u64, at: strata.fs.Location) needs { strata.sys.Sys, Glib } {
+    let file = g.file(at)
+    defer g.drop(file)
+    let why: Option<Failure> = .None
+    let stamp = strata.fs.Stamp {}
+    let info = g.info(file, FOR_FOLDER) catch { Failure { domain, code, text, .. } => { why = .Some(Failure { domain, code, text }); 0 } }
+    if info != 0 {
+        stamp = read_stamp(g, at, info)
+        if g.number(info, KIND) != .Some(IS_FOLDER) { why = .Some(Failure.new(NOT_DIRECTORY, "")) }
+        g.drop(info)
+    }
+    p.post(.Checked { id, why, stamp })
+}
+
+/// Looks up what a monitor said something about. What isn't there any more is removed.
+fn look(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, names: Vec<Vec<u8>>, moves: Vec<(Vec<u8>, Vec<u8>)>) needs { strata.sys.Sys, Glib } {
+    let out: Vec<strata.fs.browser.Change> = []
+    let folder = g.file(at)
+    defer g.drop(folder)
+    for name in names {
+        if p.stopped() { return }
+        let file = g.child(folder, name)
+        defer g.drop(file)
+        let gone = false
+        let info = g.info(file, FOR_LIST) catch { f => { gone = f.is_code(NOT_FOUND); 0 } }
+        if info == 0 {
+            if gone { out.push(.Remove(name.clone())) }
+            continue
+        }
+        defer g.drop(info)
+        let .Some((entry, shown, extra)) = read_item(g, at, info) else { continue }
+        let from: Option<Vec<u8>> = .None
+        for m in moves { if m.1.view_of().eq(name) { from = .Some(m.0.clone()) } }
+        let item = strata.fs.browser.Item { name: shown, entry, extra }
+        match move from { .Some(f) => out.push(.Move(f, item)), .None => out.push(.Upsert(item)) }
+    }
+    p.post(.Looked { id, changes: out })
+}
+
+/// What is read but not sent yet, and all that is known of the folder.
+struct Reading {
+    list: strata.fs.Listing,
+    loaded: strata.fs.Loaded,
+    trash: Option<bool> = .None,
+    delete: Option<bool> = .None,
+    sent: u64 = 0,
+    last: i64 = 0,
+    gap: i64 = FIRST_AFTER,
+}
+
+priv fn Reading.send(mut r: Reading, p: Pipe, id: u64, at: strata.fs.Location, o: strata.fs.LoadOptions, types: strata.fs.Types) needs { strata.sys.Sys } {
+    r.loaded.can_trash = r.trash ?? false
+    r.loaded.can_delete = r.delete ?? true
+    let list = std.mem.replace(mut r.list, strata.fs.Listing.new(at.clone()))
+    list.sort(o.order, types)
+    p.post(.Part { id, list, loaded: r.loaded.clone() })
+    r.sent += 1
+    r.last = strata.sys.now_ms()
+    r.gap = std.num.min(r.gap * 2, LONGEST_GAP)
+}
+
+/// Takes one item in; false when there are as many as allowed.
+priv fn Reading.add(mut r: Reading, g: Gio, folder: strata.fs.Location, info: u64, camera: bool, hidden: bool, most: u64) -> bool needs { strata.sys.Sys, Glib } {
+    // The first item that says it speaks for all.
+    if r.trash.is_none() { r.trash = g.flag(info, CAN_TRASH) }
+    if r.delete.is_none() { r.delete = g.flag(info, CAN_DELETE) }
+    let .Some((entry, name, extra)) = read_item(g, folder, info) else { return true }
+    if r.loaded.count == most { r.loaded.truncated = true; return false }
+    r.loaded.count += 1
+    let x = extra
+    if camera {
+        // Every photo of a camera is shown in one folder, and several can have the same name.
+        entry.set_hidden(entry.hidden() || hidden)
+        if x.is_none() { x = .Some(strata.fs.Extra { place: folder.child(name) }) }
+    }
+    r.loaded.digest = std.u64.wrapping_add(r.loaded.digest, std.hash.xxh64(name, 0))
+    let _ = r.list.push(entry, name, x)
+    true
+}
+
+/// Reads a folder: `Part`s, then `Done` or `Wrong`.
+fn load(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, o: strata.fs.LoadOptions, types: strata.fs.Types) needs { strata.sys.Sys, Glib } {
+    let end = strata.sys.now_ms() + o.budget
+    let folder = g.file(at)
+    defer g.drop(folder)
+    let r = Reading { list: strata.fs.Listing.new(at.clone()), loaded: strata.fs.Loaded { can_write: true }, last: strata.sys.now_ms() }
+    let admin = at.is_administrator()
+    // GVfs's admin backend says that it has a trash, but has none.
+    if admin { r.trash = .Some(false) }
+    if !at.is_camera_root() {
+        // What goes wrong here comes again when the items are asked for.
+        let info = g.info(folder, FOR_FOLDER) catch { Failure { .. } => 0 }
+        if info != 0 {
+            r.loaded.stamp = read_stamp(g, at, info)
+            // Mode bits don't stop root.
+            if !admin && g.flag(info, CAN_WRITE) is .Some(false) { r.loaded.can_write = g.number(info, OWNER) is .Some(0) }
+            g.drop(info)
+        }
+    }
+    if p.stopped() { return }
+    let found: Option<Discovery> = .None
+    if at.is_network_root() { found = .Some(await_first_device(p, g, folder, std.num.min(end, strata.sys.now_ms() + SEARCH_WINDOW))) }
+    let trouble: Option<Failure> = .None
+    if at.is_camera_root() { read_camera(p, g, id, at, folder, mut r, o, types, end) catch { f => { trouble = .Some(f) } } }
+    else { read_folder(p, g, id, at, folder, mut r, o, types, end) catch { f => { trouble = .Some(f) } } }
+    if p.stopped() { return }
+    if trouble is .Some(f) {
+        // Whatever the server's end said, a mount that is gone has to be mounted again.
+        let lost = f.is_code(NOT_MOUNTED) || !g.is_mounted(folder)
+        p.post(.Wrong { id, why: if lost { Failure.new(NOT_MOUNTED, "") } else { f.clone() } })
+        return
+    }
+    if r.sent == 0 || r.list.len() > 0 { r.send(p, id, at, o, types) }
+    p.post(.Done { id, loaded: r.loaded.clone(), found })
+}
+
+priv fn read_folder(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, folder: u64, mut r: Reading, o: strata.fs.LoadOptions, types: strata.fs.Types, end: i64) needs { strata.sys.Sys, Glib } fails { Failure } {
+    let list = g.list(folder, FOR_LIST)?
+    defer g.end(list)
+    r.last = strata.sys.now_ms()
+    while !p.stopped() {
+        let info = g.next(list)?
+        if info == 0 { return }
+        let more = r.add(g, at, info, false, false, o.most)
+        g.drop(info)
+        if !more { return }
+        let now = strata.sys.now_ms()
+        if now >= end { r.loaded.truncated = true; return }
+        if now - r.last >= r.gap { r.send(p, id, at, o, types) }
+    }
+}
+
+/// All photos and films of a camera, whatever folders they are in. Folders of dates sort by time: the last ones
+/// come first.
+fn read_camera(p: Pipe, g: Gio, id: u64, at: strata.fs.Location, root: u64, mut r: Reading, o: strata.fs.LoadOptions, types: strata.fs.Types, end: i64) needs { strata.sys.Sys, Glib } fails { Failure } {
+    // The next one is the last one here.
+    let todo: Vec<(strata.fs.Location, bool)> = [(at.clone(), false)]
+    let seen: std.Map<Vec<u8>, bool> = std.Map.new()
+    while true {
+        let (here, hidden) = todo.pop() catch { std.NotFound => return }
+        let folder = g.file(here)
+        defer g.drop(folder)
+        let list = g.list(folder, FOR_LIST, false)?
+        defer g.end(list)
+        let below: Vec<(strata.fs.Location, bool)> = []
+        while !p.stopped() {
+            let info = g.next(list)?
+            if info == 0 { break }
+            defer g.drop(info)
+            if g.flag(info, IS_LINK) ?? false { continue }
+            let name = g.name(info)
+            let what = g.number(info, KIND) ?? 0
+            if what == IS_FOLDER {
+                let .Some(child) = here.child(name) else { continue }
+                if seen.get_view(child.text) is .Some(_) { continue }
+                seen.insert(child.text.clone(), true)
+                below.push((child, hidden || (g.flag(info, IS_HIDDEN) ?? false)))
+            } else if what == IS_FILE && is_photo(name) {
+                if !r.add(g, here, info, true, hidden, o.most) { return }
+            }
+            let now = strata.sys.now_ms()
+            if now >= end { r.loaded.truncated = true; return }
+            if now - r.last >= r.gap && r.list.len() > 0 { r.send(p, id, at, o, types) }
+        }
+        if p.stopped() { return }
+        if !below.is_empty() {
+            todo.append_move(below)
+            todo.sort_by_key(|t| std.text.from_utf8_lossy(t.0.text))
+        }
+    }
+}
+
+/// What a camera's memory is looked through for.
+fn is_photo(name: [u8]) -> bool {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '.' { i -= 1 }
+    // A dot at the start begins a name, not an extension.
+    if i < 2 { return false }
+    let ext = std.text.ascii_lower_str(std.text.from_utf8_lossy(name[i..name.len()]))
+    if ext.is_empty() || ext.contains(" ") { return false }
+    " jpg jpeg heic heif mov mp4 3fr ari arq arw bay cr2 cr3 crw dc2 dcr dng erf fff gpr iiq k25 kc2 kdc mdc mef mos mrw nef nrw orf ori pef pxn qtk raf raw rdc rw2 rwl rwz sr2 srf srw x3f ".contains(" $ext ")
+}
+
+/// Waits until the Network folder has something in it, or has had its time, or can't get anything: then it says why.
+priv fn await_first_device(p: Pipe, g: Gio, folder: u64, until: i64) -> Discovery needs { strata.sys.Sys, Glib } {
+    while !p.stopped() {
+        let list = g.list(folder, FOR_KIND) catch { Failure { .. } => 0 }
+        if list == 0 { return .Searched }
+        let info = g.next(list) catch { Failure { .. } => 1 }
+        g.end(list)
+        if info > 1 { g.drop(info) }
+        if info != 0 { return .Searched }
+        let d = examine(g)
+        if !(d is .Searched) || strata.sys.now_ms() >= until { return d }
+        let _ = strata.sys.wait(-1, SEARCH_EVERY, 0)
+    }
+    .Searched
+}
+
+/// Whether anything looks for servers on the network at all.
+fn examine(g: Gio) -> Discovery needs { strata.sys.Sys, Glib } {
+    let what = g.ask_bus(true, GVFS, TRACKER_PATH, TRACKER, "ListMountableInfo", "()") catch { Failure { .. } => "" }
+    // Without an answer nothing can be said against it.
+    if what.is_empty() { return .Searched }
+    let schemes: Vec<str> = []
+    for s in ["dns-sd", "wsdd"] { if what.contains("'$s'") { schemes.push(s.clone()) } }
+    let avahi: Option<bool> = .None
+    if schemes.len() > 0 {
+        let a = g.ask_bus(false, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner", "('org.freedesktop.Avahi',)") catch { Failure { .. } => "" }
+        if !a.is_empty() { avahi = .Some(a.contains("true")) }
+    }
+    Discovery.of(schemes, avahi)
+}

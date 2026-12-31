@@ -1,0 +1,167 @@
+/// Against the real GVfs and GIO, with servers on this machine.
+namespace strata.remote
+
+struct Came { list: Vec<FileEvent> = [] }
+
+fn Came.until(mut s: Came, mut f: Files, enough: (Vec<FileEvent>) -> bool, most: i64 = 15_000) -> bool needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    let end = strata.sys.now_ms() + most
+    while strata.sys.now_ms() < end {
+        s.list.append_move(f.take(strata.sys.now_ms()))
+        if enough(s.list) { return true }
+        let p: Vec<strata.sys.PollFd> = []
+        for fd in f.fds() { p.push(strata.sys.PollFd { fd, events: strata.sys.POLLIN, revents: 0 }) }
+        let wait = std.num.max(0, std.num.min(f.due() - strata.sys.now_ms(), 500))
+        let _ = strata.sys.Sys.poll(mut p, wait.to_i32()) catch { std.os.Errno { .. } => 0i32 }
+    }
+    false
+}
+/// Everything that is listed: name, kind, size.
+fn Came.names(s: Came) -> str {
+    let out: Vec<str> = []
+    for e in s.list {
+        if e is .Batch { listing, .. } {
+            for i in listing.ids() {
+                let x = listing.entries[i.to_u64()]
+                out.push("${listing.text(i)}${if x.is_folder() { "/" } else { ":${x.size}" }} ")
+            }
+        }
+    }
+    out.sort()
+    let all = ""
+    for n in out { all.push(n) }
+    all
+}
+fn over(list: Vec<FileEvent>) -> bool { for e in list { if e is .Done { .. } | .Failed { .. } | .Checked { .. } { return true } }; false }
+fn refusal(list: Vec<FileEvent>) -> str {
+    for e in list {
+        let why: Option<strata.fs.browser.Failure> = match e { .Failed { why, .. } => .Some(why.clone()), .Checked { why, .. } => why.clone(), _ => .None }
+        if why is .Some(w) {
+            return "${if w.not_mounted { "mount " } else { "" }}${if w.missing { "missing " } else { "" }}${if w.not_folder { "file " } else { "" }}${if w.silent { "silent " } else { "" }}${w.message}"
+        }
+    }
+    ""
+}
+fn loaded(list: Vec<FileEvent>) -> Option<strata.fs.Loaded> { for e in list { if e is .Done { loaded, .. } { return .Some(loaded.clone()) } }; .None }
+fn uri(s: str) -> strata.fs.Location { strata.fs.Location.uri(s) }
+
+test "WebDAV: folders are read, checked and not watched" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("read") else { return }
+    v.enter()
+    v.put("sub/.dot", "x")
+    v.put("sub/ä#?%.txt", "12345")
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    let _ = f.check(uri("dav://me@${v.dav}/"))
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "mount That location is not mounted yet."
+    c.list = []
+    let _ = f.load(uri("dav://me@${v.dav}/"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "mount The location is not mounted"
+
+    assert v.connect(uri("dav://me@${v.dav}/"))
+    c.list = []
+    let _ = f.load(uri("dav://me@${v.dav}/"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == ""
+    assert c.names() == "a b.txt:6 sub/ "
+    assert loaded(c.list) is .Some(l) && l.count == 2 && !l.truncated && l.can_write && l.can_delete && !l.can_trash && l.digest != 0
+
+    c.list = []
+    let id = f.load(uri("dav://me@${v.dav}/sub"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert c.names().contains("ä#?%.txt:5 ") && c.names().contains(".dot:1 ")
+    for e in c.list {
+        if e is .Batch { listing, id: from } {
+            assert from == id
+            let .Some(i) = listing.find("ä#?%.txt") else { continue }
+            assert listing.location(i).uri_text() == "dav://me@${v.dav}/sub/%C3%A4%23%3F%25.txt"
+            assert listing.entries[i.to_u64()].modified > 1_600_000_000
+        }
+    }
+
+    c.list = []
+    let _ = f.check(uri("dav://me@${v.dav}/sub"))
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == ""
+    c.list = []
+    let _ = f.check(uri("dav://me@${v.dav}/a%20b.txt"))
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "file That location is not a directory."
+    c.list = []
+    let _ = f.check(uri("dav://me@${v.dav}/nothing"))
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "missing Unable to open that location: No such file or folder"
+
+    c.list = []
+    let w = f.watch(uri("dav://me@${v.dav}/sub"))
+    assert c.until(mut f, { list => list.any(|e| e is .Blind { .. }) })
+    assert c.list[0].id() == w
+    f.close()
+    v.stop()
+} } }
+
+test "a server that is slow, and one that stops to answer" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("silent") else { return }
+    v.enter()
+    assert v.connect(uri("ftp://me@${v.ftp}/"))
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    let _ = f.load(uri("ftp://me@${v.ftp}/"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert c.names() == "a b.txt:6 sub/ "
+    v.put("../stuck", "")
+    c.list = []
+    let began = strata.sys.now_ms()
+    let _ = f.load(uri("ftp://me@${v.ftp}/sub"), strata.fs.LoadOptions { budget: 3000 }, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert c.list[0] is .Slow { .. }
+    assert refusal(c.list) == "silent The operation timed out"
+    assert strata.sys.now_ms() - began < 5000
+    assert f.fds().len() == 1
+    f.close()
+    v.stop()
+} } }
+
+test "the Network folder says why it is empty" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("network") else { return }
+    v.enter()
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    let _ = f.load(uri("network:///"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    assert refusal(c.list) == "" && loaded(c.list) is .Some(l) && l.count == 0
+    // There is a backend here, but no Avahi.
+    assert f.network is .ServiceStopped
+    f.close()
+    v.stop()
+} } }
+
+test "what changes in a folder that GVfs watches" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib } {
+    let .Some(v) = Servers.start("watch") else { return }
+    v.enter()
+    let bin = "${v.dir}/.local/share/Trash"
+    strata.sys.make_dirs("$bin/files")
+    strata.sys.make_dirs("$bin/info")
+    let f = Files.new(v.stage.address)
+    let c = Came {}
+    // GVfs's own trash is the one folder here that tells what changes.
+    let _ = f.load(uri("trash:///"), strata.fs.LoadOptions {}, strata.fs.Types.none())
+    assert c.until(mut f, { list => over(list) })
+    let w = f.watch(uri("trash:///"))
+    for _ in 0..40 { let _ = c.until(mut f, { _ => false }, 25) }
+    c.list = []
+    let _ = strata.sys.replace_file("$bin/info/old.txt.trashinfo", "[Trash Info]\nPath=/tmp/old.txt\nDeletionDate=2026-01-01T10:00:00\n")
+    let _ = strata.sys.replace_file("${v.dir}/old.txt", "abc")
+    let _ = strata.sys.child.run(["mv", "${v.dir}/old.txt", "$bin/files/old.txt"])
+    assert c.until(mut f, { list => list.any(|e| e is .Changed { .. } | .Rescan { .. } | .Blind { .. }) })
+    assert c.list[0] is .Changed { id, changes } && id == w && changes[0] is .Upsert(item) && item.entry.size == 3 && item.name.view_of().eq("old.txt")
+    c.list = []
+    let _ = strata.sys.child.run(["rm", "$bin/files/old.txt", "$bin/info/old.txt.trashinfo"])
+    assert c.until(mut f, { list => list.any(|e| e is .Changed { .. } | .Rescan { .. }) })
+    assert c.list[0] is .Changed { changes, .. } && changes[0] is .Remove(name) && name.view_of().eq("old.txt")
+    f.unwatch(w)
+    assert f.fds().len() == 1
+    f.close()
+    v.stop()
+} } }

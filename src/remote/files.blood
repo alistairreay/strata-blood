@@ -1,0 +1,358 @@
+/// Files on servers, phones and cameras, and those that only root may touch: what `strata.fs.Files` is for the files
+/// of this machine. Nothing is opened, loaded or connected before the first request. Each request gets a number and
+/// a thread of its own, and is given up when the server doesn't answer. Connecting is the work of `Devices`: a
+/// place that isn't connected says `not_mounted`.
+namespace strata.remote
+
+pub enum FileEvent {
+    /// Part of a folder, sorted in itself as asked.
+    Batch { id: u64, listing: strata.fs.Listing }
+    Done { id: u64, loaded: strata.fs.Loaded }
+    Failed { id: u64, why: strata.fs.browser.Failure }
+    /// Nothing came for two seconds; it goes on.
+    Slow { id: u64 }
+    /// Nothing when it is a folder that can be opened.
+    Checked { id: u64, why: Option<strata.fs.browser.Failure>, stamp: strata.fs.Stamp }
+    /// What happened in a watched folder since the last time.
+    Changed { id: u64, changes: Vec<strata.fs.browser.Change> }
+    Rescan { id: u64 }
+    Gone { id: u64 }
+    /// This server doesn't tell what changes: only `check` helps.
+    Blind { id: u64 }
+}
+pub fn FileEvent.id(e: FileEvent) -> u64 {
+    match e {
+        .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Checked { id, .. } | .Changed { id, .. } | .Rescan { id } | .Gone { id } | .Blind { id } => id,
+    }
+}
+
+/// What a thread says.
+enum Post {
+    Part { id: u64, list: strata.fs.Listing, loaded: strata.fs.Loaded }
+    Done { id: u64, loaded: strata.fs.Loaded, found: Option<Discovery> }
+    Wrong { id: u64, why: Failure }
+    Checked { id: u64, why: Option<Failure>, stamp: strata.fs.Stamp }
+    Looked { id: u64, changes: Vec<strata.fs.browser.Change> }
+    /// The last thing it says.
+    End { id: u64 }
+}
+
+struct Post_ {
+    posts: Vec<Post> = [],
+    /// Threads that still waited for a server when `Files` was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+
+/// How the window's thread stops what a thread does in GIO. The thread writes the addresses here; the object
+/// lives until the thread is joined.
+struct Reins { off: bool = false, stop: u64 = 0, pull: u64 = 0, drop: u64 = 0 }
+
+/// The way from a thread to the main loop.
+linear struct Pipe { mail: std.sync.Shared<std.sync.Mutex<Post_>>, ready: i32, reins: std.sync.Shared<std.sync.Mutex<Reins>> }
+
+fn Pipe.post(p: Pipe, move e: Post) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(p.mail, { mut m => m.posts.push(e) })
+    ring(p.ready)
+}
+/// Nobody wants the result any more.
+fn Pipe.stopped(p: Pipe) -> bool { std.sync.Shared.with_mutex(p.reins, { mut r => r.off }) }
+fn Pipe.close(move p: Pipe) needs { strata.sys.Sys } {
+    let Pipe { mail, reins, .. } = move p
+    std.sync.Shared.release_mutex(move reins)
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_posts(move m) })
+}
+/// The last to go. When that is a thread that was left behind, it can't wait for itself, so it sleeps until the
+/// program ends.
+priv fn close_posts(move m: Post_) needs { strata.sys.Sys } {
+    let Post_ { left, .. } = move m
+    while !left.is_empty_linear() {
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+    }
+    left.drain_with({ move t => t.join() })
+}
+
+enum Task {
+    Load { options: strata.fs.LoadOptions, types: strata.fs.Types }
+    Check
+    Look { names: Vec<Vec<u8>>, moves: Vec<(Vec<u8>, Vec<u8>)> }
+}
+
+priv linear struct Order_ { id: u64, at: strata.fs.Location, pipe: Pipe, task: Task }
+
+/// The thread.
+priv fn run(move o: Order_) needs { strata.sys.Sys, Glib } {
+    let Order_ { id, at, pipe, task } = move o
+    match Gio.open() {
+        .None => {
+            let why = Failure.new(NOT_SUPPORTED, "")
+            match task { .Load { .. } => pipe.post(.Wrong { id, why }), .Check => pipe.post(.Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} }), .Look { .. } => {} }
+        },
+        .Some(g) => {
+            let stop = g.stop
+            let pull = g.f[STOP]
+            let drop = g.f[UNREF]
+            let off = std.sync.Shared.with_mutex(pipe.reins, { mut r => r.stop = stop; r.pull = pull; r.drop = drop; r.off })
+            if !off {
+                match task {
+                    .Load { options, types } => load(pipe, g, id, at, options, types),
+                    .Check => check(pipe, g, id, at),
+                    .Look { names, moves } => look(pipe, g, id, at, names, moves),
+                }
+            }
+            g.close()
+        },
+    }
+    pipe.post(.End { id })
+    pipe.close()
+}
+
+priv linear struct Work_ {
+    id: u64,
+    thread: std.sys.Thread<()>,
+    reins: std.sync.Shared<std.sync.Mutex<Reins>>,
+    at: strata.fs.Location,
+    /// Of `Load` and `Check`.
+    loads: bool,
+    /// Somebody waits for it, until `end`.
+    waits: bool,
+    end: i64,
+    /// When something came last.
+    heard: i64,
+    slow: bool = false,
+    /// Nothing it says is passed on.
+    mute: bool = false,
+    /// What is known of the folder so far.
+    came: Option<strata.fs.Loaded> = .None,
+}
+
+priv fn Work_.stop(mut w: Work_) needs { strata.sys.Sys } {
+    w.mute = true
+    let (stop, pull) = std.sync.Shared.with_mutex(w.reins, { mut r => r.off = true; (r.stop, r.pull) })
+    if stop != 0 { let _ = strata.sys.call(pull, stop) }
+}
+priv fn Work_.finish(move w: Work_) needs { strata.sys.Sys } {
+    let Work_ { thread, reins, .. } = move w
+    thread.join()
+    let (stop, drop) = std.sync.Shared.with_mutex(reins, { mut r => (r.stop, r.drop) })
+    if stop != 0 { let _ = strata.sys.call(drop, stop) }
+    std.sync.Shared.release_mutex(move reins)
+}
+
+/// After so long without a word a server is slow, and a question is given up.
+priv const SLOW: i64 = 2000
+priv const SILENT: i64 = 10_000
+/// A thread ends by itself when its time is over; only when it can't it is made to.
+priv const GRACE: i64 = 300
+
+pub linear struct Files {
+    priv mail: std.sync.Shared<std.sync.Mutex<Post_>>,
+    priv ready: i32,
+    priv work: Vec<Work_>,
+    priv last: u64 = 0,
+    priv early: Vec<FileEvent> = [],
+    priv watch: Listener,
+    /// Why the Network folder was empty when it was read last.
+    pub network: Discovery = .Searched,
+}
+
+/// `address`: of the session's bus, in tests.
+pub fn Files.new(address: str = "") -> Files needs { strata.sys.Sys } {
+    Files { mail: std.sync.Shared.new_mutex(Post_ { left: Vec.new_linear() }), ready: doorbell(), work: Vec.new_linear(), watch: Listener { address: address.clone() } }
+}
+
+pub fn Files.fds(f: Files) -> Vec<i32> {
+    let out = [f.ready]
+    if f.watch.bus.connected() { out.push(f.watch.bus.fd) }
+    out
+}
+pub fn Files.due(f: Files) -> i64 {
+    if !f.early.is_empty() { return 0 }
+    let at = f.watch.due()
+    for w in f.work.view_linear() {
+        if !w.waits || w.mute { continue }
+        at = std.num.min(at, w.end + GRACE)
+        if !w.slow { at = std.num.min(at, w.heard + SLOW) }
+    }
+    at
+}
+
+priv fn Files.start(mut f: Files, at: strata.fs.Location, move task: Task, budget: i64) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    f.last += 1
+    let id = f.last
+    f.begin(id, at, move task, budget)
+    id
+}
+priv fn Files.begin(mut f: Files, id: u64, at: strata.fs.Location, move task: Task, budget: i64) needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    let reins = std.sync.Shared.new_mutex(Reins {})
+    let loads = task is .Load { .. }
+    let waits = !(task is .Look { .. })
+    let pipe = Pipe { mail: f.mail.share(), ready: f.ready, reins: reins.share() }
+    let options = std.sys.Thread.Options { name: .Some("servers"), stack_bytes: .Some(262144) }
+    let now = strata.sys.now_ms()
+    match std.sys.Thread.spawn(move Order_ { id, at: at.clone(), pipe, task }, options, { move o => run(move o) }) {
+        .Ok(thread) => f.work.push_linear(Work_ { id, thread, reins, at: at.clone(), loads, waits, end: now + budget, heard: now }),
+        .Err(e) => {
+            // A server can't be waited for here.
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Order_ { pipe, .. } = move arg
+            pipe.close()
+            std.sync.Shared.release_mutex(move reins)
+            if waits { f.early.push(gave_up(id, loads, .None)) }
+        },
+    }
+}
+
+/// Reads a folder. `Batch`es come with this number, then `Done` or `Failed`.
+pub fn Files.load(mut f: Files, at: strata.fs.Location, options: strata.fs.LoadOptions, types: strata.fs.Types) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    let t = if options.order.key == .Type { types.clone() } else { strata.fs.Types.none() }
+    f.start(at, .Load { options, types: t }, options.budget)
+}
+/// Whether this is a folder that can be opened, and when it changed. Answered with `Checked`.
+pub fn Files.check(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Check, SILENT) }
+
+/// Tells what changes in a folder until `unwatch`, or that this server doesn't.
+pub fn Files.watch(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys } {
+    f.last += 1
+    f.watch.add(f.last, at)
+    f.last
+}
+pub fn Files.unwatch(mut f: Files, id: u64) needs { strata.sys.Sys } { f.watch.remove(id) }
+
+/// Whether a server is known not to answer at the moment: then nothing should be asked of it that nobody waits for.
+pub fn Files.is_silent(f: Files, at: strata.fs.Location) -> bool {
+    let root = at.mount_root()
+    f.work.view_linear().any(|w| w.waits && w.mute && w.slow && w.at.mount_root() == root)
+}
+
+/// Forgets a request; nothing more comes with its number.
+pub fn Files.cancel(mut f: Files, id: u64) needs { strata.sys.Sys } {
+    for i in 0..f.work.len_linear() {
+        if f.work[i].id != id || f.work[i].mute { continue }
+        f.work[i].stop()
+        f.work[i].waits = false
+    }
+    f.early.retain(|e| e.id() != id)
+}
+
+priv fn failed(at: strata.fs.Location, f: Failure) -> strata.fs.browser.Failure needs { strata.sys.Sys } {
+    strata.fs.browser.Failure {
+        message: if at.is_network_root() { network_failure(f) } else { f.backend_message() },
+        not_mounted: f.is_code(NOT_MOUNTED), missing: f.is_code(NOT_FOUND), not_folder: f.is_code(NOT_DIRECTORY),
+    }
+}
+
+/// Why a place that was asked for can't be opened.
+priv fn refused(at: strata.fs.Location, f: Failure) -> strata.fs.browser.Failure needs { strata.sys.Sys } {
+    let out = failed(at, f)
+    out.message = if f.is_code(NOT_MOUNTED) { say("That location is not mounted yet.") }
+        else if at.is_administrator() && f.is_code(PERMISSION_DENIED) { say("Administrator access wasn't granted.") }
+        else if at.is_network_root() { network_failure(f) }
+        else if f.is_code(NOT_SUPPORTED) { no_backend(at.scheme()) }
+        else if f.is_code(NOT_DIRECTORY) { say("That location is not a directory.") }
+        else { say_with("Unable to open that location: %{error}", [("error", f.backend_message())]) }
+    out.denied = at.is_administrator() && f.is_code(PERMISSION_DENIED)
+    out
+}
+
+/// What to say of something that a server didn't answer in time.
+priv fn gave_up(id: u64, loads: bool, came: Option<strata.fs.Loaded>) -> FileEvent needs { strata.sys.Sys } {
+    if came is .Some(l) {
+        let loaded = l.clone()
+        loaded.truncated = true
+        return .Done { id, loaded }
+    }
+    let why = strata.fs.browser.Failure { message: say("The operation timed out"), silent: true }
+    if loads { .Failed { id, why } } else { .Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} } }
+}
+
+/// The place of a request that is still wanted, or the end.
+priv fn Files.find(f: Files, id: u64) -> u64 {
+    for i in 0..f.work.len_linear() { if f.work[i].id == id { return if f.work[i].mute { f.work.len_linear() } else { i } } }
+    f.work.len_linear()
+}
+
+/// What came since the last time. Never waits.
+pub fn Files.take(mut f: Files, now: i64) -> Vec<FileEvent> needs { strata.sys.Sys, std.sys.Threads, Glib } {
+    let out = std.mem.take(mut f.early)
+    hush(f.ready)
+    let posts = std.sync.Shared.with_mutex(f.mail, { mut m => std.mem.take(mut m.posts) })
+    for p in move posts {
+        match move p {
+            .Part { id, list, loaded } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].heard = now
+                f.work[i].came = .Some(loaded)
+                out.push(.Batch { id, listing: list })
+            },
+            .Done { id, loaded, found } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].waits = false
+                if found is .Some(d) { f.network = d.clone() }
+                out.push(.Done { id, loaded })
+            },
+            .Wrong { id, why } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].waits = false
+                out.push(.Failed { id, why: failed(f.work[i].at, why) })
+            },
+            .Checked { id, why, stamp } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].waits = false
+                let said: Option<strata.fs.browser.Failure> = match why { .Some(w) => .Some(refused(f.work[i].at, w)), .None => .None }
+                out.push(.Checked { id, why: said, stamp })
+            },
+            .Looked { id, changes } => { if f.watch.looked(id) && !changes.is_empty() { out.push(.Changed { id, changes }) } },
+            .End { id } => {
+                for i in 0..f.work.len_linear() {
+                    if f.work[i].id != id { continue }
+                    f.work.swap(i, f.work.len_linear() - 1)
+                    let w = f.work.pop_linear() catch { _ => break }
+                    w.finish()
+                    break
+                }
+            },
+        }
+    }
+    for i in 0..f.work.len_linear() {
+        if !f.work[i].waits || f.work[i].mute { continue }
+        let id = f.work[i].id
+        if !f.work[i].slow && now - f.work[i].heard >= SLOW {
+            f.work[i].slow = true
+            out.push(.Slow { id })
+        }
+        if now < f.work[i].end + GRACE { continue }
+        f.work[i].stop()
+        f.work[i].slow = true
+        if f.work[i].loads && f.work[i].came.is_none() && f.work[i].at.is_network_root() {
+            out.push(.Failed { id, why: failed(f.work[i].at, Failure.new(TIMED_OUT, "")) })
+        } else { out.push(gave_up(id, f.work[i].loads, f.work[i].came)) }
+    }
+    f.watch.take(now, mut out)
+    while f.watch.next(now) is .Some(w) { f.begin(w.id, w.at, .Look { names: w.names.clone(), moves: w.moves.clone() }, SILENT) }
+    out
+}
+
+/// Ends all work. A thread that waits for a server is left behind.
+pub fn Files.close(move f: Files) needs { strata.sys.Sys } {
+    let Files { mail, ready, work, watch, .. } = move f
+    watch.close()
+    for i in 0..work.len_linear() { work[i].stop() }
+    let end = strata.sys.now_ms() + 300
+    while true {
+        let w = work.pop_linear() catch { _ => break }
+        while !w.thread.is_finished() && strata.sys.now_ms() < end { let _ = strata.sys.wait(ready, 5, strata.sys.POLLIN); hush(ready) }
+        if w.thread.is_finished() { w.finish(); continue }
+        let Work_ { thread, reins, .. } = move w
+        std.sync.Shared.release_mutex(move reins)
+        std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move thread) })
+    }
+    work.drain_with({ move w => w.finish() })
+    // `ready` stays open when a thread may still write to it.
+    if std.sync.Shared.strong_count(mail) == 1 { let _ = strata.sys.Sys.close(ready) }
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_posts(move m) })
+}
