@@ -1,0 +1,131 @@
+/// What the settings say about updates.
+namespace strata.desktop.updates
+
+/// What the button beside it does.
+@derive(Copy, Eq)
+pub enum Press {
+    Check, Install, Cancel, Restart,
+    /// Runs `Managed.aur_command` in a terminal.
+    UpdateFromAur,
+    /// Opens the package's page.
+    ViewInAur,
+}
+/// How things stand.
+pub struct Standing {
+    pub title: str,
+    pub text: Linked,
+    pub press: Press,
+    pub label: str,
+    pub enabled: bool = true,
+    pub bad: bool = false,
+    /// While it downloads.
+    pub fraction: Option<f64> = .None,
+}
+/// A sentence with a link in it; `url` is empty when there is none.
+@derive(Eq)
+pub struct Linked { pub before: str, pub link: str = "", pub url: str = "", pub after: str = "" }
+
+priv fn plain(s: str) -> Linked { Linked { before: s.clone() } }
+/// The part between `<a href="…">` and `</a>`, as translations have it, leads to `url`.
+fn Linked.of(s: str, url: str) -> Linked {
+    let from = s.find("<a href=\"") ?? return Linked { before: s.clone() }
+    let open = s[from..s.len()].find("\">") ?? return Linked { before: s.clone() }
+    let at = from + open + 2
+    let end = s[at..s.len()].find("</a>") ?? return Linked { before: s.clone() }
+    Linked { before: s[0..from].clone(), link: s[at..at + end].clone(), url: url.clone(), after: s[at + end + 4..s.len()].clone() }
+}
+
+/// "Version 1.5.1 · Managed by pacman"
+pub fn Updates.installed_text(u: Updates) -> str needs { strata.sys.Sys } {
+    let v = u.base.version
+    let s = if v.kind == Kind.Stable { strata.words.t1("Version %{version}", "version", v.text()) } else { strata.words.t2("Version %{version} · %{value1}", "version", v.text(), "value1", strata.words.t(v.kind.label())) }
+    let from = u.source ?? return s
+    let m = from.managed ?? return s
+    strata.words.t2("%{version} · Managed by %{manager}", "version", s, "manager", m.manager_name())
+}
+/// Below the switch for checking by itself.
+pub fn Updates.auto_text(u: Updates) -> str needs { strata.sys.Sys } {
+    let aur = if u.source is .Some(s) { if s.managed is .Some(m) { m.provider == Provider.Aur } else { false } } else { false }
+    strata.words.t(if aur { "Check the AUR for a newer packaged release when Strata starts." } else { "Look for a new release on GitHub when Strata starts." })
+}
+priv fn channel_label(c: strata.desktop.Channel) -> str needs { strata.sys.Sys } { strata.words.t(match c { .Stable => "Stable", .Preview => "release_channel.preview", .Nightly => "Nightly" }) }
+/// Below the choice of a channel.
+pub fn Updates.channel_text(u: Updates) -> str needs { strata.sys.Sys } {
+    if u.source is .Some(s) { if s.managed is .Some(m) {
+        let tracked = m.channel_shown()
+        let text = if tracked.is_empty() { strata.words.t("The installed package decides the release channel.") } else { strata.words.t1("This install tracks the %{channel} release channel.", "channel", tracked) }
+        return if m.other.is_empty() { text } else { strata.words.sentences(text, m.others()) }
+    } }
+    strata.words.t(match u.channel {
+        .Stable => "Tested releases recommended for everyday use.",
+        .Preview => "Try upcoming releases with alpha, beta, and release-candidate builds.",
+        .Nightly => "Everything in Preview, plus daily development builds. May break.",
+    })
+}
+priv fn Managed.channel_shown(m: Managed) -> str needs { strata.sys.Sys } { if m.follows() is .Some(c) { channel_label(c) } else { m.channel.clone() } }
+/// Lines about the package this is from and how it is updated.
+pub fn Managed.lines(m: Managed) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = [m.summary()]
+    let tracked = m.channel_shown()
+    if !tracked.is_empty() { out.push(strata.words.t1("Tracking the %{channel} release channel.", "channel", tracked)) }
+    out.push(m.advice())
+    if !m.other.is_empty() { out.push(m.others()) }
+    out
+}
+
+pub fn Updates.standing(u: Updates) -> Standing needs { strata.sys.Sys } {
+    let again = strata.words.t("Check now")
+    if u.step is .Some(step) {
+        let title = strata.words.t("An update is available")
+        match step {
+            .Installed => return Standing { title, text: plain(strata.words.t(if u.is_return() { "Stable release installed — restart to apply" } else { "Update installed — restart to apply" })), press: .Restart, label: strata.words.t("Restart now") },
+            .Cancelled => return Standing { title, text: plain(strata.words.t("Update cancelled")), press: .Check, label: again },
+            .Failed(why) => return Standing { title, text: plain(strata.words.t1("Couldn't install update: %{message}", "message", strata.words.detail(why))), press: .Check, label: again, bad: true },
+            _ => {
+                let (text, fraction) = u.progress(step)
+                return Standing { title, text: plain(text), press: .Cancel, label: strata.words.t("Cancel"), enabled: step != Step.Finalizing, fraction }
+            },
+        }
+    }
+    if u.checking || u.found is .None { return Standing { title: strata.words.t(if u.checking { "Checking for updates…" } else { "Check for updates" }), text: plain(u.installed_text()), press: .Check, label: again, enabled: !u.checking } }
+    match u.found ?? Check.UpToDate {
+        .UpToDate => Standing { title: strata.words.t("Strata is up to date"), text: plain(strata.words.t1("Up to date — version %{value1}", "value1", u.base.version.text())), press: .Check, label: again },
+        .Failed(why) => Standing { title: strata.words.t("Couldn't check for updates"), text: Linked.of(strata.words.t1("Couldn't check for updates: %{value1} · <a href=\"https://github.com/lgse/strata/releases/latest\">View releases on GitHub</a>", "value1", why), "$RELEASES/latest"), press: .Check, label: again, bad: true },
+        .Available(r) => {
+            let back = u.is_return() && !u.only_tells()
+            let (press, label) = u.offered(back)
+            let text = strata.words.t2(if back { "Stable channel target: <a href=\"%{value1}\">v%{value2}</a>" } else { "Update available: <a href=\"%{value1}\">v%{value2}</a>" }, "value1", r.page(), "value2", r.version.text())
+            Standing { title: strata.words.t("An update is available"), text: Linked.of(text, r.page()), press, label: strata.words.t(label) }
+        },
+    }
+}
+/// From a preview back to a stable release.
+priv fn Updates.is_return(u: Updates) -> bool { if u.found is .Some(.Available(r)) { u.channel == strata.desktop.Channel.Stable && u.base.version.kind != Kind.Stable && r.version.kind == Kind.Stable } else { false } }
+/// Whether all this program does about an update is to tell of it.
+priv fn Updates.only_tells(u: Updates) -> bool {
+    let s = u.source ?? return true
+    if s.managed is .Some(m) { m.provider != Provider.Aur } else { !u.can_install() }
+}
+priv fn Updates.offered(u: Updates, back: bool) -> (Press, str) {
+    if u.can_install() { return (.Install, if back { "Return to stable" } else { "Install update" }) }
+    if u.source is .Some(s) { if s.managed is .Some(m) {
+        if m.aur_command() is .Some(_) { return (.UpdateFromAur, "Open AUR Update") }
+        if m.provider == Provider.Aur && !m.package.is_empty() { return (.ViewInAur, "View on AUR") }
+    } }
+    (.Check, "Check again")
+}
+priv fn Updates.progress(u: Updates, step: Step) -> (str, Option<f64>) needs { strata.sys.Sys } {
+    match step {
+        .Downloading { done: 0, .. } => (strata.words.t(if u.is_return() { "Downloading stable release…" } else { "Downloading update…" }), .Some(0.0)),
+        .Downloading { done, total: .Some(all) } => {
+            let part = std.num.min(done.to_f64() / std.num.max(all, 1).to_f64(), 1.0)
+            (strata.words.t1("Downloading update… %{value1}%", "value1", "${(part * 100.0 + 0.5).floor().to_u64()}"), .Some(part))
+        },
+        .Downloading { done, .. } => (strata.words.t1("Downloading update… %{value1} MB", "value1", strata.words.decimal(done.to_f64() / 1_048_576.0, 1)), .None),
+        .Verifying => (strata.words.t("Verifying update…"), .None),
+        .Installing => (strata.words.t("Installing update…"), .None),
+        _ => (strata.words.t("Finalizing update…"), .None),
+    }
+}
+/// The page of the package in the AUR.
+pub fn Managed.aur_page(m: Managed) -> str { "https://aur.archlinux.org/packages/${m.package}" }

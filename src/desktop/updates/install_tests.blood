@@ -1,0 +1,255 @@
+namespace strata.desktop.updates
+
+/// Makes a key and a signed release with `tools/sign-release`: `$1` is the folder, `$2` the version,
+/// `$3` what the program does, `$4` the processor. Leaves the public key in `key.hex`.
+priv const MAKE: str = r##"set -e
+tool=$PWD/tools/sign-release; cd "$1"
+mkdir -p www tree/usr/bin tree/usr/share/applications tree/usr/share/icons/hicolor/scalable/apps
+[ -f key.pem ] || "$tool" key key.pem | tr -d '\n' > key.hex
+printf 'pkgname = strata-blood\npkgver = %s-1\narch = %s\n' "$2" "$4" > tree/.PKGINFO
+printf '%s\n' "$3" > tree/usr/bin/strata; chmod 755 tree/usr/bin/strata
+printf '[Desktop Entry]\nExec=strata %%U\nIcon=x\n' > tree/usr/share/applications/io.github.lgse.Strata.desktop
+printf '<svg/>' > tree/usr/share/icons/hicolor/scalable/apps/io.github.lgse.Strata.svg
+mkdir release
+(cd tree; tar -c .PKGINFO usr | zstd -q -c) > "release/strata-blood-$4.pkg.tar.zst"
+UPDATE_KEYS=key.hex UPDATE_SIGNING_KEY=$(cat key.pem) "$tool" "$2" "$(printf %040d 0)" release
+for file in release/*; do mv "$file" "www/dl_v$2_${file#release/}"; done
+rmdir release
+"##
+fn make(s: Server, version: str, script: str, arch: str = "x86_64") -> bool needs { strata.sys.Sys } {
+    for tool in ["bash", "openssl", "zstd", "tar", "od", "sha256sum"] { if strata.desktop.actions.program_file(tool, strata.sys.env_bytes("PATH")) is .None { return false } }
+    assert run_script(MAKE, [s.dir.clone(), version.clone(), script.clone(), arch.clone()]) == 0
+    true
+}
+priv fn run_script(script: str, args: Vec<str>) -> i32 needs { strata.sys.Sys } {
+    let argv: Vec<Vec<u8>> = [strata.desktop.trusted("sh") ?? [], b"-c".to_vec(), std.bytes.of_str(script), b"test".to_vec()]
+    for a in args { argv.push(std.bytes.of_str(a)) }
+    let pid = strata.sys.launch.spawn(argv, "", [], -1)
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    status.value
+}
+fn t_place(s: Server) -> Place needs { strata.sys.Sys } {
+    let bin = "${s.dir}/bin"
+    strata.sys.make_dirs(bin)
+    strata.sys.make_dirs("${s.dir}/proc")
+    if !strata.sys.exists("$bin/strata") { strata.desktop.put_program("$bin/strata", "old") }
+    Place { program: std.bytes.of_str("$bin/strata"), arch: "x86_64", data: std.bytes.of_str("${s.dir}/data"), proc: "${s.dir}/proc", web: s.web(), keys: strata.desktop.text_at("${s.dir}/key.hex") }
+}
+fn t_offer(p: Place, version: str) -> Release { let r = t_release("v$version"); r.url = .Some("${p.web.downloads}/v$version/${asset(p.arch)}"); r }
+/// The steps, without how far each download was.
+priv fn t_install(p: Place, r: Release, stop: i32 = -1) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    p.install(r, stop) { step =>
+        let name = match step { .Downloading { .. } => "downloading", .Verifying => "verifying", .Installing => "installing", .Finalizing => "finalizing", .Installed => "installed", .Cancelled => "cancelled", .Failed(why) => why.clone() }
+        if out.is_empty() || out[out.len() - 1] != name { out.push(name) }
+    }
+    out
+}
+fn t_says(version: str) -> str { "#!/bin/sh\necho strata $version" }
+
+test "a signed release takes the place of the program" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Server.start("install") ?? return
+        if !make(s, "9.9.9", t_says("9.9.9")) { s.stop(); return }
+        let p = t_place(s)
+        strata.sys.make_dirs("${s.dir}/data/applications")
+        strata.desktop.put_text("${s.dir}/data/applications/$ENTRY", "[Desktop Entry]\nExec=strata %U\n")
+        assert t_install(p, t_offer(p, "9.9.9")) == ["verifying", "downloading", "verifying", "installing", "finalizing", "installed"]
+        assert strata.desktop.text_at("${s.dir}/bin/strata") == "${t_says("9.9.9")}\n" && strata.desktop.names_in("${s.dir}/bin") == [".strata-update-rollback", "strata"]
+        assert strata.desktop.text_at("${s.dir}/bin/.strata-update-rollback") == "old"
+        assert strata.desktop.text_at("${s.dir}/data/applications/$ENTRY") == "[Desktop Entry]\nExec=${s.dir}/bin/strata %U\nIcon=x\n" && strata.desktop.text_at("${s.dir}/data/icons/hicolor/scalable/apps/$ICON") == "<svg/>"
+
+        // The old one is forgotten, unless a later update has kept its own.
+        let kept = rollback_of(p.program)
+        let old = old_at(kept)
+        assert old != 0
+        forget_at(kept, old + 1)
+        assert strata.desktop.kind_at(kept) == strata.desktop.IS_FILE
+        forget_at(kept, old)
+        assert strata.desktop.kind_at(kept) < 0 && old_at(kept) == 0
+        s.stop()
+    }
+}
+
+priv fn last(steps: Vec<str>) -> str { steps[steps.len() - 1].clone() }
+priv fn is_same(bin: str) -> bool needs { strata.sys.Sys } { strata.desktop.text_at("$bin/strata") == "old" && strata.desktop.names_in(bin) == ["strata"] }
+
+test "what isn't right changes nothing" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Server.start("refuse") ?? return
+        if !make(s, "9.9.9", t_says("9.9.9")) { s.stop(); return }
+        let p = t_place(s)
+        let r = t_offer(p, "9.9.9")
+        let bin = "${s.dir}/bin"
+
+        // Another key, no key, a release without signatures, one for another processor.
+        let q = Place { program: p.program.clone(), arch: "x86_64", data: p.data.clone(), proc: p.proc.clone(), web: s.web(), keys: "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c" }
+        assert last(t_install(q, r)) == "No trusted release key signed this update manifest" && is_same(bin)
+        q.keys = ""
+        assert last(t_install(q, r)) == "No trusted release key signed this update manifest" && is_same(bin)
+        assert last(t_install(p, t_offer(p, "9.9.8"))).starts_with("This release has no signed update manifest.") && is_same(bin)
+        q.keys = p.keys.clone()
+        q.arch = "aarch64"
+        assert last(t_install(q, t_offer(q, "9.9.9"))) == "The signed manifest does not contain this architecture's update" && is_same(bin)
+
+        // Stopped before it began.
+        let stop = strata.sys.Sys.eventfd(1, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK)?
+        assert t_install(p, r, stop) == ["verifying", "cancelled"] && is_same(bin)
+        let _ = strata.sys.Sys.close(stop)
+
+        // The package was changed after it was signed: other bytes, more of them, fewer.
+        let package = "${s.dir}/www/dl_v9.9.9_${asset("x86_64")}"
+        assert run_script("cp \"$$1\" \"$$1.good\"; printf X | dd of=\"$$1\" bs=1 seek=100 conv=notrunc 2>/dev/null", [package.clone()]) == 0
+        assert last(t_install(p, r)) == "The update does not match its signed size and checksum" && is_same(bin)
+        assert run_script("cp \"$$1.good\" \"$$1\"; printf X >> \"$$1\"", [package.clone()]) == 0
+        assert last(t_install(p, r)) == "The update is larger than expected and was not installed" && is_same(bin)
+        strata.desktop.put_text("${s.dir}/routes", "{\"dl_v9.9.9_${asset("x86_64")}\": \"open\"}")
+        assert last(t_install(p, r)) == "The update is larger than expected and was not installed" && is_same(bin)
+        assert run_script("head -c 100 \"$$1.good\" > \"$$1\"", [package.clone()]) == 0
+        assert last(t_install(p, r)) == "The update does not match its signed size and checksum" && is_same(bin)
+        strata.desktop.put_text("${s.dir}/routes", "{}")
+
+        // Signed, but it doesn't run, or is another version, or never ends.
+        for script in ["#!/bin/sh\nexit 1", t_says("9.9.8"), "#!/bin/sh\necho strata 9.9.9; exit 3"] {
+            assert make(s, "9.9.9", script)
+            assert last(t_install(p, r)) == "The downloaded update does not run on this system" && is_same(bin)
+        }
+        assert make(s, "9.9.9", "#!/bin/sh\nexec sleep 60")
+        q.arch = "x86_64"
+        q.patience = 500
+        assert last(t_install(q, r)) == "Update verification timed out" && is_same(bin)
+        // It ran where it was tried, and doesn't in its place: the old one comes back.
+        assert make(s, "9.9.9", "#!/bin/sh\ncase $$0 in */bin/strata) exit 1;; esac; echo strata 9.9.9")
+        assert last(t_install(p, r)) == "The downloaded update does not run on this system" && is_same(bin)
+        s.stop()
+    }
+}
+
+test "only the release that was chosen, from where releases are" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let p = Place { program: b"/x/bin/strata".to_vec(), arch: "x86_64", data: [] }
+        let at = "https://github.com/alistairreay/strata-blood/releases/download/v0.11.2/strata-blood-x86_64.pkg.tar.zst"
+        let r = t_release("v0.11.2")
+        r.url = .Some(at.clone())
+        assert p.url_of(r)? == at
+        for bad in [at.replace("github.com", "example.invalid"), at.replace("alistairreay", "attacker"), at.replace("https://", "http://"), at.replace("v0.11.2", "v0.11.1"), at.replace("x86_64", "aarch64"), at.replace("https://", "https://user:token@"), ""] {
+            r.url = .Some(bad.clone())
+            assert (try { p.url_of(r)? } catch { strata.desktop.Refused { why } => why }) == "The release points at an unexpected download location."
+        }
+        for tag in ["v0.11.2/../../x", "..", "0.11.2", "v0.11.3", "v0.11.2 "] {
+            r.tag = tag.clone()
+            r.url = .Some("https://github.com/alistairreay/strata-blood/releases/download/$tag/strata-blood-x86_64.pkg.tar.zst")
+            assert (try { p.url_of(r)? } catch { strata.desktop.Refused { why } => why }) == "The release names an unexpected update artifact."
+        }
+    }
+    let v = t_version("0.12.0-rc.1")
+    assert is_package("# x\npkgname = strata-blood\npkgver = 0.12.0rc.1-1\narch = armv7h\n", v, "armv7h") && !is_package("pkgname = other\npkgver = 0.12.0rc.1-1\narch = armv7h\n", v, "armv7h")
+    assert !is_package("pkgname = strata-blood\npkgver = 0.12.0-1\narch = armv7h\n", v, "armv7h") && !is_package("pkgname = strata-blood\npkgver = 0.12.0rc.1-1\narch = x86_64\n", v, "armv7h") && !is_package("", v, "")
+}
+
+/// The original's own fixture proves that both sign alike.
+priv const LIST: str = "{\"artifacts\":[{\"name\":\"strata-0.12.0-aarch64-unknown-linux-gnu.tar.gz\",\"sha256\":\"9e08fb7fa1ad03d91a140c2c89dc9be65ff0c4fecb7cc2bbc16f81e6bc7e556d\",\"size\":22,\"target\":\"aarch64-unknown-linux-gnu\"},{\"name\":\"strata-0.12.0-x86_64-unknown-linux-gnu.tar.gz\",\"sha256\":\"9e08fb7fa1ad03d91a140c2c89dc9be65ff0c4fecb7cc2bbc16f81e6bc7e556d\",\"size\":22,\"target\":\"x86_64-unknown-linux-gnu\"}],\"repository\":\"lgse/strata\",\"schema\":1,\"source_commit\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"tag\":\"v0.12.0\"}\n"
+const KEY: str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+priv const SIGNED: str = "e1a3936a0374af7cae353c0ddfc0631d80cb72298e862fe5a35b5445c1268042820b1f5b7403ea11e1e7599ede9c1328ecffce6c77a2eebaff8ae1e0d481ea06"
+priv const KEY_ID: str = "fe812c12f3ab4ce6ac5db69ac352f906cb1b11ef43fb33e252ef7ff552263889"
+
+priv fn t_why(list: str, signatures: str, keys: str = KEY) -> str needs { strata.sys.Sys } { try { let _ = authenticate(std.bytes.of_str(list), std.bytes.of_str(signatures), "v0.12.0", "x86_64", keys)?; "" } catch { strata.desktop.Refused { why } => why } }
+
+priv fn by(id: str, signature: str) -> str { "{\"schema\":1,\"signatures\":[{\"key_id\":\"$id\",\"signature\":\"$signature\"}]}" }
+
+test "signatures and what they are of" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        if strata.sys.library(["libcrypto.so.3", "libcrypto.so.4", "libcrypto.so"]) == 0 { return }
+        let crypto = Crypto.load()?
+        assert crypto.sha256(b"") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" && crypto.sha256(b"strata update fixture\n") == "9e08fb7fa1ad03d91a140c2c89dc9be65ff0c4fecb7cc2bbc16f81e6bc7e556d"
+        // In pieces, and more than fits its buffer.
+        let much: Vec<u8> = Vec.filled(200_000, 7)
+        let sum = Sum.new(crypto)
+        for i in 0..200 { sum.add(much[i * 1000..i * 1000 + 1000]) }
+        assert sum.end() == crypto.sha256(much)
+        assert crypto.sha256(unhex(KEY)) == KEY_ID
+        let message = DOMAIN.to_vec()
+        message.push_bytes(LIST)
+        assert crypto.verify(unhex(KEY), message, unhex(SIGNED))
+        message[40] ^= 1
+        assert !crypto.verify(unhex(KEY), message, unhex(SIGNED)) && !crypto.verify(unhex(KEY), message, []) && !crypto.verify([], message, unhex(SIGNED))
+
+        let good = by(KEY_ID, SIGNED)
+        // Signed well, but it is the list of another project.
+        let other = "The signed manifest does not identify the selected Strata release"
+        assert t_why(LIST, good) == other && t_why(LIST, good, "${"0".repeat(64)} $KEY") == other
+        let none = "No trusted release key signed this update manifest"
+        assert t_why("$LIST ", good) == none && t_why(LIST, good, "") == none && t_why(LIST, good, "0".repeat(64)) == none && t_why(LIST, by(KEY_ID, "00".repeat(64))) == none && t_why(LIST, by("00".repeat(32), SIGNED)) == none && t_why(LIST, by(KEY_ID, "zz")) == none
+        for bad in ["not JSON", "", "$good x", good.replace("\"schema\":1", "\"schema\":1,\"schema\":1"), good.replace("\"schema\":1", "\"schema\":1,\"public_key\":\"$KEY\"")] { assert t_why(LIST, bad) == "Invalid update signatures: JSON" }
+        for bad in ["{\"schema\":1,\"signatures\":[]}", good.replace("\"schema\":1", "\"schema\":2")] { assert t_why(LIST, bad) == "Unsupported update signature format" }
+        assert t_why("x".repeat(32_769), good) == "The signed update metadata is too large" && t_why(LIST, " ".repeat(8_193)) == "The signed update metadata is too large"
+    }
+    assert unhex("0aFf") == [10, 255] && unhex("0") == [] && unhex("0g") == [] && hex([10, 255]) == "0aff"
+}
+
+priv fn why(list: str) -> str needs { strata.sys.Sys } { try { let _ = checked(std.bytes.of_str(list), "v0.12.0", "x86_64")?; "" } catch { strata.desktop.Refused { why } => why } }
+
+test "a list is of this release and its packages, or nothing" {
+    let good = "{\"schema\":1,\"repository\":\"$REPOSITORY\",\"tag\":\"v0.12.0\",\"source_commit\":\"${"a".repeat(40)}\",\"artifacts\":[{\"name\":\"${asset("x86_64")}\",\"arch\":\"x86_64\",\"size\":22,\"sha256\":\"${"b".repeat(64)}\"},{\"name\":\"${asset("armv7h")}\",\"arch\":\"armv7h\",\"size\":23,\"sha256\":\"${"c".repeat(64)}\"}]}"
+    let one = "{\"name\":\"${asset("x86_64")}\",\"arch\":\"x86_64\",\"size\":22,\"sha256\":\"${"b".repeat(64)}\"},"
+    provide { std.Unsafe, strata.sys.Sys } {
+        assert why(good) == "" && checked(std.bytes.of_str(good), "v0.12.0", "armv7h")?.size == 23
+        assert why(good.replace(one, "")) == "The signed manifest does not contain this architecture's update"
+        for x in [("\"schema\":1", "\"schema\":2"), (REPOSITORY, "lgse/strata"), ("v0.12.0", "v0.11.2"), ("a".repeat(40), "main"), ("a".repeat(40), "A".repeat(40))] { assert why(good.replace(x.0, x.1)) == "The signed manifest does not identify the selected Strata release" }
+        for x in [(asset("x86_64"), "../${asset("x86_64")}"), ("\"arch\":\"x86_64\"", "\"arch\":\"mips\""), ("\"size\":22", "\"size\":0"), ("\"size\":22", "\"size\":134217729"), ("b".repeat(64), "abcdef"), ("b".repeat(64), "B".repeat(64)), (one.clone(), "$one$one")] { assert why(good.replace(x.0, x.1)) == "The signed manifest contains invalid or duplicate artifacts" }
+        for x in [("\"schema\":1", "\"schema\":1,\"schema\":1"), ("\"schema\":1", "\"schema\":1,\"unknown\":true"), ("\"size\":22", "\"size\":-1"), ("\"size\":22,", ""), ("\"size\":22", "\"size\":\"22\"")] { assert why(good.replace(x.0, x.1)) == "Invalid signed update manifest: JSON" }
+        assert why("$good$good") == "Invalid signed update manifest: JSON" && why("[]") == "Invalid signed update manifest: JSON"
+    }
+}
+
+test "entries, instances and the start after an update" {
+    let entry = "[Desktop Entry]\nExec=strata %U\nIcon=x\n[Desktop Action new]\nExec=strata\n"
+    for x in [("/opt/my apps/strata", "\"/opt/my apps/strata\""), ("/opt/%U%f%%/strata", "/opt/%%U%%f%%%%/strata"), ("/opt/it's \"q\" `$$HOME\\strata", r##""/opt/it's \\"q\\" \\`\\$HOME\\\\strata""##), ("/opt/a\nb\tc\rd/strata", r##""/opt/a\nb\tc\rd/strata""##)] {
+        assert entry_for(entry, x.0) == "[Desktop Entry]\nExec=${x.1} %U\nIcon=x\n[Desktop Action new]\nExec=${x.1}\n"
+    }
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = strata.desktop.test_dir("instances")
+        for name in ["old", "other", "old (deleted)"] { strata.desktop.put_text("$dir/$name", "x") }
+        strata.sys.make_dirs("$dir/proc/12345")
+        let p = Place { program: std.bytes.of_str("$dir/old"), arch: "x86_64", data: [], proc: "$dir/proc" }
+        let old = strata.sys.Stat.empty()
+        assert strata.sys.stat(strata.sys.AT_FDCWD, p.program, 0, mut old) == 0
+        strata.desktop.link("$dir/old", "$dir/proc/12345/exe")
+        for x in [("strata\0", true), ("strata\0/home\0", true), ("strata\0--gapplication-service\0", true), ("strata\0--worker\0", false), ("", false)] {
+            strata.desktop.put_text("$dir/proc/12345/cmdline", x.0)
+            assert p.is_old("12345", old) == x.1
+        }
+        strata.desktop.put_text("$dir/proc/12345/cmdline", "strata\0")
+        assert strata.desktop.unlink(std.bytes.of_str("$dir/proc/12345/exe")) == 0
+        strata.desktop.link("$dir/other", "$dir/proc/12345/exe")
+        assert !p.is_old("12345", old)
+        assert strata.desktop.unlink(std.bytes.of_str("$dir/proc/12345/exe")) == 0
+        strata.desktop.link("$dir/old (deleted)", "$dir/proc/12345/exe")
+        assert p.is_old("12345", old)
+
+        // One that runs is ended; it is a child of this test and nobody else's.
+        let sleep = strata.desktop.trusted("sleep") ?? []
+        let child = strata.sys.launch.spawn([sleep.clone(), b"30".to_vec()], "/", [], -1)
+        strata.sys.make_dirs("$dir/proc2")
+        strata.desktop.link("/proc/$child", "$dir/proc2/$child")
+        let q = Place { program: std.bytes.of_str(strata.desktop.real_path(sleep)), arch: "", data: [], proc: "$dir/proc2" }
+        assert strata.sys.stat(strata.sys.AT_FDCWD, sleep, 0, mut old) == 0
+        let end = strata.sys.now_ms() + 5000
+        while !q.is_old("$child", old) && strata.sys.now_ms() < end { let _ = strata.sys.wait(-1, 10, 0) }
+        q.retire(old)
+        let status = std.sys.SpawnStatus { value: 0 }
+        assert strata.sys.Sys.waitpid(child, mut status, 1) == child && status.value & 0x7f == 15
+
+        // The new one falls over at once, and the old one is started in its place.
+        strata.desktop.put_program("$dir/strata", "#!/bin/sh\necho new >> \"$dir/log\"; exit 1\n")
+        strata.desktop.put_program("$dir/.strata-update-rollback", "#!/bin/sh\necho old >> \"$dir/log\"\n")
+        let gone = strata.sys.launch.spawn([sleep, b"0".to_vec()], "/", [], -1)
+        assert restart_as(std.bytes.of_str("$dir/strata"), gone) >= 0
+        assert strata.sys.Sys.waitpid(gone, mut status, 0) == gone
+        end = strata.sys.now_ms() + 10_000
+        while strata.desktop.text_at("$dir/log") != "new\nold\n" && strata.sys.now_ms() < end { let _ = strata.sys.wait(-1, 20, 0) }
+        assert strata.desktop.text_at("$dir/log") == "new\nold\n" && !strata.sys.exists("$dir/.strata-update-rollback")
+        strata.desktop.clear(dir)
+    }
+}

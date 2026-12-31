@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# Signs a release, so that programs that weren't installed from a package can update themselves.
+#
+#   tools/sign-release key FILE
+#       makes a key. FILE is the private half: keep it secret and don't commit it. The public half
+#       is printed; it goes into src/desktop/updates/keys.blood.
+#   tools/sign-release VERSION COMMIT FOLDER
+#       writes the signed list of the packages in FOLDER beside them. Upload both files with the
+#       release. The private key comes from $UPDATE_SIGNING_KEY, as the text of the file; while a
+#       new key takes over from an old one, the new one is in $UPDATE_SIGNING_KEY_NEXT.
+set -euo pipefail
+
+fail() { echo "sign-release: $1" >&2; exit 1; }
+hex() { od -An -v -tx1 | tr -d ' \n'; }
+# The 32 bytes of the key come last in what OpenSSL writes.
+public() { openssl pkey -in "$1" -pubout -outform DER | tail -c 32; }
+
+if [ "${1:-}" = key ] && [ $# = 2 ]; then
+    [ ! -e "$2" ] || fail "$2 is there already"
+    (umask 077; openssl genpkey -algorithm ed25519 -out "$2")
+    public "$2" | hex; echo
+    exit
+fi
+[ $# = 3 ] || { sed -n '2,/^set/s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+version=$1 commit=$2 folder=$3
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-((alpha|beta|rc)\.[1-9][0-9]*|nightly\.[0-9]{8}(\.[1-9][0-9]*)?))?$ ]] || fail "$version is no version"
+[[ $commit =~ ^[0-9a-f]{40}$ ]] || fail "$commit is no commit"
+[ -n "${UPDATE_SIGNING_KEY:-}" ] || fail 'there is no key in $UPDATE_SIGNING_KEY'
+trusted=${UPDATE_KEYS:-$(dirname "$0")/../src/desktop/updates/keys.blood}
+
+work=$(mktemp -d)
+trap 'rm -r -- "$work"' EXIT
+
+artifacts=
+for arch in x86_64 aarch64 armv7h; do
+    name=strata-blood-$arch.pkg.tar.zst
+    [ -f "$folder/$name" ] || continue
+    size=$(wc -c < "$folder/$name")
+    [ "$size" -gt 0 ] && [ "$size" -le 134217728 ] || fail "$name has $size bytes"
+    sum=$(sha256sum < "$folder/$name")
+    artifacts+="${artifacts:+,}{\"name\":\"$name\",\"arch\":\"$arch\",\"size\":$((size)),\"sha256\":\"${sum%% *}\"}"
+done
+[ -n "$artifacts" ] || fail "there are no packages in $folder"
+printf '{"schema":1,"repository":"alistairreay/strata-blood","tag":"v%s","source_commit":"%s","artifacts":[%s]}\n' "$version" "$commit" "$artifacts" > "$work/list"
+{ printf 'strata-update-manifest-v1\0'; cat "$work/list"; } > "$work/message"
+
+signatures=
+for key in "$UPDATE_SIGNING_KEY" "${UPDATE_SIGNING_KEY_NEXT:-}"; do
+    [ -n "$key" ] || continue
+    (umask 077; printf '%s\n' "$key" > "$work/key")
+    public "$work/key" > "$work/public"
+    grep -q -- "$(hex < "$work/public")" "$trusted" || fail "the program doesn't trust this key: its public half isn't in $trusted"
+    openssl pkeyutl -sign -rawin -inkey "$work/key" -in "$work/message" -out "$work/signature"
+    [ "$(wc -c < "$work/signature")" -eq 64 ] || fail 'this is no Ed25519 key'
+    id=$(sha256sum < "$work/public")
+    signatures+="${signatures:+,}{\"key_id\":\"${id%% *}\",\"signature\":\"$(hex < "$work/signature")\"}"
+done
+cp "$work/list" "$folder/strata-update-manifest.json"
+printf '{"schema":1,"signatures":[%s]}\n' "$signatures" > "$folder/strata-update-manifest.signatures.json"

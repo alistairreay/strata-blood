@@ -1,0 +1,187 @@
+/// What a release says it has, signed: only a package that is named there, with this size and this
+/// checksum, gets installed. The checking itself is OpenSSL's, which `curl` needs as well.
+namespace strata.desktop.updates
+
+const REPOSITORY: str = "alistairreay/strata-blood"
+/// What is signed is this and the list, so that the key's signatures of other things are none of a list.
+const DOMAIN: [u8] = b"strata-update-manifest-v1\0"
+const MAX_MANIFEST: u64 = 32_768
+const MAX_SIGNATURES: u64 = 8_192
+/// No package is larger.
+const MAX_PACKAGE: u64 = 134_217_728
+/// The sentence for what can't be checked at all.
+priv const NO_LIBRARY: str = "libcrypto.so.3"
+
+/// The package of a release for this machine.
+@derive(Eq)
+struct Artifact { name: str, arch: str, size: u64, sha256: str }
+
+/// OpenSSL's part for hashes and signatures.
+@derive(Copy)
+struct Crypto { lib: u64 }
+fn Crypto.load() -> Crypto needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let lib = strata.sys.library(["libcrypto.so.3", "libcrypto.so.4", "libcrypto.so"])
+    if lib == 0 { fail strata.desktop.Refused { why: strata.words.t1("“%{program}” was not found on your PATH", "program", NO_LIBRARY) } }
+    Crypto { lib }
+}
+priv fn Crypto.ask(c: Crypto, name: str, a: u64 = 0, b: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0) -> u64 needs { strata.sys.Sys } {
+    let at = strata.sys.function(c.lib, name)
+    if at == 0 { 0 } else { strata.sys.call(at, a, b, d, e, f) }
+}
+/// The same for a function that answers an `int`.
+priv fn Crypto.say(c: Crypto, name: str, a: u64 = 0, b: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0) -> i32 needs { strata.sys.Sys } { c.ask(name, a, b, d, e, f).to_u32().to_i32() }
+
+/// A SHA-256 sum over what is added.
+linear struct Sum { crypto: Crypto, ctx: u64, page: u64, good: bool }
+priv const PAGE_BYTES: u64 = 65536
+fn Sum.new(crypto: Crypto) -> Sum needs { strata.sys.Sys } {
+    let ctx = crypto.ask("EVP_MD_CTX_new")
+    let good = ctx != 0 && crypto.say("EVP_DigestInit_ex", ctx, crypto.ask("EVP_sha256")) == 1
+    Sum { crypto, ctx, page: strata.sys.map_pages(PAGE_BYTES), good }
+}
+fn Sum.add(mut s: Sum, d: [u8]) needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = std.num.min(d.len() - at, PAGE_BYTES)
+        let _ = strata.sys.Sys.copy_to(s.page, d[at..at + n], n)
+        if s.crypto.say("EVP_DigestUpdate", s.ctx, s.page, n) != 1 { s.good = false }
+        at += n
+    }
+}
+/// In hexadecimal digits; "" if it couldn't be made.
+fn Sum.end(move s: Sum) -> str needs { strata.sys.Sys } {
+    let Sum { crypto, ctx, page, good } = move s
+    let d: [u8; 32] = [0; 32]
+    if good { good = crypto.say("EVP_DigestFinal_ex", ctx, page) == 1 }
+    let _ = strata.sys.Sys.copy_from(mut d, page, 32)
+    let _ = crypto.ask("EVP_MD_CTX_free", ctx)
+    let _ = strata.sys.Sys.munmap(page, PAGE_BYTES)
+    if good { hex(d) } else { "" }
+}
+fn Crypto.sha256(c: Crypto, d: [u8]) -> str needs { strata.sys.Sys } { let s = Sum.new(c); s.add(d); s.end() }
+
+/// Whether `signature` is one of `message` by the Ed25519 key.
+fn Crypto.verify(c: Crypto, key: [u8], message: [u8], signature: [u8]) -> bool needs { strata.sys.Sys } {
+    if key.len() != 32 || signature.len() != 64 { return false }
+    let size = message.len() + 96
+    let page = strata.sys.map_pages(size)
+    let _ = strata.sys.Sys.copy_to(page, key, 32)
+    let _ = strata.sys.Sys.copy_to(page + 32, signature, 64)
+    let _ = strata.sys.Sys.copy_to(page + 96, message, message.len())
+    let pkey = c.ask("EVP_PKEY_new_raw_public_key", 1087, 0, page, 32) // EVP_PKEY_ED25519
+    let ctx = c.ask("EVP_MD_CTX_new")
+    let good = pkey != 0 && ctx != 0 && c.say("EVP_DigestVerifyInit", ctx, 0, 0, 0, pkey) == 1 && c.say("EVP_DigestVerify", ctx, page + 32, 64, page + 96, message.len()) == 1
+    let _ = c.ask("EVP_MD_CTX_free", ctx)
+    let _ = c.ask("EVP_PKEY_free", pkey)
+    let _ = strata.sys.Sys.munmap(page, size)
+    good
+}
+
+fn hex(d: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(d.len() * 2)
+    for b in d { out.push_byte(digits[(b >> 4).to_u64()]); out.push_byte(digits[(b & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+/// The bytes of hexadecimal digits; none when it is something else.
+fn unhex(s: str) -> Vec<u8> {
+    let d: [u8] = s
+    let out: Vec<u8> = []
+    if d.len() % 2 != 0 { return out }
+    for i in 0..d.len() / 2 {
+        let (a, b) = (digit(d[i * 2]), digit(d[i * 2 + 1]))
+        if a > 15 || b > 15 { return [] }
+        out.push(a << 4 | b)
+    }
+    out
+}
+priv fn digit(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 255 } }
+priv fn is_lower_hex(s: str, n: u64) -> bool { let d: [u8] = s; d.len() == n && d.all(|c| (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) }
+
+/// Refuses an object that hasn't exactly these fields, each of them once.
+priv fn only(c: std.json.Cursor, names: [str]) fails { std.json.Bad } {
+    let seen: Vec<str> = []
+    let all = std.json.Cursor.new(c.raw()?)
+    while all.next_field()? is .Some(f) {
+        let name = f.key_str()?
+        if seen.contains(name) || !names.any(|n| n == name) { fail unfit() }
+        seen.push(name)
+    }
+    if seen.len() != names.len() { fail unfit() }
+}
+priv fn unfit() -> std.json.Bad { std.json.Bad { at: 0, field: .None, expected: "", found: .Other } }
+/// Whether there is one JSON value and nothing after it.
+priv fn is_whole(d: [u8]) -> bool {
+    let c = std.json.Cursor.new(d)
+    c.skip_value() catch { std.json.Bad { .. } => return false }
+    let rest = c.offset()
+    while rest < d.len() { if !(d[rest] == ' ' || d[rest] == '\n' || d[rest] == '\r' || d[rest] == '\t') { return false }; rest += 1 }
+    true
+}
+
+priv fn refuse(why: str) needs { strata.sys.Sys } fails { strata.desktop.Refused } { fail strata.desktop.Refused { why: strata.words.t(why) } }
+
+/// The package of the release `tag` for `arch`, when a list of what the release has is signed by one
+/// of `keys` and right in every way.
+fn authenticate(list: [u8], signatures: [u8], tag: str, arch: str, keys: str) -> Artifact needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if list.len() > MAX_MANIFEST || signatures.len() > MAX_SIGNATURES { refuse("The signed update metadata is too large")? }
+    let given = signatures_of(signatures) catch { std.json.Bad { .. } => fail strata.desktop.Refused { why: strata.words.t1("Invalid update signatures: %{error}", "error", "JSON") } }
+    if given.is_empty() { refuse("Unsupported update signature format")? }
+    let crypto = Crypto.load()?
+    let message = std.bytes.Bytes.with_capacity(DOMAIN.len() + list.len())
+    message.push_bytes(DOMAIN)
+    message.push_bytes(list)
+    let good = false
+    for k in keys.split(" ") {
+        let key = unhex(k)
+        if key.len() != 32 { continue }
+        let id = crypto.sha256(key)
+        for g in given { if !id.is_empty() && g.0 == id && crypto.verify(key, message.view_of(), unhex(g.1)) { good = true } }
+    }
+    if !good { refuse("No trusted release key signed this update manifest")? }
+    checked(list, tag, arch)?
+}
+/// What a list says, whoever signed it.
+fn checked(list: [u8], tag: str, arch: str) -> Artifact needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let all = artifacts_of(list, tag) catch { std.json.Bad { .. } => fail strata.desktop.Refused { why: strata.words.t1("Invalid signed update manifest: %{error}", "error", "JSON") } }
+    if all.is_empty() { refuse("The signed manifest does not identify the selected Strata release")? }
+    for i in 0..all.len() {
+        let a = all[i].clone()
+        let known = ["x86_64", "aarch64", "armv7h"].any(|x| x == a.arch)
+        let twice = all[0..i].any(|b| b.arch == a.arch)
+        if !known || twice || a.name != asset(a.arch) || a.size == 0 || a.size > MAX_PACKAGE || !is_lower_hex(a.sha256, 64) { refuse("The signed manifest contains invalid or duplicate artifacts")? }
+    }
+    for a in all { if a.arch == arch { return a.clone() } }
+    refuse("The signed manifest does not contain this architecture's update")?
+    fail strata.desktop.Refused { why: "" }
+}
+/// Key ids with their signatures; none when it is of a form that isn't known.
+priv fn signatures_of(d: [u8]) -> Vec<(str, str)> fails { std.json.Bad } {
+    let out: Vec<(str, str)> = []
+    let c = std.json.Cursor.new(d)
+    if !is_whole(d) { fail unfit() }
+    only(c, ["schema", "signatures"])?
+    if c.field("schema")?.as_u64()? != 1 { return out }
+    let list = std.json.Cursor.new(c.field("signatures")?.raw()?)
+    while list.next_elem()? is .Some(s) {
+        only(s, ["key_id", "signature"])?
+        out.push((s.field("key_id")?.as_str()?, s.field("signature")?.as_str()?))
+    }
+    if out.len() > 8 { return [] }
+    out
+}
+/// None when the list is that of something else.
+priv fn artifacts_of(d: [u8], tag: str) -> Vec<Artifact> fails { std.json.Bad } {
+    let out: Vec<Artifact> = []
+    let c = std.json.Cursor.new(d)
+    if !is_whole(d) { fail unfit() }
+    only(c, ["schema", "repository", "tag", "source_commit", "artifacts"])?
+    if c.field("schema")?.as_u64()? != 1 || c.field("repository")?.as_str()? != REPOSITORY || c.field("tag")?.as_str()? != tag || !is_lower_hex(c.field("source_commit")?.as_str()?, 40) { return out }
+    let list = std.json.Cursor.new(c.field("artifacts")?.raw()?)
+    while list.next_elem()? is .Some(a) {
+        only(a, ["name", "arch", "size", "sha256"])?
+        out.push(Artifact { name: a.field("name")?.as_str()?, arch: a.field("arch")?.as_str()?, size: a.field("size")?.as_u64()?, sha256: a.field("sha256")?.as_str()? })
+    }
+    if out.len() > 8 { return [] }
+    out
+}

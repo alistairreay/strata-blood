@@ -1,0 +1,133 @@
+/// Where this program was installed from, which decides who updates it.
+namespace strata.desktop.updates
+
+/// Who ships the package.
+@derive(Copy, Eq)
+pub enum Provider {
+    /// Also a file that doesn't name one: the first packages for the AUR didn't.
+    Aur,
+    Nix, Other,
+}
+
+/// What a package says of itself in `share/strata/install-source.toml`, beside `bin`.
+@derive(Eq)
+pub struct Managed {
+    pub provider: Provider = .Other,
+    /// As `pacman`; "" when it isn't named.
+    pub manager: str = "",
+    pub package: str = "",
+    pub channel: str = "",
+    /// The package that other release channels are in.
+    pub other: str = "",
+    /// The program for the AUR that is there; "" when none is.
+    pub helper: str = "",
+    priv command: str = "",
+    priv helpers: Vec<str> = [],
+}
+
+@derive(Eq)
+pub struct Source {
+    /// The program's own file.
+    pub program: Vec<u8> = [],
+    /// `.None`: the user put it there, and it may update itself.
+    pub managed: Option<Managed> = .None,
+    /// The end of a package's name for this machine.
+    pub arch: str = "",
+}
+/// Reads the disk and asks pacman: on a thread.
+pub fn Source.here() -> Source needs { strata.sys.Sys } {
+    let program = own_program()
+    let out = Source { managed: managed_beside(program), arch: machine(), program }
+    if out.managed is .None && owned_by_pacman(out.program, "pacman") { out.managed = .Some(Managed { manager: "pacman" }) }
+    out
+}
+fn managed_beside(program: [u8]) -> Option<Managed> needs { strata.sys.Sys } {
+    let folder = strata.desktop.parent(program)
+    if folder.len() < 2 { return .None }
+    let at = strata.desktop.join_str(strata.desktop.parent(folder), "share/strata/install-source.toml")
+    if !strata.desktop.is_file(at) { return .None }
+    // One that can't be read still says that a package was here.
+    let text = strata.desktop.read_text(at) catch { strata.desktop.Refused { .. } => .None }
+    let m = Managed.of(text ?? "")
+    for h in m.helpers { if strata.desktop.actions.program_file(h, strata.sys.env_bytes("PATH")) is .Some(_) { m.helper = h.clone(); break } }
+    .Some(m)
+}
+/// Whether pacman says that a file is part of a package. Yes also when it doesn't get to answer:
+/// then nothing is replaced behind its back.
+fn owned_by_pacman(file: [u8], pacman: str) -> bool needs { strata.sys.Sys } {
+    let at = if pacman.starts_with("/") { std.bytes.of_str(pacman) } else { strata.desktop.trusted(pacman) ?? return false }
+    let pid = strata.sys.launch.spawn([at, b"--query".to_vec(), b"--owns".to_vec(), b"--quiet".to_vec(), b"--".to_vec(), file.to_vec()], "/", [], -1)
+    if pid < 0 { return pid != -strata.sys.ENOENT }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    status.value == 0
+}
+
+/// The file that this program was started from. After an update that is the new one.
+pub fn own_program() -> Vec<u8> needs { strata.sys.Sys } {
+    let c = b"/proc/self/exe\0"
+    let d: Vec<u8> = Vec.filled(4096, 0)
+    let n = strata.sys.Sys.readlinkat(strata.sys.AT_FDCWD, c, mut d.view_of_mut()) catch { std.os.Errno { .. } => 0i64 }
+    present(d[0..n.to_u64()])
+}
+/// Linux adds " (deleted)" to the name of a program whose file was replaced.
+fn present(path: [u8]) -> Vec<u8> needs { strata.sys.Sys } {
+    if strata.desktop.real_path(path) != "" || !strata.sys.parse.ends(path, b" (deleted)") { return path.to_vec() }
+    let was = path[0..path.len() - 10].to_vec()
+    if strata.desktop.is_file(was) { was } else { path.to_vec() }
+}
+
+/// From the program's own header.
+priv fn machine() -> str needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, "/proc/self/exe", 0)
+    let d: [u8; 20] = [0; 20]
+    if fd >= 0 { let _ = strata.sys.get(fd, mut d); let _ = strata.sys.Sys.close(fd) }
+    match d[18] { 62 => "x86_64", 183 => "aarch64", 40 => "armv7h", _ => "" }
+}
+/// What the package for this machine is called.
+fn asset(arch: str) -> str { "strata-blood-$arch.pkg.tar.zst" }
+
+fn Managed.of(text: str) -> Managed {
+    let t = strata.desktop.toml.parse(text) catch { strata.desktop.toml.Malformed { .. } => return Managed {} }
+    let helpers: Vec<str> = []
+    for h in t.strs_of("aur_helpers") ?? [] { if !h.trim().is_empty() { helpers.push(h.clone()) } }
+    Managed {
+        provider: match present_word(t, "provider") { "" | "aur" => .Aur, "nix" => .Nix, _ => .Other },
+        manager: present_word(t, "manager"), package: present_word(t, "package"), channel: present_word(t, "channel"), other: present_word(t, "alternate_package"), command: present_word(t, "update_command"), helpers,
+    }
+}
+priv fn present_word(t: strata.desktop.toml.Table, key: str) -> str { let s = t.str_of(key) ?? ""; if s.trim().is_empty() { "" } else { s } }
+
+pub fn Managed.manager_name(m: Managed) -> str needs { strata.sys.Sys } { if m.manager.is_empty() { strata.words.t("your package manager") } else { m.manager.clone() } }
+/// "Installed by pacman as strata-blood."
+pub fn Managed.summary(m: Managed) -> str needs { strata.sys.Sys } {
+    if m.package.is_empty() { strata.words.t1("Installed by %{manager}.", "manager", m.manager_name()) }
+    else { strata.words.t2("Installed by %{manager} as %{package}.", "manager", m.manager_name(), "package", m.package) }
+}
+/// How the user updates it.
+pub fn Managed.advice(m: Managed) -> str needs { strata.sys.Sys } {
+    if !m.command.is_empty() { return strata.words.t1("Update Strata with: %{command}", "command", m.command) }
+    if m.provider == Provider.Nix { return strata.words.t("Update the Strata flake input and rebuild.") }
+    if m.provider == Provider.Aur && !m.package.is_empty() {
+        if !m.helper.is_empty() { return strata.words.t1("Update Strata with: %{command}", "command", "${m.helper} -Syu ${m.package}") }
+        if !m.helpers.is_empty() { return strata.words.t1("Update Strata with an AUR helper, for example: %{command}", "command", "${m.helpers[0]} -Syu ${m.package}") }
+    }
+    strata.words.t1("Update Strata through %{manager}.", "manager", m.manager_name())
+}
+/// The command that updates it from the AUR in a terminal.
+pub fn Managed.aur_command(m: Managed) -> Option<Vec<str>> {
+    if m.provider != Provider.Aur || m.helper.is_empty() || m.package.is_empty() { return .None }
+    .Some([m.helper.clone(), "-Syu", m.package.clone()])
+}
+/// "Other release channels are published as …", or "".
+pub fn Managed.others(m: Managed) -> str needs { strata.sys.Sys } { if m.other.is_empty() { "" } else { strata.words.t1("Other release channels are published as %{package}.", "package", m.other) } }
+/// The channel the package follows, which the setting can't change.
+pub fn Managed.follows(m: Managed) -> Option<strata.desktop.Channel> { match m.channel { "stable" => .Some(.Stable), "rc" | "preview" => .Some(.Preview), "nightly" => .Some(.Nightly), _ => .None } }
+
+/// Which channel counts when `chosen` is the setting: who only hears of releases hears of stable ones.
+pub fn Source.channel(s: Source, chosen: strata.desktop.Channel) -> strata.desktop.Channel {
+    let m = s.managed ?? return chosen
+    if m.provider == Provider.Aur { m.follows() ?? chosen } else { .Stable }
+}
+/// Whether the setting for the channel means anything.
+pub fn Source.has_choice(s: Source) -> bool { let m = s.managed ?? return true; m.provider == Provider.Aur && m.follows() is .None }

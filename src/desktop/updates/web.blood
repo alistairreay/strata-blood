@@ -1,0 +1,186 @@
+/// Asking servers over HTTPS. The system's `curl` does it, so that the program needs neither TLS nor
+/// a list of certificates of its own, and proxies work as they do everywhere else.
+namespace strata.desktop.updates
+
+pub struct Web {
+    /// What GitHub says about the releases.
+    pub api: str = "https://api.github.com/repos/alistairreay/strata-blood",
+    pub downloads: str = "https://github.com/alistairreay/strata-blood/releases/download",
+    /// Asking this doesn't count against GitHub's limits.
+    pub limits: str = "https://api.github.com/rate_limit",
+    pub aur: str = "https://aur.archlinux.org/rpc/v5/info",
+    /// What a request, and one that it leads to, may use. Only tests change it.
+    pub only: str = "=https",
+}
+
+@derive(Eq)
+pub enum Fault {
+    Status(u64),
+    /// Before the server had answered, or while it did.
+    Late, Stalled,
+    NoServer, NoAnswer, NotSecure, Astray,
+    /// There is no `curl`.
+    NoProgram,
+    TooBig, Stopped,
+    Other(str),
+}
+/// A sentence.
+pub fn Fault.text(f: Fault) -> str needs { strata.sys.Sys } {
+    match f {
+        .Status(n) => strata.words.t1("The server returned HTTP %{code}", "code", "$n"),
+        .Late | .Stalled => strata.words.t("The operation timed out"),
+        .NoServer => strata.words.t("Could not find the server"),
+        .NoAnswer => strata.words.t("Could not connect to the server"),
+        .NotSecure => strata.words.t("Could not establish a secure connection to the server"),
+        .Astray => strata.words.t("The server redirected the request too many times"),
+        .NoProgram => strata.words.t1("“%{program}” was not found on your PATH", "program", "curl"),
+        .TooBig => strata.words.t("The signed update metadata is too large"),
+        .Stopped => strata.words.t("Update cancelled"),
+        .Other(s) => s.clone(),
+    }
+}
+/// The same for after a colon.
+pub fn Fault.detail(f: Fault) -> str needs { strata.sys.Sys } { strata.words.detail(f.text()) }
+
+struct Want {
+    headers: Vec<str> = [],
+    /// Seconds for all of it; 0 when only standing still counts.
+    within: u64 = 10,
+    /// No more bytes than this.
+    most: u64 = 16_777_216,
+    /// Something to read there stops it.
+    stop: i32 = -1,
+}
+struct Head { status: u64 = 0, size: Option<u64> = .None, etag: Option<str> = .None }
+
+/// Asks for `url`. What comes goes to `take` in pieces, with what was said about it first.
+fn Web.fetch(w: Web, url: str, want: Want, take: (Head, [u8]) -> ()) -> Head needs { strata.sys.Sys } fails { Fault } {
+    let program = strata.desktop.trusted("curl") ?? fail Fault.NoProgram
+    let argv: Vec<Vec<u8>> = [program]
+    // `-q` first: what the user has in ~/.curlrc isn't meant for this.
+    for a in ["-q", "--silent", "--include", "--suppress-connect-headers", "--location", "--max-redirs", "10", "--proto", w.only.clone(), "--proto-redir", w.only.clone(), "--user-agent", "strata-file-manager"] { argv.push(std.bytes.of_str(a)) }
+    let limits: Vec<str> = if want.within > 0 { ["--max-time", "${want.within}"] } else { ["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30"] }
+    for a in limits { argv.push(std.bytes.of_str(a)) }
+    for h in want.headers { argv.push(std.bytes.of_str("--header")); argv.push(std.bytes.of_str(h)) }
+    for a in ["--url", url.clone()] { argv.push(std.bytes.of_str(a)) }
+
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.pipe2(mut ends, strata.sys.O_CLOEXEC) catch { std.os.Errno { code } => fail Fault.Other(strata.words.error(code)) }
+    let pid = strata.sys.launch.spawn(argv, "/", [], ends.second)
+    let _ = strata.sys.Sys.close(ends.second)
+    if pid < 0 { let _ = strata.sys.Sys.close(ends.first); fail Fault.Other(strata.words.error(-pid)) }
+    let head = Head {}
+    let ended = read_reply(ends.first, want, mut head, take)
+    let _ = strata.sys.Sys.close(ends.first)
+    if ended is .Some(_) { let _ = strata.sys.Sys.kill(-pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    if ended is .Some(f) { fail f.clone() }
+    let code = if status.value & 0x7f == 0 { (status.value >> 8) & 0xff } else { 255 }
+    if code != 0 { fail fault_of(code, head.status != 0) }
+    if head.status == 0 { fail Fault.NoAnswer }
+    if head.status >= 400 { fail Fault.Status(head.status) }
+    head
+}
+
+/// Reads to the end. `.Some` when it isn't to go on.
+priv fn read_reply(fd: i32, want: Want, mut head: Head, take: (Head, [u8]) -> ()) -> Option<Fault> needs { strata.sys.Sys } {
+    let d: Vec<u8> = Vec.filled(65536, 0)
+    // Until the headers are whole.
+    let first: Vec<u8> = []
+    let is_body = false
+    let count: u64 = 0
+    while true {
+        let fds: [strata.sys.PollFd; 2] = [strata.sys.PollFd { fd, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: want.stop, events: strata.sys.POLLIN, revents: 0 }]
+        let _ = strata.sys.Sys.poll(mut fds, -1) catch { std.os.Errno { .. } => 0i32 }
+        if fds[1].revents != 0 { return .Some(.Stopped) }
+        if fds[0].revents == 0 { continue }
+        let n = strata.sys.get(fd, mut d.view_of_mut())
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n <= 0 { return .None }
+        if !is_body {
+            first.push_bytes(d[0..n.to_u64()])
+            let end = headers_end(first)
+            if end == 0 { if first.len() > 262144 { return .Some(.TooBig) }; continue }
+            is_body = true
+            head = headers_of(first[0..end])
+            if (head.size ?? 0) > want.most { return .Some(.TooBig) }
+            count = first.len() - end
+            if count > want.most { return .Some(.TooBig) }
+            if head.status < 300 && count > 0 { take(head, first[end..first.len()]) }
+            continue
+        }
+        count += n.to_u64()
+        if count > want.most { return .Some(.TooBig) }
+        if head.status < 300 { take(head, d[0..n.to_u64()]) }
+    }
+    .None
+}
+
+/// Where the last headers end: those of a server that sends us on come before them.
+/// 0 while they aren't all there.
+fn headers_end(d: [u8]) -> u64 {
+    let at: u64 = 0
+    while true {
+        let end = at
+        while end + 4 <= d.len() && !(d[end] == '\r' && d[end + 1] == '\n' && d[end + 2] == '\r' && d[end + 3] == '\n') { end += 1 }
+        if end + 4 > d.len() { return 0 }
+        end += 4
+        let status = headers_of(d[at..end]).status
+        if status == 304 || (status >= 200 && status < 300) || status >= 400 { return end }
+        // More headers follow, unless this leads nowhere.
+        if d.len() - end < 5 { return 0 }
+        if std.bytes.cmp(d[end..end + 5], b"HTTP/") is .Equal { at = end } else { return end }
+    }
+    0
+}
+fn headers_of(d: [u8]) -> Head {
+    let out = Head {}
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = std.text.from_utf8_lossy(d[at..end])
+        if at == 0 {
+            let words = line.split(" ")
+            if words.len() > 1 { out.status = strata.sys.parse.to_u64(std.bytes.of_str(words[1].trim())) }
+        } else if line.contains(":") {
+            let colon = line.find(":") ?? 0
+            let value = line[colon + 1..line.len()].trim().clone()
+            match line[0..colon].lower() {
+                "etag" => out.etag = .Some(value),
+                "content-length" => out.size = .Some(strata.sys.parse.to_u64(std.bytes.of_str(value))),
+                _ => {},
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// What curl's exit code means.
+priv fn fault_of(code: i32, answered: bool) -> Fault {
+    match code {
+        5 | 6 => .NoServer,
+        7 | 45 | 52 | 55 | 56 => .NoAnswer,
+        28 => if answered { .Stalled } else { .Late },
+        35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => .NotSecure,
+        47 => .Astray,
+        _ => .Other("curl: $code"),
+    }
+}
+
+/// All of a small answer.
+struct Reply { head: Head, body: Vec<u8> }
+fn Web.get(w: Web, url: str, move want: Want) -> Reply needs { strata.sys.Sys } fails { Fault } {
+    let body: Vec<u8> = []
+    let head = w.fetch(url, want) { _, d => body.push_bytes(d) }?
+    Reply { head, body }
+}
+/// What GitHub answers. 304, with nothing, when it still is what `etag` was given for.
+fn Web.ask(w: Web, url: str, etag: Option<str> = .None) -> Reply needs { strata.sys.Sys } fails { Fault } {
+    let headers: Vec<str> = ["Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"]
+    if etag is .Some(e) { headers.push("If-None-Match: $e") }
+    w.get(url, Want { headers })?
+}
+/// Whether the server for updates can be reached.
+pub fn Web.test(w: Web) needs { strata.sys.Sys } fails { Fault } { let _ = w.ask(w.limits)? }

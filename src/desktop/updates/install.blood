@@ -1,0 +1,385 @@
+/// Puts a release in the place of this program: gets the signed list of what the release has, the
+/// package that it names, checks both, tries the new program, and keeps the old one until the new
+/// one has run. Everything here is for a thread.
+namespace strata.desktop.updates
+
+@derive(Eq)
+pub enum Step {
+    Downloading { done: u64, total: Option<u64> },
+    Verifying, Installing,
+    /// It can't be stopped any more.
+    Finalizing,
+    /// The new one runs after a restart.
+    Installed, Cancelled,
+    Failed(str),
+}
+
+/// Where it goes, and from where.
+struct Place {
+    program: Vec<u8>,
+    arch: str,
+    /// The folder of the user's applications and icons.
+    data: Vec<u8>,
+    proc: str = "/proc",
+    web: Web = Web {},
+    keys: str = KEYS,
+    /// How long a new program has to say its version, in milliseconds.
+    patience: i64 = 5000,
+}
+
+priv const ENTRY: str = "io.github.lgse.Strata.desktop"
+priv const ICON: str = "io.github.lgse.Strata.svg"
+priv const MAX_SAID: u64 = 65_536
+priv const ETXTBSY: i32 = 26
+
+priv enum Halt { Cancelled, Failed(str) }
+priv fn failed(why: str, error: i32) -> Halt needs { strata.sys.Sys } { .Failed(strata.words.t1(why, "error", strata.words.error(error))) }
+
+/// Something to read at `stop` ends it, until it is too late for that. The last step is told as well.
+fn Place.install(p: Place, r: Release, stop: i32, tell: Step -> ()) needs { strata.sys.Sys } {
+    let folder = strata.desktop.parent(p.program)
+    // Its own name, as another process may be at the same.
+    let work = strata.desktop.join_str(folder, ".strata-update-${strata.sys.Sys.getpid()}-${strata.sys.now_ms()}")
+    let url = p.url_of(r) catch { strata.desktop.Refused { why } => { tell(.Failed(why)); return } }
+    let error = strata.desktop.new_folder(work)
+    if error != 0 { tell(.Failed(strata.words.t1("Could not stage the update: %{error}", "error", strata.words.error(error)))); return }
+    let end: Step = try { p.steps(r, url, work, stop, tell)?; .Installed } catch { h => match h { .Cancelled => .Cancelled, .Failed(why) => .Failed(why.clone()) } }
+    let _ = strata.desktop.remove_tree(work)
+    tell(end)
+}
+/// Where the package has to be. A release that names another place, or another package, is none of ours.
+fn Place.url_of(p: Place, r: Release) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let version = Version.parse(r.tag)
+    if version is .None || r.tag != "v${r.version.text()}" || p.arch.is_empty() { fail strata.desktop.Refused { why: strata.words.t("The release names an unexpected update artifact.") } }
+    let url = "${p.web.downloads}/${r.tag}/${asset(p.arch)}"
+    if (r.url ?? "") != url { fail strata.desktop.Refused { why: strata.words.t("The release points at an unexpected download location.") } }
+    url
+}
+priv fn go_on(stop: i32) needs { strata.sys.Sys } fails { Halt } { if stop >= 0 && strata.sys.wait(stop, 0, strata.sys.POLLIN) { fail Halt.Cancelled } }
+
+priv fn Place.steps(p: Place, r: Release, url: str, work: [u8], stop: i32, tell: Step -> ()) needs { strata.sys.Sys } fails { Halt } {
+    tell(.Verifying)
+    let root = "${p.web.downloads}/${r.tag}"
+    let list = p.metadata("$root/$MANIFEST", MAX_MANIFEST, stop)?
+    let signatures = p.metadata("$root/$SIGNATURES", MAX_SIGNATURES, stop)?
+    go_on(stop)?
+    let it = authenticate(list, signatures, r.tag, p.arch, p.keys) catch { strata.desktop.Refused { why } => fail Halt.Failed(why) }
+    let package = strata.desktop.join_str(work, "package")
+    p.download(url, package, it, stop, tell)?
+    tell(.Verifying)
+    go_on(stop)?
+    let next = strata.desktop.join_str(work, "strata")
+    let info = strata.desktop.join_str(work, "info")
+    let entry = strata.desktop.join_str(work, ENTRY)
+    let icon = strata.desktop.join_str(work, ICON)
+    let wanted: [(str, Vec<u8>, bool); 4] = [("usr/bin/strata", next.clone(), true), (".PKGINFO", info.clone(), false), ("usr/share/applications/$ENTRY", entry.clone(), false), ("usr/share/icons/hicolor/scalable/apps/$ICON", icon.clone(), false)]
+    unpack(package, wanted) catch { strata.desktop.Refused { why } => fail Halt.Failed(why) }
+    for x in [(next.clone(), "strata"), (info.clone(), ".PKGINFO")] { if strata.desktop.kind_at(x.0) != strata.desktop.IS_FILE { fail Halt.Failed(strata.words.t1("The update archive contains no %{name}", "name", x.1)) } }
+    let said = strata.desktop.read_text(info) catch { strata.desktop.Refused { .. } => .None }
+    if !is_package(said ?? "", r.version, p.arch) { fail Halt.Failed(strata.words.t("The authenticated archive does not contain the selected release package")) }
+    go_on(stop)?
+    make_program(next)?
+    p.attempt(next, r.version, stop)?
+
+    tell(.Installing)
+    let old = strata.sys.Stat.empty()
+    let error = strata.sys.stat(strata.sys.AT_FDCWD, p.program, 0, mut old)
+    if error != 0 { fail failed("Could not inspect the installed binary: %{error}", error) }
+    go_on(stop)?
+    p.replace(next, r.version, stop, tell)?
+    p.refresh(entry, icon)
+    p.retire(old)
+}
+
+/// A small file of the release.
+priv fn Place.metadata(p: Place, url: str, most: u64, stop: i32) -> Vec<u8> needs { strata.sys.Sys } fails { Halt } {
+    go_on(stop)?
+    let r = p.web.get(url, Want { within: 0, most, stop }) catch { f => fail match f {
+        .Stopped => Halt.Cancelled,
+        .Status(404) => Halt.Failed(strata.words.t("This release has no signed update manifest. Choose a newer release or download it manually.")),
+        .TooBig => Halt.Failed(f.text()),
+        _ => Halt.Failed(strata.words.t1("Could not download signed update metadata: %{error}", "error", f.detail())),
+    } }
+    r.body
+}
+
+/// Gets the package, and checks on the way that it is the one that was signed.
+priv fn Place.download(p: Place, url: str, to: [u8], it: Artifact, stop: i32, tell: Step -> ()) needs { strata.sys.Sys } fails { Halt } {
+    let crypto = Crypto.load() catch { strata.desktop.Refused { why } => fail Halt.Failed(why) }
+    let fd = strata.desktop.new_file(to)
+    if fd < 0 { fail failed("Could not save the update: %{error}", -fd) }
+    let sum = Sum.new(crypto)
+    let done: u64 = 0
+    let error: i32 = 0
+    let told: i64 = 0
+    let fault: Option<Fault> = try {
+        let _ = p.web.fetch(url, Want { within: 0, most: it.size, stop }) { head, d =>
+            sum.add(d)
+            if error == 0 { error = strata.desktop.put_all(fd, d) }
+            done += d.len()
+            // Often enough for a bar that moves.
+            let now = strata.sys.now_ms()
+            if now - told >= 100 || done == it.size { told = now; tell(.Downloading { done, total: head.size }) }
+        }?
+        .None
+    } catch { f => .Some(f) }
+    let _ = strata.sys.Sys.close(fd)
+    let is = sum.end()
+    if fault is .Some(f) {
+        fail match f {
+            .Stopped => Halt.Cancelled,
+            .TooBig => Halt.Failed(strata.words.t("The update is larger than expected and was not installed")),
+            .Late => Halt.Failed(strata.words.t("Could not reach the download server — check your connection and try again")),
+            .Stalled => Halt.Failed(strata.words.t("The download stalled — check your connection and try again")),
+            _ => Halt.Failed(strata.words.t1("Could not download the update: %{error}", "error", f.detail())),
+        }
+    }
+    if error != 0 { fail failed("Could not save the update: %{error}", error) }
+    if done != it.size || is != it.sha256 { fail Halt.Failed(strata.words.t("The update does not match its signed size and checksum")) }
+}
+
+/// Whether the package says it is this release, for this processor.
+fn is_package(info: str, version: Version, arch: str) -> bool {
+    let good: u32 = 0
+    for line in info.split("\n") {
+        let at = line.find(" = ") ?? continue
+        let value = line[at + 3..line.len()]
+        match line[0..at] {
+            "pkgname" => if value == "strata-blood" { good |= 1 },
+            "pkgver" => if Version.of_package(value) is .Some(v) { if v == version { good |= 2 } },
+            "arch" => if value == arch { good |= 4 },
+            _ => {},
+        }
+    }
+    good == 7
+}
+priv fn make_program(at: [u8]) needs { strata.sys.Sys } fails { Halt } {
+    let c = std.bytes.Bytes.new()
+    strata.sys.cpath(mut c, at)
+    let _ = strata.sys.Sys.fchmodat(strata.sys.AT_FDCWD, c.view_of(), 0o755, 0) catch { std.os.Errno { code } => fail failed("Could not mark the update executable: %{error}", code) }
+}
+
+/// Whether a program runs here and is the version it should be.
+priv fn Place.attempt(p: Place, program: [u8], version: Version, stop: i32) needs { strata.sys.Sys } fails { Halt } {
+    let ends = strata.sys.FdPair { first: -1, second: -1 }
+    let _ = strata.sys.Sys.pipe2(mut ends, strata.sys.O_CLOEXEC) catch { std.os.Errno { code } => fail Halt.Failed(strata.words.error(code)) }
+    let end = strata.sys.now_ms() + p.patience
+    let pid: i32 = 0
+    while true {
+        pid = strata.sys.launch.spawn([program.to_vec(), b"--version".to_vec()], "/", [], ends.second)
+        // Another thread's child may still have had the file open for writing when it began.
+        if pid != -ETXTBSY || strata.sys.now_ms() >= end { break }
+        let _ = strata.sys.wait(stop, 10, strata.sys.POLLIN)
+    }
+    let _ = strata.sys.Sys.close(ends.second)
+    if pid < 0 { let _ = strata.sys.Sys.close(ends.first); fail Halt.Failed(strata.words.t2("Could not run “%{program}”: %{error}", "program", strata.desktop.shown(program), "error", strata.words.error(-pid))) }
+    let said: Vec<u8> = []
+    let d: Vec<u8> = Vec.filled(4096, 0)
+    let why = ""
+    while true {
+        let left = end - strata.sys.now_ms()
+        if left <= 0 { why = "Update verification timed out"; break }
+        if !strata.sys.wait(ends.first, left.to_i32(), strata.sys.POLLIN) { continue }
+        let n = strata.sys.get(ends.first, mut d.view_of_mut())
+        if n <= 0 { break }
+        said.push_bytes(d[0..n.to_u64()])
+        if said.len() > MAX_SAID { why = "Update verification produced too much output"; break }
+    }
+    let _ = strata.sys.Sys.close(ends.first)
+    if !why.is_empty() { let _ = strata.sys.Sys.kill(-pid, 9) catch { std.os.Errno { .. } => 0i32 } }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    if !why.is_empty() { fail Halt.Failed(strata.words.t(why)) }
+    if status.value != 0 || std.text.from_utf8_lossy(said).trim() != "strata ${version.text()}" { fail Halt.Failed(strata.words.t("The downloaded update does not run on this system")) }
+}
+
+/// Where the old program is kept until the new one has shown that it runs.
+fn rollback_of(program: [u8]) -> Vec<u8> { strata.desktop.join_str(strata.desktop.parent(program), ".strata-update-rollback") }
+
+priv fn renamed(from: [u8], to: [u8]) -> i32 needs { strata.sys.Sys } {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    strata.sys.cpath(mut a, from)
+    strata.sys.cpath(mut b, to)
+    let _ = strata.sys.Sys.renameat(strata.sys.AT_FDCWD, a.view_of(), strata.sys.AT_FDCWD, b.view_of()) catch { std.os.Errno { code } => return code }
+    0
+}
+/// That the names in a folder are on the disk as well.
+priv fn settle(folder: [u8]) -> i32 needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return -fd }
+    let error: i32 = 0
+    let _ = strata.sys.Sys.fsync(fd) catch { std.os.Errno { code } => { error = code; 0i32 } }
+    let _ = strata.sys.Sys.close(fd)
+    error
+}
+/// A copy, by way of `work`, so that whatever has the name now is replaced and not written into.
+priv fn keep_old(program: [u8], work: [u8], to: [u8]) -> i32 needs { strata.sys.Sys } {
+    let from = strata.sys.open_read(strata.sys.AT_FDCWD, program, 0)
+    if from < 0 { return -from }
+    let copy = strata.desktop.join_str(work, "old")
+    let fd = strata.desktop.new_file(copy, 0o755)
+    let error: i32 = if fd < 0 { -fd } else { 0 }
+    let d: Vec<u8> = Vec.filled(65536, 0)
+    while error == 0 {
+        let n = strata.sys.get(from, mut d.view_of_mut())
+        if n == -(strata.sys.EINTR.to_i64()) { continue }
+        if n == 0 { break }
+        error = if n < 0 { (-n).to_i32() } else { strata.desktop.put_all(fd, d[0..n.to_u64()]) }
+    }
+    if error == 0 { let _ = strata.sys.Sys.fsync(fd) catch { std.os.Errno { code } => { error = code; 0i32 } } }
+    let _ = strata.sys.Sys.close(from)
+    if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+    if error == 0 { error = renamed(copy, to) }
+    if error == 0 { settle(strata.desktop.parent(program)) } else { error }
+}
+
+priv fn Place.replace(p: Place, next: [u8], version: Version, stop: i32, tell: Step -> ()) needs { strata.sys.Sys } fails { Halt } {
+    let old = rollback_of(p.program)
+    let error = keep_old(p.program, strata.desktop.parent(next), old)
+    if error != 0 { fail failed("Could not preserve the current version: %{error}", error) }
+    // From here on nothing stops it any more.
+    go_on(stop) catch { h => { let _ = strata.desktop.unlink(old); fail h } }
+    tell(.Finalizing)
+    error = renamed(next, p.program)
+    if error != 0 { let _ = strata.desktop.unlink(old); fail failed("Could not replace the installed binary: %{error}", error) }
+    error = settle(strata.desktop.parent(p.program))
+    let wrong: Option<Halt> = if error != 0 { .Some(failed("Could not synchronize the install directory: %{error}", error)) } else { try { p.attempt(p.program, version, -1)?; .None } catch { h => .Some(h) } }
+    if wrong is .Some(h) {
+        error = renamed(old, p.program)
+        if error != 0 { fail failed("The update failed and the previous version could not be restored: %{error}. Reinstall Strata from the release page.", error) }
+        let _ = settle(strata.desktop.parent(p.program))
+        fail match h { .Cancelled => Halt.Cancelled, .Failed(why) => Halt.Failed(why.clone()) }
+    }
+}
+
+/// Renews the user's own entry for the menu of applications, if there is one.
+priv fn Place.refresh(p: Place, entry: [u8], icon: [u8]) needs { strata.sys.Sys } {
+    let applications = strata.desktop.join_str(p.data, "applications")
+    let to = strata.desktop.join_str(applications, ENTRY)
+    if !strata.desktop.is_file(to) { return }
+    let text = strata.desktop.read_text(entry) catch { strata.desktop.Refused { .. } => .None }
+    if text is .Some(t) { let _ = strata.desktop.write_file(to, std.bytes.of_str(entry_for(t, strata.desktop.shown(p.program))), .Follow) catch { strata.desktop.Refused { .. } => .None } }
+    let icons = strata.desktop.join_str(p.data, "icons/hicolor")
+    let picture = strata.desktop.read_text(icon) catch { strata.desktop.Refused { .. } => .None }
+    if picture is .Some(t) {
+        let apps = strata.desktop.join_str(icons, "scalable/apps")
+        strata.desktop.make_folders(apps)
+        let _ = strata.desktop.write_file(strata.desktop.join_str(apps, ICON), std.bytes.of_str(t), .Follow) catch { strata.desktop.Refused { .. } => .None }
+        run_helper("gtk-update-icon-cache", [b"-qtf".to_vec(), icons])
+    }
+    run_helper("update-desktop-database", [applications])
+}
+/// It is no loss when it can't be run.
+priv fn run_helper(name: str, args: Vec<Vec<u8>>) needs { strata.sys.Sys } {
+    let argv: Vec<Vec<u8>> = [strata.desktop.trusted(name) ?? return]
+    for a in args { argv.push(a.clone()) }
+    let pid = strata.sys.launch.spawn(argv, "/", [], -1)
+    let status = std.sys.SpawnStatus { value: 0 }
+    if pid > 0 { let _ = strata.sys.Sys.waitpid(pid, mut status, 0) }
+}
+/// The entry of the package, starting the program where it is.
+fn entry_for(entry: str, program: str) -> str {
+    let out: Vec<str> = []
+    for line in entry.split("\n") {
+        if !line.starts_with("Exec=") { out.push(line.clone()); continue }
+        out.push("Exec=${exec_word(program)}${line[(line.find(" ") ?? line.len())..line.len()]}")
+    }
+    std.text.join(out, "\n")
+}
+/// A word of an `Exec` line, escaped once for the line and once more for the file.
+priv fn exec_word(word: str) -> str {
+    let d: [u8] = word
+    let out = std.bytes.Bytes.new()
+    let special: [u8] = b" \t\n\r\"'\\><~|&;$$*?#()`"
+    let quoted = d.any(|c| special.any(|s| s == c))
+    if quoted { out.push_byte('"') }
+    for c in d {
+        match c {
+            '%' => out.push_bytes("%%"),
+            '"' | '`' | '$' => { out.push_bytes("\\\\"); out.push_byte(c) },
+            '\\' => out.push_bytes("\\\\\\\\"),
+            '\n' => out.push_bytes("\\n"),
+            '\t' => out.push_bytes("\\t"),
+            '\r' => out.push_bytes("\\r"),
+            _ => out.push_byte(c),
+        }
+    }
+    if quoted { out.push_byte('"') }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Ends the other processes that still run the old program: a start after this would only be handed
+/// to one of them.
+fn Place.retire(p: Place, old: strata.sys.Stat) needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, std.bytes.of_str(p.proc), mut names)
+    let own = strata.sys.Sys.getpid().to_u64()
+    let ending: Vec<i32> = []
+    for n in names {
+        let pid = strata.sys.parse.to_u64(std.bytes.of_str(n))
+        if pid == 0 || "$pid" != n || pid == own || !p.is_old(n, old) { continue }
+        // This stands for the process itself: its number may be another's by the time we use it.
+        let handle = strata.sys.call(strata.sys.function(0, "syscall"), 434, pid).to_u32().to_i32() // pidfd_open
+        if handle < 0 { continue }
+        if p.is_old(n, old) && signal(handle, 15) { ending.push(handle) } else { let _ = strata.sys.Sys.close(handle) }
+    }
+    let end = strata.sys.now_ms() + 5000
+    for h in ending {
+        let left = std.num.max(end - strata.sys.now_ms(), 0).to_i32()
+        if !strata.sys.wait(h, left, strata.sys.POLLIN) && signal(h, 9) { let _ = strata.sys.wait(h, 2000, strata.sys.POLLIN) }
+        let _ = strata.sys.Sys.close(h)
+    }
+}
+priv fn signal(handle: i32, n: u64) -> bool needs { strata.sys.Sys } { strata.sys.call(strata.sys.function(0, "syscall"), 424, handle.to_u64(), n).to_u32() == 0 } // pidfd_send_signal
+/// Whether a process of this user is an instance of the program as it was, or as it was before that.
+fn Place.is_old(p: Place, pid: str, old: strata.sys.Stat) -> bool needs { strata.sys.Sys } {
+    let at = "${p.proc}/$pid"
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, std.bytes.of_str(at), 0, mut s) != 0 || s.uid != strata.sys.Sys.getuid() { return false }
+    if strata.sys.stat(strata.sys.AT_FDCWD, std.bytes.of_str("$at/exe"), 0, mut s) != 0 { return false }
+    let same = s.ino == old.ino && s.dev_major == old.dev_major && s.dev_minor == old.dev_minor
+    if !same && strata.sys.read_link(strata.sys.AT_FDCWD, std.bytes.of_str("$at/exe")) != "${strata.desktop.shown(p.program)} (deleted)" { return false }
+    let d = std.bytes.Bytes.new()
+    if !strata.sys.read_path("$at/cmdline", mut d) || d.len() == 0 { return false }
+    let words = std.text.from_utf8_lossy(d.view_of()).split("\0")
+    // One that does a job for another ends with it. What waits for calls has an option as well.
+    !words[0].is_empty() && (words.len() < 2 || !words[1].starts_with("--") || words[1] == "--gapplication-service")
+}
+
+/// Starts the program anew once this process has ended, and the old one again if the new one falls
+/// over in its first moments. False when that can't be had; then don't end.
+pub fn restart() -> bool needs { strata.sys.Sys } { restart_as(own_program(), strata.sys.Sys.getpid()) > 0 }
+fn restart_as(program: [u8], pid: i32) -> i32 needs { strata.sys.Sys } {
+    let argv: Vec<Vec<u8>> = [strata.desktop.trusted("sh") ?? return -1, b"-c".to_vec(), std.bytes.of_str(WAITER), b"strata-restart".to_vec(), std.bytes.of_str("$pid"), program.to_vec(), std.bytes.of_str(born(pid)), rollback_of(program)]
+    for tool in ["sleep", "date", "mv"] { argv.push(strata.desktop.trusted(tool) ?? return -1) }
+    strata.sys.launch.detached(argv, "/")
+}
+/// When a process began: its number and this are no other's.
+priv fn born(pid: i32) -> str needs { strata.sys.Sys } {
+    let d = std.bytes.Bytes.new()
+    if !strata.sys.read_path("/proc/$pid/stat", mut d) { return "" }
+    let s = std.text.from_utf8_lossy(d.view_of())
+    // The program's name before it may have spaces and brackets of its own.
+    let rest = s[(s.rfind(") ") ?? return "") + 2..s.len()].clone()
+    let words = rest.split(" ")
+    if words.len() > 19 { words[19].clone() } else { "" }
+}
+priv const WAITER: str = r##"pid=$1 binary=$2 born=$3 rollback=$4 sleep=$5 date=$6 mv=$7
+while kill -0 "$pid" 2>/dev/null && IFS= read -r stat 2>/dev/null < "/proc/$pid/stat"; do
+set -- ${stat##*) }; shift 19; [ "${1:-}" = "$born" ] || break; "$sleep" 0.1; done
+"$sleep" 0.5; started=$("$date" +%s)
+"$binary" && exit 0
+status=$?
+[ $(($("$date" +%s) - started)) -lt 20 ] && [ -f "$rollback" ] && "$mv" -f -- "$rollback" "$binary" && exec "$binary"
+exit "$status""##
+
+/// Longer than `restart` waits for the new one to fall over. Until then the old one is kept.
+const KEPT: i64 = 60_000
+/// What tells the old program that an update has left from that of a later one. 0 when there is none.
+fn old_at(path: [u8]) -> u64 needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) == 0 && s.mode.to_u32() & 0o170000 == 0o100000 { s.ino } else { 0 }
+}
+/// One that a later update has put there is that one's.
+fn forget_at(path: [u8], old: u64) needs { strata.sys.Sys } { if old != 0 && old_at(path) == old { let _ = strata.desktop.unlink(path) } }

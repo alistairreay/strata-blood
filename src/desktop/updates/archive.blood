@@ -1,0 +1,147 @@
+/// The files of a package: a tar archive, compressed by zstd, which `libzstd` undoes.
+namespace strata.desktop.updates
+
+priv const MAX_ENTRIES: u64 = 512
+/// No file in it is larger, unpacked, and neither is all of it.
+priv const MAX_BYTES: u64 = 536_870_912
+priv const IN: u64 = 131_072
+priv const OUT: u64 = 131_072
+
+priv linear struct Unzip {
+    fd: i32,
+    z: u64,
+    step: u64,
+    failed: u64,
+    /// The two buffers, and behind them what says where they are.
+    page: u64,
+    from: u64 = 0,
+    filled: u64 = 0,
+    /// What came out and wasn't taken yet.
+    held: Vec<u8>,
+    at: u64 = 0,
+    size: u64 = 0,
+    total: u64 = 0,
+    wrong: str = "",
+}
+priv fn Unzip.close(move u: Unzip) needs { strata.sys.Sys } {
+    let Unzip { fd, z, page, .. } = move u
+    let _ = strata.sys.call(strata.sys.function(strata.sys.library(["libzstd.so.1"]), "ZSTD_freeDStream"), z)
+    let _ = strata.sys.Sys.munmap(page, IN + OUT + 4096)
+    let _ = strata.sys.Sys.close(fd)
+}
+/// More of what is packed. False at the end, and when `wrong` says why there is no more.
+priv fn Unzip.more(mut u: Unzip) -> bool needs { strata.sys.Sys } {
+    let words = u.page + IN + OUT
+    let raw: [u8; 64] = [0; 64]
+    while true {
+        if u.from == u.filled {
+            let d: Vec<u8> = Vec.filled(IN, 0)
+            let n = strata.sys.get(u.fd, mut d.view_of_mut())
+            if n == -(strata.sys.EINTR.to_i64()) { continue }
+            if n < 0 { u.wrong = strata.words.error((-n).to_i32()); return false }
+            if n == 0 { return false }
+            let _ = strata.sys.Sys.copy_to(u.page, d, n.to_u64())
+            u.from = 0
+            u.filled = n.to_u64()
+        }
+        let both = strata.sys.native([u.page + IN, OUT, 0, u.page, u.filled, u.from])
+        for i in 0..6 { for b in 0..strata.sys.WORD { raw[i * strata.sys.WORD + b] = byte_of(both, i, b) } }
+        let _ = strata.sys.Sys.copy_to(words, raw, 6 * strata.sys.WORD)
+        let r = strata.sys.call(u.step, u.z, words, words + 3 * strata.sys.WORD)
+        if strata.sys.call(u.failed, r) & 0xffff_ffff != 0 { u.wrong = "zstd"; return false }
+        let _ = strata.sys.Sys.copy_from(mut raw, words, 6 * strata.sys.WORD)
+        u.from = strata.sys.native_at(raw, 5 * strata.sys.WORD)
+        let n = strata.sys.native_at(raw, 2 * strata.sys.WORD)
+        if n == 0 { continue }
+        let _ = strata.sys.Sys.copy_from(mut u.held.view_of_mut(), u.page + IN, n)
+        u.at = 0
+        u.size = n
+        u.total += n
+        return true
+    }
+    false
+}
+priv fn byte_of(d: [u64], word: u64, byte: u64) -> u8 { let at = word * strata.sys.WORD + byte; ((d[at / 8] >> (at % 8 * 8)) & 0xff).to_u8() }
+/// Hands the next `n` bytes to `take`; false when there are fewer.
+priv fn Unzip.pass(mut u: Unzip, n: u64, take: [u8] -> ()) -> bool needs { strata.sys.Sys } {
+    let left = n
+    while left > 0 {
+        if u.at == u.size && !u.more() { return false }
+        let some = std.num.min(left, u.size - u.at)
+        take(u.held[u.at..u.at + some])
+        u.at += some
+        left -= some
+    }
+    true
+}
+
+priv fn no_good(why: str) -> str needs { strata.sys.Sys } { strata.words.t(why) }
+
+/// Takes the files `wanted` out of a package, each to a path of its own, which the last says is a
+/// program. Those that aren't in it are left out.
+fn unpack(package: [u8], wanted: [(str, Vec<u8>, bool)]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let lib = strata.sys.library(["libzstd.so.1"])
+    if lib == 0 { fail strata.desktop.Refused { why: strata.words.t1("“%{program}” was not found on your PATH", "program", "libzstd.so.1") } }
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, package, 0)
+    if fd < 0 { fail strata.desktop.Refused { why: strata.words.t1("Could not open the downloaded update: %{error}", "error", strata.words.error(-fd)) } }
+    let u = Unzip { fd, z: strata.sys.call(strata.sys.function(lib, "ZSTD_createDStream")), step: strata.sys.function(lib, "ZSTD_decompressStream"), failed: strata.sys.function(lib, "ZSTD_isError"), page: strata.sys.map_pages(IN + OUT + 4096), held: Vec.filled(OUT, 0) }
+    let why = u.entries(wanted)
+    if why.is_empty() && !u.wrong.is_empty() { why = strata.words.t1("Could not read the update: %{error}", "error", u.wrong) }
+    u.close()
+    if !why.is_empty() { fail strata.desktop.Refused { why } }
+}
+/// Why it was given up; "" when all went well, or `wrong` says it.
+priv fn Unzip.entries(mut u: Unzip, wanted: [(str, Vec<u8>, bool)]) -> str needs { strata.sys.Sys } {
+    let count: u64 = 0
+    while true {
+        let h: Vec<u8> = []
+        if !u.pass(512, { d => h.push_bytes(d) }) { return if !h.is_empty() { no_good("The update contains a truncated file and was rejected") } else if count == 0 && u.wrong.is_empty() { no_good("The update archive is empty") } else { "" } }
+        // Two empty blocks end it.
+        if h.all(|b| b == 0) { return if count == 0 { no_good("The update archive is empty") } else { "" } }
+        if !sum_fits(h) { return strata.words.t1("Could not read the update: %{error}", "error", "tar") }
+        count += 1
+        if count > MAX_ENTRIES { return strata.words.t1("The update contains more than %{count} files and was rejected", "count", "$MAX_ENTRIES") }
+        let size = octal(h[124..136])
+        if size > MAX_BYTES { return no_good("The update contains an oversized file and was rejected") }
+        if u.total + size > MAX_BYTES { return no_good("The update expands beyond its permitted size and was rejected") }
+        let name = text(h[0..100])
+        let before = if h[262] == 'r' && h[263] == 0 { text(h[345..500]) } else { "" }
+        if !before.is_empty() { name = "$before/$name" }
+        let kind = h[156]
+        let to: i32 = -1
+        for w in wanted {
+            if w.0 != name { continue }
+            if kind != '0' && kind != 0 { return strata.words.t1("The update contains an unsupported entry (%{kind}) and was rejected", "kind", name) }
+            to = strata.desktop.new_file(w.1, if w.2 { 0o700 } else { 0o600 })
+            if to < 0 { return strata.words.t1("Could not extract the update: %{error}", "error", strata.words.error(-to)) }
+        }
+        let error: i32 = 0
+        let whole = u.pass(size, { d => if to >= 0 && error == 0 { error = strata.desktop.put_all(to, d) } })
+        if to >= 0 {
+            if error == 0 { let _ = strata.sys.Sys.fsync(to) catch { std.os.Errno { code } => { error = code; 0i32 } } }
+            let _ = strata.sys.Sys.close(to)
+        }
+        if !whole { return no_good("The update contains a truncated file and was rejected") }
+        if error != 0 { return strata.words.t1("Could not extract the update: %{error}", "error", strata.words.error(error)) }
+        // Up to the next whole block.
+        let _ = u.pass((512 - size % 512) % 512, { _ => () })
+    }
+    ""
+}
+priv fn text(d: [u8]) -> str {
+    let n: u64 = 0
+    while n < d.len() && d[n] != 0 { n += 1 }
+    std.text.from_utf8_lossy(d[0..n])
+}
+/// An octal number, or one of the large ones that tar writes as bytes: too large for us.
+priv fn octal(d: [u8]) -> u64 {
+    if d[0] & 0x80 != 0 { return std.u64.MAX }
+    let out: u64 = 0
+    for c in d { if c >= '0' && c <= '7' { out = out * 8 + (c - '0').to_u64() } else if c != ' ' { break } }
+    out
+}
+priv fn sum_fits(h: [u8]) -> bool {
+    let sum: u64 = 0
+    for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { h[i].to_u64() } }
+    sum == octal(h[148..156])
+}

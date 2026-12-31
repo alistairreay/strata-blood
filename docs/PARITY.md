@@ -94,7 +94,8 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [~] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs. Tested, but no menu or page uses them yet
 - [~] Document templates: listed, added and removed. Settings don't show them yet
 - [ ] udiskie setup
-- [ ] Updates
+- [~] Updates: looking for them at the start and daily, three channels, release notes, the list of releases, what a package says of itself, the AUR, and installing in place with signatures, a try before and after, the old program kept, cancelling and restarting. Tested against a server and releases made here; there is no release on GitHub yet, and settings don't show it yet. **No key signs releases so far**: until `src/desktop/updates/keys.blood` has one (`tools/sign-release`), new releases are only told
+- [-] Updates through Omarchy's or pacman's repositories: this port isn't in them
 - [ ] File providers and integrations
 - [>] The settings of plugins and `--install-portal`; what the settings file has about plugins is kept as it is
 

@@ -1,0 +1,263 @@
+/// Updates as a part of the program: when to look for them, what was found, and how far an
+/// installation is. All the waiting is done on threads.
+namespace strata.desktop.updates
+
+/// What can be asked besides. Each gets an answer with the number that asking gave.
+pub enum Ask {
+    /// Every release of the channel that can be installed.
+    Releases,
+    Notes { tag: str },
+    /// The commit a release was made from.
+    Commit { tag: str },
+    /// Whether the server can be reached.
+    Test,
+}
+pub enum Answer {
+    Releases(Vec<Release>),
+    Notes(Notes),
+    Commit(Option<str>),
+    Reached,
+    /// For the user.
+    Trouble(str),
+}
+
+priv const DAY: i64 = 86_400_000
+/// Until a check that failed is tried again by itself.
+priv const AGAIN: i64 = 3_600_000
+/// The first check leaves the start of the program alone.
+priv const FIRST: i64 = 5_000
+
+priv enum Work { Check { turn: u64, channel: strata.desktop.Channel, force: bool }, Ask { id: u64, ask: Ask, channel: strata.desktop.Channel }, Install { release: Release, stop: i32 } }
+priv enum News { Checked { turn: u64, check: Check }, Answered { id: u64, answer: Answer }, Step(Step) }
+priv linear struct Mail {
+    /// Where the program is from is found out once.
+    source: Option<Source> = .None,
+    news: Vec<News> = [],
+    /// Threads that were still at it when this was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+/// What the threads work with.
+struct Base { version: Version, cache: Vec<u8>, data: Vec<u8>, web: Web = Web {}, keys: str = KEYS, source: Option<Source> = .None }
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, base: Base, work: Work }
+
+pub linear struct Updates {
+    /// `.None` until something was asked for the first time.
+    pub source: Option<Source> = .None,
+    pub checking: bool = false,
+    /// What the last check found.
+    pub found: Option<Check> = .None,
+    /// How far an installation is, or how it ended.
+    pub step: Option<Step> = .None,
+    /// Another number whenever one of these changed.
+    pub version: u64 = 0,
+    /// Readable when there is something to `take`.
+    pub fd: i32,
+    priv base: Base,
+    priv auto: bool = false,
+    priv channel: strata.desktop.Channel = .Stable,
+    /// When to look by itself.
+    priv next: i64,
+    /// Whether a check has worked since the start: the first asks the server whatever is kept.
+    priv worked: bool = false,
+    /// Answers to earlier turns are of no interest any more.
+    priv turn: u64 = 0,
+    priv last: u64 = 0,
+    priv stop: i32 = -1,
+    /// The program from before the last update, which goes when this one has run for a while.
+    priv old: (u64, Vec<u8>),
+    priv old_until: i64,
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    priv threads: Vec<std.sys.Thread<()>>,
+}
+
+fn Updates.new(move base: Base, now: i64) -> Updates needs { strata.sys.Sys } {
+    let fd = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let source = base.source.clone()
+    let kept = rollback_of(if source is .Some(s) { s.program.clone() } else { own_program() })
+    let old = old_at(kept)
+    Updates { fd, base, next: now + FIRST, old: (old, kept), old_until: if old != 0 { now + KEPT } else { std.i64.MAX }, mail: std.sync.Shared.new_mutex(Mail { source, left: Vec.new_linear() }), threads: Vec.new_linear() }
+}
+/// For the version of this program. It does nothing before `prefer`.
+pub fn Updates.here(version: str, now: i64) -> Updates needs { strata.sys.Sys } { Updates.new(Base { version: Version.parse(version) ?? Version {}, cache: strata.desktop.cache_dir(), data: strata.desktop.data_home() }, now) }
+
+/// The settings, at the start and whenever they change.
+pub fn Updates.prefer(mut u: Updates, auto: bool, channel: strata.desktop.Channel, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    if auto == u.auto && channel == u.channel { return }
+    if channel != u.channel || !auto {
+        // What was found is of the other channel, or nobody wants to know.
+        u.turn += 1
+        u.checking = false
+        u.found = .None
+        u.version += 1
+        if channel != u.channel && u.turn > 1 { u.next = now }
+    }
+    u.auto = auto
+    u.channel = channel
+    u.advance(now)
+}
+/// Looks now, because the user wants to know.
+pub fn Updates.check(mut u: Updates) needs { strata.sys.Sys, std.sys.Threads } { u.look(true) }
+priv fn Updates.look(mut u: Updates, force: bool) needs { strata.sys.Sys, std.sys.Threads } {
+    u.turn += 1
+    u.version += 1
+    if !u.is_installing() && u.step != .Some(Step.Installed) { u.step = .None }
+    u.checking = u.give(.Check { turn: u.turn, channel: u.channel, force })
+    if !u.checking { u.found = .Some(.Failed(strata.words.error(strata.sys.EAGAIN))) }
+}
+priv fn Updates.advance(mut u: Updates, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    if !u.auto || u.checking || now < u.next { return }
+    u.next = now + AGAIN
+    u.look(!u.worked)
+}
+pub fn Updates.due(u: Updates) -> i64 { std.num.min(u.old_until, if u.auto && !u.checking { u.next } else { std.i64.MAX }) }
+
+/// Asks for something; the answer comes from `take` with this number.
+pub fn Updates.ask(mut u: Updates, move what: Ask) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    u.last += 1
+    let id = u.last
+    if !u.give(.Ask { id, ask: what, channel: u.channel }) {
+        let why = strata.words.error(strata.sys.EAGAIN)
+        std.sync.Shared.with_mutex(u.mail, { mut m => m.news.push(.Answered { id, answer: .Trouble(why.clone()) }) })
+        ring(u.fd)
+    }
+    id
+}
+
+/// Whether the user can have a release put in the place of this program. Otherwise they can only
+/// be told of it.
+pub fn Updates.can_install(u: Updates) -> bool { let s = u.source ?? return false; s.managed is .None && !u.base.keys.is_empty() }
+pub fn Updates.is_installing(u: Updates) -> bool { u.step is .Some(.Downloading { .. }) | .Some(.Verifying) | .Some(.Installing) | .Some(.Finalizing) }
+/// Puts a release in the place of this program, unless that is going on already; `step` says how far
+/// it is.
+pub fn Updates.install(mut u: Updates, r: Release) needs { strata.sys.Sys, std.sys.Threads } {
+    if u.is_installing() { return }
+    u.close_stop()
+    u.stop = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    u.version += 1
+    u.step = .Some(if u.stop >= 0 && u.give(.Install { release: r.clone(), stop: u.stop }) { .Downloading { done: 0, total: .None } } else { .Failed(strata.words.error(strata.sys.EAGAIN)) })
+}
+/// Stops an installation, as long as it hasn't begun to replace the program.
+pub fn Updates.cancel(u: Updates) needs { strata.sys.Sys } { if u.is_installing() && u.stop >= 0 { ring(u.stop) } }
+priv fn Updates.close_stop(mut u: Updates) needs { strata.sys.Sys } { if u.stop >= 0 { let _ = strata.sys.Sys.close(u.stop); u.stop = -1 } }
+
+/// The answers since the last time. Also when `due` has come.
+pub fn Updates.take(mut u: Updates, now: i64) -> Vec<(u64, Answer)> needs { strata.sys.Sys, std.sys.Threads } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(u.fd, mut b)
+    if now >= u.old_until { u.old_until = std.i64.MAX; forget_at(u.old.1, u.old.0) }
+    if u.source is .None {
+        u.source = std.sync.Shared.with_mutex(u.mail, { mut m => m.source.clone() })
+        if u.source is .Some(_) { u.version += 1 }
+    }
+    let news: Vec<News> = std.sync.Shared.with_mutex(u.mail, { mut m => std.mem.take(mut m.news) })
+    let out: Vec<(u64, Answer)> = []
+    for n in move news {
+        match move n {
+            .Answered { id, answer } => out.push((id, answer)),
+            .Step(s) => { u.step = .Some(s); u.version += 1 },
+            .Checked { turn, check } => if turn == u.turn {
+                u.checking = false
+                u.version += 1
+                if !(check is .Failed(_)) { u.worked = true }
+                u.next = now + (if check is .Failed(_) { AGAIN } else { DAY })
+                u.found = .Some(check)
+            },
+        }
+    }
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !u.threads.is_empty_linear() {
+        let t = u.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut u.threads, move still)
+    old.drain_with({ move t => t.join() })
+    u.advance(now)
+    out
+}
+
+/// Stops an installation, and waits for that no longer than `most` milliseconds, or four times that
+/// when it is replacing the program already; what only asks a server is left alone.
+pub fn Updates.close(move u: Updates, most: i64 = 2500) needs { strata.sys.Sys, std.sys.Threads } {
+    u.cancel()
+    let end = strata.sys.now_ms() + most
+    while u.is_installing() && strata.sys.now_ms() < (if u.step is .Some(.Installing) | .Some(.Finalizing) { end + 3 * most } else { end }) {
+        let _ = strata.sys.wait(u.fd, 50, strata.sys.POLLIN)
+        let b: [u8; 8] = [0; 8]
+        let _ = strata.sys.get(u.fd, mut b)
+        let news: Vec<News> = std.sync.Shared.with_mutex(u.mail, { mut m => std.mem.take(mut m.news) })
+        for n in news { if n is .Step(s) { u.step = .Some(s.clone()) } }
+    }
+    let Updates { mail, threads, .. } = move u
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    release(move mail)
+}
+
+/// False when no thread could be had.
+priv fn Updates.give(mut u: Updates, move work: Work) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let h = Hand { mail: u.mail.share(), ready: u.fd, base: u.base.clone(), work }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("update"), stack_bytes: .Some(524288) }, { move h => serve(move h) }) {
+        .Ok(t) => { u.threads.push_linear(move t); true },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            release(move mail)
+            false
+        },
+    }
+}
+priv fn release(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m => let Mail { left, .. } = move m; strata.sys.join_left(move left) })
+}
+priv fn ring(fd: i32) needs { strata.sys.Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(fd, one)
+}
+
+/// The thread.
+priv fn serve(move h: Hand) needs { strata.sys.Sys } {
+    let Hand { mail, ready, base, work } = move h
+    let known: Option<Source> = std.sync.Shared.with_mutex(mail, { mut m => m.source.clone() })
+    let source = if known is .Some(s) { s.clone() } else { Source.here() }
+    if known is .None { std.sync.Shared.with_mutex(mail, { mut m => m.source = .Some(source.clone()) }) }
+    let a = Asker { web: base.web.clone(), source: source.clone(), installed: base.version, cache: base.cache.clone() }
+    match move work {
+        .Check { turn, channel, force } => {
+            let check = a.check(channel, force, strata.sys.epoch())
+            std.sync.Shared.with_mutex(mail, { mut m => m.news.push(.Checked { turn, check: check.clone() }) })
+        },
+        .Ask { id, ask, channel } => {
+            let answer = answer_to(a, channel, ask)
+            std.sync.Shared.with_mutex(mail, { mut m => m.news.push(.Answered { id, answer: answer.clone() }) })
+        },
+        .Install { release, stop } => {
+            if source.managed is .Some(_) || base.keys.is_empty() {
+                let why = strata.words.t("This installation is managed by its package manager.")
+                std.sync.Shared.with_mutex(mail, { mut m => m.news.push(.Step(.Failed(why.clone()))) })
+            } else {
+                Place { program: source.program.clone(), arch: source.arch.clone(), data: base.data.clone(), web: base.web.clone(), keys: base.keys.clone() }.install(release, stop) { s =>
+                    std.sync.Shared.with_mutex(mail, { mut m => m.tell(s) })
+                    ring(ready)
+                }
+            }
+        },
+    }
+    ring(ready)
+    release(move mail)
+}
+/// Only the last step counts.
+priv fn Mail.tell(mut m: Mail, s: Step) {
+    m.news.retain(|n| !(n is .Step(_)))
+    m.news.push(.Step(s.clone()))
+}
+priv fn answer_to(a: Asker, channel: strata.desktop.Channel, move ask: Ask) -> Answer needs { strata.sys.Sys } {
+    match move ask {
+        .Releases => .Releases(a.releases(a.source.channel(channel)) catch { strata.desktop.Refused { why } => return .Trouble(why) }),
+        .Notes { tag } => .Notes(a.notes(tag, strata.sys.epoch())),
+        .Commit { tag } => .Commit(a.commit(tag)),
+        .Test => { a.web.test() catch { f => return .Trouble(f.text()) }; .Reached },
+    }
+}

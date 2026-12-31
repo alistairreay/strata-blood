@@ -1,0 +1,227 @@
+/// What GitHub has: whether there is a newer release, all that can be installed, what is new in one.
+/// Every function here waits for a server: call it on a thread.
+namespace strata.desktop.updates
+
+@derive(Eq)
+pub enum Check {
+    UpToDate,
+    Available(Release),
+    /// Why it isn't known.
+    Failed(str),
+}
+@derive(Eq)
+pub enum Notes {
+    Found(Release),
+    /// There is no such release.
+    Missing,
+    Failed(str),
+}
+
+/// Seconds for which an answer counts as fresh.
+priv const FRESH: i64 = 21_600
+const PAGE: u64 = 100
+const PAGES: u64 = 5
+/// The list of what a release has, and the signatures of that list.
+const MANIFEST: str = "strata-update-manifest.json"
+const SIGNATURES: str = "strata-update-manifest.signatures.json"
+
+/// What a check starts from.
+pub struct Asker {
+    pub web: Web = Web {},
+    pub source: Source = Source {},
+    pub installed: Version = Version {},
+    /// Where answers are kept.
+    pub cache: Vec<u8> = [],
+}
+/// For the version of this program.
+pub fn Asker.here(version: str) -> Asker needs { strata.sys.Sys } { Asker { source: Source.here(), installed: Version.parse(version) ?? Version {}, cache: strata.desktop.cache_dir() } }
+
+fn release_of(c: std.json.Cursor, arch: str) -> Option<Release> fails { std.json.Bad } {
+    let tag = c.opt_str("tag_name")? ?? return .None
+    let version = Version.parse(tag) ?? return .None
+    let out = Release { tag, version, draft: c.bool_or("draft", false)?, prerelease: c.bool_or("prerelease", false)?, published: c.opt_str("published_at")?, notes: c.str_or("body", "")? }
+    let wanted = asset(arch)
+    let lists: u64 = 0
+    if c.opt_field("assets")? is .Some(assets) {
+        let list = std.json.Cursor.new(assets.raw()?)
+        while list.next_elem()? is .Some(a) {
+            let name = a.str_or("name", "")?
+            if name == wanted { out.url = a.opt_str("browser_download_url")? }
+            if name == MANIFEST || name == SIGNATURES { lists += 1 }
+        }
+    }
+    out.signed = lists == 2
+    .Some(out)
+}
+priv fn one(d: [u8], arch: str) -> Option<Release> { release_of(std.json.Cursor.new(d), arch) catch { std.json.Bad { .. } => .None } }
+/// The releases of a list, how many there were, and whether the last one was signed.
+fn releases_of(d: [u8], arch: str) -> (Vec<Release>, u64, bool) fails { std.json.Bad } {
+    let out: Vec<Release> = []
+    let n: u64 = 0
+    let signed = false
+    let c = std.json.Cursor.new(d)
+    while c.next_elem()? is .Some(x) {
+        n += 1
+        signed = false
+        if release_of(x, arch)? is .Some(r) { signed = r.signed; out.push(r) }
+    }
+    (out, n, signed)
+}
+
+/// Why GitHub gave no answer, as a sentence.
+priv fn trouble(f: Fault) -> str needs { strata.sys.Sys } {
+    match f {
+        .Status(403) | .Status(429) => strata.words.t("GitHub API rate limit reached"),
+        .Status(n) => strata.words.t1("GitHub API returned HTTP %{code}", "code", "$n"),
+        _ => strata.words.t1("Network request failed: %{error}", "error", f.detail()),
+    }
+}
+priv fn bad_answer() -> str needs { strata.sys.Sys } { strata.words.t1("Network request failed: %{error}", "error", "JSON") }
+
+/// Whether there is something newer. An answer that is a few hours old will do unless `force`.
+pub fn Asker.check(a: Asker, chosen: strata.desktop.Channel, force: bool, now: i64) -> Check needs { strata.sys.Sys } {
+    let channel = a.source.channel(chosen)
+    if a.source.managed is .Some(m) { if m.provider == Provider.Aur { return a.check_aur(m) } }
+    let at = strata.desktop.join_str(a.cache, "update-check-blood.toml")
+    let kept = Kept.read(at)
+    // Another channel's answer is of no use, and neither is one for another processor.
+    if kept.channel != channel_name(channel) || kept.arch != a.source.arch { kept = Kept { channel: channel_name(channel), arch: a.source.arch.clone() } }
+    let age = now - kept.at
+    if !force && age >= 0 && age < FRESH { return found(offer(channel, a.installed, kept.releases)) }
+
+    let url = if channel == strata.desktop.Channel.Stable { "${a.web.api}/releases/latest" } else { "${a.web.api}/releases?per_page=30" }
+    let r = a.web.ask(url, kept.etag) catch { f => {
+        // There is no stable release at all.
+        if channel != strata.desktop.Channel.Stable || f != Fault.Status(404) { return .Failed(trouble(f)) }
+        Reply { head: Head { status: 200 }, body: b"{}".to_vec() }
+    } }
+    if r.head.status != 304 {
+        kept.etag = r.head.etag.clone()
+        kept.releases = if channel == strata.desktop.Channel.Stable { if one(r.body, a.source.arch) is .Some(x) { [x] } else { [] } }
+            else { (releases_of(r.body, a.source.arch) catch { std.json.Bad { .. } => return .Failed(bad_answer()) }).0 }
+    }
+    let best = offer(channel, a.installed, kept.releases)
+    if best is .Some(b) { for i in 0..kept.releases.len() { if kept.releases[i].tag == b.tag && kept.releases[i].commit is .None { kept.releases[i].commit = a.commit(b.tag) } } }
+    kept.at = now
+    kept.write(at)
+    found(offer(channel, a.installed, kept.releases))
+}
+priv fn found(r: Option<Release>) -> Check { if r is .Some(x) { .Available(x.clone()) } else { .UpToDate } }
+
+/// The commit a release was made from. Its own answer may only name a branch.
+pub fn Asker.commit(a: Asker, tag: str) -> Option<str> needs { strata.sys.Sys } {
+    let r = a.web.ask("${a.web.api}/commits/$tag") catch { _ => return .None }
+    std.json.Cursor.new(r.body).opt_str("sha") catch { std.json.Bad { .. } => .None }
+}
+
+/// A package of the AUR comes later than the release: only when it is there is there an update.
+priv fn Asker.check_aur(a: Asker, m: Managed) -> Check needs { strata.sys.Sys } {
+    if m.package.is_empty() { return .Failed(strata.words.t("the AUR packaging marker does not name a package")) }
+    let name: [u8] = m.package
+    for c in name { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '@' || c == '.' || c == '_' || c == '+' || c == '-') { return .Failed(strata.words.t("the AUR packaging marker contains an invalid package name")) } }
+    let r = a.web.get("${a.web.aur}?arg%5B%5D=${m.package}", Want { most: 1_048_576 }) catch { f => return .Failed(strata.words.t1("could not query the AUR: %{error}", "error", f.detail())) }
+    let there = aur_version(r.body, m.package) ?? return .Failed(strata.words.t1("%{package} is not available in the AUR", "package", m.package))
+    if !there.is_after(a.installed) { return .UpToDate }
+    let r = a.web.ask("${a.web.api}/releases/tags/v${there.text()}") catch { f => return .Failed(trouble(f)) }
+    let it = of_package(there, r.body, a.source.arch) ?? return .Failed(strata.words.t("package repository version has no matching stable release"))
+    if it.url is .None { return .UpToDate }
+    it.commit = a.commit(it.tag)
+    .Available(it)
+}
+fn aur_version(d: [u8], package: str) -> Option<Version> {
+    try {
+        let list = std.json.Cursor.new((std.json.Cursor.new(d).opt_field("results")? ?? return .None).raw()?)
+        while list.next_elem()? is .Some(p) { if p.str_or("Name", "")? == package { return Version.of_package(p.str_or("Version", "")?) } }
+        .None
+    } catch { std.json.Bad { .. } => .None }
+}
+/// The release that a package was made from.
+fn of_package(v: Version, d: [u8], arch: str) -> Option<Release> {
+    let r = one(d, arch)?
+    if r.version == v && (!r.prerelease || v.kind != Kind.Stable) { .Some(r) } else { .None }
+}
+
+/// All releases of a channel that can be installed here, the newest first. Those from before there
+/// were signatures can't, and the list of pages ends with them.
+pub fn Asker.releases(a: Asker, channel: strata.desktop.Channel) -> Vec<Release> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let all: Vec<Release> = []
+    for page in 1..=PAGES {
+        let r = a.web.ask("${a.web.api}/releases?per_page=$PAGE&page=$page") catch { f => fail strata.desktop.Refused { why: trouble(f) } }
+        let (some, n, signed) = releases_of(r.body, a.source.arch) catch { std.json.Bad { .. } => fail strata.desktop.Refused { why: bad_answer() } }
+        for x in some { if x.signed { all.push(x.clone()) } }
+        if n < PAGE || !signed { break }
+    }
+    choices(channel, all)
+}
+
+/// What is new in the release with this tag. It is asked for once; that there is none is asked
+/// again after some hours.
+pub fn Asker.notes(a: Asker, tag: str, now: i64) -> Notes needs { strata.sys.Sys } {
+    let at = strata.desktop.join_str(a.cache, "release-notes-blood.toml")
+    let kept = read_table(at)
+    if (kept.str_of("tag") ?? "") == tag {
+        if kept.int_of("unavailable_at") is .Some(then) { if then <= now && now - then < FRESH { return .Missing } }
+        else if kept.str_of("notes") is .Some(notes) { if Version.parse(tag) is .Some(version) { return .Found(Release { tag: tag.clone(), version, published: kept.str_of("published_at"), notes }) } }
+    }
+    let t = strata.desktop.toml.Table.new()
+    t.set_str("tag", tag)
+    let r = a.web.ask("${a.web.api}/releases/tags/$tag") catch { f => {
+        if f != Fault.Status(404) { return .Failed(trouble(f)) }
+        Reply { head: Head {}, body: b"{}".to_vec() }
+    } }
+    if one(r.body, a.source.arch) is .Some(it) {
+        t.set_str("notes", it.notes)
+        if it.published is .Some(p) { t.set_str("published_at", p) }
+        write_table(at, t)
+        return .Found(it)
+    }
+    t.set_int("unavailable_at", now)
+    write_table(at, t)
+    .Missing
+}
+
+fn channel_name(c: strata.desktop.Channel) -> str { for x in strata.desktop.CHANNELS { if x.0 == c { return x.1.clone() } }; "" }
+/// The answer of the last check, on the disk. The original has files of its own for this, about
+/// releases of its own.
+struct Kept { channel: str = "", arch: str = "", at: i64 = 0, etag: Option<str> = .None, releases: Vec<Release> = [] }
+priv fn read_table(at: [u8]) -> strata.desktop.toml.Table needs { strata.sys.Sys } {
+    let text = strata.desktop.read_text(at) catch { strata.desktop.Refused { .. } => .None }
+    strata.desktop.toml.parse(text ?? "") catch { strata.desktop.toml.Malformed { .. } => strata.desktop.toml.Table.new() }
+}
+/// That nothing can be kept is no reason to complain: it is asked for again.
+priv fn write_table(at: [u8], t: strata.desktop.toml.Table) needs { strata.sys.Sys } {
+    strata.desktop.make_folders(strata.desktop.parent(at))
+    let _ = strata.desktop.write_file(at, std.bytes.of_str(t.write(true)), .Refuse) catch { strata.desktop.Refused { .. } => .None }
+}
+fn Kept.read(at: [u8]) -> Kept needs { strata.sys.Sys } {
+    let t = read_table(at)
+    let out = Kept { channel: t.str_of("channel") ?? "", arch: t.str_of("arch") ?? "", at: t.int_of("checked_at") ?? 0, etag: t.str_of("etag") }
+    if t.get("releases") is .Some(.List(all)) {
+        for x in all {
+            if x is .Table(r) {
+                let tag = r.str_of("tag") ?? ""
+                let version = Version.parse(tag) ?? continue
+                out.releases.push(Release { tag, version, draft: r.bool_of("draft") ?? false, prerelease: r.bool_of("prerelease") ?? false, signed: r.bool_of("signed") ?? false, url: r.str_of("download_url"), published: r.str_of("published_at"), notes: r.str_of("notes") ?? "", commit: r.str_of("commit") })
+            }
+        }
+    }
+    out
+}
+fn Kept.write(k: Kept, at: [u8]) needs { strata.sys.Sys } {
+    let t = strata.desktop.toml.Table.new()
+    t.set_str("channel", k.channel)
+    t.set_str("arch", k.arch)
+    t.set_int("checked_at", k.at)
+    if k.etag is .Some(e) { t.set_str("etag", e) }
+    let all: Vec<strata.desktop.toml.Value> = []
+    for r in k.releases {
+        let x = strata.desktop.toml.Table.new()
+        x.set_str("tag", r.tag)
+        for f in [("draft", r.draft), ("prerelease", r.prerelease), ("signed", r.signed)] { x.set_bool(f.0, f.1) }
+        for f in [("download_url", r.url.clone()), ("published_at", r.published.clone()), ("commit", r.commit.clone())] { if f.1 is .Some(s) { x.set_str(f.0, s) } }
+        x.set_str("notes", r.notes)
+        all.push(.Table(x))
+    }
+    t.set("releases", .List(all))
+    write_table(at, t)
+}

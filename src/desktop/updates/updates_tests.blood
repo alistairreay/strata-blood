@@ -1,0 +1,141 @@
+namespace strata.desktop.updates
+
+priv fn t_updates(s: Server, version: str, source: Source, now: i64) -> Updates needs { strata.sys.Sys } {
+    let own = source.clone()
+    own.arch = "x86_64"
+    own.program = std.bytes.of_str("${s.dir}/bin/strata")
+    Updates.new(Base { version: t_version(version), cache: std.bytes.of_str("${s.dir}/cache"), data: std.bytes.of_str("${s.dir}/data"), web: s.web(), keys: strata.desktop.text_at("${s.dir}/key.hex"), source: .Some(own) }, now)
+}
+/// Takes what comes until there is an answer, or no check and no installation any more.
+priv fn Updates.settle(mut u: Updates, now: i64, id: u64 = 0) -> Option<Answer> needs { strata.sys.Sys, std.sys.Threads } {
+    for _ in 0..200 {
+        let _ = strata.sys.wait(u.fd, 100, strata.sys.POLLIN)
+        for a in u.take(now) { if a.0 == id { return .Some(a.1.clone()) } }
+        if id == 0 && !u.checking && !u.is_installing() { return .None }
+    }
+    .None
+}
+priv fn found_tag(u: Updates) -> str { match u.found { .None => "none", .Some(.UpToDate) => "-", .Some(.Available(r)) => r.tag.clone(), .Some(.Failed(why)) => why.clone() } }
+
+test "updates are looked for once a day, and installed when the user says so" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = Server.start("updates") ?? return
+        if !make(s, "9.9.9", t_says("9.9.9")) { s.stop(); return }
+        s.put("api_releases_latest", t_json("v0.8.0"))
+        s.put("api_releases_tags_v0.8.0", t_json("v0.8.0"))
+        s.put("limits", "{}")
+        let u = t_updates(s, "0.7.0", Source {}, 1000)
+        // Nothing before the settings are known, then a little after the start.
+        assert u.due() == std.i64.MAX
+        u.prefer(true, .Stable, 1000)
+        assert !u.checking && u.due() == 6000 && !u.can_install()
+        let _ = u.take(6000)
+        assert u.checking && u.due() == std.i64.MAX
+        let _ = u.settle(7000)
+        assert found_tag(u) == "v0.8.0" && u.due() == 7000 + DAY && u.can_install()
+
+        // A failure is tried again after an hour, and shown.
+        strata.desktop.put_text("${s.dir}/routes", "{\"api_releases_latest\": 403}")
+        u.check()
+        assert u.checking && found_tag(u) == "v0.8.0"
+        let _ = u.settle(8000)
+        assert found_tag(u) == "GitHub API rate limit reached" && u.due() == 8000 + AGAIN
+        strata.desktop.put_text("${s.dir}/routes", "{}")
+
+        assert u.settle(8000, u.ask(.Test)) is .Some(.Reached)
+        assert u.settle(8000, u.ask(.Notes { tag: "v0.8.0" })) is .Some(.Notes(.Found(_)))
+        assert u.settle(8000, u.ask(.Commit { tag: "v0.8.0" })) is .Some(.Commit(.None))
+        assert u.settle(8000, u.ask(.Releases)) is .Some(.Trouble(_))
+
+        // Another channel is looked at soon, and what the old one had is gone.
+        s.put("api_releases?per_page=30", "[${t_json("v0.9.0-rc.1", true, true)}]")
+        u.prefer(true, .Preview, 9000)
+        assert u.checking && found_tag(u) == "none"
+        let _ = u.settle(9000)
+        assert found_tag(u) == "v0.9.0-rc.1"
+        // Nobody wants to know any more; an answer that is on its way doesn't count.
+        u.check()
+        u.prefer(false, .Preview, 9000)
+        assert !u.checking && found_tag(u) == "none" && u.due() == std.i64.MAX
+
+        let p = t_place(s)
+        u.install(t_offer(p, "9.9.8"))
+        assert u.is_installing()
+        let _ = u.settle(9000)
+        assert u.step is .Some(.Failed(_)) && found_tag(u) == "none"
+        u.install(t_offer(p, "9.9.9"))
+        u.cancel()
+        let _ = u.settle(9000)
+        assert u.step is .Some(.Cancelled) && strata.desktop.text_at("${s.dir}/bin/strata") == "old"
+        u.install(t_offer(p, "9.9.9"))
+        let _ = u.settle(9000)
+        assert u.step is .Some(.Installed) && strata.desktop.text_at("${s.dir}/bin/strata") == "${t_says("9.9.9")}\n"
+        u.close()
+        // The new one has run for a minute.
+        let after = t_updates(s, "9.9.9", Source {}, 0)
+        assert after.due() == KEPT
+        let _ = after.take(KEPT - 1)
+        assert strata.sys.exists("${s.dir}/bin/.strata-update-rollback")
+        let _ = after.take(KEPT)
+        assert !strata.sys.exists("${s.dir}/bin/.strata-update-rollback") && after.due() == std.i64.MAX
+        after.close()
+
+        // A package only hears of releases, also when somebody tries.
+        strata.desktop.put_text("${s.dir}/bin/strata", "old")
+        let v = t_updates(s, "0.7.0", Source { managed: .Some(Managed { manager: "pacman" }) }, 0)
+        v.check()
+        let _ = v.settle(0)
+        assert found_tag(v) == "v0.8.0" && !v.can_install()
+        v.install(t_offer(p, "9.9.9"))
+        let _ = v.settle(0)
+        assert v.step is .Some(.Failed(why)) && why == "This installation is managed by its package manager." && strata.desktop.text_at("${s.dir}/bin/strata") == "old"
+        v.close()
+        s.stop()
+    }
+}
+
+priv fn t_shown(u: Updates) -> str needs { strata.sys.Sys } { let s = u.standing(); "${s.title} | ${s.text.before}[${s.text.link}](${s.text.url})${s.text.after} | ${s.label}" }
+
+test "how things stand, in words" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let base = Base { version: t_version("0.7.0"), cache: [], data: [], keys: KEY }
+        let u = Updates.new(base, 0)
+        let v = t_release("v0.8.0")
+        assert t_shown(u) == "Check for updates | Version 0.7.0[]() | Check now" && u.auto_text() == "Look for a new release on GitHub when Strata starts."
+        u.source = .Some(Source {})
+        u.found = .Some(.UpToDate)
+        assert t_shown(u) == "Strata is up to date | Up to date — version 0.7.0[]() | Check now"
+        u.found = .Some(.Failed("GitHub API rate limit reached"))
+        assert t_shown(u) == "Couldn't check for updates | Couldn't check for updates: GitHub API rate limit reached · [View releases on GitHub]($RELEASES/latest) | Check now" && u.standing().bad
+        u.found = .Some(.Available(v.clone()))
+        assert t_shown(u) == "An update is available | Update available: [v0.8.0]($RELEASES/tag/v0.8.0) | Install update" && u.standing().press == Press.Install
+        u.step = .Some(.Downloading { done: 512, total: .Some(2048) })
+        assert t_shown(u) == "An update is available | Downloading update… 25%[]() | Cancel" && u.standing().fraction is .Some(f) && f == 0.25
+        u.step = .Some(.Downloading { done: 1_572_864, total: .None })
+        assert u.standing().text.before == "Downloading update… 1.5 MB"
+        u.step = .Some(.Finalizing)
+        assert !u.standing().enabled
+        u.step = .Some(.Installed)
+        assert t_shown(u) == "An update is available | Update installed — restart to apply[]() | Restart now"
+        u.step = .Some(.Failed("The update archive is empty"))
+        assert u.standing().text.before == "Couldn't install update: The update archive is empty"
+        u.step = .None
+
+        // From packages, and without a key.
+        u.source = .Some(Source { managed: .Some(Managed.of("manager = \"pacman\"\npackage = \"strata-blood\"\nprovider = \"github\"\nchannel = \"stable\"\n")) })
+        assert u.standing().label == "Check again" && u.installed_text() == "Version 0.7.0 · Managed by pacman" && u.channel_text() == "This install tracks the Stable release channel."
+        assert u.source is .Some(s) && s.managed is .Some(m) && m.lines() == ["Installed by pacman as strata-blood.", "Tracking the Stable release channel.", "Update Strata through pacman."]
+        u.source = .Some(Source { managed: .Some(Managed { provider: .Aur, package: "strata-x" }) })
+        assert u.standing().press == Press.ViewInAur && u.auto_text().starts_with("Check the AUR")
+        u.source = .Some(Source { managed: .Some(Managed { provider: .Aur, package: "strata-x", helper: "yay" }) })
+        assert u.standing().press == Press.UpdateFromAur && u.standing().label == "Open AUR Update"
+        u.source = .Some(Source {})
+        u.base.keys = ""
+        assert u.standing().press == Press.Check && u.standing().label == "Check again"
+        u.base.keys = KEY
+        u.base.version = t_version("0.9.0-rc.1")
+        assert t_shown(u) == "An update is available | Stable channel target: [v0.8.0]($RELEASES/tag/v0.8.0) | Return to stable" && u.installed_text() == "Version 0.9.0-rc.1 · Release candidate"
+        u.close()
+    }
+    assert Linked.of("no link", "x") == Linked { before: "no link" } && Linked.of("a <a href=\"y\">b", "x") == Linked { before: "a <a href=\"y\">b" }
+}

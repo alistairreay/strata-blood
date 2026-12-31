@@ -1,0 +1,188 @@
+namespace strata.desktop.updates
+
+/// A server on this machine for tests: `/a/b?c=d` is the file `a_b?c=d` in its folder, or whatever
+/// `routes` says: a status, or a place to go to. It writes down what was asked.
+priv const SERVER: str = r##"
+import http.server, os, sys, json, threading, time
+root = sys.argv[1]
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with open(root + '/asked', 'a') as f: f.write(self.path + ' ' + (self.headers.get('If-None-Match') or '') + '\n')
+        name = self.path[1:].replace('/', '_')
+        routes = json.load(open(root + '/routes')) if os.path.exists(root + '/routes') else {}
+        r = routes.get(name)
+        def reply(status, body=b'', **headers):
+            self.send_response(status)
+            for k, v in headers.items(): self.send_header(k.replace('_', '-'), v)
+            if 'Transfer_Encoding' not in headers: self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            try: self.wfile.write(body)
+            except OSError: pass
+        if isinstance(r, int): return reply(r, b'no')
+        if isinstance(r, str) and r != 'open': return reply(302, b'elsewhere', Location=r)
+        if not os.path.exists(root + '/www/' + name): return reply(404, b'none')
+        body = open(root + '/www/' + name, 'rb').read()
+        tag = '"%d"' % len(body)
+        if self.headers.get('If-None-Match') == tag: return reply(304, ETag=tag)
+        if r == 'open':
+            self.send_response(200); self.send_header('Connection', 'close'); self.end_headers()
+            self.close_connection = True
+            try: self.wfile.write(body)
+            except OSError: pass
+            return
+        reply(200, body, ETag=tag)
+parent = os.getppid()
+def watch():
+    while os.getppid() == parent: time.sleep(0.5)
+    os._exit(0)
+threading.Thread(target=watch, daemon=True).start()
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+open(root + '/port.new', 'w').write(str(s.server_port))
+os.rename(root + '/port.new', root + '/port')
+s.serve_forever()
+"##
+
+pub struct Server { pub dir: str, pub root: str, priv pid: i32 }
+/// `.None` where there is no Python or no curl.
+pub fn Server.start(name: str) -> Option<Server> needs { strata.sys.Sys } {
+    let python = strata.desktop.trusted("python3") ?? return .None
+    let _ = strata.desktop.trusted("curl") ?? return .None
+    let dir = strata.desktop.test_dir(name)
+    strata.sys.make_dirs("$dir/www")
+    let pid = strata.sys.launch.spawn([python, b"-I".to_vec(), b"-c".to_vec(), std.bytes.of_str(SERVER), std.bytes.of_str(dir)], "/", [], -1)
+    assert pid > 0
+    for _ in 0..500 {
+        if strata.sys.exists("$dir/port") { break }
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, 20) catch { std.os.Errno { .. } => 0i32 }
+    }
+    .Some(Server { root: "http://127.0.0.1:${strata.desktop.text_at("$dir/port")}", dir, pid })
+}
+pub fn Server.stop(s: Server) needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.kill(s.pid, 9) catch { std.os.Errno { .. } => 0i32 }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(s.pid, mut status, 0)
+    strata.desktop.clear(s.dir)
+}
+pub fn Server.put(s: Server, name: str, text: str) needs { strata.sys.Sys } { strata.desktop.put_text("${s.dir}/www/$name", text) }
+/// What was asked since the last time.
+priv fn Server.asked(s: Server) -> str needs { strata.sys.Sys } {
+    let out = strata.desktop.text_at("${s.dir}/asked")
+    strata.desktop.put_text("${s.dir}/asked", "")
+    out
+}
+pub fn Server.web(s: Server) -> Web { Web { api: "${s.root}/api", downloads: "${s.root}/dl", limits: "${s.root}/limits", aur: "${s.root}/aur", only: "=http" } }
+priv fn Server.asker(s: Server, version: str, source: Source = Source {}) -> Asker {
+    let own = source.clone()
+    own.arch = "x86_64"
+    Asker { web: s.web(), source: own, installed: t_version(version), cache: std.bytes.of_str("${s.dir}/cache") }
+}
+
+/// A release as GitHub has it.
+fn t_json(tag: str, signed: bool = true, prerelease: bool = false, arch: str = "x86_64", body: str = "## Changes") -> str {
+    let more = if signed { ",{\"name\":\"$MANIFEST\",\"browser_download_url\":\"https://x/m\"},{\"name\":\"$SIGNATURES\",\"browser_download_url\":\"https://x/s\"}" } else { "" }
+    "{\"tag_name\":\"$tag\",\"draft\":false,\"prerelease\":$prerelease,\"target_commitish\":\"main\",\"published_at\":\"2026-01-01T00:00:00Z\",\"body\":\"$body\",\"assets\":[{\"name\":\"${asset(arch)}\",\"browser_download_url\":\"https://example.invalid/$tag/${asset(arch)}\"}$more]}"
+}
+priv fn t_check(c: Check) -> str { match c { .UpToDate => "-", .Available(r) => "${r.tag} ${r.commit ?? ""}", .Failed(why) => why.clone() } }
+
+test "releases are read as GitHub writes them" {
+    let r = one(std.bytes.of_str(t_json("v0.5.0-rc.1", false, true, "x86_64", "<!-- c -->\\n\\n## Changes\\n\\n- Fast")), "x86_64") ?? t_release("v0.0.1")
+    assert r.version.text() == "0.5.0-rc.1" && r.version.kind.label() == "Release candidate" && r.prerelease && !r.signed && r.notes.ends_with("- Fast") && (r.url ?? "") == "https://example.invalid/v0.5.0-rc.1/strata-blood-x86_64.pkg.tar.zst"
+    assert r.page() == "https://github.com/alistairreay/strata-blood/releases/tag/v0.5.0-rc.1"
+    for bad in [t_json("bad"), "{}", "[]", "", "{\"tag_name\":1}", "{\"tag_name\":null}"] { assert one(std.bytes.of_str(bad), "x86_64") is .None }
+    // A package for another processor is none for us.
+    assert (one(std.bytes.of_str(t_json("v1.0.0")), "armv7h") ?? t_release("v0.0.1")).url is .None
+    for x in [("0.8.1", "v0.8.2", false, false), ("0.8.1", "v0.8.1", false, true), ("0.10.0-rc.2", "v0.10.0-rc.2", true, true), ("0.8.2", "v0.8.2", true, false)] {
+        assert (of_package(t_version(x.0), std.bytes.of_str(t_json(x.1, true, x.2)), "x86_64") is .Some(_)) == x.3
+    }
+    let aur = b"{\"resultcount\":2,\"results\":[{\"Name\":\"other\",\"Version\":\"9.0.0-1\"},{\"Name\":\"strata-rc-bin\",\"Version\":\"2:0.10.0rc.2-1\"}]}"
+    assert (aur_version(aur, "strata-rc-bin") ?? Version {}).text() == "0.10.0-rc.2" && aur_version(aur, "strata-bin") is .None && aur_version(b"{}", "other") is .None
+}
+
+test "headers, also of a server that sends on" {
+    let last = "HTTP/2 200 \r\netag: \"a:b\"\r\nContent-Length: 12\r\n\r\n"
+    let all = "HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n$last"
+    for i in 0..all.len() { assert headers_end(std.bytes.of_str(all[0..i])) == 0 }
+    assert headers_end(std.bytes.of_str(all)) == all.len() && headers_end(std.bytes.of_str("${last}HTTP/")) == last.len()
+    let h = headers_of(std.bytes.of_str(last))
+    assert h.status == 200 && (h.etag ?? "") == "\"a:b\"" && (h.size ?? 0) == 12
+}
+
+priv const T: i64 = 1_000_000
+
+test "a check asks once, and again when it is time" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Server.start("check") ?? return
+        let a = s.asker("0.7.0")
+        // Nothing was released yet.
+        assert t_check(a.check(.Stable, false, T)) == "-" && s.asked() == "/api/releases/latest \n"
+        s.put("api_releases_latest", t_json("v0.8.0"))
+        s.put("api_commits_v0.8.0", "{\"sha\":\"0123456789abcdef\",\"node_id\":\"x\"}")
+        assert t_check(a.check(.Stable, false, T + 21_599)) == "-" && s.asked() == ""
+        assert t_check(a.check(.Stable, false, T + 21_600)) == "v0.8.0 0123456789abcdef"
+        assert s.asked() == "/api/releases/latest \n/api/commits/v0.8.0 \n"
+        // From what is kept, for this version and a later one.
+        assert t_check(a.check(.Stable, false, T + 22_000)) == "v0.8.0 0123456789abcdef" && t_check(s.asker("0.8.0").check(.Stable, false, T + 22_000)) == "-" && s.asked() == ""
+        // The server says that nothing is new.
+        assert t_check(a.check(.Stable, true, T + 22_001)) == "v0.8.0 0123456789abcdef" && s.asked().starts_with("/api/releases/latest \"")
+        // A clock that ran ahead.
+        assert t_check(a.check(.Stable, false, T - 10)) == "v0.8.0 0123456789abcdef" && s.asked() != ""
+
+        s.put("api_releases?per_page=30", "[${t_json("v0.9.0-rc.1", true, true)},${t_json("v0.8.0")}]")
+        assert t_check(a.check(.Preview, false, T + 22_002)) == "v0.9.0-rc.1 "
+        strata.desktop.put_text("${s.dir}/routes", "{\"api_releases_latest\": 403, \"api_releases?per_page=30\": 500}")
+        assert t_check(a.check(.Stable, false, T + 22_003)) == "GitHub API rate limit reached" && t_check(a.check(.Nightly, false, T + 22_003)) == "GitHub API returned HTTP 500"
+        // What failed left what there was: the answer for previews.
+        assert t_check(a.check(.Preview, false, T + 22_004)) == "v0.9.0-rc.1 "
+        // A package that is told of stable releases only.
+        strata.desktop.put_text("${s.dir}/routes", "{}")
+        assert t_check(s.asker("0.7.0", Source { managed: .Some(Managed { manager: "pacman" }) }).check(.Nightly, true, T)).starts_with("v0.8.0")
+
+        let aur = s.asker("0.7.0", Source { managed: .Some(Managed.of("package = \"strata-x\"")) })
+        assert t_check(aur.check(.Stable, true, T)) == "could not query the AUR: The server returned HTTP 404" || t_check(aur.check(.Stable, true, T)).starts_with("could not query the AUR: ")
+        s.put("aur?arg%5B%5D=strata-x", "{\"results\":[{\"Name\":\"strata-x\",\"Version\":\"0.8.0-1\"}]}")
+        s.put("api_releases_tags_v0.8.0", t_json("v0.8.0"))
+        assert t_check(aur.check(.Stable, true, T)) == "v0.8.0 0123456789abcdef"
+        s.stop()
+    }
+}
+
+test "the list of releases, and what is new in one" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Server.start("releases") ?? return
+        let a = s.asker("0.5.0")
+        // A whole page of signed ones, then a page that ends the list.
+        let full: Vec<str> = []
+        for i in 0..100 { full.push(t_json("v1.$i.0")) }
+        s.put("api_releases?per_page=100&page=1", "[${std.text.join(full, ",")}]")
+        s.put("api_releases?per_page=100&page=2", "[${t_json("v0.6.0-nightly.20260901", true, true)},${t_json("v0.5.0")},${t_json("v0.4.0", false)}]")
+        assert a.releases(.Nightly)?.len() == 102 && s.asked() == "/api/releases?per_page=100&page=1 \n/api/releases?per_page=100&page=2 \n"
+        assert a.releases(.Stable)?.len() == 101
+        let _ = s.asked()
+        // Those before signatures end it, even on a full page.
+        full[99] = t_json("v0.1.0", false)
+        s.put("api_releases?per_page=100&page=1", "[${std.text.join(full, ",")}]")
+        assert a.releases(.Stable)?.len() == 99 && s.asked() == "/api/releases?per_page=100&page=1 \n"
+        strata.desktop.put_text("${s.dir}/routes", "{\"api_releases?per_page=100&page=1\": 429}")
+        assert (try { let _ = a.releases(.Stable)?; "" } catch { strata.desktop.Refused { why } => why }) == "GitHub API rate limit reached"
+        let _ = s.asked()
+
+        assert a.notes("v1.2.3", 1000) is .Missing && a.notes("v1.2.3", 1000 + 21_599) is .Missing && s.asked() == "/api/releases/tags/v1.2.3 \n"
+        s.put("api_releases_tags_v1.2.3", t_json("v1.2.3"))
+        for _ in 0..2 { if a.notes("v1.2.3", 1000 + 21_600) is .Found(r) { assert r.notes == "## Changes" && r.published is .Some(_) } else { assert false } }
+        assert s.asked() == "/api/releases/tags/v1.2.3 \n"
+        strata.desktop.put_text("${s.dir}/routes", "{\"api_releases_tags_v1.2.4\": 500, \"limits\": \"/there\"}")
+        assert a.notes("v1.2.4", 1) is .Failed(_)
+        // Being sent on, and to where nobody should go.
+        s.put("there", "ok")
+        a.web.test()?
+        strata.desktop.put_text("${s.dir}/routes", "{\"limits\": \"file:///etc/passwd\"}")
+        assert (try { a.web.test()?; "" } catch { f => f.text() }) != ""
+        let gone = Web { limits: "http://127.0.0.1:1/", only: "=http" }
+        assert (try { gone.test()?; "" } catch { f => f.text() }) == "Could not connect to the server"
+        assert (try { Web { limits: s.root.clone() }.test()?; "" } catch { f => f.text() }) != ""
+        s.stop()
+    }
+}
