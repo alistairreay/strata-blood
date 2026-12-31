@@ -1,0 +1,168 @@
+/// The thumbnails that all programs of a desktop share: `$XDG_CACHE_HOME/thumbnails/large`, each a
+/// PNG named after the file's URI, with the URI and the file's time inside. Files of an encrypted
+/// volume that isn't the home folder's have theirs on that volume, so that locking it hides them too.
+namespace strata.preview
+
+/// The longest side in `large`.
+pub const THUMB_EDGE: u32 = 256
+/// Larger files in the cache are not thumbnails.
+priv const THUMB_FILE_MOST: u64 = 2_097_152
+/// How long a side other programs' thumbnails may have.
+priv const THUMB_SIDE_MOST: u32 = 512
+priv const RAW_MARK: str = "X-Strata-Raw-Render"
+
+/// A thumbnail on its way into the cache.
+struct Keep { picture: Picture, mtime: i64, raw: bool }
+
+/// Where a file's thumbnail is, or will be. `volume` is held open for as long as its folder is used.
+struct Shelf { folder: str, name: str, uri: str, volume: i32 }
+
+priv fn hex(d: [u8]) -> str {
+    let out = ""
+    for b in d { for n in [b >> 4, b & 15] { out.push_byte(if n < 10 { '0' + n } else { 'a' + n - 10 }) } }
+    out
+}
+
+/// `real` is the path without links. `.None` when the file's thumbnail may not be kept anywhere.
+priv fn shelf(cache: str, private: Vec<Vec<u8>>, path: [u8], real: [u8], dev: u64, create: bool) -> Option<Shelf> needs { strata.sys.Sys, Kernel } {
+    if cache.is_empty() || path.len() == 0 || path[0] != '/' { return .None }
+    // A thumbnail of a thumbnail would make another file each time the folder is shown.
+    if below(path, cache) || below(real, cache) { return .None }
+    let uri = strata.fs.file_uri(path)
+    let digest = std.crypto.md5(uri)
+    let name = "${hex(digest)}.png"
+    let root: Option<Vec<u8>> = .None
+    for p in private { if below(real, p) || below(path, p) { if root is .Some(r) { if r.len() >= p.len() { continue } }; root = .Some(p.clone()) } }
+    let .Some(root) = root else { return .Some(Shelf { folder: "$cache/large", name, uri, volume: -1 }) }
+    // This user's own folder at the top of the volume, on the same file system as the file.
+    let flags = strata.sys.o_directory() | o_nofollow()
+    let top = strata.sys.open_read(strata.sys.AT_FDCWD, root, flags)
+    if top < 0 { return .None }
+    let own = ".strata-${strata.sys.Sys.geteuid()}"
+    if create { let _ = strata.sys.Sys.mkdirat(top, "$own\0", 0o700) catch { std.os.Errno { .. } => 0i32 } }
+    let folder = strata.sys.open_read(top, own, flags)
+    shut(top)
+    if folder < 0 { return .None }
+    let good = if stat_of(folder) is .Some(s) { s.dev == dev && s.uid == strata.sys.Sys.geteuid() && s.mode & 0o777 == 0o700 } else { false }
+    if !good { shut(folder); return .None }
+    .Some(Shelf { folder: "/proc/self/fd/$folder/thumbnails/large", name, uri, volume: folder })
+}
+
+/// The file's thumbnail, if the cache has one that was made from the file as it is now, at most `edge` pixels long.
+priv fn find_thumbnail(s: Shelf, mtime: i64, raw: bool, edge: u32) -> Option<Picture> needs { strata.sys.Sys, Kernel } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, "${s.folder}/${s.name}", strata.sys.O_NONBLOCK | o_nofollow())
+    if fd < 0 { return .None }
+    let d: Vec<u8> = []
+    if stat_of(fd) is .Some(f) {
+        if f.regular() && f.size > 57 && f.size <= THUMB_FILE_MOST {
+            d = Vec.filled(f.size, 0)
+            if strata.sys.get(fd, mut d.view_of_mut()) != f.size.to_i64() { d = [] }
+        }
+    }
+    shut(fd)
+    if d.len() == 0 { return .None }
+    let .Some(p) = read_thumbnail(d, s.uri, "$mtime", raw) else { return .None }
+    .Some(p.reduced(edge))
+}
+
+/// A PNG of the cache, if its marks say that it is the right one. Anyone may have written it.
+pub fn read_thumbnail(d: [u8], uri: str, mtime: str, raw: bool) -> Option<Picture> {
+    let right: u32 = 0
+    let head = (0u32, 0u32)
+    let whole = png_chunks(d) { kind, from, to =>
+        if strata.sys.parse.same(kind, "IHDR") && to - from >= 8 { head = (be32(d, from), be32(d, from + 4)) }
+        if strata.sys.parse.same(kind, "tEXt") {
+            let end = std.bytes.find_byte(d, from, to, 0)
+            if end < to {
+                let name = d[from..end]
+                let value = d[end + 1..to]
+                if strata.sys.parse.same(name, "Thumb::URI") { if strata.sys.parse.same(value, uri) { right |= 1 } else { right |= 8 } }
+                if strata.sys.parse.same(name, "Thumb::MTime") { if strata.sys.parse.same(value, mtime) { right |= 2 } else { right |= 8 } }
+                if strata.sys.parse.same(name, RAW_MARK) && strata.sys.parse.same(value, "1") { right |= 4 }
+            }
+        }
+    }
+    if !whole || right & 11 != 3 || (raw && right & 4 == 0) { return .None }
+    if head.0 == 0 || head.1 == 0 || head.0 > THUMB_SIDE_MOST || head.1 > THUMB_SIDE_MOST { return .None }
+    let i = image.decode(d, image.Caps { max_pixels: 262_144, max_chunks: 4096 }) catch { _ => return .None }
+    if i.w == 0 || i.h == 0 { return .None }
+    .Some(finished(i, 1, (0, 0)))
+}
+
+priv fn be32(d: [u8], at: u64) -> u32 { (d[at].to_u32() << 24) | (d[at + 1].to_u32() << 16) | (d[at + 2].to_u32() << 8) | d[at + 3].to_u32() }
+
+/// Calls `visit` with the name of every chunk of a PNG and where its content lies. False when it is no PNG or cut off.
+pub fn png_chunks(d: [u8], visit: ([u8], u64, u64) -> ()) -> bool {
+    if d.len() < 33 || !strata.sys.parse.same(d[0..8], [0x89u8, 'P', 'N', 'G', 13, 10, 26, 10]) { return false }
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let n = be32(d, at).to_u64()
+        if n > d.len() - at - 12 { return false }
+        visit(d[at + 4..at + 8], at + 8, at + 8 + n)
+        if strata.sys.parse.same(d[at + 4..at + 8], "IEND") { return true }
+        at += 12 + n
+    }
+    false
+}
+
+/// A PNG with the marks that other programs look for.
+pub fn thumbnail_file(p: Picture, uri: str, mtime: i64, raw: bool) -> Option<std.bytes.Bytes> {
+    let d = image.png_encode(p.straight()) catch { _ => return .None }
+    let out = std.bytes.Bytes.with_capacity(d.len() + 512)
+    // The texts come after the first chunk, which has always the same size.
+    out.push_bytes(d[0..33])
+    png_text(mut out, "Thumb::URI", uri)
+    png_text(mut out, "Thumb::MTime", "$mtime")
+    if raw { png_text(mut out, RAW_MARK, "1") }
+    out.push_bytes(d[33..d.len()])
+    .Some(out)
+}
+priv fn png_text(mut out: std.bytes.Bytes, name: str, value: str) {
+    let c = bytes_of("tEXt")
+    c.push_bytes(name)
+    c.push_byte(0)
+    c.push_bytes(value)
+    out.push_u32_be((c.len() - 4).to_u32())
+    out.push_bytes(c.view_of())
+    out.push_u32_be(std.hash.crc32(c.view_of()))
+}
+
+/// Writes a thumbnail into the cache; when that fails, there is just none.
+priv fn write_thumbnail(s: Shelf, k: Keep) needs { strata.sys.Sys, Kernel } {
+    let .Some(d) = thumbnail_file(k.picture, s.uri, k.mtime, k.raw) else { return }
+    strata.sys.make_dirs(s.folder)
+    // Nobody else may put links there.
+    let folder = bytes_of("${s.folder}\0")
+    let _ = sys_second(.Chmod, (~0u64) - 99, mut folder.slice_mut(0, folder.len()), 0o700)
+    // Under a name of its own first: another program, or another thread, may be writing the same one.
+    let at = "${s.folder}/${s.name}"
+    let own = "$at.${std.perf.now_ns()}"
+    if strata.sys.replace_file(own, d.view_of()) {
+        let _ = strata.sys.Sys.renameat(strata.sys.AT_FDCWD, "$own\0", strata.sys.AT_FDCWD, "$at\0") catch { std.os.Errno { .. } => 0i32 }
+    }
+}
+
+/// The picture with sides of at most `edge`.
+pub fn Picture.reduced(p: Picture, edge: u32) -> Picture {
+    let (w, h) = fit(p.w, p.h, edge, edge)
+    if w == p.w && h == p.h { return p.clone() }
+    // Colours multiplied by alpha are what must be averaged, so the channels need no care.
+    let i = image.resample(image.Image { w: p.w, h: p.h, pixels: p.pixels.clone() }, w, h, .Bilinear) catch { _ => return p.clone() }
+    Picture { w, h, pixels: i.pixels, full_w: p.full_w, full_h: p.full_h }
+}
+
+/// The picture as files have it: red first, and colours as they are without their alpha.
+pub fn Picture.straight(p: Picture) -> image.Image {
+    let out: Vec<u8> = Vec.filled(p.pixels.len(), 0)
+    let i: u64 = 0
+    while i + 4 <= p.pixels.len() {
+        let a = p.pixels[i + 3].to_u32()
+        for c in 0..3u64 {
+            let v = p.pixels[i + 2 - c].to_u32()
+            out[i + c] = if a == 0 { 0 } else if a == 255 { v.to_u8() } else { std.num.min((v * 255 + a / 2) / a, 255).to_u8() }
+        }
+        out[i + 3] = a.to_u8()
+        i += 4
+    }
+    image.Image { w: p.w, h: p.h, pixels: move out }
+}

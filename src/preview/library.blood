@@ -142,10 +142,13 @@ priv fn jxl(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
 }
 
 /// SVG with what our own renderer lacks (text, filters, masks, patterns ...).
-priv fn rsvg(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
+priv fn rsvg(q: Request, d: [u8]) -> Answer needs { strata.sys.Sys, Kernel } {
     let lib = Library { at: strata.sys.library(["librsvg-2.so.2"]) }
     if lib.at == 0 { return .Failed(.NoProgram) }
-    pixbuf(lib.call("rsvg_pixbuf_from_file_at_max_size", path_page(), q.width.to_u64(), q.height.to_u64(), 0), q, lib)
+    // Never larger than it is.
+    let port = drawing_size(d)
+    let (w, h) = if port.0 == 0 { (q.width, q.height) } else { fit(port.0, port.1, q.width, q.height) }
+    pixbuf(lib.call("rsvg_pixbuf_from_file_at_max_size", path_page(), w.to_u64(), h.to_u64(), 0), q, lib, port)
 }
 priv fn path_page() -> u64 needs { strata.sys.Sys } {
     let page = strata.sys.map_pages(4096)
@@ -153,33 +156,25 @@ priv fn path_page() -> u64 needs { strata.sys.Sys } {
     page
 }
 /// A GdkPixbuf's pixels; `lib` is a library that brought gdk-pixbuf along.
-priv fn pixbuf(buf: u64, q: Request, lib: Library) -> Answer needs { strata.sys.Sys } {
+priv fn pixbuf(buf: u64, q: Request, lib: Library, full: (u32, u32)) -> Answer needs { strata.sys.Sys } {
     if buf == 0 { return .Failed(.Damaged) }
     let w = int(lib.call("gdk_pixbuf_get_width", buf)).to_u32()
     let h = int(lib.call("gdk_pixbuf_get_height", buf)).to_u32()
     if too_large(w, h) { return .Failed(.TooLarge) }
     let i = rows(lib.call("gdk_pixbuf_get_pixels", buf), w, h, int(lib.call("gdk_pixbuf_get_rowstride", buf)).to_u64(), int(lib.call("gdk_pixbuf_get_n_channels", buf)).to_u64())
-    fitted(move i, q, 1, (0, 0))
+    fitted(move i, q, 1, full)
 }
 
-/// Everything else, by ImageMagick, with the original's limits. It answers the size of the
-/// original and then the reduced picture as PAM, which costs it nothing to write.
-priv fn magick(q: Request) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
+/// Everything else, by ImageMagick, with the original's limits. It answers PAM, which costs it nothing to write.
+priv fn magick(q: Request, full: (u32, u32)) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
     let size = "${q.width}x${q.height}"
     for name in ["magick", "convert"] {
         let argv: Vec<str> = [name.clone(), "-limit", "area", "$PIXELS_MOST", "-limit", "disk", "0", "-define", "jpeg:size=$size", "/proc/self/fd/0[0]",
-            "-format", "%w %h\n", "-write", "info:-", "-auto-orient", "-thumbnail", "$size>", "-colorspace", "sRGB", "-depth", "8", "pam:-"]
+            "-auto-orient", "-thumbnail", "$size>", "-colorspace", "sRGB", "-depth", "8", "pam:-"]
         match run(argv, q.room() + 4096) {
             .Absent => continue,
             .Done(d) => {
-                let b = d.view_of()
-                let line = std.bytes.find_byte(b, 0, b.len(), 10)
-                if line >= b.len() { return .Failed(.Damaged) }
-                let size = strata.sys.parse.Fields.of(b[0..line])
-                let full = (strata.sys.parse.to_u64(size.next(b[0..line])).to_u32(), strata.sys.parse.to_u64(size.next(b[0..line])).to_u32())
-                let .Some(i) = pam(b[line + 1..b.len()]) else { return .Failed(.Damaged) }
-                // `full` is as stored: exchanged when turning exchanged the sides.
-                if (full.0 > full.1) != (i.w > i.h) && i.w != i.h { full = (full.1, full.0) }
+                let .Some(i) = pam(d.view_of()) else { return .Failed(.Damaged) }
                 return fitted(move i, q, 1, full)
             },
             .TooMuch => return .Failed(.TooLarge),
@@ -230,18 +225,18 @@ pub fn pam(d: [u8]) -> Option<image.Image> {
 
 /// `Kind.Image` in the outer cage, for what `picture` could not read.
 priv fn system_picture(j: Job) -> Answer needs { strata.sys.Sys, Kernel, std.sys.Env } {
-    let head: Vec<u8> = Vec.filled(4096, 0)
+    let head: Vec<u8> = Vec.filled(65536, 0)
     let _ = sys(.Lseek, 0, 0, 0)
     let n = std.num.max(strata.sys.get(FILE, mut head.view_of_mut()), 0).to_u64()
     let d = head.view_of()
     let first: Answer = match () {
         _ if n > 12 && strata.sys.parse.same(d[4..8], "ftyp") => heif(j.request),
         _ if n > 12 && ((d[0] == 0xff && d[1] == 0x0a) || strata.sys.parse.same(d[4..8], "JXL ")) => jxl(j.request),
-        _ if is_vector(d[0..n]) => rsvg(j.request),
+        _ if is_vector(d[0..n]) => rsvg(j.request, d[0..n]),
         _ => Answer.Failed(.Unsupported),
     }
     if first is .Picture(_) { return first }
-    let second = magick(j.request)
+    let second = magick(j.request, measured(d[0..n]))
     if second is .Picture(_) { return second }
     // Better a drawing without its text than none.
     if is_vector(d[0..n]) { if j.bytes(DRAWING_MOST) is .Some(all) { return drawing(all, j.request, true) } }

@@ -1,0 +1,467 @@
+/// The program's side of the helper: threads that open the files, wait for the answers and hand
+/// them to the main loop. They start when something is asked for and end after a minute without
+/// work; the helper ends with the last of them.
+namespace strata.preview
+
+/// What the main loop gets from `Previews.take`: the number that `ask` gave, and the answer.
+pub struct Event { pub id: u64, pub answer: Answer }
+
+/// How soon something is wanted. Between equals, first come, first served.
+pub const RANK_PREVIEW: u8 = 0
+pub const RANK_VISIBLE: u8 = 1
+pub const RANK_NEAR: u8 = 2
+pub const RANK_LATER: u8 = 3
+
+/// The original's deadline for one file.
+priv const PATIENCE: i64 = 12000
+
+struct Task {
+    id: u64,
+    rank: u8,
+    path: Vec<u8>,
+    q: Request,
+    /// Look into the shared cache first, and put the result there.
+    shared: bool,
+}
+
+struct Busy { id: u64, rank: u8, heavy: bool, line: i32, gone: bool }
+
+/// What the main loop and the threads tell each other.
+struct Desk {
+    waiting: Vec<Task> = [],
+    busy: Vec<Busy> = [],
+    done: Vec<Event> = [],
+    kept: Vec<Known> = [],
+    threads: u32 = 0,
+    idle: u32 = 0,
+    stop: bool = false,
+    limit: u32 = 1,
+    held: Vec<Vec<u8>> = [],
+    private: Vec<Vec<u8>> = [],
+    trouble: str = "",
+}
+
+/// The helper, for whoever needs it. Only threads lock this: starting one takes milliseconds.
+struct Place {
+    helper: Option<Helper> = .None,
+    /// This system lets the helper make no namespaces of its own: a bubblewrap for each file.
+    once: bool = false,
+    /// The last failure to start, and when: not tried again at once.
+    failed: Option<Reason> = .None,
+    failed_at: i64 = 0,
+}
+
+struct Worker {
+    desk: std.sync.Shared<std.sync.Mutex<Desk>>,
+    place: std.sync.Shared<std.sync.Mutex<Place>>,
+    bell: i32,
+    ready: i32,
+    o: Options,
+}
+
+pub linear struct Previews {
+    priv desk: std.sync.Shared<std.sync.Mutex<Desk>>,
+    priv place: std.sync.Shared<std.sync.Mutex<Place>>,
+    priv threads: Vec<std.sys.Thread<()>>,
+    /// The threads wait at this one.
+    priv bell: i32,
+    /// Readable when `take` has something.
+    pub fd: i32,
+    priv next: u64,
+    pub o: Options,
+}
+
+priv fn event_fd(flags: i32) -> i32 needs { strata.sys.Sys } {
+    strata.sys.Sys.eventfd(0, flags | strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+}
+priv fn ring(fd: i32) needs { strata.sys.Sys } { let _ = strata.sys.put(fd, [1u8, 0, 0, 0, 0, 0, 0, 0]) }
+priv fn hush(fd: i32) needs { strata.sys.Sys } { let b: [u8; 8] = [0; 8]; let _ = strata.sys.get(fd, mut b) }
+
+/// As many thumbnails at a time as the original: one for each processor, at most four.
+priv fn processors() -> u32 needs { strata.sys.Sys } { std.num.clamp(strata.sys.Sys.sysconf(84), 1, 4).to_u32() }
+
+pub fn Previews.new(move o: Options) -> Previews needs { strata.sys.Sys } {
+    let limit = if o.workers == 0 { processors() } else { std.num.min(o.workers, 16) }
+    Previews {
+        desk: std.sync.Shared.new_mutex(Desk { limit }),
+        place: std.sync.Shared.new_mutex(Place {}),
+        threads: [],
+        bell: event_fd(1), // EFD_SEMAPHORE: one thread wakes for each ring
+        fd: event_fd(0),
+        next: 1,
+        o,
+    }
+}
+
+pub fn Previews.due(p: Previews) -> i64 { std.i64.MAX }
+
+/// Makes something of a file. The answer comes with the number that this answers.
+pub fn Previews.ask(mut p: Previews, path: [u8], q: Request, rank: u8 = RANK_PREVIEW) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    p.add(Task { id: 0, rank, path: path.to_vec(), q: q.clone(), shared: false })
+}
+
+/// The thumbnail of a file, at most `edge` pixels long, from the shared cache of all programs when it is there.
+pub fn Previews.thumb(mut p: Previews, path: [u8], kind: Kind, edge: u32, rank: u8 = RANK_VISIBLE) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    p.add(Task { id: 0, rank, path: path.to_vec(), q: Request { kind, ext: extension(path), width: edge, height: edge }, shared: true })
+}
+
+priv fn Previews.add(mut p: Previews, move t: Task) -> u64 needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    let id = p.next
+    p.next += 1
+    t.id = id
+    let more = std.sync.Shared.with_mutex(p.desk, { mut d =>
+        d.waiting.push(move t)
+        // Two more than thumbnails need, so that a preview never waits for them.
+        let more = d.waiting.len() > d.idle.to_u64() && d.threads < d.limit + 2
+        if more { d.threads += 1 }
+        more
+    })
+    if more { p.hire() }
+    ring(p.bell)
+    id
+}
+
+priv fn Previews.hire(mut p: Previews) needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    let w = Worker { desk: p.desk.share(), place: p.place.share(), bell: p.bell, ready: p.fd, o: p.o.clone() }
+    let options = std.sys.Thread.Options { name: .Some("preview"), stack_bytes: .Some(524288) }
+    match std.sys.Thread.spawn(move w, options, { move w => toil(move w) }) {
+        .Ok(t) => p.threads.push(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Worker { desk, place, .. } = move arg
+            std.sync.Shared.with_mutex(desk, { mut d => d.threads -= 1 })
+            std.sync.Shared.release_mutex(move desk)
+            std.sync.Shared.release_mutex(move place)
+        },
+    }
+}
+
+/// Wants something sooner or later than before.
+pub fn Previews.rank(p: Previews, id: u64, rank: u8) {
+    std.sync.Shared.with_mutex(p.desk, { mut d => for i in 0..d.waiting.len() { if d.waiting[i].id == id { d.waiting[i].rank = rank } } })
+}
+
+/// Doesn't want it any more. No answer will come.
+pub fn Previews.cancel(p: Previews, id: u64) needs { Kernel } {
+    std.sync.Shared.with_mutex(p.desk, { mut d =>
+        d.waiting.retain { t => t.id != id }
+        d.done.retain { e => e.id != id }
+        for i in 0..d.busy.len() {
+            if d.busy[i].id != id { continue }
+            d.busy[i].gone = true
+            // Its thread wakes up, and the job in the helper ends. The line can't be another's yet: it is closed
+            // under this lock.
+            if d.busy[i].line >= 0 { let _ = sys(.Shutdown, d.busy[i].line.to_u64(), 2) }
+        }
+    })
+}
+
+/// Files being changed by an operation, and what is in such folders: not to be opened.
+pub fn Previews.hold(p: Previews, paths: Vec<Vec<u8>>) {
+    std.sync.Shared.with_mutex(p.desk, { mut d => d.held = paths.clone() })
+}
+
+/// Where encrypted volumes that are not the home folder's are mounted: thumbnails of files there stay there.
+pub fn Previews.set_private(p: Previews, roots: Vec<Vec<u8>>) {
+    std.sync.Shared.with_mutex(p.desk, { mut d => d.private = roots.clone() })
+}
+
+/// How many thumbnails may be made at the same time.
+pub fn Previews.set_workers(p: Previews, n: u32) needs { strata.sys.Sys } {
+    let limit = if n == 0 { processors() } else { std.num.min(n, 16) }
+    std.sync.Shared.with_mutex(p.desk, { mut d => d.limit = limit })
+}
+
+/// What is finished.
+pub fn Previews.take(mut p: Previews, now: i64) -> Vec<Event> needs { strata.sys.Sys } {
+    hush(p.fd)
+    p.reap()
+    std.sync.Shared.with_mutex(p.desk, { mut d => std.mem.replace(mut d.done, []) })
+}
+
+/// Threads that have ended.
+priv fn Previews.reap(mut p: Previews) {
+    let i: u64 = 0
+    while i < p.threads.len() {
+        if p.threads[i].is_finished() { if p.threads.try_remove(i) is .Some(t) { t.join() } } else { i += 1 }
+    }
+}
+
+/// Why the helper could not start, in bubblewrap's words; "" when it could.
+pub fn Previews.trouble(p: Previews) -> str { std.sync.Shared.with_mutex(p.desk, { mut d => d.trouble.clone() }) }
+
+pub fn Previews.stop(move p: Previews) needs { strata.sys.Sys, Kernel } {
+    std.sync.Shared.with_mutex(p.desk, { mut d =>
+        d.stop = true
+        d.waiting.clear()
+        for i in 0..d.busy.len() { d.busy[i].gone = true; if d.busy[i].line >= 0 { let _ = sys(.Shutdown, d.busy[i].line.to_u64(), 2) } }
+    })
+    for _ in 0..p.threads.len() { ring(p.bell) }
+    let Previews { desk, place, threads, bell, fd, .. } = move p
+    threads.drain_with { move t => t.join() }
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release_mutex(move place)
+    shut(bell)
+    shut(fd)
+}
+
+// ---- the threads
+
+/// Those that take much memory or CPU: one processor stays free for the others.
+priv fn Kind.heavy(k: Kind) -> bool { match k { .Image | .AppImage | .Camera | .Tags | .Measure => false, _ => true } }
+
+enum Step { Do(Task), Wait, Leave }
+
+priv fn Desk.step(mut d: Desk) -> Step {
+    if d.stop { return .Leave }
+    let small: u32 = 0
+    let heavy: u32 = 0
+    let quick: u32 = 0
+    for b in d.busy {
+        if b.rank == RANK_PREVIEW { quick += 1; continue }
+        small += 1
+        if b.heavy { heavy += 1 }
+    }
+    let best: Option<u64> = .None
+    for i in 0..d.waiting.len() {
+        let t = d.waiting[i]
+        let may = if t.rank == RANK_PREVIEW { quick < 4 } else { small < d.limit && (!t.q.kind.heavy() || heavy < std.num.max(d.limit - 1, 1)) }
+        if !may { continue }
+        if best is .Some(b) { if d.waiting[b].rank < t.rank || (d.waiting[b].rank == t.rank && d.waiting[b].id < t.id) { continue } }
+        best = .Some(i)
+    }
+    let .Some(i) = best else { return .Wait }
+    let .Some(t) = d.waiting.try_remove(i) else { return .Wait }
+    d.busy.push(Busy { id: t.id, rank: t.rank, heavy: t.q.kind.heavy(), line: -1, gone: false })
+    .Do(move t)
+}
+
+priv fn toil(move w: Worker) needs { strata.sys.Sys, Kernel } {
+    let rested = false
+    while true {
+        match std.sync.Shared.with_mutex(w.desk, { mut d => if rested { d.idle -= 1 }; let s = d.step(); if s is .Wait { d.idle += 1 }; s }) {
+            .Leave => break,
+            .Do(t) => {
+                rested = false
+                w.attend(move t)
+            },
+            .Wait => {
+                rested = true
+                if strata.sys.wait(w.bell, w.o.idle_ms.to_i32(), strata.sys.POLLIN) { hush(w.bell); continue }
+                // Nobody needed this thread for a while.
+                if std.sync.Shared.with_mutex(w.desk, { mut d => d.waiting.is_empty() && !d.stop }) {
+                    std.sync.Shared.with_mutex(w.desk, { mut d => d.idle -= 1 })
+                    break
+                }
+            },
+        }
+    }
+    let last = std.sync.Shared.with_mutex(w.desk, { mut d =>
+        d.threads -= 1
+        if d.threads == 0 { d.kept.clear() }
+        d.threads == 0
+    })
+    let Worker { desk, place, .. } = move w
+    if last {
+        std.sync.Shared.with_mutex(place, { mut p => if p.helper is .Some(h) { h.stop(); p.helper = .None } })
+        let _ = strata.sys.Sys.malloc_trim(0)
+    }
+    std.sync.Shared.release_mutex(move desk)
+    std.sync.Shared.release_mutex(move place)
+}
+
+/// Does one task, and tells the main loop unless nobody wants to know any more. What the shared cache lacks
+/// is written after that.
+priv fn Worker.attend(w: Worker, move t: Task) needs { strata.sys.Sys, Kernel } {
+    let keep: Option<Keep> = .None
+    let answer = w.answer(t, mut keep)
+    let tell = std.sync.Shared.with_mutex(w.desk, { mut d =>
+        let gone = d.busy.any { b => b.id == t.id && b.gone }
+        if keep is .None || gone { d.busy.retain { b => b.id != t.id } }
+        if !gone { d.done.push(Event { id: t.id, answer: move answer }) }
+        !gone
+    })
+    if tell { ring(w.ready) }
+    if keep is .Some(k) {
+        w.store(t.path, k)
+        std.sync.Shared.with_mutex(w.desk, { mut d => d.busy.retain { b => b.id != t.id } })
+    }
+}
+
+/// How much of a file the original reads at most.
+priv fn Kind.input_most(k: Kind) -> u64 {
+    match k {
+        .Image | .Raw | .Convert => PICTURE_FILE_MOST,
+        .Model | .Cover => 134_217_728,
+        _ => std.i64.MAX.to_u64(),
+    }
+}
+
+/// Whether Blood code reads the format by itself, or some of it: then the narrower cage is tried first.
+priv fn Kind.own(k: Kind) -> bool {
+    match k { .Image | .Raw | .Camera | .Cover | .Tags | .Art | .Archive | .Measure => true, _ => false }
+}
+
+priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer needs { strata.sys.Sys, Kernel } {
+    let held = std.sync.Shared.with_mutex(w.desk, { mut d => d.held.any { h => below(t.path, h) } })
+    if held { return .Failed(.Changing) }
+    // Look before opening: opening a pipe or a device can do something, or wait forever.
+    let at = strata.sys.open_read(strata.sys.AT_FDCWD, t.path, strata.sys.O_PATH)
+    if at < 0 { return .Failed(.NoFile) }
+    let before = stat_of(at)
+    let .Some(s) = before else { shut(at); return .Failed(.NoFile) }
+    if !s.regular() { shut(at); return .Failed(.Unsupported) }
+    if s.size > t.q.kind.input_most() { shut(at); return .Failed(.TooLarge) }
+    if t.shared {
+        if w.shelf(t.path, at, s.dev, false) is .Some(place) {
+            let found = find_thumbnail(place, s.mtime, t.q.kind == .Raw, t.q.width)
+            shut(place.volume)
+            if found is .Some(p) { shut(at); return .Picture(p) }
+        }
+    }
+    let same = Known { path: t.path.clone(), stat: s, q: t.q.clone(), answer: .Failed(.Nothing), at: strata.sys.now_ms() }
+    if !t.shared { if std.sync.Shared.with_mutex(w.desk, { mut d => d.recall(same) }) is .Some(a) { shut(at); return a } }
+    let file = strata.sys.open_read(strata.sys.AT_FDCWD, "/proc/self/fd/$at", strata.sys.O_NONBLOCK)
+    shut(at)
+    if file < 0 { return .Failed(.NoFile) }
+    let q = t.q.clone()
+    let edge = std.num.max(q.width, q.height)
+    // What goes into the shared cache has always the same size.
+    if t.shared { q.width = THUMB_EDGE; q.height = THUMB_EDGE }
+    let answer = w.make(t.id, q, file)
+    // The same file, unchanged, or it isn't this file's picture.
+    let now = stat_of(file)
+    shut(file)
+    if !(now is .Some(n) && n.same(s)) && !(answer is .Failed(_)) { return .Failed(.Changed) }
+    if !t.shared {
+        same.answer = answer.clone()
+        std.sync.Shared.with_mutex(w.desk, { mut d => d.remember(move same) })
+        return answer
+    }
+    if !(answer is .Picture(_)) { return answer }
+    let .Picture(p) = move answer else { return .Failed(.Crashed) }
+    if !w.o.cache.is_empty() { keep = .Some(Keep { picture: p.clone(), mtime: s.mtime, raw: t.q.kind == .Raw }) }
+    if edge >= THUMB_EDGE { .Picture(p) } else { .Picture(p.reduced(edge)) }
+}
+
+priv fn Worker.shelf(w: Worker, path: [u8], open: i32, dev: u64, create: bool) -> Option<Shelf> needs { strata.sys.Sys, Kernel } {
+    let private = std.sync.Shared.with_mutex(w.desk, { mut d => d.private.clone() })
+    let real = strata.sys.read_link(strata.sys.AT_FDCWD, "/proc/self/fd/$open")
+    shelf(w.o.cache, private, path, real, dev, create)
+}
+priv fn Worker.store(w: Worker, path: [u8], k: Keep) needs { strata.sys.Sys, Kernel } {
+    let at = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_PATH)
+    if at < 0 { return }
+    if stat_of(at) is .Some(s) {
+        // Changed since: the picture is of what was there before.
+        if s.mtime == k.mtime { if w.shelf(path, at, s.dev, true) is .Some(place) { write_thumbnail(place, k); shut(place.volume) } }
+    }
+    shut(at)
+}
+
+/// Asks the helper, first for the narrow cage where that can do, and once more when the helper dies.
+priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs { strata.sys.Sys, Kernel } {
+    let until = strata.sys.now_ms() + PATIENCE
+    let first: Answer = .Failed(.Unsupported)
+    for inner in [true, false] {
+        if inner && !q.kind.own() { continue }
+        let again = true
+        while true {
+            let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
+            let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if first is .Failed(.Unsupported) { .Failed(r) } else { first } }
+            let answer = w.wait_for(h, id, q, file, inner, until)
+            if once { h.stop() }
+            match answer {
+                .Some(.Failed(.Forbidden)) => {
+                    if once { return .Failed(.Forbidden) }
+                    std.sync.Shared.with_mutex(w.place, { mut p => p.once = true })
+                    continue
+                },
+                .Some(a) => { first = a; break },
+                .None => {
+                    if !once { w.lost(h) }
+                    if !again { return .Failed(.Crashed) }
+                    again = false
+                },
+            }
+        }
+        match first {
+            // Libraries and programs may do better with it.
+            .Failed(.Unsupported) | .Failed(.Damaged) | .Failed(.TooLarge) | .Failed(.Crashed) => {},
+            _ => return first,
+        }
+    }
+    first
+}
+
+/// One request, to its end. `.None` when the helper died.
+priv fn Worker.wait_for(w: Worker, h: Helper, id: u64, q: Request, file: i32, inner: bool, until: i64) -> Option<Answer> needs { strata.sys.Sys, Kernel } {
+    let .Some(a) = h.ask(q, file, inner, []) else { return .None }
+    let gone = std.sync.Shared.with_mutex(w.desk, { mut d =>
+        let gone = d.stop
+        for i in 0..d.busy.len() { if d.busy[i].id == id { d.busy[i].line = a.line; gone = gone || d.busy[i].gone } }
+        gone
+    })
+    let out: Option<Answer> = .Some(.Failed(.Cancelled))
+    if !gone {
+        let left = std.num.max(until - strata.sys.now_ms(), 0)
+        out = if strata.sys.wait(a.line, left.to_i32(), strata.sys.POLLIN) { a.answer(q) } else { .Some(.Failed(.TimedOut)) }
+    }
+    // Hung up under the lock: `cancel` must not find a number that has become someone else's.
+    let cancelled = std.sync.Shared.with_mutex(w.desk, { mut d =>
+        let cancelled = d.stop
+        for i in 0..d.busy.len() { if d.busy[i].id == id { d.busy[i].line = -1; cancelled = cancelled || d.busy[i].gone } }
+        a.close()
+        cancelled
+    })
+    if cancelled { .Some(.Failed(.Cancelled)) } else { out }
+}
+
+/// The helper that runs, or a new one.
+priv fn Worker.helper(w: Worker, once: bool) -> Result<Helper, Reason> needs { strata.sys.Sys, Kernel } {
+    if once { return match start_helper(w.o, true, []) { .Ok(h) => .Ok(h), .Err(t) => .Err(t.reason) } }
+    let trouble = ""
+    let got = std.sync.Shared.with_mutex(w.place, { mut p =>
+        if p.helper is .Some(h) { return .Ok(h) }
+        if p.failed is .Some(r) { if strata.sys.now_ms() - p.failed_at < 10000 { return .Err(r) } }
+        match start_helper(w.o, false, []) {
+            .Ok(h) => { p.helper = .Some(h); p.failed = .None; .Ok(h) },
+            .Err(t) => { trouble = t.words.clone(); p.failed = .Some(t.reason); p.failed_at = strata.sys.now_ms(); .Err(t.reason) },
+        }
+    })
+    if got is .Err(_) { std.sync.Shared.with_mutex(w.desk, { mut d => d.trouble = trouble.clone() }) }
+    got
+}
+
+/// This helper is dead. The next one who needs one starts another.
+priv fn Worker.lost(w: Worker, h: Helper) needs { strata.sys.Sys } {
+    std.sync.Shared.with_mutex(w.place, { mut p => if p.helper is .Some(old) { if old.pid == h.pid { old.stop(); p.helper = .None } } })
+}
+
+/// Whether `path` is `folder` or in it.
+pub fn below(path: [u8], folder: [u8]) -> bool {
+    path.len() >= folder.len() && strata.sys.parse.same(path[0..folder.len()], folder) && (path.len() == folder.len() || path[folder.len()] == '/')
+}
+
+// ---- answers that may be wanted again
+
+/// The original's: 64 answers, 16 MiB, half a minute.
+struct Known { path: Vec<u8>, stat: Stat, q: Request, answer: Answer, at: i64 }
+
+priv fn Answer.size(a: Answer) -> u64 { match a { .Picture(p) => p.pixels.len(), .Data(d) => d.len(), .Failed(_) => 0 } }
+
+priv fn Desk.recall(mut d: Desk, like: Known) -> Option<Answer> {
+    d.kept.retain { k => like.at - k.at < 30000 }
+    for k in d.kept { if k.stat.same(like.stat) && strata.sys.parse.same(k.path, like.path) && k.q.same(like.q) { return .Some(k.answer.clone()) } }
+    .None
+}
+
+priv fn Desk.remember(mut d: Desk, move k: Known) {
+    if k.answer is .Failed(_) || k.answer.size() > 8_388_608 { return }
+    d.kept.push(move k)
+    let sum: u64 = 0
+    for k in d.kept { sum += k.answer.size() }
+    while d.kept.len() > 64 || sum > 16_777_216 { sum -= d.kept[0].answer.size(); let _ = d.kept.try_remove(0) }
+}
+
+pub fn Request.same(a: Request, b: Request) -> bool { strata.sys.parse.same(a.pack().view_of(), b.pack().view_of()) }
