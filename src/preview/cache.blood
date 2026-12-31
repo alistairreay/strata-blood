@@ -10,6 +10,14 @@ priv const THUMB_FILE_MOST: u64 = 2_097_152
 /// How long a side other programs' thumbnails may have.
 priv const THUMB_SIDE_MOST: u32 = 512
 
+/// The folder that all programs of this user share; "" without a home.
+fn shared_cache() -> str needs { strata.sys.Sys } {
+    let cache = strata.sys.env("XDG_CACHE_HOME")
+    if cache.starts_with("/") { return "$cache/thumbnails" }
+    let home = strata.sys.env("HOME")
+    if home.is_empty() { "" } else { "$home/.cache/thumbnails" }
+}
+
 /// A thumbnail on its way into the cache.
 struct Keep { picture: Picture, mtime: i64 }
 
@@ -70,21 +78,26 @@ pub fn read_thumbnail(d: [u8], uri: str, mtime: str) -> Option<Picture> {
     let head = (0u32, 0u32)
     let whole = png_chunks(d) { kind, from, to =>
         if strata.sys.parse.same(kind, "IHDR") && to - from >= 8 { head = (b32(d, from), b32(d, from + 4)) }
-        if strata.sys.parse.same(kind, "tEXt") {
-            let end = std.bytes.find_byte(d, from, to, 0)
-            if end < to {
-                let name = d[from..end]
-                let value = d[end + 1..to]
-                if strata.sys.parse.same(name, "Thumb::URI") { if strata.sys.parse.same(value, uri) { right |= 1 } else { right |= 8 } }
-                if strata.sys.parse.same(name, "Thumb::MTime") { if strata.sys.parse.same(value, mtime) { right |= 2 } else { right |= 8 } }
-            }
-        }
+    }
+    let _ = png_texts(d) { name, value =>
+        if strata.sys.parse.same(name, "Thumb::URI") { if strata.sys.parse.same(value, uri) { right |= 1 } else { right |= 8 } }
+        if strata.sys.parse.same(name, "Thumb::MTime") { if strata.sys.parse.same(value, mtime) { right |= 2 } else { right |= 8 } }
     }
     if !whole || right != 3 { return .None }
     if head.0 == 0 || head.1 == 0 || head.0 > THUMB_SIDE_MOST || head.1 > THUMB_SIDE_MOST { return .None }
     let i = image.decode(d, image.Caps { max_pixels: 262_144, max_chunks: 4096 }) catch { _ => return .None }
     if i.w == 0 || i.h == 0 { return .None }
     .Some(finished(i, 1, (0, 0)).in_words())
+}
+
+/// Calls `visit` with the name and the content of every plain text in a PNG. False like `png_chunks`.
+priv fn png_texts(d: [u8], visit: ([u8], [u8]) -> ()) -> bool {
+    png_chunks(d) { kind, from, to =>
+        if strata.sys.parse.same(kind, "tEXt") {
+            let end = std.bytes.find_byte(d, from, to, 0)
+            if end < to { visit(d[from..end], d[end + 1..to]) }
+        }
+    }
 }
 
 /// Calls `visit` with the name of every chunk of a PNG and where its content lies. False when it is no PNG or cut off.
@@ -99,6 +112,59 @@ pub fn png_chunks(d: [u8], visit: ([u8], u64, u64) -> ()) -> bool {
         at += 12 + n
     }
     false
+}
+
+/// Removes what any program has put into the shared cache for files on these volumes: pictures of all sizes, and
+/// notes that there can be none. `roots` are the encrypted volumes that are open. Answers how many it removed.
+/// It reads the beginning of every thumbnail there is, so it is for a thread.
+pub fn remove_private_thumbnails(roots: Vec<Vec<u8>>) -> u64 needs { strata.sys.Sys, Kernel } { sweep_cache(shared_cache(), roots) }
+priv fn sweep_cache(cache: str, roots: Vec<Vec<u8>>) -> u64 needs { strata.sys.Sys, Kernel } {
+    if cache.is_empty() || roots.is_empty() { return 0 }
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, cache, strata.sys.o_directory())
+    if fd < 0 { return 0 }
+    // `large` and the other sizes are one folder down, a program's failures in `fail` two.
+    let n = sweep(fd, 2, roots)
+    shut(fd)
+    n
+}
+priv fn sweep(folder: i32, depth: u32, roots: Vec<Vec<u8>>) -> u64 needs { strata.sys.Sys, Kernel } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(folder, ".", mut names)
+    let gone: u64 = 0
+    for name in names {
+        // Neither a link nor a pipe leads it astray.
+        let fd = strata.sys.open_read(folder, name, strata.sys.O_NONBLOCK | o_nofollow())
+        if fd < 0 { continue }
+        let private = false
+        if stat_of(fd) is .Some(s) {
+            if s.regular() { if source_of(fd, s.size) is .Some(path) { private = on_any(path, roots) } }
+            else if depth > 0 { gone += sweep(fd, depth - 1, roots) }
+        }
+        shut(fd)
+        if private && (strata.sys.Sys.unlinkat(folder, "$name\0", 0) catch { std.os.Errno { .. } => -1i32 }) == 0 { gone += 1 }
+    }
+    gone
+}
+/// The file that a thumbnail is of.
+priv fn source_of(fd: i32, size: u64) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if size < 57 || size > THUMB_FILE_MOST { return .None }
+    let uri = ""
+    // Nearly all have it in front of the picture.
+    let d: Vec<u8> = []
+    for upto in [std.num.min(size, 4096), size] {
+        let more: Vec<u8> = Vec.filled(upto - d.len(), 0)
+        if strata.sys.get(fd, mut more.view_of_mut()) != more.len().to_i64() { return .None }
+        d.append_move(more)
+        let whole = png_texts(d) { name, value => if strata.sys.parse.same(name, "Thumb::URI") { uri = std.text.from_utf8_lossy(value) } }
+        if whole || !uri.is_empty() { break }
+    }
+    if uri.is_empty() { .None } else { strata.fs.path_of_uri(uri) }
+}
+priv fn on_any(path: [u8], roots: Vec<Vec<u8>>) -> bool needs { strata.sys.Sys } {
+    if roots.any(|r| below(path, r)) { return true }
+    // A link may lead there from elsewhere.
+    let real = strata.fs.real_path(path)
+    roots.any(|r| below(real, r))
 }
 
 /// A PNG with the marks that other programs look for.
