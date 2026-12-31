@@ -1,0 +1,831 @@
+/// What people do with devices, step by step: mount, unlock, unmount, eject, switch off, lock,
+/// disconnect, format. Every step waits for one message, and nothing else waits for it.
+namespace strata.remote
+
+enum Kind { Mount, Release, Lock, Disconnect, Format }
+
+enum Step {
+    /// What the file system holds back is being written.
+    Sync,
+    /// A monitor or a share works on it.
+    Working,
+    /// It is done, and the monitor will say where it is.
+    Appear,
+    /// Another program is mounting it already.
+    Foreign,
+    /// Someone has to type the password again.
+    Again,
+    // Locking.
+    SearchSaved, AskForget, Forget,
+    // UDisks itself.
+    Resolve, Backing, Clear, LockNow, FormatNow, UnmountNow,
+}
+
+struct Op {
+    id: u32,
+    kind: Kind,
+    step: Step = .Working,
+    /// What people call the device.
+    name: str,
+    /// As it was when it began.
+    row: Row,
+    open: bool = false,
+    /// What it works on: a monitor and an id there.
+    monitor: u32 = 0,
+    target: str = "",
+    /// The call whose answer it waits for, and on which bus.
+    call: u32 = 0,
+    on_system: bool = false,
+    talk: Talk = Talk {},
+    asking: bool = false,
+    /// When its card appears.
+    shows_at: i64 = std.i64.MAX,
+    shown: bool = false,
+    hidden: bool = false,
+    /// What the monitor says about how far it is.
+    progress: str = "",
+    until: i64 = std.i64.MAX,
+    waited: bool = false,
+    left: bool = false,
+    can_unplug: bool = false,
+    /// The saved passwords found, and the searches still to do.
+    saved: Vec<str> = [],
+    searches: Vec<(str, str)> = [],
+    /// Objects of UDisks still to try.
+    paths: Vec<str> = [],
+    path: str = "",
+    /// The question of a share that isn't answered yet.
+    share_ask: Option<strata.bus.Message> = .None,
+    system: FileSystem = .Fat32,
+    label: str = "",
+    quick: bool = true,
+    over: bool = false,
+}
+
+/// A card for something quick would only flicker.
+priv const CARD_AFTER: i64 = 350
+/// How long a device may take to show up after it was started, or while another program mounts it.
+priv const APPEARS_WITHIN: i64 = 8000
+
+const UDISKS: str = "org.freedesktop.UDisks2"
+priv const MANAGER_PATH: str = "/org/freedesktop/UDisks2/Manager"
+priv const SECRETS: str = "org.freedesktop.secrets"
+/// The Secret Service answers from memory; without it there are no saved passwords.
+priv const SECRET_WAIT: i64 = 2000
+/// Where the questions of a busy share arrive.
+priv const ASK_PATH: str = "/io/github/lgse/Strata/ask"
+
+fn Op.waits_for_people(o: Op) -> bool { o.step is .SearchSaved || o.step is .AskForget || o.step is .Forget }
+
+/// The same device: nothing they both know differs, and something is equal.
+fn same_device(a: Row, b: Row) -> bool {
+    if a.id == b.id { return true }
+    let equal = false
+    let pa = a.mount_point() ?? []
+    let pb = b.mount_point() ?? []
+    if !pa.is_empty() && !pb.is_empty() { if !strata.sys.parse.same(pa, pb) { return false }; equal = true }
+    if !a.device.is_empty() && !b.device.is_empty() { if a.device != b.device { return false }; equal = true }
+    if !a.uuid.is_empty() && !b.uuid.is_empty() { if a.uuid != b.uuid { return false }; equal = true }
+    equal
+}
+
+/// The name of an operation for the monitors, unlike that of any other program.
+priv fn op_name(id: u32) -> str needs { strata.sys.Sys } { "${strata.sys.Sys.getpid()}:strata:$id" }
+
+fn Devices.op_named(d: Devices, name: str) -> u64 needs { strata.sys.Sys } {
+    for i in 0..d.ops.len() { if !d.ops[i].over && op_name(d.ops[i].id) == name { return i } }
+    d.ops.len()
+}
+fn Devices.op_at(d: Devices, id: u32) -> u64 {
+    for i in 0..d.ops.len() { if d.ops[i].id == id && !d.ops[i].over { return i } }
+    d.ops.len()
+}
+
+/// Whether something goes on with this device already.
+pub fn Devices.is_busy(d: Devices, row: Row) -> bool {
+    for o in d.ops { if !o.over && same_device(o.row, row) { return true } }
+    false
+}
+
+priv fn Devices.begin(mut d: Devices, move kind: Kind, row: Row, name: str) -> u64 {
+    if d.is_busy(row) { return d.ops.len() }
+    let id = d.number()
+    let encrypted = !(row.lock is .None)
+    d.ops.push(Op { id, kind, name: name.clone(), row: row.clone(), talk: Talk.new(encrypted, .Plain, .None) })
+    d.out.push(.Changed)
+    d.ops.len() - 1
+}
+
+priv fn Op.is_unlock(o: Op) -> bool { o.kind is .Mount && !(o.row.lock is .None) }
+
+// Mounting and unlocking.
+
+/// Mounts a volume, or starts a drive that needs a password, and answers the number. `open` when the
+/// user wants to see it then.
+pub fn Devices.mount(mut d: Devices, row: Row, name: str, open: bool, now: i64) -> u32 needs { strata.sys.Sys } {
+    if row.source is .Volume(monitor, id) {
+        let k = d.monitors.volume_at(monitor, id)
+        if k == d.monitors.volumes.len() { return 0 }
+        let v: view Volume = d.monitors.volumes[k]
+        if !v.activation.is_empty() {
+            let at = strata.fs.Location.from_text(v.activation)
+            let op = d.number()
+            d.out.push(.Connect { op, row: row.id.clone(), at, open })
+            return op
+        }
+    }
+    let i = d.begin(.Mount, row, name)
+    if i == d.ops.len() { return 0 }
+    d.ops[i].open = open
+    let id = d.ops[i].id
+    match row.source {
+        .Volume(monitor, id) | .PasswordDrive(monitor, id) => { d.ops[i].monitor = monitor; d.ops[i].target = id.clone() },
+        _ => {},
+    }
+    d.out.push(.Began { op: id, text: say("Connecting…") })
+    d.start_mount(i, now)
+    id
+}
+
+priv fn Devices.start_mount(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys } {
+    let drive = d.ops[i].row.source is .PasswordDrive(_, _)
+    let name = op_name(d.ops[i].id)
+    d.ops[i].step = .Working
+    d.ops[i].until = std.i64.MAX
+    d.ops[i].call = operate(mut d.bus, d.ops[i].monitor, if drive { "DriveStart" } else { "VolumeMount" }, d.ops[i].target, name)
+    if d.ops[i].is_unlock() { d.ops[i].shows_at = now + CARD_AFTER }
+}
+
+/// Where the device of an operation is mounted now, if it is.
+priv fn Devices.mounted_at(d: Devices, o: Op) -> Option<strata.fs.Location> {
+    let drive = o.row.source is .PasswordDrive(_, _)
+    for v in d.monitors.volumes {
+        if v.monitor != o.monitor || !(if drive { v.drive == o.target } else { v.id == o.target }) { continue }
+        match d.monitors.seat(v) {
+            .Mount(k) => return root_of(d.monitors.mounts[k].root),
+            .Share(k) => return root_of(d.monitors.shares[k].root),
+            .None => {},
+        }
+    }
+    // The volume may have been replaced by another one of the same device.
+    if drive { return .None }
+    for v in d.monitors.volumes {
+        let same = (!o.row.device.is_empty() && v.device == o.row.device) || (!o.row.uuid.is_empty() && v.uuid == o.row.uuid)
+        if same && d.monitors.seat(v) is .Mount(k) { return root_of(d.monitors.mounts[k].root) }
+    }
+    .None
+}
+
+/// The devices changed: is what the operation waits for there?
+fn Devices.look_for(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys } {
+    if d.ops[i].over || !(d.ops[i].step is .Appear || d.ops[i].step is .Foreign) { return }
+    if d.mounted_at(d.ops[i]) is .Some(at) {
+        let o: view Op = d.ops[i]
+        d.out.push(.Opened { op: o.id, row: o.row.id.clone(), at, open: o.open && !o.hidden })
+        d.finish(i)
+        return
+    }
+    if !(d.ops[i].row.source is .PasswordDrive(_, _)) { return }
+    // A drive that was started shows a volume, which is then mounted.
+    for v in d.monitors.volumes {
+        if v.monitor != d.ops[i].monitor || v.drive != d.ops[i].target || !v.can_mount { continue }
+        let row = d.ops[i].row.clone()
+        row.source = .Volume(v.monitor, v.id.clone())
+        d.ops[i].row = row
+        d.ops[i].target = v.id.clone()
+        d.start_mount(i, now)
+        return
+    }
+}
+
+priv fn says_authentication(f: Failure) -> bool { says(f.text, ["incorrect passphrase", "invalid passphrase", "no key available with this passphrase", "authentication failed"]) }
+priv fn is_under_way(f: Failure) -> bool { f.is_code(PENDING) || f.is_code(BUSY) || says(f.text, ["already unlocking", "already in progress"]) }
+
+priv fn Devices.mount_done(mut d: Devices, i: u64, f: Option<Failure>, now: i64) needs { strata.sys.Sys } {
+    let ok = match f { .Some(e) => e.is_code(ALREADY_MOUNTED), .None => true }
+    if ok {
+        d.ops[i].step = .Appear
+        d.ops[i].until = now + APPEARS_WITHIN
+        d.look_for(i, now)
+        return
+    }
+    let .Some(e) = f else { return }
+    if says_authentication(e) && d.ops[i].talk.asked is .Some(_) {
+        let me = strata.sys.env("USER")
+        let s = d.ops[i].talk.ask_again(me, strata.fs.Location.local("/"))
+        d.ops[i].step = .Again
+        d.put_away_card(i)
+        d.ask(i, .SignIn(s))
+        return
+    }
+    if is_under_way(e) {
+        d.ops[i].step = .Foreign
+        d.ops[i].until = now + APPEARS_WITHIN
+        d.look_for(i, now)
+        return
+    }
+    if !e.is_cancelled() { d.fail(i, say("Unable to mount volume"), e.device_message()) }
+    d.finish(i)
+}
+
+// Letting go.
+
+priv fn Release.title(r: Release) -> str { match r { .PowerOff => "Powering off", .Unmount => "Unmounting", _ => "Ejecting" } }
+priv fn Op.error_title(o: Op) -> str {
+    match o.kind {
+        .Mount => "Unable to mount volume",
+        .Lock => "Unable to lock device",
+        .Disconnect => "Unable to disconnect",
+        _ => match o.row.release { .PowerOff => "Unable to power off device", .Unmount => "Unable to unmount device", _ => "Unable to eject device" },
+    }
+}
+
+/// Unmounts, ejects or switches off, whichever `row.release` says, after everything is written.
+pub fn Devices.release(mut d: Devices, row: Row, name: str, now: i64) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    if row.release is .None { return 0 }
+    let i = d.begin(.Release, row, name)
+    if i == d.ops.len() { return 0 }
+    d.ops[i].can_unplug = !(row.release is .Unmount) || d.unplugs(row)
+    d.leave(i, now)
+}
+
+/// True for what is on a drive that can be taken out.
+priv fn Devices.unplugs(d: Devices, row: Row) -> bool {
+    let drive: Option<Drive> = match row.source {
+        .Volume(m, id) => { let k = d.monitors.volume_at(m, id); if k < d.monitors.volumes.len() { d.monitors.drive_of(m, d.monitors.volumes[k].drive) } else { .None } },
+        .Mount(m, id) => {
+            let k = d.monitors.mount_at(m, id)
+            if k == d.monitors.mounts.len() { .None } else { match d.monitors.volume_of(d.monitors.mounts[k]) { .Some(v) => d.monitors.drive_of(m, v.drive), .None => .None } }
+        },
+        _ => .None,
+    }
+    match drive { .Some(v) => v.can_eject || v.removable || v.media_removable || (v.can_stop && v.stops == STOPS_POWER), .None => false }
+}
+
+/// Browsers go, and then the disk writes what it still has to.
+priv fn Devices.leave(mut d: Devices, i: u64, now: i64) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let id = d.ops[i].id
+    d.out.push(.Began { op: id, text: say("Writing to device…") })
+    d.ops[i].shows_at = now + CARD_AFTER
+    if d.ops[i].row.root is .Some(at) { d.out.push(.Leave { op: id, root: at.clone() }); d.ops[i].left = true }
+    if d.ops[i].row.mount_point() is .Some(p) {
+        d.ops[i].step = .Sync
+        let asked = d.crew.ask(.Sync(p))
+        if asked != 0 { d.sync.push((asked, id)); return id }
+    }
+    d.synced(i, 0, now)
+    id
+}
+
+fn Devices.synced(mut d: Devices, i: u64, error: i32, now: i64) needs { strata.sys.Sys } {
+    if error != 0 {
+        d.fail(i, say(d.ops[i].error_title()), strata.words.error(error))
+        d.finish_and_return(i)
+        return
+    }
+    d.ops[i].step = .Working
+    let name = op_name(d.ops[i].id)
+    let source = d.ops[i].row.source.clone()
+    let unmount = d.ops[i].row.release is .Unmount || !(d.ops[i].kind is .Release)
+    match source {
+        .Volume(m, id) => {
+            let k = d.monitors.volume_at(m, id)
+            if k == d.monitors.volumes.len() { d.gone(i, "The drive is no longer connected."); return }
+            let drive = d.monitors.volumes[k].drive.clone()
+            if !unmount { d.act(i, m, if d.ops[i].row.release is .PowerOff { "DriveStop" } else { "DriveEject" }, drive, name); return }
+            match d.monitors.seat(d.monitors.volumes[k]) {
+                .Mount(at) => { let mount = d.monitors.mounts[at].id.clone(); d.act(i, m, "MountUnmount", mount, name) },
+                .Share(at) => d.unmount_share_of(i, at),
+                .None => if d.ops[i].kind is .Release { d.gone(i, "The volume is not mounted.") } else { d.unmounted(i) },
+            }
+        },
+        .Mount(m, id) => {
+            // Without a monitor there is only the table of mounts, and UDisks itself.
+            if id.is_empty() { d.start_resolving(i); return }
+            let k = d.monitors.mount_at(m, id)
+            if k == d.monitors.mounts.len() { d.gone(i, "The volume is not mounted."); return }
+            let drive = match d.monitors.volume_of(d.monitors.mounts[k]) { .Some(v) => v.drive.clone(), .None => "" }
+            if unmount { d.act(i, m, "MountUnmount", id, name) } else { d.act(i, m, if d.ops[i].row.release is .PowerOff { "DriveStop" } else { "DriveEject" }, drive, name) }
+        },
+        .PasswordDrive(m, id) => if d.ops[i].kind is .Release { d.act(i, m, "DriveEject", id, name) } else { d.unmounted(i) },
+        .Share(service, object) => {
+            let at = d.monitors.share_at(service, object)
+            if at == d.monitors.shares.len() { d.gone(i, "The volume is not mounted.") } else { d.unmount_share_of(i, at) }
+        },
+        _ => d.gone(i, "The drive is no longer connected."),
+    }
+}
+
+priv fn Devices.act(mut d: Devices, i: u64, monitor: u32, member: str, target: str, name: str) {
+    d.ops[i].monitor = monitor
+    d.ops[i].call = operate(mut d.bus, monitor, member, target, name)
+}
+priv fn Devices.unmount_share_of(mut d: Devices, i: u64, at: u64) {
+    d.ops[i].call = unmount_share(mut d.bus, d.monitors.shares[at], "$ASK_PATH/${d.ops[i].id}")
+}
+priv fn Devices.gone(mut d: Devices, i: u64, why: str) needs { strata.sys.Sys } {
+    d.fail(i, say(d.ops[i].error_title()), say(why))
+    d.finish_and_return(i)
+}
+
+/// Signs off from a share.
+pub fn Devices.disconnect(mut d: Devices, row: Row, name: str, now: i64) -> u32 needs { strata.sys.Sys } {
+    if !row.can_disconnect { return 0 }
+    let i = d.begin(.Disconnect, row, name)
+    if i == d.ops.len() { return 0 }
+    let id = d.ops[i].id
+    d.out.push(.Began { op: id, text: "" })
+    if row.root is .Some(at) { d.out.push(.Leave { op: id, root: at.clone() }); d.ops[i].left = true }
+    d.synced(i, 0, now)
+    id
+}
+
+priv fn Devices.release_done(mut d: Devices, i: u64, f: Option<Failure>) needs { strata.sys.Sys } {
+    if f is .Some(e) {
+        if !e.is_cancelled() && !says(e.text, ["aborted"]) {
+            let text = if d.ops[i].kind is .Disconnect { e.disconnect_message() } else { e.device_message() }
+            let far = std.text.trim(d.ops[i].progress)
+            if !far.is_empty() { text = "$text\n$far" }
+            d.fail(i, say(d.ops[i].error_title()), text)
+        }
+        d.finish_and_return(i)
+        return
+    }
+    let o: view Op = d.ops[i]
+    if o.kind is .Release && o.can_unplug && o.shown && !o.hidden {
+        d.out.push(.SafeToRemove { op: o.id, title: say("Safe to remove"), body: say_with("%{display_name} can be unplugged.", [("display_name", o.name.clone())]) })
+    }
+    d.finish(i)
+}
+
+// Locking.
+
+/// Locks an encrypted volume again. When its password is saved, that has to be forgotten first, or
+/// the next click would open it without asking.
+pub fn Devices.lock(mut d: Devices, row: Row, name: str, now: i64) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let device = d.block_device(row)
+    let volume: Option<Volume> = match row.source {
+        .Volume(m, id) => { let k = d.monitors.volume_at(m, id); if k < d.monitors.volumes.len() { .Some(d.monitors.volumes[k].clone()) } else { .None } },
+        .Mount(m, id) => { let k = d.monitors.mount_at(m, id); if k < d.monitors.mounts.len() { d.monitors.volume_of(d.monitors.mounts[k]) } else { .None } },
+        _ => .None,
+    }
+    let uuid = password_uuid(match volume { .Some(v) => v.uuid.clone(), .None => "" }, device, d.facts.crypto(device), row.lock is .Locked)
+    if row.root is .None && device.is_empty() && uuid.is_empty() && !d.stops_by_password(row) {
+        d.out.push(.Failed { op: 0, title: say("Unable to lock device"), message: say("This volume has no supported lock operation while unmounted. Mount it in Strata, then try Lock again.") })
+        return 0
+    }
+    let i = d.begin(.Lock, row, name)
+    if i == d.ops.len() { return 0 }
+    let id = d.ops[i].id
+    d.ops[i].path = uuid.clone()
+    d.ops[i].label = device
+    if !uuid.is_empty() {
+        let short = uuid.replace("-", "")
+        d.ops[i].searches = [("gvfs-luks-uuid", uuid.clone()), ("gvfs-luks-uuid", short.clone()), ("gvfs.crypto.luks.uuid", uuid), ("gvfs.crypto.luks.uuid", short)]
+    }
+    d.search_saved(i, now)
+    id
+}
+
+priv fn Devices.password_drive(d: Devices, row: Row) -> Option<Drive> {
+    let drive: Option<Drive> = match row.source {
+        .Volume(m, id) => { let k = d.monitors.volume_at(m, id); if k < d.monitors.volumes.len() { d.monitors.drive_of(m, d.monitors.volumes[k].drive) } else { .None } },
+        .PasswordDrive(m, id) => d.monitors.drive_of(m, id),
+        _ => .None,
+    }
+    match drive { .Some(v) => if v.stops == STOPS_PASSWORD && v.can_stop { .Some(v) } else { .None }, .None => .None }
+}
+priv fn Devices.stops_by_password(d: Devices, row: Row) -> bool { d.password_drive(row) is .Some(_) }
+
+priv fn Devices.search_saved(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    d.ops[i].step = .SearchSaved
+    if d.ops[i].searches.is_empty() {
+        if d.ops[i].saved.is_empty() { let _ = d.leave(i, now); return }
+        d.ops[i].step = .AskForget
+        d.ask(i, .Forget { volume: d.ops[i].name.clone() })
+        return
+    }
+    let (key, value) = d.ops[i].searches.pop() catch { std.NotFound => ("", "") }
+    let o = strata.bus.Body.new()
+    let list = o.open(8)
+    o.align(8)
+    o.text(key)
+    o.text(value)
+    o.close(list)
+    d.ops[i].call = d.bus.call(SECRETS, "/org/freedesktop/secrets", "org.freedesktop.Secret.Service", "SearchItems", "a{ss}", o, 0, SECRET_WAIT)
+}
+
+/// Adds the saved passwords an answer lists: unlocked ones, then locked ones, marked with "!".
+priv fn Op.found(mut o: Op, m: strata.bus.Message) {
+    if m.kind != strata.bus.ANSWER || m.signature != "aoao" { return }
+    let d = m.body.view_of()
+    let at: u64 = 0
+    let items: Vec<str> = []
+    for p in strata.bus.texts(d, mut at) { items.push(p.clone()) }
+    for p in strata.bus.texts(d, mut at) { items.push("!$p") }
+    for item in items {
+        let known = false
+        for s in o.saved { known = known || s == item }
+        if !known { o.saved.push(item.clone()) }
+    }
+}
+
+priv fn Devices.forget_next(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    d.ops[i].step = .Forget
+    let locked = false
+    for s in d.ops[i].saved { locked = locked || s.starts_with("!") }
+    if locked { d.not_forgotten(i, say("The saved password is locked in the password manager. Unlock the keyring and try again.")); return }
+    let p = d.ops[i].saved.pop() catch { std.NotFound => "" }
+    if p.is_empty() { let _ = d.leave(i, now); return }
+    d.ops[i].call = d.bus.call(SECRETS, p, "org.freedesktop.Secret.Item", "Delete", "", strata.bus.Body.new(), 0, SECRET_WAIT)
+}
+priv fn Devices.not_forgotten(mut d: Devices, i: u64, why: str) needs { strata.sys.Sys } {
+    d.fail(i, say("Couldn't forget the saved password"), why)
+    d.finish(i)
+}
+
+/// Unmounted, or it never was: now the encryption itself, or the new file system.
+priv fn Devices.unmounted(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    if d.ops[i].kind is .Format { d.start_resolving(i); return }
+    match d.password_drive(d.ops[i].row) {
+        .Some(v) => {
+            d.ops[i].step = .LockNow
+            let name = op_name(d.ops[i].id)
+            d.act(i, v.monitor, "DriveStop", v.id, name)
+        },
+        .None => d.start_resolving(i),
+    }
+}
+
+// UDisks itself, on the system's bus.
+
+priv fn Devices.on_system(mut d: Devices, i: u64, path: str, interface: str, member: str, signature: str, body: strata.bus.Body, wait: i64) needs { strata.sys.Sys } {
+    if !d.system.connected() { d.system = strata.bus.Bus.connect(strata.bus.system_address()) }
+    d.ops[i].on_system = true
+    d.ops[i].call = d.system.call(UDISKS, path, interface, member, signature, body, strata.bus.MAY_ASK, wait)
+}
+
+/// Finds the block device.
+priv fn Devices.start_resolving(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    d.ops[i].step = .Resolve
+    d.ops[i].paths = []
+    d.ops[i].searches = []
+    let device = if d.ops[i].kind is .Lock { d.ops[i].label.clone() } else { d.block_device(d.ops[i].row) }
+    if !device.is_empty() { d.ops[i].searches.push(("path", device)) }
+    if d.ops[i].kind is .Lock && !d.ops[i].path.is_empty() { d.ops[i].searches.push(("uuid", d.ops[i].path.clone())) }
+    d.resolve_next(i)
+}
+
+priv fn Devices.resolve_next(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    if d.ops[i].searches.is_empty() { d.resolved(i); return }
+    let (key, value) = d.ops[i].searches.remove(0) catch { std.NotFound => ("", "") }
+    let o = strata.bus.Body.new()
+    let list = o.open(8)
+    o.entry(key, "s")
+    o.text(value)
+    o.close(list)
+    let none = o.open(8)
+    o.close(none)
+    d.on_system(i, MANAGER_PATH, "org.freedesktop.UDisks2.Manager", "ResolveDevice", "a{sv}a{sv}", o, strata.bus.USUAL_WAIT)
+}
+
+priv fn Devices.no_device(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    let title = if d.ops[i].kind is .Format { d.ops[i].format_title() } else { say(d.ops[i].error_title()) }
+    d.fail(i, title, say("Could not identify the drive's block device"))
+    d.finish_and_return(i)
+}
+
+priv fn Devices.resolved(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    if d.ops[i].paths.is_empty() { d.no_device(i); return }
+    let p = d.ops[i].paths.remove(0) catch { std.NotFound => "" }
+    d.ops[i].path = p.clone()
+    let o = strata.bus.Body.new()
+    match d.ops[i].kind {
+        .Format => {
+            d.ops[i].step = .FormatNow
+            o.text(d.ops[i].system.kind())
+            let list = o.open(8)
+            o.entry("update-partition-type", "b")
+            o.flag(true)
+            if !d.ops[i].label.is_empty() { o.entry("label", "s"); o.text(d.ops[i].label) }
+            if !d.ops[i].quick { o.entry("erase", "s"); o.text("zero") }
+            if d.ops[i].system is .Fat32 { o.entry("mkfs-args", "as"); o.texts(["-F", "32"]) }
+            o.close(list)
+            // Writing zeros over a whole disk takes hours.
+            d.on_system(i, p, "org.freedesktop.UDisks2.Block", "Format", "sa{sv}", o, 0)
+        },
+        .Lock => {
+            d.ops[i].step = .Backing
+            o.text("org.freedesktop.UDisks2.Block")
+            o.text("CryptoBackingDevice")
+            d.on_system(i, p, "org.freedesktop.DBus.Properties", "Get", "ss", o, strata.bus.USUAL_WAIT)
+        },
+        _ => {
+            d.ops[i].step = .UnmountNow
+            let list = o.open(8)
+            o.close(list)
+            d.on_system(i, p, "org.freedesktop.UDisks2.Filesystem", "Unmount", "a{sv}", o, 0)
+        },
+    }
+}
+
+/// The block device doesn't have what was asked for: it isn't encrypted.
+priv fn is_missing(error: str) -> bool {
+    for e in ["InvalidArgs", "UnknownInterface", "UnknownProperty"] { if error == "org.freedesktop.DBus.Error.$e" { return true } }
+    false
+}
+
+/// An answer of UDisks.
+priv fn Devices.udisks_said(mut d: Devices, i: u64, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let good = m.kind == strata.bus.ANSWER
+    let b = m.body.view_of()
+    let at: u64 = 0
+    match d.ops[i].step {
+        .Resolve => {
+            if good {
+                let list = strata.bus.texts(b, mut at)
+                // One device, or it isn't sure which: then nothing is touched.
+                if list.len() == 1 { d.ops[i].paths.push(list[0].clone()) }
+            } else if !(d.ops[i].kind is .Lock) || !is_missing(m.error) { d.udisks_failed(i, m); return }
+            d.resolve_next(i)
+        },
+        .Backing => {
+            if !good && !is_missing(m.error) { d.udisks_failed(i, m); return }
+            let backing = if good { strata.bus.value(b, mut at).text() } else { "" }
+            if !backing.is_empty() && backing != "/" { d.ops[i].path = backing }
+            d.ops[i].step = .Clear
+            let o = strata.bus.Body.new()
+            o.text("org.freedesktop.UDisks2.Encrypted")
+            o.text("CleartextDevice")
+            let path = d.ops[i].path.clone()
+            d.on_system(i, path, "org.freedesktop.DBus.Properties", "Get", "ss", o, strata.bus.USUAL_WAIT)
+        },
+        .Clear => {
+            if !good { if is_missing(m.error) { d.resolved(i) } else { d.udisks_failed(i, m) }; return }
+            // Locked already.
+            if strata.bus.value(b, mut at).text() == "/" { d.finish(i); return }
+            d.ops[i].step = .LockNow
+            let o = strata.bus.Body.new()
+            let list = o.open(8)
+            o.close(list)
+            let path = d.ops[i].path.clone()
+            d.on_system(i, path, "org.freedesktop.UDisks2.Encrypted", "Lock", "a{sv}", o, 0)
+        },
+        .FormatNow => {
+            if !good { d.udisks_failed(i, m); return }
+            d.out.push(.Formatted { op: d.ops[i].id })
+            d.finish(i)
+        },
+        _ => if good { d.release_done(i, .None) } else { d.udisks_failed(i, m) },
+    }
+}
+
+priv fn Devices.udisks_failed(mut d: Devices, i: u64, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let f = Failure.of(m)
+    let quiet = f.is_cancelled() || m.error == "org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+    if !quiet { d.fail(i, if d.ops[i].kind is .Format { d.ops[i].format_title() } else { say(d.ops[i].error_title()) }, f.message()) }
+    d.finish_and_return(i)
+}
+
+// Formatting.
+
+priv fn Op.format_title(o: Op) -> str needs { strata.sys.Sys } { say_with("Unable to update %{display_name}", [("display_name", o.name.clone())]) }
+
+/// Erases the volume and makes a new file system on it, after unmounting it. Only what can be
+/// taken out is ever formatted. `name` is for the title of a message.
+pub fn Devices.format(mut d: Devices, row: Row, name: str, system: FileSystem, label: str, quick: bool, now: i64) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    if !row.can_format || !system.label_error(label).is_empty() { return 0 }
+    // The row may be older than the device that is there now.
+    let still = false
+    for r in d.rows(Shown {}) { still = still || (r.id == row.id && r.can_format && same_device(r, row)) }
+    let i = d.begin(.Format, row, name)
+    if i == d.ops.len() { return 0 }
+    d.ops[i].system = system
+    d.ops[i].label = label.clone()
+    d.ops[i].quick = quick
+    let id = d.ops[i].id
+    if !still { d.no_device(i); return id }
+    if row.root is .Some(_) { let _ = d.leave(i, now) } else { d.unmounted(i) }
+    // The transfers show this one.
+    d.ops[i].shows_at = std.i64.MAX
+    id
+}
+
+// Questions.
+
+fn Devices.ask(mut d: Devices, i: u64, move prompt: Prompt) {
+    d.ops[i].asking = true
+    d.out.push(.Ask { op: d.ops[i].id, name: d.ops[i].name.clone(), prompt })
+}
+/// The question is over.
+fn Devices.settle(mut d: Devices, i: u64) {
+    if !d.ops[i].asking { return }
+    d.ops[i].asking = false
+    d.out.push(.Settled { op: d.ops[i].id })
+}
+
+/// Shows a question, or answers it at once with what is known.
+priv fn Devices.next(mut d: Devices, i: u64, move n: Next) needs { strata.sys.Sys } {
+    match move n {
+        .Send(a) => d.send_answer(i, a),
+        .Show(p) => { d.put_away_card(i); d.ask(i, p) },
+    }
+}
+priv fn Devices.send_answer(mut d: Devices, i: u64, move a: Answer) needs { strata.sys.Sys } {
+    if d.ops[i].share_ask is .Some(_) { d.answer_share(i, a); return }
+    let name = op_name(d.ops[i].id)
+    answer(mut d.bus, d.ops[i].monitor, name, a)
+}
+fn Devices.heard_password(mut d: Devices, i: u64, move a: Asked) needs { strata.sys.Sys } { let n = d.ops[i].talk.password(a); d.next(i, n) }
+fn Devices.heard_question(mut d: Devices, i: u64, message: str, labels: Vec<str>) needs { strata.sys.Sys } { let n = d.ops[i].talk.question(message, labels); d.next(i, n) }
+fn Devices.heard_processes(mut d: Devices, i: u64, message: str, pids: Vec<i32>, labels: Vec<str>) needs { strata.sys.Sys } {
+    let p = d.ops[i].talk.processes(message, pids, labels)
+    d.next(i, .Show(p))
+}
+fn Devices.heard_progress(mut d: Devices, i: u64, text: str) needs { strata.sys.Sys } {
+    d.ops[i].progress = text.clone()
+    if d.ops[i].shown && !d.ops[i].hidden { d.show_card(i) }
+}
+
+/// The answer to a question.
+pub fn Devices.reply(mut d: Devices, op: u32, move r: Reply, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let i = d.op_at(op)
+    if i == d.ops.len() || !d.ops[i].asking { return }
+    d.ops[i].asking = false
+    if d.ops[i].step is .AskForget {
+        if r is .Choice(0) { d.forget_next(i, now) } else { d.finish(i) }
+        d.bus.flush()
+        return
+    }
+    let again = d.ops[i].step is .Again
+    if again && (r is .Abort || r is .Choice(_)) { d.finish(i); return }
+    let a = d.ops[i].talk.answer(move r)
+    if again {
+        d.ops[i].talk.supplied = .Some(a.with)
+        d.start_mount(i, now)
+    } else {
+        // Unlocking and writing take a while after the answer.
+        let card = d.ops[i].is_unlock() || d.ops[i].kind is .Release || d.ops[i].kind is .Lock
+        if card && a.result == HANDLED && !d.ops[i].hidden { d.ops[i].shows_at = now + CARD_AFTER }
+        d.send_answer(i, a)
+    }
+    d.bus.flush()
+}
+
+/// Stops mounting. What unmounts or formats goes on.
+pub fn Devices.cancel(mut d: Devices, op: u32) needs { strata.sys.Sys } {
+    let i = d.op_at(op)
+    if i == d.ops.len() || !(d.ops[i].kind is .Mount) { return }
+    let name = op_name(op)
+    cancel(mut d.bus, d.ops[i].monitor, name)
+    d.bus.flush()
+}
+
+// The questions of a share, which it asks through an object of ours.
+
+fn Devices.asked_by_share(mut d: Devices, m: strata.bus.Message) needs { strata.sys.Sys } {
+    let i = d.ops.len()
+    for k in 0..i { if !d.ops[k].over && m.path == "$ASK_PATH/${d.ops[k].id}" { i = k } }
+    if i == d.ops.len() || m.interface != "org.gtk.vfs.MountOperation" { d.bus.refuse(m); return }
+    let b = m.body.view_of()
+    let at: u64 = 0
+    match m.member {
+        "ShowProcesses" | "AskQuestion" => {
+            let message = strata.bus.text(b, mut at)
+            let labels = strata.bus.texts(b, mut at)
+            // Only the last question is answered; an older one is over.
+            d.answer_share(i, Answer { result: UNHANDLED })
+            d.ops[i].share_ask = .Some(m.clone())
+            if m.member == "AskQuestion" { d.heard_question(i, message, labels); return }
+            let pids: Vec<i32> = []
+            let end = strata.bus.items(b, mut at, 'i')
+            while at < end { pids.push(strata.bus.int(b, mut at)) }
+            d.heard_processes(i, message, pids, labels)
+        },
+        "ShowUnmountProgress" => { d.heard_progress(i, strata.bus.text(b, mut at)); d.bus.answer(m, "", strata.bus.Body.new()) },
+        "Aborted" => { d.settle(i); d.bus.answer(m, "", strata.bus.Body.new()) },
+        _ => d.bus.refuse(m),
+    }
+}
+priv fn Devices.answer_share(mut d: Devices, i: u64, a: Answer) {
+    let .Some(m) = std.mem.replace(mut d.ops[i].share_ask, .None) else { return }
+    let o = strata.bus.Body.new()
+    o.flag(a.result != UNHANDLED)
+    o.flag(a.result == ABORTED)
+    o.number(a.choice.to_u32())
+    d.bus.answer(m, "bbu", o)
+}
+
+// Cards and the end.
+
+priv fn Devices.show_card(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    let o: view Op = d.ops[i]
+    let title = if o.is_unlock() { say("Unlocking volume") } else if o.kind is .Lock { say("Locking volume") } else { say(o.row.release.title()) }
+    let far = std.text.trim(o.progress)
+    let body = if o.is_unlock() { say("You can hide this and keep working. Unlocking will continue in the background.") }
+        else if far.is_empty() { say("Writing data to the drive. Do not unplug it. You can hide this and keep working.") }
+        else { say_with("%{message}\nDo not unplug it.", [("message", far)]) }
+    d.out.push(.Progress { op: o.id, title, name: o.name.clone(), body })
+}
+priv fn Devices.put_away_card(mut d: Devices, i: u64) {
+    d.ops[i].shows_at = std.i64.MAX
+    if d.ops[i].shown { d.ops[i].shown = false; d.out.push(.ProgressGone { op: d.ops[i].id }) }
+}
+
+/// People don't want to see the card of this operation. It goes on, but won't open what it mounts.
+pub fn Devices.hide(mut d: Devices, op: u32) {
+    let i = d.op_at(op)
+    if i == d.ops.len() { return }
+    d.put_away_card(i)
+    d.ops[i].hidden = true
+}
+
+fn Devices.tick(mut d: Devices, i: u64, now: i64) needs { strata.sys.Sys } {
+    if d.ops[i].over { return }
+    if now >= d.ops[i].shows_at {
+        d.ops[i].shows_at = std.i64.MAX
+        if !d.ops[i].hidden && !d.ops[i].asking { d.ops[i].shown = true; d.show_card(i) }
+    }
+    if now < d.ops[i].until { return }
+    d.ops[i].until = std.i64.MAX
+    if d.ops[i].step is .Appear {
+        if d.ops[i].row.source is .PasswordDrive(_, _) { d.fail(i, say("Unable to mount volume"), say("The device started, but no mountable volume appeared.")) }
+        d.finish(i)
+        return
+    }
+    // The other program is not getting anywhere: once, this one tries itself.
+    if d.ops[i].step is .Foreign {
+        let there = d.monitors.volume_at(d.ops[i].monitor, d.ops[i].target) < d.monitors.volumes.len() || d.ops[i].row.source is .PasswordDrive(_, _)
+        if d.ops[i].waited || !there { d.finish(i); return }
+        d.ops[i].waited = true
+        d.start_mount(i, now)
+    }
+}
+
+priv fn Devices.fail(mut d: Devices, i: u64, title: str, message: str) { d.out.push(.Failed { op: d.ops[i].id, title: title.clone(), message: message.clone() }) }
+
+fn Devices.finish(mut d: Devices, i: u64) {
+    if d.ops[i].over { return }
+    d.settle(i)
+    d.put_away_card(i)
+    d.answer_share(i, Answer { result: UNHANDLED })
+    d.ops[i].over = true
+    d.out.push(.Ended { op: d.ops[i].id })
+}
+
+/// It didn't work out. Whoever left because of it may come back, if it is still there.
+fn Devices.finish_and_return(mut d: Devices, i: u64) needs { strata.sys.Sys } {
+    let id = d.ops[i].id
+    if d.ops[i].left && d.ops[i].row.root is .Some(at) {
+        let there = match at.path() { .Some(p) => MountTable.read().is_mount_point(p), .None => d.is_mounted(at) }
+        if there { d.out.push(.Return { op: id, root: at.clone() }) }
+    }
+    d.finish(i)
+}
+priv fn Devices.is_mounted(d: Devices, at: strata.fs.Location) -> bool {
+    for s in d.monitors.shares { if at.within(clean_location(s.root)) { return true } }
+    for m in d.monitors.mounts { if clean_location(m.root) == at { return true } }
+    false
+}
+
+/// An answer to a call of an operation. False when it is for something else.
+fn Devices.replied(mut d: Devices, m: strata.bus.Message, system: bool, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let i = d.ops.len()
+    for k in 0..i { if d.ops[k].call == m.reply_to && d.ops[k].on_system == system && !d.ops[k].over { i = k } }
+    if i == d.ops.len() { return false }
+    d.ops[i].call = 0
+    d.ops[i].on_system = false
+    if system { d.udisks_said(i, m); return true }
+    match d.ops[i].step {
+        .SearchSaved => { d.ops[i].found(m); d.search_saved(i, now); return true },
+        .Forget => {
+            if m.kind != strata.bus.ANSWER {
+                d.not_forgotten(i, say(if m.error == "org.freedesktop.Secret.Error.IsLocked" { "The saved password is locked in the password manager. Unlock the keyring and try again." } else { "The saved password could not be deleted." }))
+                return true
+            }
+            let at: u64 = 0
+            if strata.bus.text(m.body.view_of(), mut at) != "/" {
+                d.not_forgotten(i, say("Strata cannot display the password manager's deletion confirmation. Remove this volume's saved password in your password manager, then try Lock again."))
+                return true
+            }
+            d.forget_next(i, now)
+            return true
+        },
+        _ => {},
+    }
+    d.settle(i)
+    let f: Option<Failure> = if m.kind == strata.bus.ANSWER { .None } else { .Some(Failure.of(m)) }
+    match d.ops[i].kind {
+        .Mount => d.mount_done(i, f, now),
+        .Release | .Disconnect => d.release_done(i, f),
+        .Lock => if f is .None && !(d.ops[i].step is .LockNow) { d.unmounted(i) } else { d.release_done(i, f) },
+        .Format => match f {
+            .None => d.unmounted(i),
+            .Some(e) => {
+                if !e.is_cancelled() && !says(e.text, ["aborted"]) { d.fail(i, d.ops[i].format_title(), e.device_message()) }
+                d.finish_and_return(i)
+            },
+        },
+    }
+    true
+}

@@ -1,0 +1,299 @@
+/// The devices of the sidebar: what there is, and everything people do with them. One of these
+/// serves the whole program, however many windows it has.
+///
+/// It is a part that works in the background: poll `fds`, wake up at `due`, and give the time to
+/// `take`, which answers what happened. Every function that starts something answers its number, which
+/// the events carry; 0 means that the same device is busy already.
+namespace strata.remote
+
+pub enum Event {
+    /// `rows` answers something else now.
+    Changed,
+    /// Something started or ended that people should see in the activity line.
+    Began { op: u32, text: str },
+    Ended { op: u32 },
+    /// A question. It replaces an earlier one of the same operation; `reply` answers it.
+    Ask { op: u32, name: str, prompt: Prompt },
+    /// The question needs no answer any more.
+    Settled { op: u32 },
+    /// A card for something that takes long, or its new text. `hide` when people hide it.
+    Progress { op: u32, title: str, name: str, body: str },
+    ProgressGone { op: u32 },
+    /// It can be unplugged.
+    SafeToRemove { op: u32, title: str, body: str },
+    /// Browsers inside should go home and stop reading, or nothing can be unmounted.
+    Leave { op: u32, root: strata.fs.Location },
+    /// It is still mounted after all: browsers that left may come back.
+    Return { op: u32, root: strata.fs.Location },
+    /// It is mounted. `open` when someone wants to see it; a browser that is inside already should
+    /// read its folder again either way.
+    Opened { op: u32, row: str, at: strata.fs.Location, open: bool },
+    /// A phone or a camera: `Remote.mount` mounts this, with the questions that belong to it.
+    Connect { op: u32, row: str, at: strata.fs.Location, open: bool },
+    Formatted { op: u32 },
+    /// The answer to `facts`.
+    Facts { op: u32, facts: DriveFacts },
+    Failed { op: u32, title: str, message: str },
+}
+
+pub linear struct Devices {
+    bus: strata.bus.Bus,
+    /// Opened when something first needs UDisks itself.
+    system: strata.bus.Bus,
+    crew: Crew,
+    monitors: Monitors,
+    table: MountTable,
+    facts: Facts,
+    ops: Vec<Op>,
+    last: u32 = 0,
+    out: Vec<Event>,
+    /// Which question of the crew belongs to which operation.
+    sync: Vec<(u32, u32)>,
+    /// How full the disks are is looked at again while someone sees it.
+    seen: bool = false,
+    next_look: i64 = 0,
+}
+
+priv const LOOK_EVERY: i64 = 30_000
+
+/// Connects to the session's bus and asks the monitors. Nothing here waits for an answer.
+pub fn Devices.start(session: str, move places: Places) -> Devices needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let d = Devices {
+        bus: strata.bus.Bus.connect(session), system: strata.bus.Bus.none(), crew: Crew.new(places), monitors: Monitors {}, table: MountTable.read(),
+        facts: Facts {}, ops: [], out: [], sync: [],
+    }
+    d.monitors.start(mut d.bus)
+    let _ = d.crew.ask(.Fstab)
+    d
+}
+
+pub fn Devices.close(move d: Devices) needs { strata.sys.Sys } {
+    let Devices { bus, system, crew, .. } = move d
+    bus.close()
+    system.close()
+    crew.close()
+}
+
+/// What to poll for input.
+pub fn Devices.fds(d: Devices) -> Vec<i32> {
+    let out: Vec<i32> = [d.crew.ready]
+    if d.bus.connected() { out.push(d.bus.fd) }
+    if d.system.connected() { out.push(d.system.fd) }
+    out
+}
+
+/// When to call `take` even if nothing comes.
+pub fn Devices.due(d: Devices) -> i64 {
+    let t = std.num.min(d.bus.due(), d.system.due())
+    if d.out.len() > 0 { return 0 }
+    if d.seen { t = std.num.min(t, d.next_look) }
+    for o in d.ops { t = std.num.min(t, std.num.min(o.shows_at, o.until)) }
+    t
+}
+
+/// Whether a sidebar shows the devices. How full the disks are is only looked at while one does.
+pub fn Devices.show(mut d: Devices, seen: bool, now: i64) {
+    if seen && !d.seen { d.next_look = now }
+    d.seen = seen
+}
+
+/// Call when the table of mounts changed.
+pub fn Devices.mounts_changed(mut d: Devices, now: i64) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    d.table = MountTable.read()
+    let _ = d.crew.ask(.Fstab)
+    d.next_look = now
+    d.out.push(.Changed)
+}
+
+pub fn Devices.rows(d: Devices, how: Shown) -> Vec<Row> needs { strata.sys.Sys } { d.rows_and_disks(how).0 }
+
+/// The disks of the system, for the setting that chooses which of them the sidebar shows.
+pub fn Devices.system_disks(d: Devices) -> Vec<SystemDisk> needs { strata.sys.Sys } { d.rows_and_disks(Shown { system_disks: true }).1 }
+
+priv fn Devices.rows_and_disks(d: Devices, how: Shown) -> (Vec<Row>, Vec<SystemDisk>) needs { strata.sys.Sys } {
+    let (list, disks) = rows(d.monitors, d.table, d.facts, how)
+    for o in d.ops {
+        if !(o.kind is .Release || o.kind is .Lock) || o.waits_for_people() { continue }
+        let live = false
+        for i in 0..list.len() {
+            if !same_device(o.row, list[i]) { continue }
+            list[i].pending = true
+            list[i].total = 0
+            live = true
+        }
+        // Its row went away with its device, but it still writes.
+        if !live { list.push(Row { id: "releasing-${o.id}", name: o.name.clone(), source: .Leaving, pending: true }) }
+    }
+    (list, disks)
+}
+
+/// Asks about devices that nobody asked about yet, and again about all when something was plugged in
+/// or out.
+priv fn Devices.look_up(mut d: Devices, again: bool) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let want: Vec<str> = []
+    for v in d.monitors.volumes { if !v.device.is_empty() { want.push(v.device.clone()) } }
+    d.facts.devices.retain { f => { let there = false; for w in want { there = there || w == f.device }; there } }
+    for w in want {
+        let at = d.facts.devices.len()
+        for i in 0..at { if d.facts.devices[i].device == w { at = i } }
+        if at == d.facts.devices.len() { d.facts.devices.push(DeviceFact { device: w.clone(), crypto: Crypto {}, held: false }) } else if !again { continue }
+        // An answer that is under way may be older than the change.
+        if d.facts.devices[at].asked { d.facts.devices[at].stale = true; continue }
+        d.facts.devices[at].asked = d.crew.ask(.Device(w.clone())) != 0
+    }
+}
+
+priv fn Devices.look_how_full(mut d: Devices) needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let points: Vec<Vec<u8>> = []
+    for r in d.rows_and_disks(Shown { system_disks: true }).0 {
+        let .Some(p) = r.mount_point() else { continue }
+        if !r.network && d.table.is_local(p) { points.push(p) }
+    }
+    d.facts.fullness.retain { f => { let there = false; for p in points { there = there || strata.sys.parse.same(p, f.path) }; there || f.asked } }
+    for p in points {
+        let at = d.facts.fullness.len()
+        for i in 0..at { if strata.sys.parse.same(d.facts.fullness[i].path, p) { at = i } }
+        if at == d.facts.fullness.len() { d.facts.fullness.push(Fullness { path: p.clone() }) }
+        if d.facts.fullness[at].asked { continue }
+        d.facts.fullness[at].asked = d.crew.ask(.Fullness(p.clone())) != 0
+    }
+}
+
+/// Everything that happened since the last time.
+pub fn Devices.take(mut d: Devices, now: i64) -> Vec<Event> needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let changed = false
+    for m in d.bus.receive() {
+        if m.kind == strata.bus.CALL { d.asked_by_share(m); continue }
+        if m.reply_to != 0 && d.replied(m, false, now) { continue }
+        match d.monitors.take(mut d.bus, m) {
+            .Nothing => {},
+            .Changed => {
+                changed = true
+                let plugged = m.member.starts_with("Volume") || m.member.starts_with("Drive")
+                d.look_up(plugged)
+            },
+            .Password(op, a) => { let i = d.op_named(op); if i < d.ops.len() { d.heard_password(i, a) } },
+            .Question(op, message, labels) => { let i = d.op_named(op); if i < d.ops.len() { d.heard_question(i, message, labels) } },
+            .Processes(op, message, pids, labels) => { let i = d.op_named(op); if i < d.ops.len() { d.heard_processes(i, message, pids, labels) } },
+            .Progress(op, text) => { let i = d.op_named(op); if i < d.ops.len() { d.heard_progress(i, text) } },
+            .Aborted(op) => { let i = d.op_named(op); if i < d.ops.len() { d.settle(i) } },
+        }
+    }
+    for m in d.system.receive() { let _ = d.replied(m, true, now) }
+    let answers = d.crew.take()
+    for i in 0..answers.len() {
+        let (id, done) = std.mem.replace(mut answers[i], (0u32, Done.Sync(0)))
+        changed = d.learned(id, done, now) || changed
+    }
+    if changed {
+        d.out.push(.Changed)
+        for i in 0..d.ops.len() { d.look_for(i, now) }
+        if d.seen { d.look_how_full() }
+    }
+    for i in 0..d.ops.len() { d.tick(i, now) }
+    if d.seen && now >= d.next_look {
+        d.next_look = now + LOOK_EVERY
+        d.look_how_full()
+    }
+    let before = d.ops.len()
+    d.ops.retain { o => !o.over }
+    if d.ops.len() != before { d.out.push(.Changed) }
+    d.bus.flush()
+    d.system.flush()
+    let out = std.mem.replace(mut d.out, [])
+    one_change(move out)
+}
+
+/// However many things changed, the rows are read again once.
+priv fn one_change(move list: Vec<Event>) -> Vec<Event> {
+    let any = false
+    for e in list { any = any || e is .Changed }
+    if !any { return list }
+    list.retain { e => !(e is .Changed) }
+    list.push(.Changed)
+    list
+}
+
+/// True when the rows change with it.
+priv fn Devices.learned(mut d: Devices, id: u32, move done: Done, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    match move done {
+        .Device(f) => {
+            for i in 0..d.facts.devices.len() {
+                if d.facts.devices[i].device != f.device { continue }
+                let old: view DeviceFact = d.facts.devices[i]
+                let same = old.held == f.held && same_crypto(old.crypto, f.crypto)
+                let stale = old.stale
+                d.facts.devices[i] = f.clone()
+                if stale { d.facts.devices[i].asked = d.crew.ask(.Device(f.device.clone())) != 0 }
+                return !same
+            }
+            false
+        },
+        .Fullness(f) => {
+            for i in 0..d.facts.fullness.len() {
+                if !strata.sys.parse.same(d.facts.fullness[i].path, f.path) { continue }
+                let same = d.facts.fullness[i].used == f.used && d.facts.fullness[i].total == f.total
+                d.facts.fullness[i] = f
+                if !same { d.out.push(.Changed) }
+                return false
+            }
+            false
+        },
+        .Fstab(points) => {
+            let same = points.len() == d.facts.system.len()
+            for i in 0..points.len() { same = same && strata.sys.parse.same(points[i], d.facts.system[i]) }
+            d.facts.system = points
+            !same
+        },
+        .Sync(error) => {
+            for k in 0..d.sync.len() {
+                if d.sync[k].0 != id { continue }
+                let i = d.op_at(d.sync[k].1)
+                let _ = d.sync.remove(k) catch { std.NotFound => (0u32, 0u32) }
+                if i < d.ops.len() { d.synced(i, error, now) }
+                break
+            }
+            false
+        },
+        .Facts(f) => {
+            for k in 0..d.sync.len() {
+                if d.sync[k].0 != id { continue }
+                d.out.push(.Facts { op: d.sync[k].1, facts: f })
+                let _ = d.sync.remove(k) catch { std.NotFound => (0u32, 0u32) }
+                break
+            }
+            false
+        },
+    }
+}
+
+priv fn same_crypto(a: Crypto, b: Crypto) -> bool { a.dm_uuid == b.dm_uuid && a.usage == b.usage && a.kind == b.kind && a.luks == b.luks && a.open == b.open }
+
+fn Devices.number(mut d: Devices) -> u32 {
+    d.last += 1
+    d.last
+}
+
+/// For Properties, and with `tools` for the Format dialog: comes as `Event.Facts`.
+pub fn Devices.facts(mut d: Devices, row: Row, tools: bool) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let op = d.number()
+    let device = d.block_device(row)
+    let asked = d.crew.ask(.Facts(device, row.mount_point() ?? [], tools))
+    if asked == 0 { d.out.push(.Facts { op, facts: DriveFacts {} }) } else { d.sync.push((asked, op)) }
+    op
+}
+
+/// The device a row is on: its own, or that of the mount.
+pub fn Devices.block_device(d: Devices, row: Row) -> str {
+    match row.source {
+        .Volume(monitor, id) => {
+            let i = d.monitors.volume_at(monitor, id)
+            if i < d.monitors.volumes.len() && !d.monitors.volumes[i].device.is_empty() { return d.monitors.volumes[i].device.clone() }
+        },
+        .System => return row.device.clone(),
+        _ => {},
+    }
+    let .Some(p) = row.mount_point() else { return row.device.clone() }
+    let source = d.table.source_of(p) ?? []
+    if strata.sys.parse.starts(source, "/dev") { std.text.from_utf8_lossy(source) } else { "" }
+}

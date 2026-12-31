@@ -1,0 +1,307 @@
+/// What has to be asked of the disks, the kernel's files and other programs. Each question gets a
+/// thread of its own, so a disk that hangs holds up only the question about it.
+namespace strata.remote
+
+shareable extern service Calls {
+    fn syncfs(fd: i32) -> i32 fails { std.os.Errno } = "syncfs"
+    fn faccessat(dir: i32, @ptr path: [u8], mode: i32, flags: i32) -> i32 fails { std.os.Errno } = "faccessat"
+}
+
+/// Where the kernel, udev and the system say what they know; elsewhere in tests.
+pub struct Places {
+    pub blocks: str = "/sys/class/block",
+    pub udev: str = "/run/udev/data",
+    pub fstab: str = "/etc/fstab",
+}
+
+/// What Properties and the Format dialog show of a drive.
+pub struct DriveFacts {
+    /// As people know it: FAT32, NTFS, exFAT, ext4; empty when nobody can tell.
+    pub filesystem: str = "",
+    pub mounted: bool = false,
+    pub mount_point: Vec<u8> = [],
+    /// The size of the device, 0 when unknown.
+    pub size: u64 = 0,
+    /// Of the file system, when it is mounted; `total` is 0 when unknown.
+    pub used: u64 = 0,
+    pub total: u64 = 0,
+    /// The programs of file systems that can't be made here.
+    pub missing: Vec<FileSystem> = [],
+}
+
+enum Job {
+    Device(str),
+    Fullness(Vec<u8>),
+    Fstab,
+    /// Writes everything down that a file system still holds back.
+    Sync(Vec<u8>),
+    /// The device and where it is mounted; and whether the tools for Format are to be looked for.
+    Facts(str, Vec<u8>, bool),
+}
+
+enum Done {
+    Device(DeviceFact),
+    Fullness(Fullness),
+    Fstab(Vec<Vec<u8>>),
+    /// The number of the error, or 0.
+    Sync(i32),
+    Facts(DriveFacts),
+}
+
+priv struct Mail {
+    done: Vec<(u32, Done)> = [],
+    /// Threads that were still at it when their crew was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+
+priv linear struct Hand {
+    mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    ready: i32,
+    id: u32,
+    job: Job,
+    places: Places,
+}
+
+linear struct Crew {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when an answer is there.
+    ready: i32,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u32 = 0,
+    places: Places,
+}
+
+fn ring(fd: i32) needs { strata.sys.Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(fd, one)
+}
+fn hush(fd: i32) needs { strata.sys.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(fd, mut b)
+}
+fn doorbell() -> i32 needs { strata.sys.Sys } { strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+
+fn Crew.new(move places: Places) -> Crew needs { strata.sys.Sys } {
+    Crew { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), ready: doorbell(), threads: Vec.new_linear(), places }
+}
+
+/// Answers a number that the answer comes with; 0 when no thread could be had.
+fn Crew.ask(mut c: Crew, move job: Job) -> u32 needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    c.last += 1
+    let h = Hand { mail: c.mail.share(), ready: c.ready, id: c.last, job, places: c.places.clone() }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("devices"), stack_bytes: .Some(262144) }, { move h => work(move h) }) {
+        .Ok(t) => { c.threads.push_linear(move t); c.last },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Hand { mail, .. } = move arg
+            std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+            0
+        },
+    }
+}
+
+fn Crew.take(mut c: Crew) -> Vec<(u32, Done)> needs { strata.sys.Sys } {
+    hush(c.ready)
+    let out: Vec<(u32, Done)> = std.sync.Shared.with_mutex(c.mail, { mut m => std.mem.take(mut m.done) })
+    let still: Vec<std.sys.Thread<()>> = Vec.new_linear()
+    while !c.threads.is_empty_linear() {
+        let t = c.threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { still.push_linear(move t) }
+    }
+    let old = std.mem.replace(mut c.threads, move still)
+    old.drain_with({ move t => t.join() })
+    out
+}
+
+/// Doesn't wait for what is still going on.
+fn Crew.close(move c: Crew) needs { strata.sys.Sys } {
+    let Crew { mail, threads, .. } = move c
+    while !threads.is_empty_linear() {
+        let t = threads.pop_linear() catch { std.NotFound => break }
+        if t.is_finished() { t.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
+    }
+    threads.drain_with({ move t => t.join() })
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+
+/// The last to go. When that is a thread that was left behind, it can't wait for itself, so it sleeps
+/// until the program ends.
+priv fn close_mail(move m: Mail) needs { strata.sys.Sys } {
+    let Mail { left, .. } = move m
+    while !left.is_empty_linear() {
+        let none: [strata.sys.PollFd; 0] = []
+        let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+    }
+    left.drain_with({ move t => t.join() })
+}
+
+priv fn work(move h: Hand) needs { strata.sys.Sys, Calls } {
+    let Hand { mail, ready, id, job, places } = move h
+    let done: Done = match job {
+        .Device(d) => .Device(device_fact(d, places)),
+        .Fullness(p) => .Fullness(fullness(p)),
+        .Fstab => .Fstab(system_points(file(places.fstab))),
+        .Sync(p) => .Sync(sync(p)),
+        .Facts(device, point, tools) => {
+            let f = drive_facts(device, point, places)
+            if tools { for s in FILE_SYSTEMS { if !s.is_available() { f.missing.push(s) } } }
+            .Facts(f)
+        },
+    }
+    std.sync.Shared.with_mutex(mail, { mut m => m.done.push((id, done)) })
+    ring(ready)
+    std.sync.Shared.release_mutex_with(move mail, { move m => close_mail(move m) })
+}
+
+fn file(path: str) -> Vec<u8> needs { strata.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    if strata.sys.read_path(path, mut b) { b.view_of().to_vec() } else { [] }
+}
+priv fn line(path: str) -> str needs { strata.sys.Sys } { std.text.trim(std.text.from_utf8_lossy(file(path))) }
+
+priv fn sync(path: [u8]) -> i32 needs { strata.sys.Sys, Calls } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, 0)
+    if fd < 0 { return -fd }
+    let out: i32 = 0
+    let _ = Calls.syncfs(fd) catch { std.os.Errno { code } => { out = code; 0i32 } }
+    let _ = strata.sys.Sys.close(fd)
+    out
+}
+
+fn fullness(path: [u8]) -> Fullness needs { strata.sys.Sys } {
+    let v = strata.sys.StatVfs {}
+    let p = std.bytes.Bytes.new()
+    strata.sys.cpath(mut p, path)
+    let ok = strata.sys.Sys.statvfs(p.view_of(), mut v) catch { std.os.Errno { .. } => -1i32 }
+    if ok != 0 { return Fullness { path: path.to_vec() } }
+    let (total, available) = v.sizes()
+    Fullness { path: path.to_vec(), used: total - std.num.min(available, total), total }
+}
+
+/// The path of a device without links, as the kernel names it; empty when it isn't there.
+fn real_path(path: str) -> str needs { strata.sys.Sys } {
+    let O_PATH: i32 = 0o10000000
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, O_PATH)
+    if fd < 0 { return "" }
+    let out = strata.sys.read_link(strata.sys.AT_FDCWD, "/proc/self/fd/$fd")
+    let _ = strata.sys.Sys.close(fd)
+    out
+}
+
+/// The value of `E:KEY=` in udev's file about a device.
+priv fn property(data: [u8], key: str) -> str {
+    let want = "E:$key="
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let l = data[at..end]
+        if strata.sys.parse.starts(l, want) { return std.text.trim(std.text.from_utf8_lossy(l[want.len()..l.len()])) }
+        at = end + 1
+    }
+    ""
+}
+
+/// The name of the device in /sys, and what udev knows of it.
+priv fn block_of(device: str, p: Places) -> (str, Vec<u8>) needs { strata.sys.Sys } {
+    let real = real_path(device)
+    let name = std.text.from_utf8_lossy(strata.fs.base_name(std.bytes.of_str(if real.is_empty() { device } else { real })))
+    let number = line("${p.blocks}/$name/dev")
+    if number.is_empty() { return ("", []) }
+    (name, file("${p.udev}/b$number"))
+}
+
+priv fn device_fact(device: str, p: Places) -> DeviceFact needs { strata.sys.Sys } {
+    DeviceFact { device: device.clone(), crypto: crypto_of(device, p), held: is_held(device) }
+}
+
+/// Something else has it for itself: a mapping, a RAID, a virtual machine.
+priv fn is_held(device: str) -> bool needs { strata.sys.Sys } {
+    let O_EXCL: i32 = 0o200
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, device, O_EXCL | strata.sys.O_NONBLOCK)
+    if fd >= 0 { let _ = strata.sys.Sys.close(fd); return false }
+    -fd == 16 // EBUSY
+}
+
+priv fn names_in(path: str) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, path, mut out)
+    out
+}
+
+fn crypto_of(device: str, p: Places) -> Crypto needs { strata.sys.Sys } {
+    let (name, udev) = block_of(device, p)
+    if name.is_empty() { return Crypto {} }
+    let at = "${p.blocks}/$name"
+    let dm = line("$at/dm/uuid")
+    if dm.is_empty() { dm = property(udev, "DM_UUID") }
+    let c = Crypto { dm_uuid: dm, usage: property(udev, "ID_FS_USAGE"), kind: property(udev, "ID_FS_TYPE") }
+    c.luks = luks_of_dm(c.dm_uuid)
+    if c.luks.is_empty() { c.luks = container_uuid(udev) }
+    if c.luks.is_empty() {
+        for s in names_in("$at/slaves") {
+            let number = line("${p.blocks}/$s/dev")
+            if number.is_empty() { continue }
+            c.luks = container_uuid(file("${p.udev}/b$number"))
+            if !c.luks.is_empty() { break }
+        }
+    }
+    c.open = is_crypt(c.dm_uuid)
+    for h in names_in("$at/holders") { c.open = c.open || is_crypt(line("${p.blocks}/$h/dm/uuid")) }
+    c
+}
+priv fn container_uuid(udev: [u8]) -> str { if lower(property(udev, "ID_FS_USAGE")) == "crypto" { luks_uuid(property(udev, "ID_FS_UUID")) } else { "" } }
+
+/// The name people know a file system by. `auto` and `none` in fstab name none.
+pub fn file_system_name(kind: str) -> str {
+    match kind {
+        "vfat" | "fat" | "msdos" => "FAT32",
+        "ntfs" => "NTFS",
+        "exfat" => "exFAT",
+        "auto" | "none" => "",
+        _ => kind.clone(),
+    }
+}
+
+fn drive_facts(device: str, point: [u8], p: Places) -> DriveFacts needs { strata.sys.Sys } {
+    let f = DriveFacts { mount_point: point.to_vec() }
+    let table = MountTable.read()
+    let real = if device.is_empty() { "" } else { real_path(device) }
+    if f.mount_point.is_empty() && !real.is_empty() {
+        for e in table.entries {
+            if !strata.sys.parse.starts(e.source, "/dev") { continue }
+            if strata.sys.parse.same(e.source, real) || strata.sys.parse.same(e.source, device) || real_path(std.text.from_utf8_lossy(e.source)) == real { f.mount_point = e.point.clone(); break }
+        }
+    }
+    f.mounted = !f.mount_point.is_empty()
+    if !device.is_empty() {
+        let (name, udev) = block_of(device, p)
+        if !name.is_empty() {
+            f.filesystem = file_system_name(property(udev, "ID_FS_TYPE"))
+            // The kernel counts in blocks of 512 bytes, whatever the disk does.
+            f.size = strata.sys.parse.to_u64(line("${p.blocks}/$name/size")) * 512
+        }
+    }
+    if f.mounted {
+        if f.filesystem.is_empty() { f.filesystem = file_system_name(std.text.from_utf8_lossy(table.kind_of(f.mount_point))) }
+        let u = fullness(f.mount_point)
+        f.used = u.used
+        f.total = u.total
+    }
+    if f.filesystem.is_empty() && !device.is_empty() { f.filesystem = file_system_name(fstab_kind(file(p.fstab), device)) }
+    f
+}
+
+/// The type fstab gives a device, for one that can't be looked at.
+fn fstab_kind(fstab: [u8], device: str) -> str {
+    let at: u64 = 0
+    while at < fstab.len() {
+        let end = std.bytes.find_byte(fstab, at, fstab.len(), '\n')
+        let l = fstab[at..end]
+        at = end + 1
+        let f = strata.sys.parse.Fields.of(l)
+        if !strata.sys.parse.same(f.next(l), device) { continue }
+        f.skip(l, 1)
+        return std.text.from_utf8_lossy(f.next(l))
+    }
+    ""
+}
