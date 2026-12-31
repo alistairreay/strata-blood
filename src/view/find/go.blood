@@ -61,8 +61,8 @@ priv fn go_to(mut app: strata.view.App, move to: strata.fs.Location) { app.win.t
 
 /// Opens a folder that may not exist; then the footer says so and nothing else happens.
 priv fn go_if_there(mut app: strata.view.App, move path: Vec<u8>, missing: str) needs { strata.sys.Sys, std.sys.Threads } {
-    let id = app.find.desk.send(.Check { path, missing: missing.clone() })
-    app.find.waiting = .Some(waiting(app, id))
+    let id = app.find.desk.send(.Check { path, missing: missing.clone() }, app.win.number)
+    app.win.find.waiting = .Some(waiting(app, id))
 }
 priv fn waiting(app: strata.view.App, id: u64) -> Waiting {
     let t: view strata.view.Tab = app.win.tabs[app.win.at]
@@ -70,7 +70,7 @@ priv fn waiting(app: strata.view.App, id: u64) -> Waiting {
 }
 /// Whether the errand is still wanted: the same tab still shows the same folder.
 priv fn is_wanted(app: strata.view.App, id: u64) -> bool {
-    let .Some(w) = app.find.waiting else { return false }
+    let .Some(w) = app.win.find.waiting else { return false }
     if w.id != id { return false }
     let now = waiting(app, id)
     now.tab == w.tab && now.from == w.from
@@ -107,17 +107,24 @@ priv fn pin(mut app: strata.view.App, on: bool) needs { strata.sys.Sys, std.sys.
     if on && refused { flash(mut app, strata.words.t1("Can’t pin “%{name}”", "name", name)); return }
     if !on && !pinned { flash(mut app, strata.words.t1("“%{name}” isn’t pinned", "name", name)); return }
     let edit: strata.fs.PinEdit = if on { .Add { pins: [strata.fs.Pin { location: at.clone(), name: name.clone() }], after: .None, before: .None } } else { .Remove { locations: [at.clone()] } }
-    app.find.pinning = .Some(Pinning { id: app.files.pins(edit), at, name, pin: on })
+    app.win.find.pinning = .Some(Pinning { id: app.files.pins(edit), at, name, pin: on })
 }
 
-/// The file with the pins was written, or not.
-fn pinned(mut app: strata.view.App, id: u64, pins: [strata.fs.Pin], trouble: Option<strata.fs.SaveError>) needs { strata.sys.Sys, std.sys.Threads } {
-    let .Some(p) = app.find.pinning else { return }
-    if p.id != id { return }
+fn waits_for_pins(w: strata.view.Window, id: u64) -> bool { if w.find.pinning is .Some(p) { p.id == id } else { false } }
+/// The file with the pins was written, or not. True if a window asked for it.
+fn hear_pins(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit } {
+    let all = std.mem.take(mut app.find.pins)
+    for (id, pins, trouble) in all {
+        for number in app.windows() { app.turn_to(mut ui, number); if waits_for_pins(app.win, id) { pinned(mut ui, mut app, pins, trouble) } }
+    }
+    !all.is_empty()
+}
+priv fn pinned(mut ui: strata.ui.Ui, mut app: strata.view.App, pins: [strata.fs.Pin], trouble: Option<strata.fs.SaveError>) needs { strata.ui.Kit } {
+    let .Some(p) = app.win.find.pinning else { return }
     let (at, name, on) = (p.at.clone(), p.name.clone(), p.pin)
-    app.find.pinning = .None
+    app.win.find.pinning = .None
     if trouble is .Some(why) {
-        app.todo.push(.Say { text: strata.words.sentences(strata.words.t("Unable to update pinned folders"), why.message()) })
+        ui.toast(strata.words.sentences(strata.words.t("Unable to update pinned folders"), why.message()))
         if on { flash(mut app, strata.words.t1("Can’t pin “%{name}”", "name", name)) }
         return
     }
@@ -135,8 +142,8 @@ fn pinned(mut app: strata.view.App, id: u64, pins: [strata.fs.Pin], trouble: Opt
 
 /// `'` lists the letters as soon as they are read.
 fn arm_letters(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
-    app.find.letters.all = []
-    app.find.letters.reading = app.find.desk.send(.Letters)
+    app.win.find.letters.all = []
+    app.win.find.letters.reading = app.find.desk.send(.Letters, app.win.number)
     arm(mut app, .BookmarkGo)
 }
 
@@ -144,7 +151,7 @@ fn save_letter(mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool n
     let letter = p.letter()
     if letter == 0 { return false }
     let at: Option<strata.fs.Location> = if app.win.tabs[app.win.at].b.here() is .Some(l) { .Some(l.to_owned()) } else { .None }
-    if at is .Some(l) { if !l.remote { let _ = app.find.desk.send(.Save { letter: letter.to_u8(), folder: l.text.clone() }); return true } }
+    if at is .Some(l) { if !l.remote { let _ = app.find.desk.send(.Save { letter: letter.to_u8(), folder: l.text.clone() }, app.win.number); return true } }
     flash(mut app, strata.words.t("Only local folders can be bookmarked"))
     true
 }
@@ -152,11 +159,11 @@ fn save_letter(mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool n
 fn open_letter(mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.sys.Sys, std.sys.Threads } {
     let letter = p.letter()
     if letter == 0 { return false }
-    let id = app.find.desk.send(.Jump { letter: letter.to_u8() })
-    app.find.waiting = .Some(waiting(app, id))
-    app.find.letters.all = []
+    let id = app.find.desk.send(.Jump { letter: letter.to_u8() }, app.win.number)
+    app.win.find.waiting = .Some(waiting(app, id))
+    app.win.find.letters.all = []
     arm(mut app, .BookmarkGo)
-    app.find.jumping = true
+    app.win.find.jumping = true
     true
 }
 
@@ -166,18 +173,20 @@ priv fn no_letters(code: i32) -> str needs { strata.sys.Sys } { strata.words.t1(
 /// Does what the replies of the errands say. True if there were any.
 fn take_replies(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
     let any = false
-    for (id, r) in move app.find.desk.take() {
+    for (id, window, r) in move app.find.desk.take() {
         if r is .Volumes { roots } { if id == app.find.volumes { app.find.history.volumes(roots.clone()) }; continue }
+        app.turn_to(mut ui, window)
+        if app.win.number != window || app.win.tabs.is_empty() { continue }
         any = true
         match move r {
             .Letters { all } => {
-                let armed = if app.find.armed is .Some(a) { a.chord == .BookmarkGo } else { false }
-                if app.find.letters.reading != id || !armed || app.find.jumping { continue }
+                let armed = if app.win.find.armed is .Some(a) { a.chord == .BookmarkGo } else { false }
+                if app.win.find.letters.reading != id || !armed || app.win.find.jumping { continue }
                 match move all {
                     .Ok(l) => {
                         let list: Vec<(str, strata.fs.Location)> = []
                         for (letter, at) in l { list.push((sign(letter), strata.fs.Location.local(at))) }
-                        app.find.letters.all = list
+                        app.win.find.letters.all = list
                         arm(mut app, .BookmarkGo)
                     },
                     .Err(code) => { let _ = disarm(mut app); flash(mut app, no_letters(code)) },
@@ -188,7 +197,7 @@ fn take_replies(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { 
                 .Some(why) => strata.words.t1("Could not access bookmarks: %{error}", "error", strata.words.detail(why)),
             }),
             .Jump { letter, to } => {
-                if !app.find.jumping { continue }
+                if !app.win.find.jumping { continue }
                 let _ = disarm(mut app)
                 if !is_wanted(app, id) { continue }
                 match move to {

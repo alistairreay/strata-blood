@@ -11,24 +11,24 @@ priv fn limits(app: strata.view.App) -> strata.fs.search.Limits {
 }
 
 fn ask_palette(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
-    app.find.palette.ask()
-    if app.find.palette.what == What.Folders {
+    app.win.find.palette.ask()
+    if app.win.find.palette.what == What.Folders {
         // Those that were visited are known at once.
-        let found = app.find.history.best(app.find.palette.text, open_here(app), seconds())
-        if app.find.palette.hear(listing_of(found), true, .None) is .Top { ui.scroll_to(palette_id().with("list"), 0.0, 0.0) }
+        let found = app.find.history.best(app.win.find.palette.text, open_here(app), seconds())
+        if app.win.find.palette.hear(listing_of(found), true, .None) is .Top { ui.scroll_to(palette_id().with("list"), 0.0, 0.0) }
         return
     }
-    if app.find.palette.question == 0 {
+    if app.win.find.palette.question == 0 {
         let roots: Vec<Vec<u8>> = []
-        for r in app.find.palette.roots { roots.push(r.text.clone()) }
+        for r in app.win.find.palette.roots { roots.push(r.text.clone()) }
         let scope = strata.fs.search.Scope {
             roots, hidden: app.win.tabs[app.win.at].b.options.show_hidden, limits: limits(app),
             exclusions: strata.fs.search.Exclusions.new(app.saved.now.search_exclusions, app.home.text),
         }
-        app.find.palette.question = app.find.search.open(scope, .Fuzzy)
+        app.win.find.palette.question = open_question(mut app, scope, .Fuzzy)
     }
-    let text = app.find.palette.text.clone()
-    app.find.search.ask(app.find.palette.question, text)
+    let text = app.win.find.palette.text.clone()
+    app.find.search.ask(app.win.find.palette.question, text)
 }
 
 /// The 10xer mode has a search for what is below, and its filter is for the folder alone.
@@ -46,39 +46,74 @@ priv fn ask_filter(mut app: strata.view.App, n: u64) needs { strata.sys.Sys, std
         app.win.tabs[n].filter.hidden = hidden
         let scope = strata.fs.search.Scope { roots: [app.win.tabs[n].filter.folder.text.clone()], hidden, deep, limits: limits(app) }
         let ranking: strata.fs.search.Ranking = if app.win.tabs[n].filter.quiet { .Paths { visits: app.find.history.within(app.win.tabs[n].filter.folder.text, seconds()) } } else { .Filter }
-        app.win.tabs[n].filter.question = app.find.search.open(scope, ranking)
+        app.win.tabs[n].filter.question = open_question(mut app, scope, ranking)
     }
     let text = app.win.tabs[n].filter.text.clone()
     app.find.search.ask(app.win.tabs[n].filter.question, text)
 }
 
+fn open_question(mut app: strata.view.App, move scope: strata.fs.search.Scope, move ranking: strata.fs.search.Ranking) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    let id = app.find.search.open(scope, ranking)
+    app.find.open.push(id)
+    id
+}
 /// No answer is wanted any more.
-fn drop_question(mut app: strata.view.App, id: u64) needs { strata.sys.Sys } { if id != 0 { app.find.search.drop(id) } }
+fn drop_question(mut app: strata.view.App, id: u64) needs { strata.sys.Sys } {
+    if id == 0 { return }
+    app.find.search.drop(id)
+    app.find.open.retain { x => x != id }
+}
+/// Whether something in the window waits for answers to it.
+priv fn asks(w: strata.view.Window, id: u64) -> bool {
+    if w.find.palette.question == id || w.tabs.any(|t| t.filter.question == id) { return true }
+    if w.find.prompt is .Some(p) { p.question == id } else { false }
+}
+/// Ends the searches of tabs and windows that were closed.
+fn end_lost(mut app: strata.view.App) needs { strata.sys.Sys } {
+    for id in app.find.open.clone() { if !asks(app.win, id) && !app.others.any(|w| asks(w, id)) { drop_question(mut app, id) } }
+}
+/// Turns to the window that asked. False when it is closed, or doesn't want to know any more.
+priv fn turn_to_asker(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64) -> bool {
+    if asks(app.win, id) { return true }
+    let number: u32 = 0
+    for w in app.others { if asks(w, id) { number = w.number } }
+    if number != 0 { app.turn_to(mut ui, number) }
+    number != 0
+}
 
-/// Asks what is due and hands out the answers. True if something that is shown is another now.
-fn take_answers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, std.sys.Threads } {
+/// Asks what is due in this window. True if it asked.
+fn ask_due(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let any = false
     for n in 0..app.win.tabs.len() {
         // Hidden files are shown now, or not any more, or folders below count.
         let anew = app.win.tabs[n].filter.question != 0 && app.win.tabs[n].filter.ask_at == std.i64.MAX
             && (app.win.tabs[n].filter.hidden != app.win.tabs[n].b.options.show_hidden || app.win.tabs[n].filter.deep != goes_deep(app, app.win.tabs[n].filter))
-        if anew || app.win.tabs[n].filter.ask_at <= now { ask_filter(mut app, n) }
+        if anew || app.win.tabs[n].filter.ask_at <= now { ask_filter(mut app, n); any = true }
     }
-    if app.find.prompt is .Some(p) { if p.ask_at <= now { ask_folders(mut app) } }
+    let folders = if app.win.find.prompt is .Some(p) { p.ask_at <= now } else { false }
+    if folders { ask_folders(mut app); any = true }
+    any
+}
+
+/// Hands out the answers. True if something that is shown is another now.
+fn take_answers(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, strata.remote.Glib, std.sys.Threads } {
     let changed = false
     for f in move app.find.search.take() {
         let strata.fs.search.Found { id, query, list, building, cover, .. } = move f
+        if !turn_to_asker(mut ui, mut app, id) { continue }
         let partial: Option<str> = if cover.is_partial() { .Some(cover.message()) } else { .None }
-        if id == app.find.palette.question {
-            if app.find.palette.text.trim() != query { continue }
+        if id == app.win.find.palette.question {
+            if app.win.find.palette.text.trim() != query { continue }
             changed = true
-            match app.find.palette.hear(list, !building, partial) {
+            match app.win.find.palette.hear(list, !building, partial) {
                 .Stay => {},
                 .Top => ui.scroll_to(palette_id().with("list"), 0.0, 0.0),
-                .Row => ui.reveal_row(palette_id().with("list"), app.find.palette.at, ui.look.row_palette),
+                .Row => ui.reveal_row(palette_id().with("list"), app.win.find.palette.at, ui.look.row_palette),
             }
             continue
         }
-        if app.find.prompt is .Some(p) { if p.question == id { found_folders(mut ui, mut app, query, list, building); changed = true; continue } }
+        let folders = if app.win.find.prompt is .Some(p) { p.question == id } else { false }
+        if folders { found_folders(mut ui, mut app, query, list, building); changed = true; continue }
         for n in 0..app.win.tabs.len() {
             if app.win.tabs[n].filter.question != id { continue }
             let f = std.mem.replace(mut app.win.tabs[n].filter, Filter {})
@@ -96,15 +131,17 @@ fn take_answers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> boo
 pub fn changed(mut app: strata.view.App, folder: strata.fs.Location) needs { strata.sys.Sys } { app.find.search.changed(folder.text) }
 
 /// The same, for what a tab hears of the disk.
-pub fn heard(mut app: strata.view.App, e: strata.fs.Event) needs { strata.sys.Sys, std.sys.Threads } {
-    if e is .Pinned { id, pins, trouble, .. } { pinned(mut app, id, pins, trouble); return }
+pub fn heard(mut app: strata.view.App, e: strata.fs.Event) needs { strata.sys.Sys } {
+    if e is .Pinned { id, pins, trouble, .. } { if waits_for_pins(app.win, id) || app.others.any(|w| waits_for_pins(w, id)) { app.find.pins.push((id, pins.clone(), trouble.clone())) }; return }
     if e is .Mounted { app.find.mounts_changed = true; return }
     let .Changed { id, .. } = e else { return }
-    for n in 0..app.win.tabs.len() {
-        let at: strata.fs.Location = if app.win.tabs[n].b.column_of(id) is .Some(c) { c.list.folder.clone() } else { continue }
-        changed(mut app, at)
-        return
-    }
+    let at = folder_of(app.win, id)
+    for w in app.others { if at is .None { at = folder_of(w, id) } }
+    if at is .Some(at) { changed(mut app, at) }
+}
+priv fn folder_of(w: strata.view.Window, id: u64) -> Option<strata.fs.Location> {
+    for t in w.tabs { if t.b.column_of(id) is .Some(c) { return .Some(c.list.folder.clone()) } }
+    .None
 }
 
 /// What happened in the browser of the tab at `n`, before `act` hears of it.

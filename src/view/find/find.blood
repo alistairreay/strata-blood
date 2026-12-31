@@ -6,17 +6,30 @@
 /// they are the entries of its column, so everything that works on a column works on them.
 namespace strata.view.find
 
+/// What all windows share.
 pub linear struct State {
     /// The version of the settings that the keys are from.
     priv version: u64 = std.u64.MAX,
     search: strata.fs.search.Search,
+    /// The questions that `search` has.
+    open: Vec<u64> = [],
     history: strata.fs.History,
     /// The errand that looks for encrypted volumes, and whether one is to be sent.
     volumes: u64 = 0,
     mounts_changed: bool = true,
+    desk: Desk,
+    /// The file with the pins was written, or not; until the window that asked for it hears of it.
+    pins: Vec<(u64, Vec<strata.fs.Pin>, Option<strata.fs.SaveError>)> = [],
+    /// How many prompts there have been.
+    prompts: u64 = 0,
+    /// What a prompt has made; its name isn't asked for again.
+    made: Option<strata.fs.Location> = .None,
+}
+
+/// What belongs to one window: `app.win.find`.
+pub struct Here {
     palette: Palette = Palette.new(),
     shortcuts: Shortcuts = Shortcuts {},
-    desk: Desk,
     /// The sequence of keys that was begun.
     armed: Option<Armed> = .None,
     /// Its mark in the footer, which the panel stands on.
@@ -29,14 +42,11 @@ pub linear struct State {
     /// What the footer says for a moment, and until when; 0 when it wasn't shown yet.
     flash: str = "",
     flash_until: i64 = 0,
-    /// The prompt of the 10xer mode in the footer, and how many there have been.
+    /// The prompt of the 10xer mode in the footer.
     prompt: Option<Prompt> = .None,
-    prompts: u64 = 0,
     lookup: Lookup = Lookup {},
     /// The filter to go back to when a search ends.
     saved: Option<str> = .None,
-    /// What a prompt has made; its name isn't asked for again.
-    made: Option<strata.fs.Location> = .None,
 }
 
 pub fn State.new(activity: strata.fs.Activity) -> State needs { strata.sys.Sys, std.sys.Threads } {
@@ -71,10 +81,10 @@ pub fn Marks.hits(m: Marks, name: str) -> Vec<(u64, u64)> { [] }
 pub fn pills(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box, right: bool) needs { strata.ui.Kit } {
     if right {
         if app.keys.map == strata.desktop.keys.Map.Tenxer { let _ = pill(mut ui, mut b, "10X") }
-        if app.find.armed is .Some(a) { app.find.mark = pill(mut ui, mut b, a.mark) }
+        if app.win.find.armed is .Some(a) { app.win.find.mark = pill(mut ui, mut b, a.mark) }
         return
     }
-    if app.find.flash != "" { said(mut ui, mut b, "flash", app.find.flash) }
+    if app.win.find.flash != "" { said(mut ui, mut b, "flash", app.win.find.flash) }
 }
 priv fn said(mut ui: strata.ui.Ui, mut b: strata.ui.Box, name: str, text: str) needs { strata.ui.Kit } {
     let st = ui.look.small.in_color(ui.look.text_base)
@@ -83,10 +93,10 @@ priv fn said(mut ui: strata.ui.Ui, mut b: strata.ui.Box, name: str, text: str) n
     ui.say(strata.ui.id("foot").with(name), .Label, text, at)
 }
 /// Whether the sidebar shows which key goes where: after `g`.
-pub fn shows_places(app: strata.view.App) -> bool { if app.find.armed is .Some(a) { a.chord == .Go || a.chord == .PreviewTop } else { false } }
+pub fn shows_places(app: strata.view.App) -> bool { if app.win.find.armed is .Some(a) { a.chord == .Go || a.chord == .PreviewTop } else { false } }
 
 /// A line in the footer for two seconds, as the 10xer mode says things.
-pub fn flash(mut app: strata.view.App, move text: str) { app.find.flash = text; app.find.flash_until = 0 }
+pub fn flash(mut app: strata.view.App, move text: str) { app.win.find.flash = text; app.win.find.flash_until = 0 }
 priv const FLASH: i64 = 2000
 
 // ---- as every part
@@ -112,24 +122,40 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
 /// Descriptors that the loop waits for, and when this part wants to be called at the latest.
 pub fn fds(app: strata.view.App) -> Vec<i32> { let out = app.find.search.fds(); out.append_move(app.find.history.fds()); out.push(app.find.desk.ready); out }
 pub fn due(app: strata.view.App) -> i64 {
-    let at = std.num.min(app.find.history.due(), if app.find.flash != "" { app.find.flash_until } else { std.i64.MAX })
-    for t in app.win.tabs { at = std.num.min(at, t.filter.ask_at) }
-    if app.find.prompt is .Some(p) { at = std.num.min(at, p.ask_at) }
+    let at = std.num.min(app.find.history.due(), due_in(app.win))
+    for w in app.others { at = std.num.min(at, due_in(w)) }
     at
 }
+priv fn due_in(w: strata.view.Window) -> i64 {
+    let at = if w.find.flash != "" { w.find.flash_until } else { std.i64.MAX }
+    for t in w.tabs { at = std.num.min(at, t.filter.ask_at) }
+    if w.find.prompt is .Some(p) { at = std.num.min(at, p.ask_at) }
+    at
+}
+
 /// Takes what has come in the background. Answers whether anything that is shown changed.
 pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.ops.Calls, strata.remote.Glib, std.sys.Threads } {
+    let here = app.win.number
     read_keys(mut app)
-    if app.find.mounts_changed { app.find.mounts_changed = false; app.find.volumes = app.find.desk.send(.Volumes { home: app.home.text.clone() }) }
-    note_visits(mut app)
+    if app.find.mounts_changed { app.find.mounts_changed = false; app.find.volumes = app.find.desk.send(.Volumes { home: app.home.text.clone() }, 0) }
     app.find.history.take(now)
-    let changed = take_answers(mut ui, mut app, now)
+    let changed = false
+    for number in app.windows() { app.turn_to(mut ui, number); if ask_due(mut app, now) { changed = true } }
+    if take_answers(mut ui, mut app) { changed = true }
     if take_replies(mut ui, mut app) { changed = true }
-    if app.find.flash != "" && app.find.flash_until == 0 { app.find.flash_until = now + FLASH; changed = true }
-    else if app.find.flash != "" && app.find.flash_until <= now { app.find.flash = ""; changed = true }
-    follow(mut ui, mut app)
-    descend(mut ui, mut app)
+    if hear_pins(mut ui, mut app) { changed = true }
+    for number in app.windows() {
+        app.turn_to(mut ui, number)
+        if app.win.tabs.is_empty() { continue }
+        note_visits(mut app)
+        if app.win.find.flash != "" && app.win.find.flash_until == 0 { app.win.find.flash_until = now + FLASH; changed = true }
+        else if app.win.find.flash != "" && app.win.find.flash_until <= now { app.win.find.flash = ""; changed = true }
+        follow(mut ui, mut app)
+        descend(mut ui, mut app)
+    }
+    app.turn_to(mut ui, here)
     forget_made(mut app)
+    end_lost(mut app)
     app.find.desk.start()
     changed
 }
