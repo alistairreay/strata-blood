@@ -19,9 +19,15 @@ pub fn kernel() -> u64 needs { Files } {
     parts[0] * 1_000_000 + parts[1] * 1000 + parts[2]
 }
 
+/// What becomes of a file's holes. Some releases of ZFS say that there are holes where data is not yet
+/// on the disk, also through NFS and below an overlay, so elsewhere than on the disks known to tell the
+/// truth a hole is read and left out only where it holds nothing but zeros.
+@derive(Copy, Eq)
+pub enum Holes { Filled, Read, Believed }
+
 /// Which way the data of one file goes.
 @derive(Copy)
-pub struct Route { pub share: bool = false, pub range: u64 = 0, pub holes: bool = false }
+pub struct Route { pub share: bool = false, pub range: u64 = 0, pub holes: Holes = Holes.Filled }
 
 priv fn Mount.server(m: Mount) -> Family { if m.family == .Nfs4 { .Nfs } else { m.family } }
 /// Before these versions `copy_file_range` through these file systems could leave a file wrong.
@@ -44,7 +50,8 @@ pub fn Route.of(source: Stat, from: Mount, to: Mount, to_device: u64, kernel: u6
     Route {
         share: to.reflink != .No && (net != .Smb || range_fixed(net, kernel)),
         range: if ranged && to.copy_range != .No { if net == .Nfs { 2 << 20 } else { 64 << 20 } } else { 0 },
-        holes: sparse && stores && reports,
+        // Between two folders of one server its own copying is worth more.
+        holes: if !sparse || !stores { .Filled } else if reports { .Believed } else if remote && ranged { .Filled } else { .Read },
     }
 }
 
@@ -117,7 +124,8 @@ pub fn copy_data(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Moun
     let p = Pace { fd: to, paced: m.slow, counted }
     if digest {
         let h = std.hash.Xxh64.new(0)
-        let end = read_write(mut w, from, to, 0, size, false, mut p, mut h, true)?
+        let end = read_write(mut w, from, to, 0, size, false, r.holes != .Filled, mut p, mut h, true)?
+        if r.holes != .Filled { must(Files.set_size(to, end))? }
         p.finish()?
         return Pass { end: .Some(end), digest: .Some(h.finish()) }
     }
@@ -134,11 +142,11 @@ pub fn copy_data(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Moun
 
 priv fn copy_contents(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Mount, mut p: Pace) -> Option<u64> needs { Files, Job } fails { Fault } {
     let h = std.hash.Xxh64.new(0)
-    if r.holes {
+    if r.holes != .Filled {
         let dense = copy_islands(mut w, from, to, size, r, m, mut p)?
         if dense is .Some(at) { return .Some(copy_span(mut w, from, to, at, size, false, r, m, mut p)?) }
         // What was added while it was copied.
-        let _ = read_write(mut w, from, to, size, size, false, mut p, mut h, false)?
+        let _ = read_write(mut w, from, to, size, size, false, false, mut p, mut h, false)?
         return .None
     }
     .Some(copy_span(mut w, from, to, 0, size, false, r, m, mut p)?)
@@ -161,7 +169,10 @@ priv fn copy_islands(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: 
         let data = match next_change(from, at, size, false)? { .Some(n) => n, .None => return .Some(at) }
         let hole = if data < size { match next_change(from, data, size, true)? { .Some(n) => n, .None => return .Some(at) } } else { size }
         if data == 0 && hole == size { return .Some(0) }
-        p.tell(data - at)
+        if r.holes == .Believed { p.tell(data - at) } else if data > at {
+            let h = std.hash.Xxh64.new(0)
+            let _ = read_write(mut w, from, to, at, data, true, true, mut p, mut h, false)?
+        }
         if data < hole { let _ = copy_span(mut w, from, to, data, hole, true, r, m, mut p)? }
         at = hole
     }
@@ -180,7 +191,7 @@ priv fn copy_span(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exact
         if exact && at >= end { return at }
     }
     let h = std.hash.Xxh64.new(0)
-    read_write(mut w, from, to, at, end, exact, mut p, mut h, false)?
+    read_write(mut w, from, to, at, end, exact, false, mut p, mut h, false)?
 }
 
 priv fn copy_ranges(mut w: Worker, from: i32, to: i32, start: u64, end: u64, largest: u64, mut p: Pace) -> (u64, bool) needs { Files, Job } fails { Fault } {
@@ -212,7 +223,8 @@ priv fn copy_ranges(mut w: Worker, from: i32, to: i32, start: u64, end: u64, lar
 
 pub const BLOCK: u64 = 256 << 10
 
-priv fn read_write(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exact: bool, mut p: Pace, mut h: std.hash.Xxh64, digest: bool) -> u64 needs { Files, Job } fails { Fault } {
+/// With `thin`, zeros are left out: the file must have none of this yet, and be given its size at the end.
+priv fn read_write(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exact: bool, thin: bool, mut p: Pace, mut h: std.hash.Xxh64, digest: bool) -> u64 needs { Files, Job } fails { Fault } {
     let at = start
     let wanted = std.num.min(std.num.max(if end > at { end - at } else { 0 }, 16 << 10), BLOCK)
     if w.buf.len() < wanted { w.buf = Vec.zeroed_u8(wanted) }
@@ -224,13 +236,34 @@ priv fn read_write(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exac
         let n = Files.read_at(from, mut w.buf[..limit], at) catch { Fault.Io(INTR) => continue, e => fail e }
         if n == 0 { return at }
         if digest { h.update(w.buf[..n]) }
-        write_all(to, w.buf[..n], at)?
-        p.wrote(at, n)?
+        if thin && !write_thin(to, w.buf[..n], at)? { p.tell(n) } else {
+            if !thin { write_all(to, w.buf[..n], at)? }
+            p.wrote(at, n)?
+        }
         at += n
         // The size said that this is all, and a short read that it still is.
         if !exact && n < limit && at >= end { return at }
     }
     at
+}
+priv const PIECE: u64 = 4096
+priv fn empty(d: [u8]) -> bool { d[0] == 0 && d[..d.len() - 1].eq(d[1..]) }
+/// Writes what is not zeros. Answers whether that was anything.
+priv fn write_thin(fd: i32, d: [u8], at: u64) -> bool needs { Files } fails { Fault } {
+    let any = false
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        // The pieces lie where the file system's blocks do.
+        let next = std.num.min(i + PIECE - (at + i) % PIECE, d.len())
+        if empty(d[i..next]) {
+            if from < i { write_all(fd, d[from..i], at + from)?; any = true }
+            from = next
+        }
+        i = next
+    }
+    if from < d.len() { write_all(fd, d[from..], at + from)?; any = true }
+    any
 }
 pub fn write_all(fd: i32, d: [u8], start: u64) needs { Files } fails { Fault } {
     let done: u64 = 0

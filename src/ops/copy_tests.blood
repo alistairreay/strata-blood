@@ -221,8 +221,12 @@ test "names of one file, of a sparse one, attributes, times and permissions are 
         let first = Files.stat(b.fd, "to/dir/first", false)?
         assert first.links == 3 && b.read("to/dir/sub/second") == "shared" && b.read("to/dir/third") == "shared"
         assert Files.stat(b.fd, "to/dir/sub/second", false)?.inode == first.inode
+        let was = Files.stat(b.fd, "from/dir/sparse", false)?
         let x = Files.stat(b.fd, "to/dir/sparse", false)?
-        assert x.size == (40 << 20) + 3 && x.blocks * 512 < 1 << 20 && x.mode & 0o7777 == 0o751 && (!root || (x.uid == 1234 && x.gid == 4321))
+        assert x.size == (40 << 20) + 3
+        assert x.blocks <= was.blocks + 256
+        assert x.mode & 0o7777 == 0o751
+        if root { assert x.uid == 1234; assert x.gid == 4321 }
         assert x.mtime == Time { sec: 2000, nsec: 7 } && x.atime == Time { sec: 1000, nsec: 5 }
         let l = Files.stat(b.fd, "to/dir/locked", false)?
         assert l.mode & 0o7777 == 0o500 && l.mtime == Time { sec: 4000 }
@@ -231,6 +235,46 @@ test "names of one file, of a sparse one, attributes, times and permissions are 
         let fd = Files.open(b.fd, "to/dir/sparse", RDONLY, 0, 0)?
         if (try Files.xattr(fd, b"user.note")) is .Ok(v) { assert shown(v) == "kept" }
         let _ = Files.close(fd)
+        b.drop()
+    } }
+}
+
+test "holes stay holes on every file system, and data that is said to be one is copied" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        b.folder("from")
+        // Data at the start, in the middle of a block, across the end of one, and at the end, with
+        // zeros that were written between.
+        let fd = Files.open(b.fd, "from/sparse", WRONLY | CREAT, 0o644, 0)?
+        for at in [0u64, 700_001, (3 << 20) - 2, (9 << 20) + 4096] { write_all(fd, b"data", at)? }
+        write_all(fd, Vec.zeroed_u8(300_000), 5 << 20)?
+        must(Files.set_size(fd, 12 << 20))?
+        let had = Files.stat_fd(fd)?
+        // Long enough ago to be believed, or now, which has it digested.
+        let n: u64 = 0
+        for kind in ["", "overlay", "zfs", "bcachefs", "nfs4", "fuse.rclone"] {
+            for old in [true, false] {
+                for lies in [false, true] {
+                    // Nothing helps where the file system itself is one that is believed.
+                    if lies && kind == "" { continue }
+                    must(Files.set_times(fd, Time { sec: 1000 }, if old { Time { sec: 2000 } } else { Files.now() }))?
+                    w.reset(Trouble { kind: kind.clone(), hides_data: lies, copies: XDEV })
+                    b.folder("to$n")
+                    let (r, _) = copied(b, "from", "to$n", ["sparse"], Options { moving: true })?
+                    let is = Files.stat(b.fd, "to$n/sparse", false)?
+                    // A network's own copying is worth more to it than the holes.
+                    let full = kind == "nfs4" || kind == "fuse.rclone"
+                    if r != "ok" || is.size != had.size || (!full && is.blocks > had.blocks) { let _ = dbg("$kind old=$old lies=$lies: $r ${is.size} bytes in ${is.blocks} blocks, not ${had.blocks}") }
+                    assert r == "ok"
+                    assert b.read("to$n/sparse") == b.read("from/sparse")
+                    assert full || is.blocks <= had.blocks
+                    n += 1
+                }
+            }
+        }
+        let_go(fd)
         b.drop()
     } }
 }
