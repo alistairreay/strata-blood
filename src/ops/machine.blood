@@ -2,8 +2,9 @@
 /// numbers in halves, and other structures. `tools/ops-check armv7` runs this for ARM.
 namespace strata.ops
 
-/// Where a file of 4.6 GB has something, and it is nowhere near what 32 bits can say.
-priv const ISLANDS: [u64; 4] = [100, (2 << 30) + 1, (4 << 30) - 150_000, 4_600_000_000]
+/// Where a file of 4.6 GB has something, which is nowhere near what 32 bits can say, and a small one.
+priv const FAR: [u64; 4] = [100, (2 << 30) + 1, (4 << 30) - 150_000, 4_600_000_000]
+priv const NEAR: [u64; 4] = [100, 700_001, 1_500_000, 2_500_000]
 priv const ISLAND: u64 = 300 << 10
 
 @overflow(wrap)
@@ -14,25 +15,25 @@ priv fn island(at: u64) -> Vec<u8> {
     d
 }
 /// Writes it, in pieces that end anywhere.
-priv fn plant_big(b: Bench, name: str) needs { Files } fails { Fault } {
+priv fn plant_big(b: Bench, name: str, islands: [u64; 4]) needs { Files } fails { Fault } {
     let fd = Files.open(b.fd, name, RDWR | CREAT | EXCL, 0o640, 0)?
     defer let_go(fd)
-    for at in ISLANDS { write_all(fd, island(at), at)? }
-    must(Files.set_size(fd, ISLANDS[3] + ISLAND + 70_000))?
+    for at in islands { write_all(fd, island(at), at)? }
+    must(Files.set_size(fd, islands[3] + ISLAND + 70_000))?
     must(Files.set_times(fd, Time { sec: 1_000_000_007, nsec: 123_456_789 }, Time { sec: 1_700_000_001, nsec: 987_654_321 }))?
 }
 /// What is wrong with a copy, or nothing.
-priv fn big_wrong(b: Bench, name: str) -> str needs { Files } { look_at_big(b, name) catch { f => "can't be read: ${fault_word(f)}" } }
-priv fn look_at_big(b: Bench, name: str) -> str needs { Files } fails { Fault } {
+priv fn big_wrong(b: Bench, name: str, islands: [u64; 4]) -> str needs { Files } { look_at_big(b, name, islands) catch { f => "can't be read: ${fault_word(f)}" } }
+priv fn look_at_big(b: Bench, name: str, islands: [u64; 4]) -> str needs { Files } fails { Fault } {
     let fd = Files.open(b.fd, name, RDONLY, 0, 0)?
     defer let_go(fd)
     let s = Files.stat_fd(fd)?
-    if s.size != ISLANDS[3] + ISLAND + 70_000 { return "is ${s.size} bytes long" }
-    if s.blocks * 512 > 8 << 20 { return "takes ${s.blocks * 512} bytes on the disk" }
+    if s.size != islands[3] + ISLAND + 70_000 { return "is ${s.size} bytes long" }
+    if s.blocks * 512 > 2 << 20 { return "takes ${s.blocks * 512} bytes on the disk" }
     if s.mode & 0o7777 != 0o640 { return "has other permissions" }
     if s.mtime != (Time { sec: 1_700_000_001, nsec: 987_654_321 }) { return "has the time ${s.mtime.sec}.${s.mtime.nsec}" }
     let buf: Vec<u8> = Vec.zeroed_u8(1000)
-    for at in ISLANDS {
+    for at in islands {
         for from in [at, at + 131_071, at + ISLAND - 1000] {
             let n = Files.read_at(fd, mut buf.view_of_mut(), from)?
             if n != 1000 { return "gives $n bytes at $from" }
@@ -63,17 +64,18 @@ priv fn count_in(b: Bench, name: str) -> u64 needs { Files } { (at(b.fd, name).n
 
 /// Answers how much is wrong. `now` is the time by another clock, `other` a folder on another disk, if there is one.
 /// The files stay in `place`, for others to compare.
-pub fn check_machine(w: World, place: str, other: str, now: i64) -> u64 needs { Files, Job, strata.sys.Sys, std.tasks.Tasks } fails { Fault } {
+pub fn check_machine(w: World, place: str, other: str, now: i64, big: bool = true) -> u64 needs { Files, Job, strata.sys.Sys, std.tasks.Tasks } fails { Fault } {
     let f = Findings { }
+    let islands = if big { FAR } else { NEAR }
     let b = Bench { path: raw(place), fd: open_folder(raw(place))? }
     defer let_go(b.fd)
     f.note("the clock", yes((Files.now().sec - now).abs() < 100, "it says ${Files.now().sec}"))
     b.folder("from")
     b.folder("to")
-    plant_big(b, "from/big")?
-    f.note("written at 100, 2 GB + 1, across 4 GB, at 4.6 GB", big_wrong(b, "from/big"))
+    plant_big(b, "from/big", islands)?
+    f.note(if big { "written at 100, 2 GB + 1, across 4 GB, at 4.6 GB" } else { "written" }, big_wrong(b, "from/big", islands))
     let fd = Files.open(b.fd, "from/big", RDWR, 0, 0)?
-    f.note("written back", yes(Files.write_back(fd, ISLANDS[3], ISLAND, true) == 0, "refused"))
+    f.note("written back", yes(Files.write_back(fd, islands[3], ISLAND, true) == 0, "refused"))
     f.note("a range that is none", yes(Files.write_back(fd, 1 << 63, 1, true) == INVAL, "not refused"))
     let room = Files.room(fd)?
     f.note("the disk's room", yes(room.total > 1 << 20 && room.free <= room.total && room.total < 1 << 50 && room.name_max == 255, "${room.free} of ${room.total}, names ${room.name_max}"))
@@ -93,7 +95,7 @@ pub fn check_machine(w: World, place: str, other: str, now: i64) -> u64 needs { 
         w.fails(rule.clone())
         let r = run(b, ["from/big"], .Copy, .KeepBoth)
         let saved = if r.made.len() == 1 { shown(r.made[0][b.path.len() + 1..]) } else { "to/big" }
-        f.note("copied, $name", if r.why != "" { r.why } else { big_wrong(b, saved) })
+        f.note("copied, $name", if r.why != "" { r.why } else { big_wrong(b, saved, islands) })
     }
     // Cut off, and once more.
     for n in [3i64, 6, 9] {
@@ -105,7 +107,7 @@ pub fn check_machine(w: World, place: str, other: str, now: i64) -> u64 needs { 
         f.note("cancelled at $n", yes(r.cancelled && count_in(b, "cut$n") == 0, if r.cancelled { "${count_in(b, "cut$n")} items stay" } else { "it was done before" }))
         w.reset(Trouble { })
         let r = run(b, ["from/big"], .Copy, .Ask, "cut$n")
-        f.note("and copied again", if r.why != "" { r.why } else { big_wrong(b, "cut$n/big") })
+        f.note("and copied again", if r.why != "" { r.why } else { big_wrong(b, "cut$n/big", islands) })
     }
     // To another disk and back: read again before the source is deleted.
     w.reset(Trouble { })
@@ -113,9 +115,9 @@ pub fn check_machine(w: World, place: str, other: str, now: i64) -> u64 needs { 
         let far = Bench.within(other)
         defer far.drop()
         let r = paste(Paste { items: [b.at("cut3/big")], to: far.path.clone(), how: .Move, choice: .Ask }, bin_of(b))
-        f.note("moved to another disk", if r.why != "" { r.why } else if count_in(b, "cut3") > 0 { "it is still there" } else { big_wrong(far, "big") })
+        f.note("moved to another disk", if r.why != "" { r.why } else if count_in(b, "cut3") > 0 { "it is still there" } else { big_wrong(far, "big", islands) })
         let back = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
-        f.note("and back", if back.why != "" { back.why } else if count_in(far, ".") > 0 { "it is still there" } else { big_wrong(b, "cut3/big") })
+        f.note("and back", if back.why != "" { back.why } else if count_in(far, ".") > 0 { "it is still there" } else { big_wrong(b, "cut3/big", islands) })
     }
 
     // Small things.

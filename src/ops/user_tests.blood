@@ -1,0 +1,173 @@
+/// What root never meets: folders that their owner can't write to, files that can't be read. Run
+/// `tools/test-as-user src/ops/user_tests.blood`; as root they show that nothing is lost either.
+namespace strata.ops
+
+priv fn barred(b: Bench, name: str, mode: u32) needs { Files } {
+    let fd = Files.open(b.fd, name, RDONLY, 0, 0) catch { _ => -1 }
+    assert fd >= 0
+    assert Files.chmod(fd, mode) == 0
+    let_go(fd)
+}
+priv fn mode_of(b: Bench, name: str) -> u32 needs { Files } { (Files.stat(b.fd, name, false) catch { _ => return 0 }).mode }
+priv fn note(b: Bench, name: str, value: str) needs { Files } {
+    let fd = Files.open(b.fd, name, RDONLY, 0, 0) catch { _ => -1 }
+    let _ = Files.set_xattr(fd, "user.note", value)
+    let_go(fd)
+}
+priv fn noted(b: Bench, name: str) -> str needs { Files } {
+    let fd = Files.open(b.fd, name, RDONLY, 0, 0) catch { _ => return "(refused)" }
+    defer let_go(fd)
+    shown(Files.xattr(fd, "user.note") catch { f => return fault_word(f) })
+}
+/// A module cache looks like this: all of it is read-only.
+priv fn plant_barred(b: Bench) needs { Files } {
+    b.folder("home")
+    b.folder("from")
+    b.folder("to")
+    b.folder("from/mod")
+    b.write("from/mod/a", "alpha")
+    note(b, "from/mod/a", "kept")
+    b.folder("from/mod/in")
+    b.write("from/mod/in/c", "gamma")
+    note(b, "from/mod/in", "folder")
+    barred(b, "from/mod/a", 0o444)
+    barred(b, "from/mod/in", 0o555)
+    barred(b, "from/mod", 0o555)
+}
+priv const WHOLE: str = "a=alpha in/(c=gamma)"
+/// Whether `name` is the folder that was planted, with all that belongs to it.
+priv fn all_kept(b: Bench, name: str) -> bool needs { Files } {
+    let ok = b.tree(name) == WHOLE && mode_of(b, name) == 0o555 && mode_of(b, "$name/a") == 0o444 && mode_of(b, "$name/in") == 0o555 && noted(b, "$name/a") == "kept" && noted(b, "$name/in") == "folder"
+    if !ok { let _ = dbg("$name: ${b.tree(name)} ${mode_of(b, name)} ${mode_of(b, "$name/a")} ${mode_of(b, "$name/in")} ${noted(b, "$name/a")} ${noted(b, "$name/in")}") }
+    ok
+}
+
+test "read-only folders are copied, moved, thrown away and brought back whole" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_barred(b)
+        let r = run(b, ["from/mod"], .Copy)
+        assert report_text(b, r) == "done1 failed0 left0"
+        assert all_kept(b, "to/mod") && all_kept(b, "from/mod")
+        // Undone, and done again.
+        let u = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
+        assert u.why == ""
+        assert b.tree("to") == ""
+        let again = match move u.undo { .Some(x) => revert(x, bin_of(b), true), .None => Report { why: "no redo" } }
+        assert again.why == ""
+        assert all_kept(b, "to/mod")
+        // Moved over the copy, which goes to the trash. Only root may move a folder that can't be
+        // written to into another one, so for others it is copied and stays, and they are told.
+        let r = run(b, ["from/mod"], .Move, .Replace)
+        let stays = b.tree("from") != ""
+        assert report_text(b, r) == if stays { "done1 failed0 left0 kept from/mod/a kept from/mod/in/c" } else { "done1 failed0 left0" }
+        assert strata.sys.Sys.getuid() != 0 || !stays
+        assert all_kept(b, "to/mod") && (!stays || all_kept(b, "from/mod"))
+        assert all_kept(b, "home/Trash/files/mod")
+        let u = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
+        let _ = dbg("undone: ${report_text(b, u)}")
+        assert all_kept(b, "to/mod") && all_kept(b, "from/mod")
+        // To the trash, back, and away for good.
+        let r = throw_away(some(b, ["from/mod"]), bin_of(b))
+        assert r.why == "" && b.tree("from") == ""
+        let u = match move r.undo { .Some(u) => revert(u, bin_of(b)), .None => Report { why: "no undo" } }
+        assert u.why == "" && all_kept(b, "from/mod")
+        let r = erase(some(b, ["from/mod"]))
+        let _ = dbg("erased: ${report_text(b, r)} | ${b.tree("from")}")
+        assert (r.why == "" && b.tree("from") == "") || all_kept(b, "from/mod")
+        assert tidy(b)
+    } } }
+}
+
+test "a read-only folder on its way to another disk is whole on one of them" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        let far = Bench.within("/dev/shm")
+        defer far.drop()
+        plant_barred(b)
+        let r = paste(Paste { items: some(b, ["from/mod"]), to: far.path.clone(), how: .Move, choice: .Ask }, bin_of(b))
+        let _ = dbg("moved: ${report_text(b, r)} | there: ${far.tree("")} here: ${b.tree("from")}")
+        assert far.tree("mod") == WHOLE && mode_of(far, "mod") == 0o555 && mode_of(far, "mod/in") == 0o555
+        // Its owner can't take anything out of such a folder.
+        assert b.tree("from") == "" || all_kept(b, "from/mod")
+        assert tidy(b) && tidy(far)
+    } } }
+}
+
+test "a read-only folder is replaced where there is no trash" {
+    let w = World.new(binless_trouble())
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.quick()
+        defer b.drop()
+        plant_barred(b)
+        b.folder("to/mod")
+        b.write("to/mod/old", "old")
+        b.folder("to/mod/deep")
+        b.write("to/mod/deep/er", "older")
+        barred(b, "to/mod/deep", 0o555)
+        barred(b, "to/mod", 0o555)
+        let r = paste(Paste { items: some(b, ["from/mod"]), to: b.at("to"), how: .Copy, choice: .Replace }, binless())
+        let _ = dbg("replaced: ${report_text(b, r)} | ${b.tree("to")}")
+        assert all_kept(b, "to/mod") || b.read("to/mod/deep/er") == "older"
+        assert all_kept(b, "from/mod")
+    } } }
+}
+
+test "what can't be read is told and left" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        if strata.sys.Sys.getuid() != 0 {
+            let b = Bench.new()
+            defer b.drop()
+            laid(b)
+            b.folder("from/shut")
+            b.write("from/shut/x", "secret")
+            barred(b, "from/shut", 0)
+            barred(b, "from/dir/x", 0)
+            let r = run(b, ["from/dir", "from/shut", "from/a.txt"], .Copy)
+            let _ = dbg("unread: ${report_text(b, r)} | ${b.tree("to")}")
+            assert r.why.contains("Permission denied")
+            assert b.read("from/dir/y") == "new y"
+            assert tidy(b)
+            let r = run(b, ["from/shut"], .Move, .KeepBoth)
+            let _ = dbg("shut: ${report_text(b, r)} | ${b.tree("to")} | ${b.tree("from")}")
+            assert b.read("from/shut") == "(folder)" || b.read("to/shut") == "(folder)"
+        }
+    } } }
+}
+
+test "a folder that can't be written to takes nothing and gives nothing" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        if strata.sys.Sys.getuid() != 0 {
+            let b = Bench.new()
+            defer b.drop()
+            plant_taken(b)
+            barred(b, "to", 0o555)
+            for (how, choice) in [(How.Copy, Choice.Replace), (How.Move, Choice.Replace), (How.Copy, Choice.KeepBoth), (How.Move, Choice.KeepBoth)] {
+                let r = run(b, ["from/dir"], how, choice)
+                let _ = dbg("barred: ${report_text(b, r)}")
+                assert r.why.contains("Permission denied")
+                assert b.tree("to") == "a.txt=old a dir/(w=old w x=old x)"
+                assert b.tree("from/dir") == "sub/(z=new z) x=new x y=new y"
+            }
+            barred(b, "from", 0o555)
+            let r = erase(some(b, ["from/a.txt"]))
+            let _ = dbg("erased: ${report_text(b, r)}")
+            assert r.why.contains("Permission denied") && b.read("from/a.txt") == "new a"
+            let r = throw_away(some(b, ["from/a.txt"]), bin_of(b))
+            let _ = dbg("thrown: ${report_text(b, r)}")
+            assert r.why.contains("Permission denied") && b.read("from/a.txt") == "new a"
+            assert tidy(b)
+        }
+    } } }
+}
