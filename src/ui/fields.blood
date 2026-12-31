@@ -27,6 +27,8 @@ struct Edit {
     /// When a drag beyond the edge was last moved along.
     tick: f64 = 0.0,
     seen: u32 = 0,
+    /// What it was before isn't kept, and is overwritten.
+    secret: bool = false,
 }
 priv fn nowhere() -> (u64, u64) { (0, 0) }
 struct Past { text: str, cursor: u64, anchor: u64 }
@@ -34,10 +36,13 @@ struct Past { text: str, cursor: u64, anchor: u64 }
 enum Change { None, Typed, Deleted, Other }
 
 /// What a field can have: `hint` shows while it is empty; `secret` shows dots; `bare` leaves the frame
-/// out; `most` is how many characters it takes at most; `wrong` marks it.
+/// out; `most` is how many characters it takes at most; `wrong` marks it. `reveal` draws a secret as it
+/// is, for people who want to see what they type. It stays a secret all the same: it can't be copied, no
+/// screen reader or input method gets it, and nothing of it is kept to be undone.
 pub struct FieldLook {
     pub hint: str = "",
     pub secret: bool = false,
+    pub reveal: bool = false,
     pub wrong: bool = false,
     pub bare: bool = false,
     pub enabled: bool = true,
@@ -120,7 +125,7 @@ fn Edit.selected(e: Edit) -> (u64, u64) { (std.num.min(e.cursor, e.anchor), std.
 /// Puts something in the place of `from..to`.
 fn Edit.put(mut e: Edit, mut text: str, from: u64, to: u64, new: str, kind: Change, now: i64) {
     let joins = kind == e.last && kind != .Other && now - e.changed < 1500 && from == to && e.cursor == from || kind == .Deleted && e.last == .Deleted && now - e.changed < 1500
-    if !joins || e.undo.is_empty() {
+    if e.secret { e.undo.clear() } else if !joins || e.undo.is_empty() {
         e.undo.push(Past { text: text.clone(), cursor: e.cursor, anchor: e.anchor })
         if e.undo.len() > 200 { let _ = e.undo.try_remove(0) }
     }
@@ -131,6 +136,7 @@ fn Edit.put(mut e: Edit, mut text: str, from: u64, to: u64, new: str, kind: Chan
     out.push(left)
     out.push(new)
     out.push(right)
+    if e.secret { text.zeroize() }
     text = move out
     e.cursor = from + new.len()
     e.anchor = e.cursor
@@ -272,6 +278,8 @@ pub fn Ui.field(mut ui: Ui, id: Id, b: Box, mut text: str, name: str, with: Fiel
     let n = ui.edit_index(id)
     let e = std.mem.replace(mut ui.win.edits[n], Edit { id })
     e.seen = ui.win.pass
+    e.secret = secret
+    let dotted = secret && !with.reveal
     let t = ui.area(id, b, DRAGS)
     let focused = enabled && ui.focusable(id)
     out.gained = focused && !e.focused
@@ -295,7 +303,7 @@ pub fn Ui.field(mut ui: Ui, id: Id, b: Box, mut text: str, name: str, with: Fiel
         e.wanted = .None
         e.typed = ui.now
     }
-    let stops = ui.stops(text, st, secret)
+    let stops = ui.stops(text, st, dotted)
     if enabled {
         if t.pressed || t.down {
             let at = nearest(stops, t.x - inner.x + e.left)
@@ -334,14 +342,14 @@ pub fn Ui.field(mut ui: Ui, id: Id, b: Box, mut text: str, name: str, with: Fiel
     ui.say(id, .Field, name, b, (if enabled { EDITABLE } else { DISABLED }) | (if secret { SECRET } else { 0 }), if secret { "" } else { text })
 
     // What an input method is composing stands at the cursor.
-    let composing = focused && !ui.win.preedit.is_empty()
-    let shown = if secret { dots(text) } else if composing {
+    let composing = focused && !secret && !ui.win.preedit.is_empty()
+    let shown = if dotted { dots(text) } else if composing {
         let left: view str = text[0..e.cursor]
         let right: view str = text[e.cursor..]
         "$left${ui.win.preedit}$right"
     } else { text.clone() }
-    let marks = if composing && !secret { ui.c.edges(shown, st) } else if out.changed { ui.stops(text, st, secret) } else { stops }
-    let cursor = if composing && !secret { e.cursor + (if ui.win.preedit_at >= 0 { ui.win.preedit_at.to_u64() } else { ui.win.preedit.len() }) } else { e.cursor }
+    let marks = if composing { ui.c.edges(shown, st) } else if out.changed { ui.stops(text, st, dotted) } else { stops }
+    let cursor = if composing { e.cursor + (if ui.win.preedit_at >= 0 { ui.win.preedit_at.to_u64() } else { ui.win.preedit.len() }) } else { e.cursor }
     let x = place(marks, cursor)
     let whole: f64 = 0.0
     for m in marks { whole = std.num.max(whole, m.x) }
@@ -358,7 +366,7 @@ pub fn Ui.field(mut ui: Ui, id: Id, b: Box, mut text: str, name: str, with: Fiel
     if shown.is_empty() { let _ = ui.c.label(box(inner.x, b.y, inner.w, b.h), with.hint, st.in_color(strata.ui.color.fade(ui.look.text_muted, 0.8))) } else { let _ = ui.c.text(at, y, shown, st) }
     let (from, to) = e.selected()
     if to > from && !composing && (focused || ui.is_open(id.with("menu"))) {
-        for (x0, x1) in ui.c.marked(shown, st, if secret { letters(text[0..from]) * 3 } else { from }, if secret { letters(text[0..to]) * 3 } else { to }) {
+        for (x0, x1) in ui.c.marked(shown, st, if dotted { letters(text[0..from]) * 3 } else { from }, if dotted { letters(text[0..to]) * 3 } else { to }) {
             let part = box(at + x0, y - 1.0, x1 - x0, high + 2.0)
             ui.c.fill(part, if ui.win.active { ui.look.bg_accent } else { strata.ui.color.fade(ui.look.bg_accent, 0.6) })
             let had = ui.c.clip_to(part)
@@ -366,12 +374,13 @@ pub fn Ui.field(mut ui: Ui, id: Id, b: Box, mut text: str, name: str, with: Fiel
             ui.c.clip = had
         }
     }
-    if composing && !secret { for (x0, x1) in ui.c.marked(shown, st, e.cursor, e.cursor + ui.win.preedit.len()) { ui.c.fill(box(at + x0, y + high - 1.0, x1 - x0, 1.0), st.color) } }
+    if composing { for (x0, x1) in ui.c.marked(shown, st, e.cursor, e.cursor + ui.win.preedit.len()) { ui.c.fill(box(at + x0, y + high - 1.0, x1 - x0, 1.0), st.color) } }
     if focused {
         if (from == to || composing) && ui.blinks(e) { ui.c.fill(box((at + x).round(), y, 1.0, high), ui.look.text_accent) }
         ui.win.typing = .Some(Typing { at: box(at + x, y, 1.0, high), text: if secret { "" } else { text.clone() }, cursor: if secret { 0 } else { e.cursor }, anchor: if secret { 0 } else { e.anchor }, secret })
     }
     ui.c.clip = was
+    if secret { shown.zeroize() }
     e.focused = focused
     ui.win.edits[ui.edit_index(id)] = move e
     if out.changed { ui.again = true }
