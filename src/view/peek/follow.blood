@@ -45,6 +45,8 @@ enum Body {
     /// What is known about it, for whatever has no preview, and for folders.
     Card,
     Failed(strata.preview.Reason),
+    /// It is on a server and didn't come; `Panel.trouble` says why.
+    Unfetched,
 }
 
 /// The files' side of things in the last pass: when it is the same, there is nothing to follow.
@@ -84,6 +86,14 @@ struct Panel {
     job: u64 = 0,
     sharp: u64 = 0,
     film: u64 = 0,
+    /// Of a file on a server: how much of it is fetched, the number of that, where the copy is, and why there is none.
+    way: Option<strata.remote.Preview> = .None,
+    fetch: u64 = 0,
+    copy: Vec<u8> = [],
+    trouble: str = "",
+    /// Transfers that nobody waits for any more, and copies that were read, until `Away.tidy`.
+    spent: Vec<u64> = [],
+    read: Vec<Vec<u8>> = [],
     /// Since when the file is waited for.
     since: i64 = 0,
     again: i64 = std.i64.MAX,
@@ -131,6 +141,9 @@ fn Panel.cancel(mut s: Panel, mut helper: strata.preview.Previews) needs { strat
     s.film = 0
     s.wanted = false
     s.again = std.i64.MAX
+    if s.fetch != 0 { s.spent.push(s.fetch); s.fetch = 0 }
+    if !s.copy.is_empty() { s.read.push(std.mem.take(mut s.copy)) }
+    s.way = .None
     while s.films.try_pop() is .Some(f) { let film = f; helper.close(mut film) }
     while s.logs.try_pop() is .Some(l) { let log = l; log.end() }
 }
@@ -149,7 +162,7 @@ fn Panel.show(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
     s.reserve = true
     s.dismissed = false
     s.lent = false
-    let file = it.e.is_file() && !it.path.is_empty()
+    let file = it.e.is_file() && (!it.path.is_empty() || it.at.remote)
     s.shown = .Some(it)
     s.facts_at = 0
     if same { return }
@@ -289,6 +302,12 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
     }
     if id != s.job || id == 0 { return }
     s.job = 0
+    if s.way == .Some(.Start) && s.is_cut() && (answer is .Picture(_) || answer is .Failed(.Damaged)) {
+        // Its name didn't say that it is a picture, and only the beginning is here.
+        s.load(mut helper, now)
+        s.way = .Some(.Any)
+        return
+    }
     match move answer {
         .Picture(p) => {
             s.sheets.clear()
@@ -303,7 +322,7 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
             while s.eyes.try_pop() is .Some(x) { let eye = x; eye.close(mut all) }
             let log = false
             let path: Vec<u8> = []
-            if s.shown is .Some(x) { log = strata.preview.doc.is_log(x.name); path = x.path.clone() }
+            if s.shown is .Some(x) { log = !x.path.is_empty() && strata.preview.doc.is_log(x.name); path = x.path.clone() }
             s.sheets.clear()
             s.sheets.push(Sheet.new(d, wrap))
             s.body = .Text
@@ -320,8 +339,23 @@ fn Panel.land(mut s: Panel, mut helper: strata.preview.Previews, mut all: strata
     }
 }
 
+/// Whether the file on the server may have more than what was fetched.
+priv fn Panel.is_cut(s: Panel) -> bool {
+    if s.shown is .Some(it) { return !(it.e.has_size() is .Yes) || it.e.size >= strata.remote.Preview.Start.most() }
+    false
+}
+
+/// A file on a server has come, or it can't.
+fn Panel.fetched(mut s: Panel, file: Result<Vec<u8>, str>, now: i64) {
+    s.fetch = 0
+    match file {
+        .Ok(path) => { s.copy = path.clone(); s.wanted = true },
+        .Err(why) => { s.trouble = why.clone(); s.body = .Unfetched },
+    }
+}
+
 /// Asks for what the last pass has shown to be needed.
-fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, mut away: Away, types: strata.fs.Types, now: i64) needs { strata.sys.Sys, strata.preview.Kernel, strata.remote.Glib, std.sys.Threads } {
     if s.again <= now { s.again = std.i64.MAX; s.wanted = true }
     let (w, h) = (s.place_w, s.place_h)
     // A panel without room asks for nothing.
@@ -330,10 +364,18 @@ fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, now: i64) needs 
     let width = std.num.clamp(w * s.scale, 16.0, 4096.0).to_u32()
     let height = std.num.clamp(h * s.scale, 16.0, 4096.0).to_u32()
     let ext = strata.preview.extension(it.name)
+    let path = if it.path.is_empty() { s.copy.clone() } else { it.path.clone() }
     if s.wanted {
         s.wanted = false
-        s.job = helper.ask(it.path, strata.preview.Request {
-            kind: .Show, ext, width, height, extra: strata.preview.bytes_of(it.name), flags: if strata.preview.doc.is_log(it.name) { strata.preview.FROM_END } else { 0 },
+        if path.is_empty() {
+            if s.fetch != 0 { return }
+            let way = s.way ?? way_of(types, it) ?? { s.body = .Card; return }
+            s.way = .Some(way)
+            s.fetch = away.fetch(it, way)
+            return
+        }
+        s.job = helper.ask(path, strata.preview.Request {
+            kind: .Show, ext, width, height, extra: strata.preview.bytes_of(it.name), flags: if !it.path.is_empty() && strata.preview.doc.is_log(it.name) { strata.preview.FROM_END } else { 0 },
         })
         return
     }
@@ -344,10 +386,10 @@ fn Panel.ask(mut s: Panel, mut helper: strata.preview.Previews, now: i64) needs 
         if side > 0 {
             if s.sharp != 0 { helper.cancel(s.sharp) }
             s.eyes[0].asked = side
-            s.sharp = helper.ask(it.path, strata.preview.Request { kind: .Image, ext: ext.clone(), width: side, height: side })
+            s.sharp = helper.ask(path, strata.preview.Request { kind: .Image, ext: ext.clone(), width: side, height: side })
         }
     }
     if s.moves && s.film == 0 && s.play {
-        s.film = helper.ask(it.path, strata.preview.Request { kind: .Film, ext, width, height })
+        s.film = helper.ask(path, strata.preview.Request { kind: .Film, ext, width, height })
     }
 }

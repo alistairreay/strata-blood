@@ -1,0 +1,79 @@
+/// Previews of files on servers and devices: the helper reads a copy, which is fetched first and removed when
+/// it was looked at. Of a text only as much is fetched as the preview shows.
+namespace strata.view.peek
+
+/// Copies that were left behind when the program was ended by force are removed after a day.
+priv const LEFTOVER: i64 = 86_400_000
+priv const PREFIX: str = "strata-remote-preview-"
+
+pub struct Away {
+    files: strata.remote.Files,
+    /// Where the copies are, once there was one.
+    folder: Vec<u8> = [],
+}
+
+fn Away.new(address: str = "") -> Away needs { strata.sys.Sys } { Away { files: strata.remote.Files.new(address) } }
+fn Away.close(move a: Away) needs { strata.sys.Sys } { let Away { files, .. } = move a; files.close() }
+
+/// How much of a file on a server its preview needs, or `.None` when there can't be one: nothing is fetched for that.
+fn way_of(types: strata.fs.Types, it: Shown) -> Option<strata.remote.Preview> {
+    if strata.preview.picture_name(it.name) { return .Some(.Any) }
+    let kind = types.of_entry(it.e.kind, it.name)
+    let known = strata.preview.doc.code.by_name(it.name) < strata.preview.doc.code.COUNT
+    if known || kind.is_empty() || kind == "application/octet-stream" || types.is_a(kind, "text/plain") { return .Some(.Start) }
+    .None
+}
+
+/// Begins to fetch a file. The number is for `Fetched`.
+fn Away.fetch(mut a: Away, it: Shown, way: strata.remote.Preview) -> u64 needs { strata.sys.Sys, strata.remote.Glib, std.sys.Threads } {
+    if a.folder.is_empty() { a.settle_in(strata.fs.join_path(strata.fs.cache_home(), "strata")) }
+    a.files.fetch(it.at, a.folder, if it.e.has_size() is .Yes { .Some(it.e.size) } else { .None }, way)
+}
+
+/// The copies lie in a folder that nobody else can look into, and on a disk: memory is short on small machines.
+fn Away.settle_in(mut a: Away, home: [u8]) needs { strata.sys.Sys } {
+    strata.sys.make_dirs(std.text.from_utf8_lossy(home))
+    let folder = strata.fs.join_path(home, "fetched")
+    let fd = strata.desktop.own_folder(folder, true)
+    if fd < 0 { return }
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(fd, ".", mut names)
+    for n in names { if is_old(n, strata.sys.epoch_ms()) { let _ = strata.sys.Sys.unlinkat(fd, "$n\0", 0) catch { std.os.Errno { .. } => 0i32 } } }
+    let _ = strata.sys.Sys.close(fd)
+    a.folder = folder
+}
+/// The names have the time in them.
+fn is_old(name: str, now: i64) -> bool {
+    if !name.starts_with(PREFIX) { return false }
+    let rest = name[PREFIX.len()..name.len()]
+    let end = rest.find("-") ?? return false
+    let at = std.text.parse_u64(rest[0..end]) ?? return false
+    at.to_i64() + LEFTOVER < now
+}
+
+/// Stops the transfers that a panel no longer waits for, and removes the copies that it no longer needs.
+fn Away.tidy(mut a: Away, mut p: Panel) needs { strata.sys.Sys } {
+    for id in p.spent { a.files.cancel(id) }
+    for path in p.read { a.files.let_go(path) }
+    p.spent.clear()
+    p.read.clear()
+}
+
+/// Hands the files that have come to the panels that wait for them.
+fn take_fetched(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, strata.remote.Glib, std.sys.Threads } {
+    let changed = false
+    for e in app.peek.away.files.take(now) {
+        if !(e is .Fetched { .. }) { continue }
+        let .Fetched { id, file } = e else { continue }
+        if app.win.peek.panel.fetch == id { app.win.peek.panel.fetched(file, now); changed = true; continue }
+        let found = false
+        for i in 0..app.others.len() {
+            if found || app.others[i].peek.panel.fetch != id { continue }
+            app.others[i].peek.panel.fetched(file, now)
+            found = true
+        }
+        changed = changed || found
+        if !found { if file is .Ok(path) { app.peek.away.files.let_go(path) } }
+    }
+    changed
+}
