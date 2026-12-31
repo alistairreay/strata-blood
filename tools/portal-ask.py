@@ -2,7 +2,8 @@
 """Another program that wants files, for tools/portal: it asks the desktop's portal and prints the answer.
 
     portal-ask.py call OpenFile|SaveFile|SaveFiles [JSON of options] [--parent HANDLE] [--close SECONDS] [--backend]
-    portal-ask.py gtk open|several|folder|save [--name NAME] [--quit SECONDS]    a GTK 3 window whose dialog comes from the portal
+    portal-ask.py gtk open|several|folder|save [--name NAME] [--quit SECONDS] [--shut SECONDS]
+                      a GTK 3 window whose dialog comes from the portal; with --shut, the window goes and the program stays
 
 Options are as in the specification; paths and names of files are text, filters [["Name", [[0, "*.png"]]]].
 """
@@ -66,7 +67,9 @@ def gtk(a):
     gi.require_version('Gtk', '3.0')
     from gi.repository import Gtk
     w = Gtk.Window(title='The one that asks'); w.set_default_size(700, 500); w.add(Gtk.Label(label='A program that wants a file'))
-    w.connect('destroy', Gtk.main_quit); w.show_all()
+    if a.shut is None: w.connect('destroy', Gtk.main_quit)
+    else: GLib.timeout_add(int(a.shut * 1000), lambda: w.destroy() and False)
+    w.show_all()
     how = {'open': Gtk.FileChooserAction.OPEN, 'several': Gtk.FileChooserAction.OPEN, 'folder': Gtk.FileChooserAction.SELECT_FOLDER, 'save': Gtk.FileChooserAction.SAVE}[a.what]
     d = Gtk.FileChooserNative.new('Choose for me', w, how, None, None)
     d.set_modal(True); d.set_select_multiple(a.what == 'several')
@@ -85,5 +88,5 @@ s = p.add_subparsers(required=True)
 c = s.add_parser('call'); c.set_defaults(run=call)
 c.add_argument('method'); c.add_argument('options', nargs='?', default='{}'); c.add_argument('--parent', default=''); c.add_argument('--close', type=float); c.add_argument('--backend', action='store_true')
 g = s.add_parser('gtk'); g.set_defaults(run=gtk)
-g.add_argument('what'); g.add_argument('--name', default='new.txt'); g.add_argument('--quit', type=float)
+g.add_argument('what'); g.add_argument('--name', default='new.txt'); g.add_argument('--quit', type=float); g.add_argument('--shut', type=float)
 a = p.parse_args(); a.run(a)
