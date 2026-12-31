@@ -1,0 +1,212 @@
+/// What the file chooser has done for it while it stays open: files from the web, and pictures that become PNGs.
+/// Each errand has a thread of its own and a number.
+///
+///     let n = app.errands.fetch("https://example.org/cat.webp")
+///     ...
+///     for (id, step) in app.errands.take() { ... }
+///
+/// Then `settle` says what to do with the file: take it, `rename` it, or `check` and `convert` it.
+namespace strata.desktop.portal
+
+@derive(Eq)
+pub enum Step {
+    /// How far it is. `name` is what the file is called; "" until the server has answered.
+    Fetching { name: str, done: u64, total: Option<u64> },
+    /// It is there; `format` when it is a picture.
+    Fetched { path: Vec<u8>, format: Option<Format> },
+    /// A PNG can be made of it.
+    Good,
+    /// Where it is now: after `rename` and `convert`.
+    Done(Vec<u8>),
+    /// For the user.
+    Failed(str),
+}
+priv enum Work { Fetch { url: str, had: Option<Vec<u8>> }, Check(Vec<u8>), Convert { path: Vec<u8>, name: Vec<u8> }, Rename { path: Vec<u8>, to: Vec<u8> }, Sweep }
+
+priv struct Mail {
+    news: Vec<(u64, Step)> = [],
+    /// Those that nobody wants to hear of any more.
+    stopped: Vec<u64> = [],
+    /// Threads that were still at it when the program ended.
+    left: Vec<std.sys.Thread<()>>,
+}
+priv linear struct Hand { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32, id: u64, stop: i32, work: Work, web: strata.desktop.updates.Web }
+priv linear struct Errand { stop: i32, thread: std.sys.Thread<()> }
+
+pub linear struct Errands {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when there is something to `take`; -1 as long as nothing was asked for.
+    pub fd: i32 = -1,
+    priv open: Vec<Errand>,
+    /// Which stopper is whose.
+    priv stops: Vec<(u64, i32)> = [],
+    priv last: u64 = 0,
+    web: strata.desktop.updates.Web = strata.desktop.updates.Web { only: "=http,https" },
+}
+
+pub fn Errands.new() -> Errands { Errands { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), open: Vec.new_linear() } }
+
+/// Fetches a file by its address, as `web_address` gives it: `.Fetching` again and again, then `.Fetched`. When
+/// this one was fetched before, `had` is where; it is taken if it is still there.
+pub fn Errands.fetch(mut e: Errands, url: str, had: Option<Vec<u8>> = .None) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { e.send(.Fetch { url: url.clone(), had: had.clone() }) }
+/// Whether a PNG can be made of a picture: `.Good`. It is looked at in the sandbox.
+pub fn Errands.check(mut e: Errands, path: [u8]) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { e.send(.Check(path.to_vec())) }
+/// Makes a PNG of it, called like the last part of `name`: `.Done`.
+pub fn Errands.convert(mut e: Errands, path: [u8], name: [u8]) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { e.send(.Convert { path: path.to_vec(), name: name.to_vec() }) }
+/// `.Done` when it is called that.
+pub fn Errands.rename(mut e: Errands, path: [u8], to: [u8]) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { e.send(.Rename { path: path.to_vec(), to: to.to_vec() }) }
+/// Deletes downloads from days ago.
+pub fn Errands.sweep(mut e: Errands) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } { let _ = e.send(.Sweep) }
+
+/// Ends an errand; nothing is heard of it any more, and what it made is deleted.
+pub fn Errands.stop(mut e: Errands, id: u64) needs { strata.sys.Sys } {
+    let bell: i32 = -1
+    for s in e.stops { if s.0 == id { bell = s.1 } }
+    if bell < 0 { return }
+    std.sync.Shared.with_mutex(e.mail, { mut m => m.stopped.push(id); m.news.retain(|n| n.0 != id) })
+    ring(bell)
+}
+
+pub fn Errands.take(mut e: Errands) -> Vec<(u64, Step)> needs { strata.sys.Sys } {
+    if e.open.is_empty_linear() { return [] }
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(e.fd, mut b)
+    let out: Vec<(u64, Step)> = std.sync.Shared.with_mutex(e.mail, { mut m => std.mem.take(mut m.news) })
+    let still: Vec<Errand> = Vec.new_linear()
+    while !e.open.is_empty_linear() {
+        let o = e.open.pop_linear() catch { std.NotFound => break }
+        if o.thread.is_finished() {
+            let Errand { stop, thread } = move o
+            thread.join()
+            e.stops.retain(|s| s.1 != stop)
+            let _ = strata.sys.Sys.close(stop)
+        } else { still.push_linear(move o) }
+    }
+    let old = std.mem.replace(mut e.open, move still)
+    old.drain_with({ move o => let Errand { thread, .. } = move o; thread.join() })
+    out
+}
+
+/// Ends all, and waits no more than a moment for that.
+pub fn Errands.close(move e: Errands) needs { strata.sys.Sys } {
+    let Errands { mail, open, stops, .. } = move e
+    for s in stops { std.sync.Shared.with_mutex(mail, { mut m => m.stopped.push(s.0) }); ring(s.1) }
+    let end = strata.sys.now_ms() + 500
+    while !open.is_empty_linear() {
+        let o = open.pop_linear() catch { std.NotFound => break }
+        let Errand { thread, .. } = move o
+        while !thread.is_finished() && strata.sys.now_ms() < end { strata.fs.nap(2) }
+        if thread.is_finished() { thread.join() } else { std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move thread) }) }
+    }
+    open.drain_with({ move o => let Errand { thread, .. } = move o; thread.join() })
+    release(move mail)
+}
+
+priv fn Errands.send(mut e: Errands, move work: Work) -> u64 needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if e.fd < 0 { e.fd = bell() }
+    e.last += 1
+    let (id, stop) = (e.last, bell())
+    let h = Hand { mail: e.mail.share(), ready: e.fd, id, stop, work, web: e.web.clone() }
+    match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("errand"), stack_bytes: .Some(524288) }, { move h => serve(move h) }) {
+        .Ok(thread) => { e.open.push_linear(Errand { stop, thread }); e.stops.push((id, stop)) },
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move failed
+            let Hand { mail, .. } = move arg
+            let why = strata.words.error(strata.sys.EAGAIN)
+            std.sync.Shared.with_mutex(mail, { mut m => m.news.push((id, .Failed(why.clone()))) })
+            release(move mail)
+            let _ = strata.sys.Sys.close(stop)
+            ring(e.fd)
+        },
+    }
+    id
+}
+fn bell() -> i32 needs { strata.sys.Sys } { strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 } }
+fn ring(fd: i32) needs { strata.sys.Sys } {
+    let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let _ = strata.sys.put(fd, one)
+}
+priv fn release(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m => let Mail { left, .. } = move m; strata.sys.join_left(move left) })
+}
+
+/// Why the sandbox had no answer.
+priv fn trouble(a: strata.preview.Answer) -> str needs { strata.sys.Sys } {
+    match a {
+        .Failed(.NoSandbox) => strata.words.t1("“%{program}” was not found on your PATH", "program", "bwrap"),
+        .Failed(.TimedOut) => strata.words.t("The operation timed out"),
+        .Failed(.Damaged) => strata.words.t(strata.preview.Flaw.Damaged.text()),
+        _ => strata.words.t("Image processing stopped unexpectedly. Try again."),
+    }
+}
+priv fn no_png(why: str) -> Step needs { strata.sys.Sys } { .Failed(strata.words.t1("Could not convert to PNG: %{error}. Try another image.", "error", why)) }
+priv fn keep_png(data: [u8], name: [u8]) -> Step needs { strata.sys.Sys } {
+    let folder = new_download() catch { strata.desktop.Refused { why } => return .Failed(why) }
+    let path = strata.desktop.join(folder, strata.fs.base_name(name))
+    let fd = strata.desktop.new_file(path)
+    let error = if fd < 0 { -fd } else { let e = strata.desktop.put_all(fd, data); let _ = strata.sys.Sys.close(fd); e }
+    if error == 0 { return .Done(path) }
+    let _ = strata.desktop.remove_tree(folder)
+    .Failed(strata.words.t1("Could not write the PNG: %{error}", "error", strata.words.error_detail(error)))
+}
+
+/// The thread.
+priv fn serve(move h: Hand) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let Hand { mail, ready, id, stop, work, web } = move h
+    let made: Vec<u8> = []
+    let step: Option<Step> = match move work {
+        .Fetch { url, had } => {
+            let path = had ?? []
+            if path.is_empty() || strata.desktop.kind_at(path) != strata.desktop.IS_FILE {
+                let got = try download(web, url, stop) { name, done, total =>
+                    // Only the last of them counts.
+                    std.sync.Shared.with_mutex(mail, { mut m => m.news.retain(|n| n.0 != id); m.news.push((id, .Fetching { name: name.clone(), done, total })) })
+                    ring(ready)
+                }
+                match move got {
+                    .Ok(p) => { path = p.clone(); made = p; .Some(.Fetched { path, format: format_at(path) }) },
+                    .Err(strata.desktop.Refused { why }) => .Some(.Failed(why)),
+                }
+            } else { .Some(.Fetched { path, format: format_at(path) }) }
+        },
+        .Check(path) => .Some(match strata.preview.make_png(path, true, stop) {
+            .Png(p) => if p.flaw == .None { .Good } else { .Failed(strata.words.t(p.flaw.text())) },
+            a => .Failed(trouble(a)),
+        }),
+        .Convert { path, name } => .Some(match strata.preview.make_png(path, false, stop) {
+            .Png(p) => if p.flaw == .None { let kept = keep_png(p.data, name); if kept is .Done(at) { made = at.clone() }; kept } else { no_png(strata.words.t(p.flaw.text())) },
+            a => no_png(trouble(a)),
+        }),
+        .Rename { path, to } => {
+            let error = rename(path, to)
+            .Some(if error == 0 { .Done(to) } else { .Failed(strata.words.t1("Could not name the downloaded image: %{error}", "error", strata.words.error_detail(error))) })
+        },
+        .Sweep => { sweep(); .None },
+    }
+    let wanted = std.sync.Shared.with_mutex(mail, { mut m =>
+        let wanted = !m.stopped.contains(id)
+        m.news.retain(|n| n.0 != id)
+        if wanted { if step is .Some(s) { m.news.push((id, s.clone())) } }
+        wanted
+    })
+    if !wanted && !made.is_empty() { let _ = strata.desktop.remove_tree(strata.desktop.parent(made)) }
+    ring(ready)
+    release(move mail)
+}
+priv fn format_at(path: [u8]) -> Option<Format> needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_nofollow())
+    if fd < 0 { return .None }
+    let d: [u8; 32] = [0; 32]
+    let n = strata.sys.get(fd, mut d)
+    let _ = strata.sys.Sys.close(fd)
+    if n > 0 { format_of(d[0..n.to_u64()]) } else { .None }
+}
+/// Without replacing a file that is there.
+priv fn rename(path: [u8], to: [u8]) -> i32 needs { strata.sys.Sys } {
+    if strata.desktop.kind_at(to) != -strata.sys.ENOENT { return 17 } // EEXIST
+    let (a, b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    strata.sys.cpath(mut a, path)
+    strata.sys.cpath(mut b, to)
+    let _ = strata.sys.Sys.renameat(strata.sys.AT_FDCWD, a.view_of(), strata.sys.AT_FDCWD, b.view_of()) catch { std.os.Errno { code } => return code }
+    0
+}

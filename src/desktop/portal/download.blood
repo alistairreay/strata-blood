@@ -1,0 +1,206 @@
+/// Files from the web that were asked for by their address in place of a name. They go into a folder of their own
+/// among the temporary files, where the program that asked reads them after the chooser has closed.
+namespace strata.desktop.portal
+
+const DOWNLOADS: str = "strata-download-"
+/// What the server says isn't kept to be longer than a name may be.
+priv const NAME_MOST: u64 = 255
+/// Folders older than this are swept away, in seconds.
+priv const STALE: i64 = 86_400
+
+/// The address if this is one of the web, without a user's name in it.
+pub fn web_address(text: str) -> Option<str> {
+    let s = text.trim()
+    let at = s.find("://") ?? return .None
+    let scheme = s[0..at].lower()
+    if scheme != "http" && scheme != "https" { return .None }
+    let host: u64 = 0
+    let d: [u8] = s
+    for c in d[at + 3..] {
+        if c == '/' || c == '?' || c == '#' { break }
+        if c == '@' { return .None }
+        host += 1
+    }
+    for c in d { if c < 32 || c == 127 { return .None } }
+    if host == 0 { .None } else { .Some(s.clone()) }
+}
+
+/// What the last part of an address calls the file.
+fn name_in(url: str) -> Option<str> {
+    let at = url.find("://") ?? return .None
+    let d: [u8] = url
+    let start = at + 3
+    while start < d.len() && d[start] != '/' { start += 1 }
+    let end = start
+    while end < d.len() && d[end] != '?' && d[end] != '#' { end += 1 }
+    while end > start && d[end - 1] == '/' { end -= 1 }
+    let from = end
+    while from > start && d[from - 1] != '/' { from -= 1 }
+    if from >= end { return .None }
+    let raw = unescaped(d[from..end]) ?? return .None
+    file_name(raw)
+}
+
+/// The name in a Content-Disposition; the one with a charset counts more.
+fn name_told(header: str) -> Option<str> {
+    let plain: Option<str> = .None
+    let d: [u8] = header
+    let start: u64 = 0
+    let quoted = false
+    for i in 0..d.len() + 1 {
+        if i < d.len() {
+            if d[i] == '"' { quoted = !quoted }
+            if d[i] != ';' || quoted { continue }
+        }
+        let part = header[start..i]
+        start = i + 1
+        let eq = part.find("=") ?? continue
+        let value = unquoted(part[eq + 1..].trim())
+        match part[0..eq].trim().lower() {
+            // RFC 5987: charset'language'name
+            "filename*" => {
+                let v: [u8] = value
+                let marks: u64 = 0
+                let from: u64 = 0
+                while from < v.len() && marks < 2 { if v[from] == '\'' { marks += 1 }; from += 1 }
+                if marks == 2 { if unescaped(v[from..]) is .Some(raw) { if file_name(raw) is .Some(n) { return .Some(n) } } }
+            },
+            "filename" => plain = file_name(value),
+            _ => {},
+        }
+    }
+    plain
+}
+priv fn unquoted(v: str) -> str {
+    if v.len() < 2 || !v.starts_with("\"") || !v.ends_with("\"") { return v.clone() }
+    let inner = std.text.replace(v[1..v.len() - 1].clone(), "\\\"", "\"")
+    std.text.replace(inner, "\\\\", "\\")
+}
+/// `%41` is an A. None when that isn't what it is, or no text comes out.
+priv fn unescaped(d: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] != '%' { out.push_byte(d[i]); i += 1; continue }
+        if i + 2 >= d.len() { return .None }
+        if !std.text.is_ascii_hexdigit(d[i + 1]) || !std.text.is_ascii_hexdigit(d[i + 2]) { return .None }
+        out.push_byte(strata.sys.parse.hex_u64(d[i + 1..i + 3]).to_u8())
+        i += 3
+    }
+    if !out.view_of().is_valid_utf8() { return .None }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// A name that a server gives must not lead out of the folder.
+fn file_name(name: str) -> Option<str> {
+    let d: [u8] = name
+    let start: u64 = 0
+    for i in 0..d.len() { if d[i] == '/' || d[i] == '\\' { start = i + 1 } }
+    let n = name[start..].trim()
+    if n.is_empty() || n == "." || n == ".." { return .None }
+    let c: [u8] = n
+    for b in c { if b < 32 || b == 127 { return .None } }
+    .Some(shortened(n))
+}
+/// With the ending kept, by which programs tell what it is.
+priv fn shortened(n: str) -> str {
+    if n.len() <= NAME_MOST { return n.clone() }
+    let d: [u8] = n
+    let dot = n.len()
+    while dot > 0 && d[dot - 1] != '.' { dot -= 1 }
+    if dot > 1 && n.len() - dot <= 20 {
+        let stem = cut(n[0..dot - 1].clone(), NAME_MOST - (n.len() - dot) - 1)
+        if !stem.is_empty() { return "$stem.${n[dot..]}" }
+    }
+    cut(n, NAME_MOST)
+}
+/// No more than `most` bytes, without half a letter at the end.
+fn cut(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let d: [u8] = s
+    let end = most
+    while end > 0 && d[end] & 0xc0 == 0x80 { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn temporary() -> Vec<u8> needs { strata.sys.Sys } {
+    let set = strata.sys.env_bytes("TMPDIR")
+    if !set.is_empty() && set[0] == '/' { set } else { std.bytes.of_str("/tmp") }
+}
+/// A new folder for one file, or why there is none.
+fn new_download() -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let error: i32 = 17
+    for n in 0..100 {
+        // Making it fails when it is there, whoever made it.
+        let path = strata.desktop.join_str(temporary(), "$DOWNLOADS${strata.sys.Sys.getpid()}-${strata.sys.epoch_ms() % 1_000_000_000}-$n")
+        error = strata.desktop.new_folder(path)
+        if error == 0 { return path }
+        if error != 17 { break }
+    }
+    fail strata.desktop.Refused { why: strata.words.t1("Could not create a temporary folder: %{error}", "error", strata.words.error_detail(error)) }
+}
+
+/// Deletes the folders of downloads that are older than a day.
+pub fn sweep() needs { strata.sys.Sys } { sweep_in(temporary(), strata.sys.epoch()) }
+fn sweep_in(folder: [u8], now: i64) needs { strata.sys.Sys } {
+    let found: Vec<Vec<u8>> = []
+    let dir = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if dir < 0 { return }
+    strata.sys.each_name(dir) { name => if name.starts_with(DOWNLOADS) { found.push(name.to_vec()) } }
+    let _ = strata.sys.Sys.close(dir)
+    let me = strata.sys.Sys.geteuid()
+    for name in found {
+        let path = strata.desktop.join(folder, name)
+        let s = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut s) != 0 { continue }
+        if s.mode.to_u32() & 0o170000 != 0o040000 || s.uid != me || now - s.mtime.sec <= STALE { continue }
+        let _ = strata.desktop.remove_tree(path)
+    }
+}
+
+/// A file that is on its way.
+priv struct Coming { folder: Vec<u8> = [], path: Vec<u8> = [], fd: i32 = -1, name: str = "", trouble: str = "", done: u64 = 0, said: u64 = 0 }
+/// The server has answered.
+priv fn Coming.begin(mut c: Coming, head: strata.desktop.updates.Head, url: str) needs { strata.sys.Sys } {
+    if c.fd >= 0 || !c.trouble.is_empty() { return }
+    c.name = name_told(head.names) ?? (name_in(url) ?? "download")
+    c.folder = new_download() catch { strata.desktop.Refused { why } => { c.trouble = why; return } }
+    c.path = strata.desktop.join_str(c.folder, c.name)
+    c.fd = strata.desktop.new_file(c.path)
+    if c.fd < 0 { c.trouble = write_failed(-c.fd) }
+}
+
+/// Fetches it into a folder of its own; `told` hears how far it is. `stop` is readable when nobody wants it any more.
+fn download(web: strata.desktop.updates.Web, url: str, stop: i32, told: (str, u64, Option<u64>) -> ()) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    sweep()
+    let c = Coming {}
+    // As much as there is place for, and some of that stays free: the temporary files are often in memory.
+    let room = match strata.fs.usage(temporary()) { .Some(u) => u.1 - std.num.min(u.1 / 10, 268_435_456), .None => 1u64 << 40 }
+    let ended = try web.fetch(url, strata.desktop.updates.Want { within: 0, patience: 15, most: room, stop, direct: true }) { head, d =>
+        if c.fd < 0 && c.trouble.is_empty() { c.begin(head, url); told(c.name, 0, head.size) }
+        if c.trouble.is_empty() {
+            let error = strata.desktop.put_all(c.fd, d)
+            if error != 0 { c.trouble = write_failed(error) }
+            c.done += d.len()
+            if c.done - c.said >= 262144 { c.said = c.done; told(c.name, c.done, head.size) }
+        }
+        if !c.trouble.is_empty() { ring(stop) }
+    }
+    match ended {
+        // It may be empty.
+        .Ok(head) => c.begin(head, url),
+        .Err(f) => if c.trouble.is_empty() {
+            c.trouble = match f {
+                .Stopped => strata.words.t("Download cancelled"),
+                .TooBig => write_failed(28), // ENOSPC
+                .Moved => f.text(),
+                _ => strata.words.t1("Could not download the file: %{error}", "error", f.detail()),
+            }
+        },
+    }
+    if c.fd >= 0 { let _ = strata.sys.Sys.close(c.fd) }
+    if c.trouble.is_empty() { return c.path.clone() }
+    if !c.folder.is_empty() { let _ = strata.desktop.remove_tree(c.folder) }
+    fail strata.desktop.Refused { why: c.trouble.clone() }
+}
+priv fn write_failed(error: i32) -> str needs { strata.sys.Sys } { strata.words.t1("Could not write the download: %{error}", "error", strata.words.error_detail(error)) }

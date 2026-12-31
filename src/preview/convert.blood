@@ -1,0 +1,148 @@
+/// Making a PNG of a picture, for programs that take nothing else. The file came from the web, so this happens where
+/// all previews do.
+namespace strata.preview
+
+/// The original's limits.
+priv const INPUT_MOST: u64 = 33_554_432
+priv const OUTPUT_MOST: u64 = 33_554_432
+priv const CONVERT_PIXELS: u64 = 16_000_000
+priv const CONVERT_EDGE: u32 = 16_384
+
+/// In `Request.flags` for `Kind.Png`: only whether it can be done.
+pub const ONLY_LOOK: u32 = 1
+
+/// Why no PNG can be made of it.
+@derive(Copy, Eq, Show)
+pub enum Flaw { None, Pixels, Bytes, Kind, Limits, Damaged, Moves, Output, Colours }
+pub fn Flaw.text(f: Flaw) -> str {
+    match f {
+        .None => "",
+        .Pixels => "The image exceeds the 16 megapixel conversion limit",
+        .Bytes => "The image exceeds the 32 MiB conversion limit",
+        .Kind => "Only JPEG, BMP, static WebP and single-frame GIF can be converted to PNG",
+        .Limits => "The image exceeds the conversion size or memory limits",
+        .Damaged => "The image is damaged or uses unsupported image data",
+        .Moves => "Animated images cannot be converted to PNG. Choose a static image instead.",
+        .Output => "The converted PNG exceeds the 32 MiB output limit",
+        .Colours => "This image's colour profile cannot be preserved in PNG. Choose an RGB or grayscale image.",
+    }
+}
+fn Flaw.number(f: Flaw) -> u32 { match f { .None => 0, .Pixels => 1, .Bytes => 2, .Kind => 3, .Limits => 4, .Damaged => 5, .Moves => 6, .Output => 7, .Colours => 8 } }
+fn flaw_of(n: u32) -> Flaw { match n { 0 => .None, 1 => .Pixels, 2 => .Bytes, 3 => .Kind, 4 => .Limits, 6 => .Moves, 7 => .Output, 8 => .Colours, _ => .Damaged } }
+
+pub struct Converted { pub flaw: Flaw, pub data: Vec<u8> = [] }
+
+/// `Kind.Png` inside the inner cage.
+priv fn convert(j: Job) -> Answer needs { strata.sys.Sys, Kernel, std.os.Libc } {
+    if j.size() > INPUT_MOST { return .Png(Converted { flaw: .Bytes }) }
+    let map = j.whole(INPUT_MOST) catch { r => return if r == .Damaged { .Png(Converted { flaw: .Kind }) } else { .Failed(r) } }
+    let out = try to_png(map.view_of(), j.request.flags & ONLY_LOOK == 0)
+    map.close() catch { _ => {} }
+    .Png(match move out { .Ok(data) => Converted { flaw: .None, data }, .Err(flaw) => Converted { flaw } })
+}
+
+/// The PNG, or nothing when it would work.
+fn to_png(d: [u8], make: bool) -> Vec<u8> fails { Flaw } {
+    let (gif, bmp, webp) = (name_at(d, 0, "GIF8"), name_at(d, 0, "BM"), name_at(d, 0, "RIFF") && name_at(d, 8, "WEBP"))
+    if !is_jpeg(d) && !gif && !bmp && !webp { fail Flaw.Kind }
+    if moves(d) { fail Flaw.Moves }
+    let (w, h) = if bmp && l32(d, 14) == 12 { (l16(d, 18), l16(d, 20)) } else { measured(d) }
+    if w > CONVERT_EDGE || h > CONVERT_EDGE { fail Flaw.Limits }
+    if w == 0 || h == 0 { fail Flaw.Damaged }
+    if w.to_u64() * h.to_u64() > CONVERT_PIXELS { fail Flaw.Pixels }
+    let i = image.decode(d, image.Caps { max_pixels: CONVERT_PIXELS, max_chunks: 65536 }) catch { image.Error.PixelLimit { .. } => fail Flaw.Limits, _ => fail Flaw.Damaged }
+    let turn = if is_jpeg(d) { Exif.of_jpeg(d).turn } else { turn_of(d) }
+    if turn > 1 && turn < 9 {
+        // The colours come out in the screen's order.
+        let p = swapped(i, turn)
+        let px = move p.pixels
+        for k in 0..px.len() / 4 { let blue = px[k * 4]; px[k * 4] = px[k * 4 + 2]; px[k * 4 + 2] = blue }
+        i = image.Image { w: p.w, h: p.h, pixels: px }
+    }
+    let profile = profile_of(d)
+    let grey = is_grey(i)
+    // "acsp" marks what is a profile at all; before it is what its colours are.
+    let known = profile.len() > 40 && name_at(profile, 36, "acsp")
+    if known && !name_at(profile, 16, "RGB ") && !(name_at(profile, 16, "GRAY") && grey) { fail Flaw.Colours }
+    if !make { return [] }
+    let out: Vec<u8> = if known && name_at(profile, 16, "GRAY") {
+        let samples: Vec<u16> = Vec.with_capacity(i.pixels.len() / 4)
+        for k in 0..i.pixels.len() / 4 { samples.push(i.pixels[k * 4].to_u16() * 257) }
+        image.png_encode_16(image.Image16 { width: i.w, height: i.h, color: .Gray, samples }) catch { _ => fail Flaw.Damaged }
+    } else { image.png_encode(i) catch { _ => fail Flaw.Damaged } }
+    if known { out = with_profile(out, profile) }
+    if out.len() > OUTPUT_MOST { fail Flaw.Output }
+    out
+}
+priv fn is_grey(i: image.Image) -> bool {
+    let d = i.pixels.view_of()
+    for k in 0..d.len() / 4 { if d[k * 4] != d[k * 4 + 1] || d[k * 4] != d[k * 4 + 2] || d[k * 4 + 3] != 255 { return false } }
+    true
+}
+
+/// The ICC profile of a JPEG, whose parts come in any order, or of a WebP. Empty when there is none.
+fn profile_of(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if name_at(d, 0, "RIFF") {
+        if d.len() < 30 || !name_at(d, 12, "VP8X") || d[20] & 32 == 0 { return out }
+        riff(d, 12, d.len()) { at, end => if name_at(d, at, "ICCP") { out.push_bytes(d[at + 8..end]); false } else { true } }
+        return out
+    }
+    if !is_jpeg(d) { return out }
+    let parts: Vec<(u8, u64, u64)> = []
+    segments(d) { mark, from, to =>
+        if mark == 0xe2 && to - from > 14 && name_at(d, from, "ICC_PROFILE\0") { parts.push((d[from + 12], from + 14, to)) }
+        true
+    }
+    parts.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..parts.len() { if parts[i].0.to_u64() != i + 1 { return [] } }
+    for p in parts { out.push_bytes(d[p.1..p.2]) }
+    out
+}
+
+/// A PNG with a profile after its first chunk, which has always the same size.
+priv fn with_profile(png: [u8], profile: [u8]) -> Vec<u8> {
+    let c = bytes_of("iCCPicc\0\0")
+    // A zlib stream of blocks that aren't compressed.
+    c.push_bytes([0x78, 0x01])
+    let at: u64 = 0
+    while at < profile.len() {
+        let n = std.num.min(profile.len() - at, 65535)
+        c.push_byte(if at + n == profile.len() { 1 } else { 0 })
+        c.push_u16_le(n.to_u16())
+        c.push_u16_le((65535 - n).to_u16())
+        c.push_bytes(profile[at..at + n])
+        at += n
+    }
+    c.push_u32_be(std.compress.deflate.adler32_from(1, profile))
+    let out = std.bytes.Bytes.with_capacity(png.len() + c.len() + 8)
+    out.push_bytes(png[0..33])
+    out.push_u32_be((c.len() - 4).to_u32())
+    out.push_bytes(c.view_of())
+    out.push_u32_be(std.hash.crc32(c.view_of()))
+    out.push_bytes(png[33..png.len()])
+    out.view_of().to_vec()
+}
+
+/// Has a file looked at, or made into a PNG, by a helper that is there for that alone. `stop` is readable when
+/// nobody wants it any more. For a thread that may wait.
+pub fn make_png(path: [u8], only_look: bool, stop: i32) -> Answer needs { strata.sys.Sys, Kernel } {
+    let q = Request { kind: .Png, flags: if only_look { ONLY_LOOK } else { 0 } }
+    let file = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.o_nofollow())
+    if file < 0 { return .Failed(.NoFile) }
+    let out: Answer = .Failed(.Crashed)
+    // Where the system allows no namespaces within namespaces, the helper is for one file.
+    for once in [false, true] {
+        let h = match start_helper(Options.from_env(), once) { .Ok(h) => h, .Err(t) => { out = .Failed(t.reason); break } }
+        if h.ask(q, file, !once, []) is .Some(a) {
+            let polls: [strata.sys.PollFd; 2] = [strata.sys.PollFd { fd: a.line, events: strata.sys.POLLIN, revents: 0 }, strata.sys.PollFd { fd: stop, events: strata.sys.POLLIN, revents: 0 }]
+            let n = strata.sys.Sys.poll(mut polls, 20000) catch { std.os.Errno { .. } => 0i32 }
+            out = if polls[1].revents != 0 { .Failed(.Cancelled) } else if n > 0 { a.answer(q) ?? .Failed(.Crashed) } else { .Failed(.TimedOut) }
+            a.close()
+        }
+        h.stop()
+        if !(out is .Failed(.Forbidden)) { break }
+    }
+    shut(file)
+    out
+}

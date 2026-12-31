@@ -22,6 +22,8 @@ pub enum Fault {
     /// There is no `curl`.
     NoProgram,
     TooBig, Stopped,
+    /// It leads somewhere else, and `Want.direct` was set.
+    Moved,
     Other(str),
 }
 /// A sentence.
@@ -36,6 +38,7 @@ pub fn Fault.text(f: Fault) -> str needs { strata.sys.Sys } {
         .NoProgram => strata.words.t1("“%{program}” was not found on your PATH", "program", "curl"),
         .TooBig => strata.words.t("The signed update metadata is too large"),
         .Stopped => strata.words.t("Update cancelled"),
+        .Moved => strata.words.t("The URL redirects elsewhere; paste the direct file URL instead"),
         .Other(s) => s.clone(),
     }
 }
@@ -50,16 +53,27 @@ struct Want {
     most: u64 = 16_777_216,
     /// Something to read there stops it.
     stop: i32 = -1,
+    /// Seconds until there has to be a connection, when `within` is 0.
+    patience: u64 = 30,
+    /// The address itself has it: what leads somewhere else is a fault.
+    direct: bool = false,
 }
-struct Head { status: u64 = 0, size: Option<u64> = .None, etag: Option<str> = .None }
+struct Head {
+    status: u64 = 0,
+    size: Option<u64> = .None,
+    etag: Option<str> = .None,
+    /// Content-Disposition, which may name the file.
+    names: str = "",
+}
 
 /// Asks for `url`. What comes goes to `take` in pieces, with what was said about it first.
 fn Web.fetch(w: Web, url: str, want: Want, take: (Head, [u8]) -> ()) -> Head needs { strata.sys.Sys } fails { Fault } {
     let program = strata.desktop.trusted("curl") ?? fail Fault.NoProgram
     let argv: Vec<Vec<u8>> = [program]
     // `-q` first: what the user has in ~/.curlrc isn't meant for this.
-    for a in ["-q", "--silent", "--include", "--suppress-connect-headers", "--location", "--max-redirs", "10", "--proto", w.only.clone(), "--proto-redir", w.only.clone(), "--user-agent", "strata-file-manager"] { argv.push(std.bytes.of_str(a)) }
-    let limits: Vec<str> = if want.within > 0 { ["--max-time", "${want.within}"] } else { ["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "30"] }
+    for a in ["-q", "--silent", "--include", "--suppress-connect-headers", "--globoff", "--proto", w.only.clone(), "--user-agent", "strata-file-manager"] { argv.push(std.bytes.of_str(a)) }
+    if !want.direct { for a in ["--location", "--max-redirs", "10", "--proto-redir", w.only.clone()] { argv.push(std.bytes.of_str(a)) } }
+    let limits: Vec<str> = if want.within > 0 { ["--max-time", "${want.within}"] } else { ["--connect-timeout", "${want.patience}", "--speed-limit", "1", "--speed-time", "30"] }
     for a in limits { argv.push(std.bytes.of_str(a)) }
     for h in want.headers { argv.push(std.bytes.of_str("--header")); argv.push(std.bytes.of_str(h)) }
     for a in ["--url", url.clone()] { argv.push(std.bytes.of_str(a)) }
@@ -100,10 +114,11 @@ priv fn read_reply(fd: i32, want: Want, mut head: Head, take: (Head, [u8]) -> ()
         if n <= 0 { return .None }
         if !is_body {
             first.push_bytes(d[0..n.to_u64()])
-            let end = headers_end(first)
+            let end = headers_end(first, want.direct)
             if end == 0 { if first.len() > 262144 { return .Some(.TooBig) }; continue }
             is_body = true
             head = headers_of(first[0..end])
+            if want.direct && head.status >= 300 && head.status < 400 { return .Some(.Moved) }
             if (head.size ?? 0) > want.most { return .Some(.TooBig) }
             count = first.len() - end
             if count > want.most { return .Some(.TooBig) }
@@ -119,7 +134,7 @@ priv fn read_reply(fd: i32, want: Want, mut head: Head, take: (Head, [u8]) -> ()
 
 /// Where the last headers end: those of a server that sends us on come before them.
 /// 0 while they aren't all there.
-fn headers_end(d: [u8]) -> u64 {
+fn headers_end(d: [u8], direct: bool = false) -> u64 {
     let at: u64 = 0
     while true {
         let end = at
@@ -127,7 +142,7 @@ fn headers_end(d: [u8]) -> u64 {
         if end + 4 > d.len() { return 0 }
         end += 4
         let status = headers_of(d[at..end]).status
-        if status == 304 || (status >= 200 && status < 300) || status >= 400 { return end }
+        if status == 304 || (direct && status >= 300) || (status >= 200 && status < 300) || status >= 400 { return end }
         // More headers follow, unless this leads nowhere.
         if d.len() - end < 5 { return 0 }
         if std.bytes.cmp(d[end..end + 5], b"HTTP/") is .Equal { at = end } else { return end }
@@ -148,6 +163,7 @@ fn headers_of(d: [u8]) -> Head {
             let value = line[colon + 1..line.len()].trim().clone()
             match line[0..colon].lower() {
                 "etag" => out.etag = .Some(value),
+                "content-disposition" => out.names = value,
                 "content-length" => out.size = .Some(strata.sys.parse.to_u64(std.bytes.of_str(value))),
                 _ => {},
             }
@@ -161,7 +177,7 @@ fn headers_of(d: [u8]) -> Head {
 priv fn fault_of(code: i32, answered: bool) -> Fault {
     match code {
         5 | 6 => .NoServer,
-        7 | 45 | 52 | 55 | 56 => .NoAnswer,
+        7 | 18 | 45 | 52 | 55 | 56 => .NoAnswer,
         28 => if answered { .Stalled } else { .Late },
         35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91 => .NotSecure,
         47 => .Astray,
