@@ -13,15 +13,21 @@ struct Scroll {
     w: f64 = 0.0, h: f64 = 0.0,
     whole_w: f64 = 0.0, whole_h: f64 = 0.0,
     at: f64 = 0.0,
-    /// When it last moved, so that its bars show for a while.
+    /// When it last moved down or up, and sideways, so that the bar of that direction shows for a
+    /// while; and where it was then.
     moved: i64 = -100000,
+    moved_x: i64 = -100000,
+    was_x: f64 = 0.0, was_y: f64 = 0.0,
+    /// Where the pointer was.
+    by_x: f64 = 0.0, by_y: f64 = 0.0,
     seen: u32 = 0,
 }
 
 /// Which bar a scrolled part has. `Listing` lies over the rows and is shown while it scrolls;
-/// `Plain` is there whenever there is more to see, and so is `Inset`, which leaves a gap around it.
+/// so do those of a `Table`, which also show when the pointer moves over it, and of which the one
+/// for going sideways has a strip of its own below the rows. `Plain` is there whenever there is more to see, and so is `Inset`, which leaves a gap around it.
 @derive(Copy, Eq)
-pub enum Bars { None, Plain, Listing, Column, Strip, Inset }
+pub enum Bars { None, Plain, Listing, Table, Column, Strip, Inset }
 
 /// What is shown of something larger.
 @derive(Copy)
@@ -34,6 +40,8 @@ pub struct View {
     pub w: f64,
     pub h: f64,
     bars: Bars,
+    /// The strip below for the bar that goes sideways.
+    low: f64,
     was: strata.ui.canvas.Area,
     slid: u32,
 }
@@ -116,17 +124,18 @@ priv const HOLD: i64 = 1000
 priv const GO: f64 = 180.0
 
 /// Shows something of w by h in a box, scrolled as the user has it, clipped to the box, until
-/// `scroll_end`. Whatever is not in sight need not be declared.
-pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain) -> View {
+/// `scroll_end`. Whatever is not in sight need not be declared. `low` is the height of a strip below
+/// the box for the bar that goes sideways, which else lies over the contents.
+pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain, low: f64 = 0.0) -> View {
     let _ = ui.area(id, b, SCROLLS | PASSIVE)
     let n = ui.scroll_index(id)
     let s = ui.win.scrolls[n]
+    if s.seen == 0 { s.was_x = s.x; s.was_y = s.y; s.by_x = ui.win.x; s.by_y = ui.win.y }
     s.seen = ui.win.pass
     s.w = b.w
     s.h = b.h
     s.whole_w = w
     s.whole_h = h
-    let (was_x, was_y) = (s.x, s.y)
     if ui.win.wheel_to == id && ui.win.wheel.set {
         let (dx, dy) = (ui.win.wheel.x, ui.win.wheel.y)
         let sideways = dx == 0.0 && (ui.win.mods & SHIFT != 0 || s.most_y() <= 0.0 && s.most_x() > 0.0)
@@ -137,14 +146,12 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
             s.vy = 0.0
             s.to_x = std.num.clamp(s.to_x + dx * TURN, 0.0, s.most_x())
             s.to_y = std.num.clamp(s.to_y + dy * TURN, 0.0, s.most_y())
-            s.moved = ui.now
         } else {
             if dx != 0.0 || dy != 0.0 {
                 s.x = std.num.clamp(s.x + dx, 0.0, s.most_x())
                 s.y = std.num.clamp(s.y + dy, 0.0, s.most_y())
                 s.to_x = s.x
                 s.to_y = s.y
-                s.moved = ui.now
                 s.rolls = false
             }
             if ui.win.wheel.stop {
@@ -158,13 +165,19 @@ pub fn Ui.scroll(mut ui: Ui, id: Id, b: Box, w: f64, h: f64, bars: Bars = .Plain
     }
     s.go(ui.tick, ui.still)
     if s.x != s.to_x || s.y != s.to_y || s.rolls { ui.move_on() }
-    if s.x != was_x || s.y != was_y { s.moved = ui.now }
+    if (s.x - s.was_x).abs() >= 0.5 { s.was_x = s.x; s.moved_x = ui.now }
+    if (s.y - s.was_y).abs() >= 0.5 { s.was_y = s.y; s.moved = ui.now }
+    if ui.win.x != s.by_x || ui.win.y != s.by_y {
+        s.by_x = ui.win.x
+        s.by_y = ui.win.y
+        if bars == .Table && ui.over(box(b.x, b.y - ui.look.list.heading_height, b.w, b.h + low + ui.look.list.heading_height)) { s.moved_x = ui.now; s.moved = ui.now }
+    }
     // It moves by whole pixels of the screen, so that what is drawn already can be moved along.
     let (x, y) = (ui.c.whole(s.x), ui.c.whole(s.y))
     let was = ui.c.clip_to(b)
     let slid = ui.c.slider
     if s.most_x() > 0.0 || s.most_y() > 0.0 { slid = ui.c.slide(id.n, ui.c.px(b.x) - ui.c.px(x), ui.c.px(b.y) - ui.c.px(y)) }
-    let v = View { id, box: b, x, y, w, h, bars, was, slid }
+    let v = View { id, box: b, x, y, w, h, bars, low, was, slid }
     ui.win.scrolls[n] = s
     ui.within.push(v)
     v
@@ -214,7 +227,7 @@ pub fn thumb(offset: f64, most: f64, shown: f64, track: f64, least: f64) -> (f64
 
 priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
     let l = ui.look.scroll
-    let listing = v.bars == .Listing
+    let listing = v.bars == .Listing || v.bars == .Table && !across
     let thick = if listing { l.listing_width } else { l.bar_width }
     let wide = std.num.max(l.bar_hover_width, thick)
     let inner = if listing { l.listing_thumb_width } else { l.bar_width }
@@ -226,12 +239,12 @@ priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
     let over = held || ui.win.hot == id
     let now_thick = if over { wide } else { thick }
     let inside = if over { std.num.max(wide - std.num.max(thick - inner, 0.0), inner) } else { inner }
-    // Both bars leave the corner free.
+    // Both bars leave the corner free, except where they don't meet.
     let s = ui.win.scrolls[n]
-    let corner = if s.most_x() > 0.5 && s.most_y() > 0.5 { thick } else { 0.0 }
-    let zone = if across { box(v.box.x + last, v.box.bottom() - edge - margin * 2.0 - wide, v.box.w - 2.0 * last - corner, wide + margin * 2.0) } else { box(v.box.right() - edge - wide, v.box.y + start, wide, v.box.h - start - last - corner) }
+    let corner = if v.bars != .Table && s.most_x() > 0.5 && s.most_y() > 0.5 { thick } else { 0.0 }
+    let zone = if across { box(v.box.x + last, v.box.bottom() + v.low - edge - margin * 2.0 - wide, v.box.w - 2.0 * last - corner, wide + margin * 2.0) } else { box(v.box.right() - edge - wide, v.box.y + start, wide, v.box.h - start - last - corner) }
     let trough = if across { box(zone.x, zone.bottom() - margin - now_thick, zone.w, now_thick) } else { box(zone.right() - now_thick, zone.y, now_thick, zone.h) }
-    let ends = if listing { l.listing_end_inset } else { 0.0 }
+    let ends = if v.bars == .Listing { l.listing_end_inset } else { 0.0 }
     let track = (if across { trough.w } else { trough.h }) - 2.0 * ends
     let (most, shown) = if across { (s.most_x(), s.w) } else { (s.most_y(), s.h) }
     let (from, len) = thumb(if across { s.x } else { s.y }, most, shown, track, l.thumb_min_length)
@@ -239,10 +252,10 @@ priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
     let alpha: f64 = 1.0
     let stays = v.bars == .Plain || v.bars == .Strip || v.bars == .Inset
     if !stays && !over {
-        let gone = (ui.now - s.moved - HOLD).to_f64()
+        let gone = (ui.now - (if across { s.moved_x } else { s.moved }) - HOLD).to_f64()
         if gone > 0.0 { alpha = if ui.still { 0.0 } else { std.num.max(1.0 - gone / GO, 0.0) } }
         if alpha >= 1.0 { ui.again_in(1.0 - gone) } else if alpha > 0.0 { ui.move_on() }
-    } else if !stays && over { s.moved = ui.now }
+    } else if !stays && over { if across { s.moved_x = ui.now } else { s.moved = ui.now } }
 
     let t = ui.area(id, zone, DRAGS)
     if t.pressed || t.down {
@@ -252,7 +265,7 @@ priv fn Ui.bar(mut ui: Ui, v: View, n: u64, across: bool) {
         let to = if track > len { std.num.clamp((place - ui.win.grab) / (track - len), 0.0, 1.0) * most } else { 0.0 }
         if across { s.x = to; s.to_x = to } else { s.y = to; s.to_y = to }
         s.rolls = false
-        s.moved = ui.now
+        if across { s.moved_x = ui.now } else { s.moved = ui.now }
         let (again, _) = thumb(to, most, shown, track, l.thumb_min_length)
         // The contents were declared where they were before.
         if again != from { ui.again = true }
