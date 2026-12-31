@@ -1,0 +1,121 @@
+namespace strata.remote
+
+priv fn asked_for(message: str, flags: u32) -> Asked { Asked { message: message.clone(), user: "", domain: "", flags } }
+priv fn shown_sign_in(n: Next) -> Option<SignIn> { match n { .Show(.SignIn(s)) => .Some(s.clone()), _ => .None } }
+priv fn secret_text(d: Vec<u8>) -> str { std.text.from_utf8_lossy(d) }
+
+test "signing in: what is asked, what was tried, and why again" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let all = NEED_USER | NEED_DOMAIN | NEED_PASSWORD | SAVING | ANONYMOUS
+    let t = Talk.new(false, .Plain, .None)
+    let .Some(first) = shown_sign_in(t.password(asked_for("share", all))) else { assert false; return }
+    assert first.message == "share" && first.error == "" && first.needs_user && first.needs_domain && first.needs_password && first.saving && first.anonymous && first.secret is .Password
+    let a = t.answer(.SignIn { user: "alice", domain: "CORP", password: strata.ops.raw("top"), remember: .ForSession })
+    assert a.result == HANDLED && a.with.user == "alice" && secret_text(a.with.password) == "top" && remember_number(a.with.remember) == 1
+    let .Some(again) = shown_sign_in(t.password(asked_for("share", all))) else { assert false; return }
+    assert again.user == "alice" && again.domain == "CORP" && again.error == "Those credentials weren’t accepted. Check username, domain, password and try again."
+
+    // An encrypted volume has a passphrase, and no name.
+    let lock = Talk.new(true, .Plain, .None)
+    let _ = lock.password(asked_for("unlock", NEED_PASSWORD | SAVING))
+    let .Some(s) = shown_sign_in(lock.password(asked_for("unlock", NEED_PASSWORD | SAVING))) else { assert false; return }
+    assert s.secret is .Passphrase && s.error.contains("passphrase") && !s.error.contains("username") && !s.anonymous
+    // The key of an SSH user has one, too.
+    let key = Talk.new(false, .HostKey, .None)
+    assert shown_sign_in(key.password(asked_for("Enter passphrase for key", NEED_PASSWORD))) is .Some(k) && k.secret is .Passphrase
+
+    // What was typed with the address answers the first question only.
+    let given = Talk.new(false, .Plain, .Some(Credentials { user: "bob", password: strata.ops.raw("known") }))
+    assert given.password(asked_for("x", all)) is .Send(sent) && sent.with.user == "bob" && secret_text(sent.with.password) == "known"
+    let .Some(next) = shown_sign_in(given.password(asked_for("x", all))) else { assert false; return }
+    assert next.user == "bob" && next.error != ""
+
+    // Without a name, and after nothing at all was accepted.
+    let none = Talk.new(false, .Plain, .None)
+    let _ = none.password(asked_for("x", ANONYMOUS))
+    assert none.answer(.Anonymous).with.anonymous
+    let .Some(w) = shown_sign_in(none.password(asked_for("x", ANONYMOUS))) else { assert false; return }
+    assert w.error == "That attempt wasn’t accepted. Try again."
+} } }
+
+test "signing in again where the backend gave up" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let at = strata.fs.Location.uri("smb://nas/share")
+    let t = Talk.new(false, .Plain, .None)
+    let s = t.ask_again("me", at)
+    assert s.user == "me" && s.domain == "WORKGROUP" && s.needs_domain && s.anonymous && s.saving && s.error == "" && s.message.contains("nas")
+    let far = t.ask_again("me", strata.fs.Location.uri("sftp://host/"))
+    assert far.user == "me" && far.domain == "" && !far.needs_domain && !far.anonymous
+    let _ = t.answer(.SignIn { user: "alice", domain: "CORP", password: [], remember: .Never })
+    let again = t.ask_again("me", at)
+    assert again.user == "alice" && again.domain == "CORP" && again.error != ""
+} } }
+
+test "keys and certificates are never accepted by closing the question" {
+    for w in ["Cancel", "Cancel Login", "No", " reject ", "Don't connect", "Deny"] { assert rejects(w) }
+    for w in ["Log In Anyway", "Yes", "Continue", "Notice", "Now"] { assert !rejects(w) }
+
+    let t = Talk.new(false, .HostKey, .None)
+    assert t.question("Line one\nLine two", ["Log In Anyway", "Cancel Login"]) is .Show(.Question { choices: c, .. }) && !c[0].rejects && c[1].rejects
+    assert t.answer(.Choice(0)).choice == 0 && !t.declined
+    let no = t.answer(.Abort)
+    assert no.result == ABORTED && no.choice == 1 && t.declined
+    // In a language that isn't known here, the second of two refuses.
+    let other = Talk.new(false, .Certificate, .None)
+    assert other.question("?", ["Ja", "Nein"]) is .Show(.Question { choices: c, .. }) && !c[0].rejects && c[1].rejects
+    let _ = other.answer(.Choice(1))
+    assert other.declined
+    // Elsewhere nobody guesses, and a question without answers isn't one.
+    let plain = Talk.new(false, .Plain, .None)
+    assert plain.question("?", ["Ja", "Nein"]) is .Show(.Question { choices: c, .. }) && !c[1].rejects
+    let _ = plain.answer(.Choice(1))
+    assert !plain.declined
+    assert plain.question("?", []) is .Send(a) && a.result == UNHANDLED
+}
+
+test "programs that keep a device busy" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let root = "/tmp/strata-proc-${strata.sys.Sys.getpid()}"
+    for (pid, name, line) in [("7", "editor\n", "/usr/bin/editor\0--file\0a\nb\0"), ("8", "", "/opt/tools/runner\0"), ("9", "", "")] {
+        strata.sys.make_dirs("$root/$pid")
+        let _ = strata.sys.replace_file("$root/$pid/comm", name)
+        let _ = strata.sys.replace_file("$root/$pid/cmdline", line)
+    }
+    let p = process(root, 7)
+    assert p.pid == 7 && p.name == "editor" && p.command == "/usr/bin/editor --file a b"
+    assert process(root, 8).name == "runner"
+    assert process(root, 9).name == "Unknown process" && process(root, 10).command == ""
+    let _ = strata.sys.child.run(["rm", "-r", root])
+    let t = Talk.new(false, .Plain, .None)
+    let me = strata.sys.Sys.getpid()
+    assert t.processes("Busy", [me, 0, me, -1], ["Unmount Anyway", "Cancel"]) is .Processes { processes: l, choices: c, .. } && l.len() == 1 && l[0].pid == me && c[1].rejects
+} } }
+
+test "which connections are not encrypted" {
+    for (uri, end) in [("ftp://Host.example/a", "ftp://host.example"), ("ftp://me@h:21/", "ftp://h"), ("ftp://h:2121/", "ftp://h:2121"), ("dav://h/", "dav://h"), ("dav://h:80/", "dav://h"),
+        ("dav://h:8080/x", "dav://h:8080"), ("davs://h/", ""), ("ftps://h/", ""), ("sftp://h/", ""), ("smb://h/s", "")] {
+        assert plaintext_endpoint(strata.fs.Location.uri(uri)) == end
+    }
+}
+
+/// The literal texts in calls of `say`, `say_with` and `say_list` are keys of the original's catalogs, or they
+/// would be English in every language.
+test "all texts are known to the catalogs" { provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let bad: Vec<str> = []
+    let seen: u64 = 0
+    for f in std.text.lines(strata.sys.child.run(["sh", "-c", "ls src/remote/*.blood | grep -v _tests"])) {
+        let b = std.bytes.Bytes.new()
+        assert strata.sys.read_path(f, mut b)
+        let text = std.text.from_utf8_lossy(b.view_of())
+        for start in ["say(\"", "say_with(\""] {
+            let rest = text.clone()
+            loop {
+                let at = rest.find(start) ?? break
+                rest = rest[at + start.len()..].clone()
+                let end = rest.find("\"") ?? break
+                let key = rest[0..end].clone().replace("\\n", "\n").clone()
+                seen += 1
+                if !strata.words.known(key) { bad.push(key) }
+            }
+        }
+    }
+    let list = std.text.join(bad, " | ")
+    assert list == "" && seen > 60
+} } }
