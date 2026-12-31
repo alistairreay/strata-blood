@@ -1,0 +1,171 @@
+/// Folders to choose from while a place is being typed, and the folders on the way to a place.
+namespace strata.fs.browser
+
+pub struct Suggestion {
+    /// With a slash at its end.
+    pub name: str,
+    /// What the field has after this one is taken.
+    pub text: str,
+    /// The folder it is in, short.
+    pub hint: str,
+    /// How many bytes of `name` were typed already.
+    pub matched: u64,
+}
+
+/// A folder to look in, and what comes before the names in it.
+priv struct Within { path: Vec<u8>, before: str }
+
+/// Looks up the folders that text could go on with. The answer to older text never comes.
+pub struct Completer {
+    priv id: u64 = 0,
+    priv list: strata.fs.Listing = strata.fs.Listing.new(strata.fs.Location.local("")),
+    priv at: Within = Within { path: [], before: "" },
+    priv leaf: str = "",
+    priv hidden: bool = false,
+    /// The folder that the text names, if it does. It is looked into when at most one name matches.
+    priv inside: Option<Within> = .None,
+    priv found: Vec<Suggestion> = [],
+    priv home: Vec<u8> = [],
+}
+
+/// How many names are looked at, and how many are suggested.
+priv const LOOKED_AT: u64 = 10_000
+priv const SUGGESTED: u64 = 50
+
+priv fn with_slash(path: [u8]) -> str {
+    let s = std.text.from_utf8_lossy(path)
+    if !s.ends_with("/") { s.push("/") }
+    s
+}
+
+priv fn short_path(path: [u8], home: [u8]) -> str {
+    if path.eq(home) { return "~" }
+    if home.len() > 1 && strata.fs.path_within(path, home) { return "~${std.text.from_utf8_lossy(path[home.len()..path.len()])}" }
+    std.text.from_utf8_lossy(path)
+}
+
+/// Starts on `text`, typed in the folder `here`. The suggestions are returned if that needs no
+/// disk; otherwise `hear` has them, once.
+pub fn Completer.ask(mut c: Completer, mut files: strata.fs.Files, text: str, here: Option<[u8]>, home: [u8], hidden: bool) -> Option<Vec<Suggestion>> needs { strata.sys.Sys, std.sys.Threads } {
+    c.stop(mut files)
+    let s = std.text.trim(text)
+    if s == "~" { return .Some([Suggestion { name: "~/", text: "~/", hint: "home", matched: 1 }]) }
+    if s.starts_with("~") && !s.starts_with("~/") { return .Some([]) }
+    let raw: [u8] = s
+    let start: Vec<u8> = if s.starts_with("~/") { home.to_vec() } else if s.starts_with("/") { b"/".to_vec() } else if here is .Some(h) { h.to_vec() } else { return .Some([]) }
+    let from: u64 = if s.starts_with("~/") { 2 } else { 0 }
+    // Up to the last slash it is a folder; the rest is the beginning of a name in it.
+    let cut = s.len
+    while cut > from && raw[cut - 1] != '/' { cut -= 1 }
+    let typed = s[0..cut].clone()
+    let base = strata.fs.normal_path(strata.fs.join_path(start, raw[from..cut]))
+    // A relative path is written out in full, because the folder may change under it.
+    let before = if s.is_empty() || from > 0 || s.starts_with("/") { typed } else { with_slash(base) }
+    c.leaf = s[cut..s.len].clone()
+    c.hidden = hidden
+    c.home = home.to_vec()
+    c.inside = .None
+    if !c.leaf.is_empty() {
+        let full = strata.fs.join_path(base, raw[cut..s.len])
+        c.inside = .Some(Within { path: full, before: "${before}${c.leaf}/" })
+    }
+    c.at = Within { path: base, before }
+    c.look(mut files)
+    .None
+}
+
+priv fn Completer.look(mut c: Completer, mut files: strata.fs.Files) needs { strata.sys.Sys, std.sys.Threads } {
+    let at = strata.fs.Location.local(c.at.path)
+    c.id = files.load(at, strata.fs.LoadOptions { most: LOOKED_AT, budget: 3000 })
+    c.list = strata.fs.Listing.new(at)
+}
+
+pub fn Completer.stop(mut c: Completer, mut files: strata.fs.Files) {
+    if c.id != 0 { files.cancel(c.id) }
+    c.id = 0
+    c.forget()
+    c.found = []
+}
+
+priv fn Completer.forget(mut c: Completer) { c.list = strata.fs.Listing.new(strata.fs.Location.local("")) }
+
+/// Whether an event of `files` is for this. Then give it to `hear`.
+pub fn Completer.wants(c: Completer, e: strata.fs.Event) -> bool { c.id != 0 && e.id() == c.id }
+
+pub fn Completer.hear(mut c: Completer, move e: strata.fs.Event, mut files: strata.fs.Files) -> Option<Vec<Suggestion>> needs { strata.sys.Sys, std.sys.Threads } {
+    match move e {
+        .Batch { listing, .. } => {
+            c.list.append(listing)
+            return .None
+        },
+        .Done { .. } | .Failed { .. } => {},
+        _ => return .None,
+    }
+    c.id = 0
+    let found = c.matches()
+    c.forget()
+    if c.leaf.is_empty() {
+        // The second look, into the folder itself, counts only if there is something in it.
+        return .Some(if found.is_empty() { std.mem.take(mut c.found) } else { found })
+    }
+    if found.len() <= 1 {
+        if std.mem.take(mut c.inside) is .Some(w) {
+            c.found = found
+            c.at = w
+            c.leaf = ""
+            c.look(mut files)
+            return .None
+        }
+    }
+    .Some(found)
+}
+
+priv fn Completer.matches(c: Completer) -> Vec<Suggestion> {
+    let out: Vec<Suggestion> = []
+    let want = strata.fs.fold_search(c.leaf)
+    let hidden = c.hidden || c.leaf.starts_with(".")
+    let hint = short_path(c.at.path, c.home)
+    for i in 0..c.list.len() {
+        let id = i.to_u32()
+        if c.list.is_gone(id) || !c.list.entries[i].is_folder() { continue }
+        let name = c.list.name(id)
+        if !hidden && name[0] == '.' { continue }
+        if !strata.fs.fold_search(name).view_of().starts_with(want) { continue }
+        // A name that isn't UTF-8 can't be typed.
+        let shown = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => continue }
+        if out.len() == SUGGESTED { break }
+        let matched = same_letters(shown, c.leaf)
+        shown.push("/")
+        out.push(Suggestion { text: "${c.at.before}${shown}", name: shown, hint: hint.clone(), matched })
+    }
+    out
+}
+
+/// How many bytes of `name` as many letters as `typed` has take.
+priv fn same_letters(name: str, typed: str) -> u64 {
+    let left = std.text.char_count(typed)
+    let at: u64 = 0
+    for c: u32 in name.chars() {
+        if left == 0 { break }
+        left -= 1
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    at
+}
+
+/// The folders on the way to a place, for people to go back to. It starts at the home folder when
+/// the place is in there.
+pub fn trail_of(at: strata.fs.Location, home: [u8]) -> Vec<strata.fs.Location> {
+    let all = at.trail()
+    let from: u64 = 0
+    for i in 0..all.len() { if !all[i].remote && all[i].text.view_of().eq(home) { from = i } }
+    let out: Vec<strata.fs.Location> = []
+    for i in from..all.len() { out.push(all[i].clone()) }
+    out
+}
+
+/// The name of a place in its tab and in the trail.
+pub fn place_name(at: strata.fs.Location, home: [u8]) -> str {
+    if !at.remote && at.text.view_of().eq(home) { return "~" }
+    at.display_name()
+}

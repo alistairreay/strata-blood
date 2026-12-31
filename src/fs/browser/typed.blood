@@ -1,0 +1,311 @@
+/// A place that someone typed or pasted: a path as a terminal or a copied path writes it, with
+/// quotes and escapes, or a URI.
+namespace strata.fs.browser
+
+/// Text that names no place that can be opened, and why, for people.
+pub struct BadPlace { pub why: str }
+
+pub struct TypedPlace {
+    pub at: strata.fs.Location,
+    /// The path ended with `/` or `/.`, so it must be a folder.
+    pub folder: bool,
+}
+
+/// A name and password that stood in a URI. Nothing of them may be kept or shown.
+pub struct TypedSecret { pub user: str, pub domain: str, pub password: str }
+
+pub const ONLY_OWN_HOME: str = "Only ~ and ~/ paths are supported for the current user's home directory."
+priv const NO_SHORTHAND: str = "UNC paths (\\\\host\\share) and SCP-style addresses (user@host:path) aren't supported. Use a URI instead, such as smb://host/share, sftp://host/path, ftp://host/path, or dav://host/path."
+priv const TYPED_SCHEMES: [str; 11] = ["smb", "sftp", "ftp", "ftps", "dav", "davs", "mtp", "trash", "network", "recent", "admin"]
+
+priv fn uri_like(s: str) -> bool {
+    let scheme = strata.fs.scheme_of(s)
+    let d: [u8] = s
+    let n = scheme.len
+    n > 0 && n + 2 < d.len() && d[n + 1] == '/' && d[n + 2] == '/'
+}
+
+/// `network:` and `trash://` are the roots of schemes that have no host.
+priv fn virtual_root(s: str) -> Option<str> {
+    let scheme = strata.fs.scheme_of(s)
+    if scheme != "network" && scheme != "trash" && scheme != "recent" { return .None }
+    let rest = s[scheme.len + 1..s.len].clone()
+    if rest != "" && rest != "/" && rest != "//" && rest != "///" { return .None }
+    scheme.push(":///")
+    .Some(scheme)
+}
+
+priv fn without_quotes(s: str) -> str {
+    let d: [u8] = s
+    let n = d.len()
+    if n >= 2 && (d[0] == '\'' || d[0] == '"') && d[n - 1] == d[0] { return std.text.trim(s[1..n - 1]) }
+    s.clone()
+}
+
+/// The URI that the text names, without one pair of quotes around it. Escapes in it stay.
+pub fn typed_uri(text: str) -> Option<str> {
+    let s = without_quotes(std.text.trim(text))
+    if uri_like(s) || virtual_root(s).is_some() { .Some(s) } else { .None }
+}
+
+/// True when the text is a path and not a name: it has a `/` or means the home folder. An escape
+/// that stands for a slash doesn't count.
+pub fn is_path_like(text: str) -> bool { text.contains("/") || typed_bytes(std.text.trim(text)).eq(b"~") }
+
+priv fn is_token(s: str) -> bool {
+    if s.is_empty() || s.contains("/") || s.contains("\\") { return false }
+    for c in s.chars() { if std.text.is_whitespace(c) { return false } }
+    true
+}
+
+/// `\\host\share`, `//host/share` and `user@host:path` could mean several things, so they are refused.
+priv fn is_shorthand(s: str) -> bool {
+    if s.starts_with("\\\\") || s.starts_with("smb:\\\\") || s.starts_with("SMB:\\\\") { return true }
+    if s.starts_with("//") { return true }
+    if uri_like(s) || s.starts_with("/") || s.starts_with("~") { return false }
+    let d: [u8] = s
+    let sign = std.bytes.find_byte(d, 0, d.len(), '@')
+    if sign >= d.len() { return false }
+    let colon = std.bytes.find_byte(d, sign, d.len(), ':')
+    if colon >= d.len() { return false }
+    let user = s[0..sign].clone()
+    is_token(user) && !user.contains(":") && !user.contains("'") && !user.contains("\"") && is_token(s[sign + 1..colon])
+}
+
+/// Where `text` leads. A relative path starts in `base`, and without one it is refused.
+pub fn typed_place(text: str, base: Option<[u8]>, home: [u8]) -> TypedPlace needs { strata.sys.Sys } fails { BadPlace } {
+    if typed_uri(text) is .Some(uri) { return place_of_uri(uri)? }
+    let s = std.text.trim(text)
+    if s.is_empty() { fail BadPlace { why: strata.words.t("Enter a location.") } }
+    if is_shorthand(s) { fail BadPlace { why: strata.words.t(NO_SHORTHAND) } }
+    let path = typed_bytes(s)
+    if path.is_empty() { fail BadPlace { why: strata.words.t("Enter a location.") } }
+    if is_shorthand(std.text.from_utf8_lossy(path)) { fail BadPlace { why: strata.words.t(NO_SHORTHAND) } }
+    let folder = names_folder(path)
+    let full: Vec<u8> = if path.eq(b"~") { home.to_vec() } else if path.view_of().starts_with(b"~/") { strata.fs.join_path(home, path.view_of()[2..path.len()]) } else if path[0] == '~' {
+        fail BadPlace { why: strata.words.t(ONLY_OWN_HOME) }
+    } else if path[0] == '/' { path } else if base is .Some(b) { strata.fs.join_path(b, path) } else {
+        fail BadPlace { why: strata.words.t("Enter an absolute path.") }
+    }
+    TypedPlace { at: strata.fs.Location { remote: false, text: strata.fs.normal_path(full) }, folder }
+}
+
+priv fn names_folder(path: [u8]) -> bool {
+    let n = path.len()
+    n > 0 && (path[n - 1] == '/' || (n > 1 && path[n - 1] == '.' && path[n - 2] == '/'))
+}
+
+priv fn bad_uri() -> BadPlace needs { strata.sys.Sys } { BadPlace { why: strata.words.t("Enter a valid URI.") } }
+
+priv fn place_of_uri(uri: str) -> TypedPlace needs { strata.sys.Sys } fails { BadPlace } {
+    if virtual_root(uri) is .Some(root) { return TypedPlace { at: strata.fs.Location.uri(root), folder: false } }
+    let scheme = strata.fs.scheme_of(uri)
+    if scheme == "file" {
+        let .Some(path) = strata.fs.path_of_uri(uri) else {
+            let d: [u8] = uri
+            let end = std.bytes.find_byte(d, 7, d.len(), '/')
+            let host = uri[7..end].clone()
+            if !host.is_empty() && !std.text.eq_ignore_ascii_case(host, "localhost") {
+                fail BadPlace { why: strata.words.t("A file:// URI must name a file on this computer. Use smb:// or sftp:// for another computer.") }
+            }
+            fail bad_uri()
+        }
+        // An escaped slash is part of no name.
+        if std.text.ascii_lower_str(uri).contains("%2f") { fail bad_uri() }
+        return TypedPlace { at: strata.fs.Location { remote: false, text: strata.fs.normal_path(path) }, folder: names_folder(path) }
+    }
+    let known = false
+    for s in TYPED_SCHEMES { if s == scheme { known = true } }
+    if !known {
+        fail BadPlace { why: strata.words.t1("The %{scheme}:// scheme isn't supported. Use an absolute local path or one of: smb://, sftp://, ftp://, ftps://, dav://, davs://, admin://, or recent:///.", "scheme", scheme) }
+    }
+    let .Some(u) = parsed_uri(uri) else { fail bad_uri() }
+    if u.has_credentials() {
+        fail BadPlace { why: strata.words.t("Passwords typed into the address bar aren't accepted. Enter the address without a password, you'll be prompted to sign in securely.") }
+    }
+    // Queries and fragments name no file, but GVfs would look for a mount that has them.
+    let out = u.root()
+    out.push(u.path)
+    TypedPlace { at: strata.fs.Location.uri(out), folder: false }
+}
+
+/// With `%XX` for what can't stand in a path, as in the locations that folders list.
+priv fn parsed_uri(uri: str) -> Option<strata.fs.Uri> {
+    let d: [u8] = uri
+    let from = strata.fs.scheme_of(uri).len + 3
+    while from < d.len() && d[from] != '/' && d[from] != '?' && d[from] != '#' { from += 1 }
+    let end = from
+    while end < d.len() && d[end] != '?' && d[end] != '#' { end += 1 }
+    let out: Vec<u8> = Vec.with_capacity(d.len() + 16)
+    out.push_bytes(d[0..from])
+    for i in from..end { if d[i] == '%' { out.push('%') } else { strata.fs.escape_path(mut out, d[i..i + 1]) } }
+    for b in d[end..d.len()] { if b == ' ' { out.push_bytes(b"%20") } else { out.push(b) } }
+    strata.fs.Uri.parse(std.text.from_utf8_lossy(out))
+}
+
+/// Takes the name and password out of a URI, so that they can be used once to sign in. The text
+/// that is left is what may be shown; anything else than a URI comes back as it is.
+pub fn split_secret(text: str) -> (str, Option<TypedSecret>) {
+    let .Some(uri) = typed_uri(text) else { return (text.clone(), .None) }
+    if !uri_like(uri) { return (uri, .None) }
+    let .Some(u) = parsed_uri(uri) else { return (uri, .None) }
+    if !u.has_credentials() { return (uri, .None) }
+    let user = u.user.clone() ?? ""
+    let secret = TypedSecret { user: user.clone(), domain: "", password: "" }
+    let params = u.params.clone() ?? ""
+    let after = params.split(":")
+    if u.scheme == "smb" && u.password.is_none() && after.len() >= 2 && !user.contains(":") && !user.is_empty() && !after[0].is_empty() {
+        // smb://DOMAIN;user:password@host
+        secret.domain = user.clone()
+        secret.user = after[0].clone()
+        secret.password = params[after[0].len + 1..params.len].clone()
+        u.params = .Some(after[0].clone())
+    } else {
+        let word = u.password.clone()
+        let d: [u8] = user
+        let colon = std.bytes.find_byte(d, 0, d.len(), ':')
+        if word.is_none() && colon < d.len() { word = .Some(user[colon + 1..user.len].clone()); user = user[0..colon].clone() }
+        let rest: [u8] = user
+        let semicolon = std.bytes.find_byte(rest, 0, rest.len(), ';')
+        if semicolon < rest.len() {
+            if params.is_empty() { params = user[semicolon + 1..user.len].clone() }
+            user = user[0..semicolon].clone()
+        }
+        if word.is_none() && params.starts_with("password=") { word = .Some(params[9..params.len].clone()) }
+        secret.user = user.clone()
+        secret.password = word ?? ""
+        u.user = if user.is_empty() { .None } else { .Some(user.clone()) }
+        u.params = .None
+    }
+    u.password = .None
+    let out = u.root()
+    out.push(u.path)
+    if u.query is .Some(q) { out.push("?"); out.push(q) }
+    if u.fragment is .Some(f) { out.push("#"); out.push(f) }
+    (out, .Some(secret))
+}
+
+/// What the text stands for when it is one word of a shell, and else the text itself.
+priv fn typed_bytes(s: str) -> Vec<u8> {
+    let w = Word { d: [], at: 0, out: [] }
+    for c: u32 in s.chars() { w.d.push(c) }
+    if (s.contains("\\") || s.contains("'") || s.contains("\"")) && w.read() {
+        let from: u64 = 0
+        let end = w.out.len()
+        while from < end && std.text.is_ascii_space(w.out[from]) { from += 1 }
+        while end > from && std.text.is_ascii_space(w.out[end - 1]) { end -= 1 }
+        return w.out.view_of()[from..end].to_vec()
+    }
+    std.bytes.of_str(s)
+}
+
+/// A word of a shell that is being read: backslashes, `'…'`, `"…"` and `$'…'`.
+priv struct Word { d: Vec<u32>, at: u64, out: Vec<u8> }
+
+priv fn Word.put(mut w: Word, c: u32) {
+    let four: [u8; 4] = [0, 0, 0, 0]
+    let n = std.bytes.encode_utf8_at(mut four, 0, c) catch { std.Malformed { .. } => return () }
+    for i in 0..n { w.out.push(four[i]) }
+}
+priv fn Word.next(mut w: Word) -> Option<u32> {
+    if w.at >= w.d.len() { return .None }
+    w.at += 1
+    .Some(w.d[w.at - 1])
+}
+priv fn Word.peek(w: Word) -> u32 { if w.at < w.d.len() { w.d[w.at] } else { 0 } }
+
+priv fn is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+priv fn is_control(c: u32) -> bool { c < 32 || (c >= 127 && c < 160) }
+priv fn among(c: u32, set: str) -> bool {
+    for x: u32 in set.chars() { if x == c { return true } }
+    false
+}
+
+/// False when it isn't one word. Then it is a path as it stands: a backslash before a letter that no
+/// shell would escape is part of the name.
+priv fn Word.read(mut w: Word) -> bool {
+    // An apostrophe within a name, as in `Mom's and Dad's`, isn't a quote: shells and terminals
+    // begin one at the start of a name or beside another.
+    let inside = false
+    while w.next() is .Some(c) {
+        let ansi = c == '$' && w.peek() == '\''
+        if ansi || c == '\'' || c == '"' {
+            if inside { return false }
+            if ansi { w.at += 1 }
+            let closed = if ansi { w.ansi() } else if c == '"' { w.double() } else { w.single() }
+            if !closed { return false }
+            continue
+        }
+        if c == '\\' {
+            let .Some(e) = w.next() else { return false }
+            if !(is_space(e) || is_control(e) || among(e, "\"'\\$$`!#&*;<>?[]{}()|~,^=")) { return false }
+            w.put(e)
+            inside = false
+            continue
+        }
+        if is_space(c) || is_control(c) || among(c, "$$`&;<>()|") { return false }
+        w.put(c)
+        inside = c != '/'
+    }
+    !w.out.contains(0)
+}
+
+priv fn Word.single(mut w: Word) -> bool {
+    while w.next() is .Some(c) {
+        if c == '\'' { return true }
+        w.put(c)
+    }
+    false
+}
+
+priv fn Word.double(mut w: Word) -> bool {
+    while w.next() is .Some(c) {
+        if c == '"' { return true }
+        if c == '\\' && w.at < w.d.len() && among(w.peek(), "$$`\"\\\n") { w.put(w.next() ?? c) } else { w.put(c) }
+    }
+    false
+}
+
+priv fn Word.ansi(mut w: Word) -> bool {
+    while w.next() is .Some(c) {
+        if c == '\'' { return true }
+        if c != '\\' { w.put(c); continue }
+        let .Some(e) = w.next() else { return false }
+        w.escape(e)
+    }
+    false
+}
+
+priv fn Word.digits(mut w: Word, base: u32, most: u64, start: u32) -> u32 {
+    let v = start
+    for _ in 0..most {
+        let c = w.peek()
+        let d: u32 = if c >= '0' && c <= '9' { c - 48 } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { 99 }
+        if d >= base { break }
+        w.at += 1
+        v = v * base + d
+    }
+    v
+}
+
+priv fn Word.escape(mut w: Word, e: u32) {
+    let plain: u8 = if e == 'a' { 7 } else if e == 'b' { 8 } else if e == 'e' || e == 'E' { 27 } else if e == 'f' { 12 } else if e == 'n' { 10 } else if e == 'r' { 13 } else if e == 't' { 9 } else if e == 'v' { 11 } else { 0 }
+    if plain != 0 { w.out.push(plain); return () }
+    if among(e, "\\'\"?") { w.put(e); return () }
+    if e >= '0' && e <= '7' {
+        let v = w.digits(8, 2, e - 48)
+        w.out.push((v & 255).to_u8())
+        return ()
+    }
+    if e == 'x' || e == 'u' || e == 'U' {
+        let at = w.at
+        // A raw byte with `\x`, so names that aren't UTF-8 can be written.
+        let v = w.digits(16, if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }, 0)
+        if w.at > at {
+            if e == 'x' { w.out.push(v.to_u8()) } else { w.put(v) }
+            return ()
+        }
+    }
+    w.put('\\')
+    w.put(e)
+}
