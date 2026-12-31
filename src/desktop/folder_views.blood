@@ -1,0 +1,493 @@
+/// What is remembered for single folders: sort, view and sizes of thumbnails. They are in
+/// `folder-views.toml` in the state folder, the folders used last first, at most `MOST_FOLDERS`.
+///
+/// Several processes may write the file. Each keeps track of what it changed and puts only that
+/// over what the file has.
+namespace strata.desktop
+
+pub const MOST_FOLDERS: u64 = 5000
+
+/// A folder by its path, or by the UUID of the removable drive it is on and its place there.
+@derive(Eq)
+pub struct FolderKey {
+    /// Empty for folders that aren't on a removable drive.
+    pub volume: str = "",
+    /// From the root, or from the root of the drive; both begin with a slash.
+    pub path: str,
+}
+
+/// A drive that comes and goes.
+pub struct Removable {
+    pub root: str,
+    pub uuid: str,
+}
+
+@derive(Copy, Eq)
+pub struct FolderView {
+    pub order: Option<strata.fs.Order> = .None,
+    pub view: Option<strata.desktop.keys.View> = .None,
+    pub icons_size: Option<u32> = .None,
+    pub list_size: Option<u32> = .None,
+}
+fn FolderView.is_empty(v: FolderView) -> bool { v.order is .None && v.view is .None && v.icons_size is .None && v.list_size is .None }
+
+/// Only what a folder can have for itself; `folders_first` is the same everywhere.
+fn own_order(o: strata.fs.Order) -> strata.fs.Order { strata.fs.Order { key: o.key, descending: o.descending, natural: o.natural, case_sensitive: o.case_sensitive } }
+
+struct Kept {
+    key: FolderKey,
+    /// Empty when the folder has nothing any more, until that is saved.
+    view: FolderView,
+    used: u64 = 0,
+    /// The number of the last edit that isn't saved, or 0.
+    changed: u64 = 0,
+    touched: u64 = 0,
+}
+
+pub struct FolderViews {
+    /// By key.
+    entries: Vec<Kept> = [],
+    clock: u64 = 0,
+    edits: u64 = 0,
+    cleared: u64 = 0,
+}
+
+/// Values that went with a folder into the trash.
+pub struct TakenViews { entries: Vec<Kept> }
+pub fn TakenViews.len(t: TakenViews) -> u64 { t.entries.len() }
+
+/// Byte by byte, with the slash before all others, so that a folder's children come right after it.
+priv fn compare_paths(a: str, b: str) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x: u32 = if a.byte(i) == 47 { 0 } else { a.byte(i).to_u32() + 1 }
+        let y: u32 = if b.byte(i) == 47 { 0 } else { b.byte(i).to_u32() + 1 }
+        if x != y { return if x < y { -1 } else { 1 } }
+    }
+    if a.len() == b.len() { 0 } else if a.len() < b.len() { -1 } else { 1 }
+}
+priv fn FolderKey.compare(a: FolderKey, b: FolderKey) -> i32 { let v = compare_paths(a.volume, b.volume); if v != 0 { v } else { compare_paths(a.path, b.path) } }
+
+priv fn is_below(path: str, root: str) -> bool { root == "/" || path == root || (path.starts_with(root) && path.byte(root.len()) == 47) }
+pub fn FolderKey.contains(root: FolderKey, k: FolderKey) -> bool { root.volume == k.volume && is_below(k.path, root.path) }
+priv fn FolderKey.moved(k: FolderKey, from: FolderKey, to: FolderKey) -> Option<FolderKey> {
+    if !from.contains(k) { return .None }
+    let rest: str = if from.path == "/" { k.path[1..k.path.len()].clone() } else if k.path == from.path { "" } else { k.path[from.path.len() + 1..k.path.len()].clone() }
+    .Some(FolderKey { volume: to.volume.clone(), path: if rest.is_empty() { to.path.clone() } else if to.path == "/" { "/$rest" } else { "${to.path}/$rest" } })
+}
+
+/// The path without doubled and trailing slashes; `.None` when it has `.` or `..` in it or
+/// isn't text, which the file can't keep.
+priv fn plain(path: str) -> Option<str> {
+    let out = ""
+    for part in path.split("/") {
+        if part.is_empty() { continue }
+        if part is "." | ".." { return .None }
+        out.push("/")
+        out.push(part)
+    }
+    .Some(if out.is_empty() { "/" } else { out })
+}
+/// `path` is the folder's, from the root.
+pub fn FolderKey.of(path: [u8], removable: [Removable]) -> Option<FolderKey> {
+    if path.is_empty() || path[0] != 47 { return .None }
+    let p = plain(std.text.from_utf8(path.to_vec()) ?? return .None) ?? return .None
+    let best: Option<u64> = .None
+    for i in 0..removable.len() {
+        if !is_below(p, removable[i].root) { continue }
+        let longer = match best { .Some(b) => removable[i].root.len() > removable[b].root.len(), .None => true }
+        if longer { best = .Some(i) }
+    }
+    let i = best ?? return .Some(FolderKey { path: p })
+    let uuid = removable[i].uuid.trim()
+    if uuid.is_empty() { return .None }
+    let rest = if removable[i].root == "/" { p } else { p[removable[i].root.len()..p.len()].clone() }
+    .Some(FolderKey { volume: uuid.clone(), path: if rest.is_empty() { "/" } else { rest } })
+}
+
+/// Where the key is, or belongs.
+priv fn FolderViews.find(v: FolderViews, k: FolderKey) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi = v.entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let c = v.entries[mid].key.compare(k)
+        if c == 0 { return (mid, true) }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, false)
+}
+priv fn FolderViews.place(mut v: FolderViews, k: FolderKey) -> u64 {
+    let (i, there) = v.find(k)
+    if !there { v.entries.insert(i, Kept { key: k.clone(), view: FolderView {} }) ?? () }
+    i
+}
+
+pub fn FolderViews.view(v: FolderViews, k: FolderKey) -> FolderView {
+    let (i, there) = v.find(k)
+    if there { v.entries[i].view } else { FolderView {} }
+}
+pub fn FolderViews.len(v: FolderViews) -> u64 {
+    let n: u64 = 0
+    for e in v.entries { if !e.view.is_empty() { n += 1 } }
+    n
+}
+pub fn FolderViews.is_empty(v: FolderViews) -> bool { v.len() == 0 }
+/// Whether deleting this folder for good is worth a look here. A drive's root is never forgotten.
+pub fn FolderViews.may_forget(v: FolderViews, root: FolderKey) -> bool {
+    if !root.volume.is_empty() && root.path == "/" { return false }
+    for e in v.entries { if !e.view.is_empty() && root.contains(e.key) { return true } }
+    false
+}
+
+priv fn FolderViews.tick(mut v: FolderViews) -> u64 { v.clock = std.num.min(v.clock + 1, std.i64.MAX.to_u64()); v.clock }
+priv fn FolderViews.mark(mut v: FolderViews, i: u64) { v.edits += 1; v.entries[i].changed = v.edits }
+
+/// The folder was opened. False when nothing is remembered for it.
+pub fn FolderViews.touch(mut v: FolderViews, k: FolderKey) -> bool {
+    let (i, there) = v.find(k)
+    if !there || v.entries[i].view.is_empty() { return false }
+    v.entries[i].used = v.tick()
+    v.edits += 1
+    v.entries[i].touched = v.edits
+    true
+}
+
+pub fn FolderViews.set(mut v: FolderViews, k: FolderKey, view: FolderView) -> bool {
+    let new = view
+    if view.order is .Some(o) { new.order = .Some(own_order(o)) }
+    if v.view(k) == new { return false }
+    let i = v.place(k)
+    v.mark(i)
+    v.entries[i].view = new
+    if !new.is_empty() { v.entries[i].used = v.tick(); v.evict() }
+    true
+}
+
+/// Lets go of values that are the same as the usual ones; `.None` leaves a kind alone.
+pub fn FolderViews.prune(mut v: FolderViews, usual: FolderView) -> bool {
+    let any = false
+    for i in 0..v.entries.len() {
+        let view = v.entries[i].view
+        if view.is_empty() { continue }
+        let before = view
+        if usual.order is .Some(o) { if view.order == .Some(own_order(o)) { view.order = .None } }
+        if usual.view is .Some(_) { if view.view == usual.view { view.view = .None } }
+        if usual.icons_size is .Some(_) { if view.icons_size == usual.icons_size { view.icons_size = .None } }
+        if usual.list_size is .Some(_) { if view.list_size == usual.list_size { view.list_size = .None } }
+        if view == before { continue }
+        v.entries[i].view = view
+        v.mark(i)
+        any = true
+    }
+    any
+}
+
+pub fn FolderViews.clear(mut v: FolderViews) -> bool {
+    let any = !v.is_empty()
+    v.entries = []
+    v.edits += 1
+    v.cleared = v.edits
+    any
+}
+
+/// A folder was moved or renamed, or with no `to` deleted for good. `merged` says it went into a
+/// folder that was there and keeps its own values.
+pub fn FolderViews.relocate(mut v: FolderViews, from: FolderKey, to: Option<FolderKey>, merged: bool) -> bool {
+    if to is .Some(t) { if t == from { return false } }
+    let changed = false
+    if to is .Some(t) {
+        if !merged {
+            for i in 0..v.entries.len() {
+                if v.entries[i].view.is_empty() || !t.contains(v.entries[i].key) || from.contains(v.entries[i].key) { continue }
+                v.entries[i].view = FolderView {}
+                v.mark(i)
+                changed = true
+            }
+        }
+    }
+    let moved: Vec<Kept> = []
+    for i in 0..v.entries.len() {
+        if v.entries[i].view.is_empty() || !from.contains(v.entries[i].key) { continue }
+        changed = true
+        if to is .Some(t) {
+            if !(merged && v.entries[i].key == from) {
+                if v.entries[i].key.moved(from, t) is .Some(k) { moved.push(Kept { key: k, view: v.entries[i].view, used: v.entries[i].used }) }
+            }
+        }
+        v.entries[i].view = FolderView {}
+        v.mark(i)
+    }
+    for m in moved {
+        let i = v.place(m.key)
+        v.entries[i].view = m.view
+        v.entries[i].used = m.used
+        v.mark(i)
+    }
+    changed
+}
+
+/// Takes out what is known of a folder that goes to the trash.
+pub fn FolderViews.take_within(mut v: FolderViews, root: FolderKey) -> TakenViews {
+    let t = TakenViews { entries: [] }
+    for i in 0..v.entries.len() {
+        if v.entries[i].view.is_empty() || !root.contains(v.entries[i].key) { continue }
+        t.entries.push(v.entries[i].clone())
+        v.entries[i].view = FolderView {}
+        v.mark(i)
+    }
+    t
+}
+/// The folder came back. That counts as its latest use.
+pub fn FolderViews.put_back(mut v: FolderViews, move t: TakenViews) -> bool {
+    if t.entries.is_empty() { return false }
+    t.entries.sort_by(|a, b| a.used.cmp(b.used))
+    for e in t.entries {
+        let i = v.place(e.key)
+        v.entries[i].view = e.view
+        v.entries[i].used = v.tick()
+        v.mark(i)
+    }
+    v.evict()
+    true
+}
+
+/// Lets go of the folders that weren't used for longest when there are too many.
+priv fn FolderViews.evict(mut v: FolderViews) {
+    let n = v.len()
+    if n <= MOST_FOLDERS { return }
+    let uses: Vec<u64> = Vec.with_capacity(n)
+    for e in v.entries { if !e.view.is_empty() { uses.push(e.used) } }
+    uses.sort_by(|a, b| a.cmp(b))
+    let over = n - MOST_FOLDERS
+    let last = uses[over - 1]
+    for i in 0..v.entries.len() {
+        if over == 0 { return }
+        if v.entries[i].view.is_empty() || v.entries[i].used > last { continue }
+        v.entries[i].view = FolderView {}
+        v.mark(i)
+        over -= 1
+    }
+}
+
+pub fn FolderViews.has_unsaved(v: FolderViews) -> bool {
+    if v.cleared != 0 { return true }
+    for e in v.entries { if e.changed != 0 || e.touched != 0 { return true } }
+    false
+}
+/// Everything up to this edit is in the file now.
+fn FolderViews.saved_through(mut v: FolderViews, edits: u64) {
+    if v.cleared <= edits { v.cleared = 0 }
+    for i in 0..v.entries.len() {
+        if v.entries[i].changed <= edits { v.entries[i].changed = 0 }
+        if v.entries[i].touched <= edits { v.entries[i].touched = 0 }
+    }
+    v.entries.retain(|e| !e.view.is_empty() || e.changed != 0)
+}
+
+/// What was changed here, over what the file has.
+fn FolderViews.merged_over(mine: FolderViews, saved: FolderViews) -> FolderViews {
+    let out = if mine.cleared != 0 { FolderViews {} } else { saved.clone() }
+    let used: Vec<(u64, u64)> = []
+    for i in 0..mine.entries.len() {
+        if mine.entries[i].changed != 0 {
+            let at = out.place(mine.entries[i].key)
+            out.entries[at].view = mine.entries[i].view
+            out.entries[at].changed = mine.entries[i].changed
+        }
+        if (mine.entries[i].changed != 0 || mine.entries[i].touched != 0) && !mine.entries[i].view.is_empty() { used.push((mine.entries[i].used, i)) }
+    }
+    out.clock = std.num.max(out.clock, mine.clock)
+    used.sort_by(|a, b| if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) })
+    for u in used {
+        let (at, there) = out.find(mine.entries[u.1].key)
+        if !there { continue }
+        out.entries[at].used = out.tick()
+        out.entries[at].touched = mine.entries[u.1].touched
+    }
+    out.cleared = mine.cleared
+    out.edits = std.num.max(out.edits, mine.edits)
+    out.evict()
+    out
+}
+fn FolderViews.same_views(a: FolderViews, b: FolderViews) -> bool {
+    if a.len() != b.len() { return false }
+    for e in a.entries { if !e.view.is_empty() && b.view(e.key) != e.view { return false } }
+    true
+}
+
+/// Encrypted volumes keep the values of their folders in a file of their own. Which of them does it
+/// for this folder; the innermost when one is inside another. `uuid` may be empty.
+priv fn keeper(volumes: [Removable], k: FolderKey) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..volumes.len() {
+        let holds = if k.volume.is_empty() { is_below(k.path, volumes[i].root) } else { k.volume == volumes[i].uuid }
+        if !holds { continue }
+        let longer = match best { .Some(b) => volumes[i].root.len() > volumes[b].root.len(), .None => true }
+        if longer { best = .Some(i) }
+    }
+    best
+}
+/// The part that belongs to volume `which`, or to none.
+fn FolderViews.only(v: FolderViews, volumes: [Removable], which: Option<u64>) -> FolderViews {
+    let out = FolderViews { clock: v.clock, edits: v.edits, cleared: v.cleared }
+    for e in v.entries { if keeper(volumes, e.key) == which { out.entries.push(e.clone()) } }
+    out
+}
+/// Puts two parts together.
+fn FolderViews.join(mut v: FolderViews, other: FolderViews) {
+    for e in other.entries { let i = v.place(e.key); v.entries[i] = e.clone() }
+    v.clock = std.num.max(v.clock, other.clock)
+    v.edits = std.num.max(v.edits, other.edits)
+    v.cleared = std.num.max(v.cleared, other.cleared)
+    v.evict()
+}
+/// A volume came, with what its file has. Values for its folders that were kept elsewhere so far go
+/// into its file with the next save. True when a folder looks different now.
+pub fn FolderViews.attach(mut v: FolderViews, volumes: [Removable], which: u64, saved: Option<FolderViews>) -> bool {
+    for i in 0..v.entries.len() {
+        if keeper(volumes, v.entries[i].key) != .Some(which) || v.entries[i].view.is_empty() { continue }
+        v.edits += 1
+        let there = match saved { .Some(s) => !s.view(v.entries[i].key).is_empty(), .None => false }
+        if there { v.entries[i].touched = v.edits } else { v.entries[i].changed = v.edits }
+    }
+    if v.cleared != 0 { return false }
+    let changed = false
+    if saved is .Some(s) {
+        v.clock = std.num.max(v.clock, s.clock)
+        for e in s.entries {
+            if keeper(volumes, e.key) != .Some(which) { continue }
+            let i = v.place(e.key)
+            if v.entries[i].changed != 0 { continue }
+            if v.entries[i].view != e.view { changed = true }
+            v.entries[i].view = e.view
+            v.entries[i].used = e.used
+        }
+    }
+    changed
+}
+/// The volume is gone; its values stay in its file.
+pub fn FolderViews.detach(mut v: FolderViews, volumes: [Removable], which: u64) -> bool {
+    let n = v.entries.len()
+    let kept = Vec.with_capacity(n)
+    for e in v.entries { if keeper(volumes, e.key) != .Some(which) { kept.push(e.clone()) } }
+    v.entries = kept
+    v.entries.len() != n
+}
+
+/// `root` is that of the volume the file is on, if it names folders from there. Fails for a file
+/// that a later version of the program wrote, or none of ours.
+pub fn FolderViews.parse(text: str, root: str = "") -> FolderViews fails { strata.desktop.toml.Malformed } {
+    let t = strata.desktop.toml.parse(text)?
+    if t.get("version") is .Some(x) { if x.as_int() != .Some(1) { fail strata.desktop.toml.Malformed { line: 1, what: "unsupported folder settings version" } } }
+    let v = FolderViews {}
+    let list = t.get("folder") ?? return v
+    if list is .List(l) {
+        for x in l {
+            if x is .Table(f) {
+                let e = kept_of(f, root) ?? continue
+                v.clock = std.num.max(v.clock, e.used)
+                let (i, there) = v.find(e.key)
+                if !there { v.entries.insert(i, e) ?? () } else if v.entries[i].used < e.used { v.entries[i] = e }
+            }
+        }
+    }
+    v.evict()
+    for i in 0..v.entries.len() { v.entries[i].changed = 0 }
+    v.entries.retain(|e| !e.view.is_empty())
+    v.edits = 0
+    v
+}
+
+priv fn kept_of(t: strata.desktop.toml.Table, root: str) -> Option<Kept> {
+    let path = t.str_of("path") ?? return .None
+    let volume = ""
+    if t.has("volume") {
+        volume = (t.str_of("volume") ?? return .None).trim().clone()
+        if volume.is_empty() || path.starts_with("/") { return .None }
+        path = "/$path"
+    } else if !root.is_empty() {
+        if !path.starts_with("/") { path = "$root/$path" } else if !is_below(path, root) { return .None }
+    } else if !path.starts_with("/") { return .None }
+    let view = FolderView {}
+    if strata.fs.SortKey.from_text(t.str_of("sort") ?? "") is .Some(key) {
+        let direction = t.str_of("direction") ?? ""
+        if direction is "ascending" | "descending" {
+            view.order = .Some(strata.fs.Order { key, descending: direction == "descending", natural: t.bool_of("natural_sort") ?? true, case_sensitive: t.bool_of("case_sensitive_sort") ?? false })
+        }
+    }
+    view.view = view_of(t.str_of("view_mode") ?? "")
+    if t.int_of("icons_size") is .Some(n) { view.icons_size = .Some(std.num.clamp(n, 32, 256).to_u32()) }
+    if t.int_of("list_size") is .Some(n) { view.list_size = .Some(std.num.clamp(n, 16, 64).to_u32()) }
+    if view.is_empty() { return .None }
+    .Some(Kept { key: FolderKey { volume, path: plain(path) ?? return .None }, view, used: std.num.max(t.int_of("used") ?? 0, 0).to_u64() })
+}
+/// The view of this name; the older names count too.
+pub fn view_of(name: str) -> Option<strata.desktop.keys.View> {
+    match name { "columns" => .Some(.Columns), "icons" | "grid" => .Some(.Icons), "list" | "explorer" => .Some(.List), _ => .None }
+}
+
+pub fn FolderViews.write(v: FolderViews, root: str = "") -> str {
+    let order: Vec<(u64, u64)> = []
+    for i in 0..v.entries.len() { if !v.entries[i].view.is_empty() && (root.is_empty() || !v.entries[i].key.volume.is_empty() || is_below(v.entries[i].key.path, root)) { order.push((v.entries[i].used, i)) } }
+    order.sort_by(|a, b| if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) })
+    // In the order of the original's fields, not of the alphabet.
+    let out = "version = 1\n"
+    if order.is_empty() { out.push("folder = []\n") }
+    for o in order {
+        let k = v.entries[o.1].key.clone()
+        let view = v.entries[o.1].view
+        out.push("\n[[folder]]\n")
+        if !k.volume.is_empty() { line(mut out, "volume", .Str(k.volume.clone())) }
+        line(mut out, "path", .Str(if !k.volume.is_empty() { k.path[1..k.path.len()].clone() } else if root.is_empty() { k.path.clone() } else if k.path == root { "" } else { k.path[root.len() + 1..k.path.len()].clone() }))
+        if view.order is .Some(s) {
+            line(mut out, "sort", .Str(s.key.text()))
+            line(mut out, "direction", .Str(if s.descending { "descending" } else { "ascending" }))
+            line(mut out, "natural_sort", .Bool(s.natural))
+            line(mut out, "case_sensitive_sort", .Bool(s.case_sensitive))
+        }
+        if view.view is .Some(m) { for x in VIEWS { if x.0 == m { line(mut out, "view_mode", .Str(x.1.clone())) } } }
+        if view.icons_size is .Some(n) { line(mut out, "icons_size", .Int(n.to_i64())) }
+        if view.list_size is .Some(n) { line(mut out, "list_size", .Int(n.to_i64())) }
+        line(mut out, "used", .Int(v.entries[o.1].used.to_i64()))
+    }
+    out
+}
+priv fn line(mut out: str, key: str, move value: strata.desktop.toml.Value) {
+    let t = strata.desktop.toml.Table.new()
+    t.set(key, value)
+    out.push(t.write(true))
+}
+
+/// Mounts of GVfs come and go with the session, and have addresses of their own.
+priv fn is_gvfs(path: [u8]) -> bool {
+    let p = std.text.from_utf8_lossy(path).split("/")
+    p.len() >= 5 && p[1] == "run" && p[2] == "user" && p[4] == "gvfs"
+}
+
+/// The key under which something is remembered for a folder, when the user wants that at all.
+pub fn Settings.folder_key(s: Settings, at: strata.fs.Location, removable: [Removable]) -> Option<FolderKey> {
+    if !s.remember_folder_views || at.remote || is_gvfs(at.text) { return .None }
+    FolderKey.of(at.text, removable)
+}
+/// How a folder is shown: as remembered, otherwise as usual.
+pub fn Settings.order_of(s: Settings, own: FolderView) -> strata.fs.Order {
+    let o = own.order ?? return s.order
+    o.folders_first = s.order.folders_first
+    o
+}
+pub fn Settings.view_of(s: Settings, own: FolderView) -> strata.desktop.keys.View { if s.remember_folder_view_modes { own.view ?? s.view } else { s.view } }
+pub fn Settings.icons_size_of(s: Settings, own: FolderView) -> u32 { own.icons_size ?? s.icons_thumbnail_size }
+/// `.None` follows the size of the text.
+pub fn Settings.list_size_of(s: Settings, own: FolderView) -> Option<u32> { if own.list_size is .Some(_) { own.list_size } else { s.list_thumbnail_size } }
+/// What is the same as usual isn't kept for a folder, so that it goes along when the usual changes.
+pub fn Settings.unusual(s: Settings, view: FolderView) -> FolderView {
+    let v = view
+    if v.order is .Some(o) { if own_order(o) == own_order(s.order) || o.key.text().is_empty() { v.order = .None } }
+    if v.view == .Some(s.view) { v.view = .None }
+    if v.icons_size == .Some(s.icons_thumbnail_size) { v.icons_size = .None }
+    if v.list_size == s.list_thumbnail_size { v.list_size = .None }
+    v
+}
+/// What folders let go of when the user has them remembered again or changes the usual sort.
+pub fn Settings.usual(s: Settings) -> FolderView { FolderView { order: .Some(s.order), icons_size: .Some(s.icons_thumbnail_size), list_size: s.list_thumbnail_size } }

@@ -1,0 +1,264 @@
+/// What is remembered for folders, in memory, in the file, and together with other processes.
+namespace strata.desktop
+
+fn at(path: str) -> FolderKey { FolderKey { path: path.clone() } }
+fn on(volume: str, path: str) -> FolderKey { FolderKey { volume: volume.clone(), path: path.clone() } }
+fn by(key: strata.fs.SortKey, descending: bool) -> FolderView { FolderView { order: .Some(strata.fs.Order { key, descending }) } }
+fn sized(px: u32) -> FolderView { FolderView { icons_size: .Some(px) } }
+fn listed(px: u32) -> FolderView { FolderView { list_size: .Some(px) } }
+fn views_of(text: str) -> FolderViews { FolderViews.parse(text) catch { m => { assert m.text() == ""; FolderViews {} } } }
+fn row(path: str, size: u32, used: u32) -> str { "[[folder]]\npath = \"$path\"\nicons_size = $size\nused = $used\n\n" }
+fn refused(text: str) -> bool { try { let _ = FolderViews.parse(text)?; false } catch { _ => true } }
+
+test "a file of folders is read as it was written" {
+    let v = FolderViews {}
+    assert v.set(at("/home/me/Downloads"), by(.Modified, true))
+    let all = FolderView { order: .Some(strata.fs.Order { key: .Size, natural: false, case_sensitive: true }), view: .Some(.Icons), icons_size: .Some(208), list_size: .Some(40) }
+    assert v.set(on("1234-ABCD", "/DCIM/100"), all) && v.set(on("1234-ABCD", "/"), sized(64)) && !v.set(on("1234-ABCD", "/"), sized(64))
+    assert v.write() == """
+        version = 1
+
+        [[folder]]
+        volume = "1234-ABCD"
+        path = ""
+        icons_size = 64
+        used = 3
+
+        [[folder]]
+        volume = "1234-ABCD"
+        path = "DCIM/100"
+        sort = "size"
+        direction = "ascending"
+        natural_sort = false
+        case_sensitive_sort = true
+        view_mode = "icons"
+        icons_size = 208
+        list_size = 40
+        used = 2
+
+        [[folder]]
+        path = "/home/me/Downloads"
+        sort = "modified"
+        direction = "descending"
+        natural_sort = true
+        case_sensitive_sort = false
+        used = 1
+
+        """
+    let again = views_of(v.write())
+    assert again.same_views(v) && again.len() == 3 && !again.has_unsaved() && again.view(on("1234-ABCD", "/DCIM/100")) == all
+    assert FolderViews {}.write() == "version = 1\nfolder = []\n"
+}
+
+test "entries that make no sense are left out" {
+    let v = views_of("version = 1\n[[folder]]\npath = \"/kept\"\nsort = \"size\"\ndirection = \"descending\"\nused = 3\n[[folder]]\npath = \"relative\"\nicons_size = 64\n[[folder]]\npath = \"/escapes/../p\"\nicons_size = 64\n[[folder]]\nvolume = \"1234-ABCD\"\npath = \"/abs\"\nicons_size = 64\n[[folder]]\npath = \"/bad-sort\"\nsort = \"recency\"\ndirection = \"descending\"\nicons_size = 128\n[[folder]]\npath = \"/bad-view\"\nview_mode = \"tree\"\nicons_size = 128\n[[folder]]\npath = \"/clamped\"\nicons_size = 9000\n[[folder]]\npath = \"/kept\"\nsort = \"name\"\ndirection = \"ascending\"\nused = 1\n")
+    assert v.len() == 4 && v.view(at("/kept")) == by(.Size, true) && v.view(at("/bad-sort")) == sized(128) && v.view(at("/bad-view")) == sized(128) && v.view(at("/clamped")) == sized(256)
+    for bad in ["version = 1\n[[folder]\n", "version = 2\n", "version = \"1\"", "version = 0"] { assert refused(bad) }
+    assert views_of("folder = \"bad\"").is_empty()
+    assert views_of("[[folder]]\npath = \"/a\"\nlist_size = 4").view(at("/a")) == listed(16) && views_of("[[folder]]\npath = \"/a\"\nlist_size = 900").view(at("/a")) == listed(64)
+    assert views_of("[[folder]]\npath = \"/a\"\nlist_size = \"big\"").is_empty()
+    let busy = views_of("[[folder]]\npath = \"/busy\"\nicons_size = 64\nused = 9223372036854775807\n")
+    assert busy.touch(at("/busy")) && busy.set(at("/new"), by(.Size, false)) && views_of(busy.write()).len() == 2
+}
+
+test "values that are as usual go, and so do the folders used longest ago" {
+    let v = FolderViews {}
+    assert v.set(at("/m"), sized(64)) && v.set(at("/m"), FolderView {}) && v.is_empty() && !v.touch(at("/m"))
+    let usual = strata.fs.Order { key: .Modified, descending: true, folders_first: false }
+    let _ = v.set(at("/a"), FolderView { order: .Some(usual) })
+    let _ = v.set(at("/b"), FolderView { order: .Some(usual), icons_size: .Some(160) })
+    let _ = v.set(at("/c"), FolderView { order: .Some(strata.fs.Order { key: .Size }), icons_size: .Some(160) })
+    assert v.prune(FolderView { order: .Some(usual) }) && !v.prune(FolderView { order: .Some(usual) }) && v.len() == 2 && v.view(at("/b")) == sized(160)
+    assert v.prune(sized(160)) && !v.prune(sized(160)) && v.len() == 1 && v.view(at("/c")) == by(.Size, false)
+
+    let lru = FolderViews {}
+    let _ = lru.set(at("/trashed"), sized(64))
+    let taken = lru.take_within(at("/trashed"))
+    assert taken.len() == 1 && lru.is_empty()
+    for i in 0..MOST_FOLDERS { let _ = lru.set(at("/f/$i"), sized(64)) }
+    assert lru.touch(at("/f/0")) && lru.set(at("/f/new"), sized(64))
+    assert lru.len() == MOST_FOLDERS && lru.view(at("/f/0")) == sized(64) && lru.view(at("/f/1")) == FolderView {}
+    assert lru.put_back(taken) && lru.view(at("/trashed")) == sized(64) && lru.view(at("/f/2")) == FolderView {} && lru.view(at("/f/3")) == sized(64)
+}
+
+test "folders that move take their settings along" {
+    let v = FolderViews {}
+    for x in [("/photos", 32u32), ("/photos/2024", 48), ("/photos-old", 64), ("/archive", 80), ("/archive/old", 96)] { let _ = v.set(at(x.0), sized(x.1)) }
+    assert v.relocate(at("/photos"), .Some(at("/archive")), false)
+    assert v.view(at("/archive")) == sized(32) && v.view(at("/archive/2024")) == sized(48) && v.view(at("/archive/old")) == FolderView {} && v.view(at("/photos-old")) == sized(64)
+    assert v.relocate(at("/archive"), .Some(on("1234", "/backup")), false) && v.view(on("1234", "/backup/2024")) == sized(48)
+    assert v.relocate(on("1234", "/backup"), .Some(at("/restored")), false) && !v.relocate(at("/missing"), .Some(at("/x")), false)
+    let _ = v.set(at("/kept"), sized(80))
+    let _ = v.set(at("/kept/own"), sized(64))
+    // Merged into a folder that was there, which keeps its own.
+    assert v.relocate(at("/restored"), .Some(at("/kept")), true) && v.view(at("/kept")) == sized(80) && v.view(at("/kept/2024")) == sized(48) && v.view(at("/kept/own")) == sized(64)
+    // What was in the place of a folder that is replaced is forgotten, once.
+    assert v.relocate(at("/a"), .Some(at("/kept")), false) && v.view(at("/kept")) == FolderView {} && !v.relocate(at("/a"), .Some(at("/kept")), false)
+    let _ = v.set(at("/x"), sized(80))
+    assert !v.relocate(at("/x"), .Some(at("/x")), false) && !v.relocate(at("/a"), .Some(at("/x")), true) && v.view(at("/x")) == sized(80)
+
+    let s = FolderViews {}
+    for k in [at("/work"), at("/work/notes"), at("/workshop"), on("1234", "/"), on("1234", "/work")] { let _ = s.set(k, sized(64)) }
+    let taken = s.take_within(at("/work"))
+    assert taken.len() == 2 && s.len() == 3 && s.put_back(taken) && s.relocate(at("/work"), .None, false) && s.len() == 3
+    assert !s.may_forget(at("/work")) && s.may_forget(at("/")) && !s.may_forget(on("1234", "/")) && s.may_forget(on("1234", "/work")) && s.may_forget(at("/workshop")) && !s.may_forget(at("/never"))
+}
+
+test "folders on drives are known by the drive" {
+    let drives: Vec<Removable> = [Removable { root: "/run/media/me/DRIVE", uuid: "OUTER" }, Removable { root: "/run/media/me/DRIVE/card", uuid: "INNER" }]
+    assert FolderKey.of(stored("/run/media/me/DRIVE/DCIM/"), drives) == .Some(on("OUTER", "/DCIM")) && FolderKey.of(stored("/run/media/me/DRIVE"), drives) == .Some(on("OUTER", "/")) && FolderKey.of(stored("/run/media/me/DRIVE/card/photos"), drives) == .Some(on("INNER", "/photos"))
+    assert FolderKey.of(stored("/run/media/me/DRIVE-2/photos"), drives) == .Some(at("/run/media/me/DRIVE-2/photos")) && FolderKey.of(stored("/home/me//Music/"), drives) == .Some(at("/home/me/Music")) && FolderKey.of(stored("/"), drives) == .Some(at("/"))
+    assert FolderKey.of(stored("relative"), drives) is .None && FolderKey.of(stored("/home/me/../other"), drives) is .None && FolderKey.of([47, 255], drives) is .None
+    assert is_gvfs(std.bytes.of_str("/run/user/1000/gvfs/smb-share:server=nas")) && !is_gvfs(std.bytes.of_str("/run/user/1000/doc")) && !is_gvfs(std.bytes.of_str("/mnt/Books"))
+}
+
+test "what others saved stays, below what was changed here" {
+    let mine = views_of("${row("/ours", 64, 1)}${row("/touched", 64, 2)}${row("/removed", 64, 3)}")
+    let _ = mine.set(at("/ours"), sized(200))
+    let _ = mine.set(at("/new"), sized(200))
+    let _ = mine.set(at("/removed"), FolderView {})
+    assert mine.touch(at("/touched"))
+    let all = mine.merged_over(views_of("${row("/ours", 160, 1)}${row("/touched", 160, 2)}${row("/removed", 64, 3)}${row("/theirs", 160, 4)}"))
+    assert all.view(at("/ours")) == sized(200) && all.view(at("/new")) == sized(200) && all.view(at("/touched")) == sized(160) && all.view(at("/removed")) == FolderView {} && all.view(at("/theirs")) == sized(160)
+    let later = views_of(row("/later", 96, 1))
+    let saving = all.edits
+    let _ = all.set(at("/after"), sized(224))
+    all.saved_through(saving)
+    let next = all.merged_over(later)
+    assert next.view(at("/after")) == sized(224) && next.view(at("/new")) == FolderView {}
+    all.saved_through(all.edits)
+    assert !all.has_unsaved() && all.merged_over(later).same_views(later)
+    let cleared = FolderViews {}
+    let _ = cleared.clear()
+    let _ = cleared.set(at("/kept"), sized(64))
+    let rest = cleared.merged_over(later)
+    assert rest.view(at("/later")) == FolderView {} && rest.view(at("/kept")) == sized(64)
+}
+
+fn heard(mut s: FolderStore, mut w: Writer) -> ViewsHeard needs { strata.sys.Sys, std.sys.Threads } {
+    let _ = w.flush()
+    let out = ViewsHeard {}
+    for d in w.take() {
+        let h = s.written(d, 0) ?? continue
+        if h.changed { out.changed = true }
+        if h.notice is .Some(n) { out.notice = .Some(n.clone()) }
+    }
+    out
+}
+fn saves(mut s: FolderStore, mut w: Writer) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    s.changed(0)
+    let _ = s.run(mut w, 500)
+    heard(mut s, mut w).changed
+}
+
+test "two processes and one file" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("views")
+        let path = "$d/folder-views.toml"
+        let before = "${row("/dl", 96, 1)}${row("/pics", 128, 2)}"
+        put_text(path, before)
+        let w = Writer.new()
+        let s = FolderStore.open(stored(path), w)
+        assert s.failure() is .None && s.views.len() == 2 && s.due() == std.i64.MAX
+        s.used(1000)
+        s.changed(1000)
+        assert s.due() == 1500 && s.run(mut w, 1499) is .None && !w.is_busy()
+
+        // What is changed during a save is owed after it.
+        let _ = s.views.prune(sized(128))
+        let _ = s.run(mut w, 1500)
+        let _ = s.views.prune(sized(96))
+        assert !heard(mut s, mut w).changed && views_of(text_at(path)).same_views(views_of(row("/dl", 96, 1))) && s.views.has_unsaved()
+
+        // Another process is saving.
+        let lock = lock_folder(stored(d), 0)
+        assert !saves(mut s, mut w) && s.due() == 500 && s.views.has_unsaved()
+        let _ = strata.sys.Sys.close(lock)
+        assert !saves(mut s, mut w) && views_of(text_at(path)).is_empty() && !s.views.has_unsaved()
+
+        // Others changed the file while something here wasn't saved.
+        put_text(path, before)
+        s.reload(mut w)
+        assert heard(mut s, mut w).changed && s.views.len() == 2
+        let _ = s.views.prune(sized(128))
+        put_text(path, "${row("/dl", 96, 1)}${row("/pics", 256, 4)}${row("/music", 64, 3)}")
+        s.reload(mut w)
+        assert heard(mut s, mut w).changed && s.views.view(at("/pics")) == FolderView {} && s.views.view(at("/music")) == sized(64) && s.views.has_unsaved()
+        put_text(path, "$before${row("/videos", 64, 5)}")
+        assert saves(mut s, mut w) && s.views.view(at("/videos")) == sized(64) && s.views.len() == 2 && views_of(text_at(path)).same_views(s.views)
+
+        // A file that can't be read stays, and the user hears of it once.
+        put_text(path, "folder = [")
+        let bad = FolderStore.open(stored(path), w)
+        let _ = bad.views.set(at("/a"), sized(64))
+        bad.changed(0)
+        assert bad.failure() is .Some(_) && (bad.run(mut w, 500) ?? SaveNotice { title: "", text: "" }).title == "Folder settings file can't be read"
+        bad.changed(0)
+        assert bad.run(mut w, 500) is .None
+        bad.finish(mut w)
+        let _ = w.flush()
+        assert text_at(path) == "folder = ["
+        w.close()
+        clear(d)
+    }
+}
+
+test "an encrypted volume keeps the settings of its folders" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("views-volume")
+        let path = "$d/state/folder-views.toml"
+        let root = "$d/vault"
+        strata.sys.make_dirs("$d/state")
+        strata.sys.make_dirs(root)
+        let own = shown(volume_file(root))
+        put_text(path, "${row("/dl", 96, 1)}${row("$root/kept-photos", 128, 2)}[[folder]]\nvolume = \"ABCD-1234\"\npath = \"kept-scans\"\nicons_size = 96\nused = 3\n")
+        let w = Writer.new()
+        let s = FolderStore.open(stored(path), w)
+        s.add_volume(root, "", mut w)
+        assert !heard(mut s, mut w).changed && s.views.has_unsaved()
+        let _ = saves(mut s, mut w)
+        assert !text_at(path).contains("kept-photos") && text_at(path).contains("/dl") && text_at(own).contains("path = \"kept-photos\"") && !text_at(own).contains("/dl")
+        // The drive is listed later.
+        s.add_volume(root, "ABCD-1234", mut w)
+        let _ = heard(mut s, mut w)
+        let _ = saves(mut s, mut w)
+        assert !text_at(path).contains("kept-") && text_at(own).contains("kept-scans") && text_at(own).contains("kept-photos")
+        // Another process saves the file of the system's disk.
+        put_text(path, row("/pics", 128, 9))
+        s.reload(mut w)
+        assert heard(mut s, mut w).changed && s.views.view(at("$root/kept-photos")) == sized(128) && s.views.view(at("/pics")) == sized(128)
+
+        assert s.remove_volume(root) && !s.remove_volume(root) && !s.views.write().contains("kept-") && !s.views.has_unsaved()
+        s.add_volume(root, "ABCD-1234", mut w)
+        assert heard(mut s, mut w).changed && s.views.write().contains("kept-photos") && s.views.write().contains("kept-scans") && !s.views.has_unsaved()
+        let _ = s.views.prune(sized(128))
+        let _ = saves(mut s, mut w)
+        assert !text_at(own).contains("kept-photos") && text_at(own).contains("kept-scans") && !text_at(path).contains("kept-")
+        // A link in the place of its folder isn't followed.
+        clear("$root/.strata-${strata.sys.Sys.geteuid()}")
+        strata.sys.make_dirs("$d/trap")
+        link("$d/trap", "$root/.strata-${strata.sys.Sys.geteuid()}")
+        let _ = s.views.set(at("$root/kept-photos"), sized(32))
+        let _ = saves(mut s, mut w)
+        assert names_in("$d/trap").is_empty()
+        w.close()
+        clear(d)
+    }
+}
+
+test "what is as usual isn't kept for a folder" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Settings.new()
+        s.order.folders_first = false
+        let v = s.unusual(FolderView { order: .Some(strata.fs.Order { folders_first: true }), view: .Some(.Columns), icons_size: .Some(64), list_size: .None })
+        assert v == FolderView {} && s.unusual(by(.Used, true)) == FolderView {} && s.unusual(by(.Size, true)) == by(.Size, true)
+        assert !s.order_of(by(.Size, true)).folders_first && s.order_of(by(.Size, true)).key is .Size && s.order_of(FolderView {}).key is .Name
+        let own = FolderView { view: .Some(.List), icons_size: .Some(100), list_size: .Some(40) }
+        assert s.view_of(own) is .Columns && s.icons_size_of(own) == 100 && s.list_size_of(own) == .Some(40) && s.list_size_of(FolderView {}) is .None
+        s.remember_folder_view_modes = true
+        assert s.view_of(own) is .List
+        assert s.folder_key(strata.fs.Location.local(stored("/a/b")), []) == .Some(at("/a/b")) && s.folder_key(strata.fs.Location.uri(stored("trash:///")), []) is .None
+        s.remember_folder_views = false
+        assert s.folder_key(strata.fs.Location.local(stored("/a/b")), []) is .None
+    }
+}

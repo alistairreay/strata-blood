@@ -1,0 +1,328 @@
+/// Settings as the file has them: read, put right, saved over what others wrote.
+namespace strata.desktop
+
+const COMPLETE: str = "mode = \"theme\"\ntheme = \"tokyo-night\"\n"
+const BROKEN: str = "mode = \"theme\ntheme = \"tokyo-night\"\nshow_hidden = false\n"
+
+/// Waits for the writer and tells the store.
+fn settle(mut s: Store, mut w: Writer) -> Heard needs { strata.sys.Sys, std.sys.Threads } {
+    let _ = w.flush()
+    let out = Heard {}
+    for d in w.take() {
+        let h = s.written(d) ?? continue
+        for k in h.changed { out.changed.push(k.clone()) }
+        if h.notice is .Some(n) { out.notice = .Some(n.clone()) }
+    }
+    out
+}
+fn reloaded(mut s: Store, mut w: Writer) -> str needs { strata.sys.Sys, std.sys.Threads } {
+    s.reload(mut w)
+    words_of(settle(mut s, mut w).changed)
+}
+fn on_disk(path: str) -> strata.desktop.toml.Table needs { strata.sys.Sys } { strata.desktop.toml.parse(text_at(path)) catch { _ => strata.desktop.toml.Table.new() } }
+fn assert_text_eq(got: str, want: str) {
+    let a = got.split("\n")
+    let b = want.split("\n")
+    for i in 0..std.num.min(a.len(), b.len()) { assert "line $i: ${a[i]}" == "line $i: ${b[i]}" }
+    assert a.len() == b.len()
+}
+fn words_of(l: Vec<str>) -> str {
+    let out = ""
+    for x in l { if !out.is_empty() { out.push(" ") }; out.push(x) }
+    out
+}
+fn stored(path: str) -> Vec<u8> { std.bytes.of_str(path) }
+fn from_text(text: str) -> Settings needs { strata.sys.Sys } {
+    let s = Settings.new()
+    let _ = s.read(strata.desktop.toml.parse(text) catch { m => { assert m.text() == ""; strata.desktop.toml.Table.new() } })
+    s
+}
+
+test "the first save writes every value" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-new")
+        let path = "$d/deep/settings.toml"
+        let w = Writer.new()
+        let s = Store.open(stored(path), w)
+        assert s.is_new && s.failure() is .None
+        s.now.corner_roundness = 60
+        s.now.thumbnail_workers = 4
+        s.now.unit_system = .Imperial
+        assert s.commit(mut w).contains("unit_system")
+        assert settle(mut s, mut w).notice is .None && !s.is_unsaved()
+        assert_text_eq(text_at(path), text_at("src/desktop/testdata/settings.toml"))
+        assert s.commit(mut w).is_empty()
+        w.close()
+        clear(d)
+    }
+}
+
+test "a save changes only what was changed here" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-delta")
+        let path = "$d/settings.toml"
+        put_text(path, "${COMPLETE}group_by_type = true\nfrom_a_later_strata = \"kept\"\n")
+        let w = Writer.new()
+        let s = Store.open(stored(path), w)
+        assert s.now.group_by_type && s.commit(mut w).is_empty()
+        s.now.show_hidden = true
+        assert words_of(s.commit(mut w)) == "show_hidden" && s.is_unsaved()
+        let _ = settle(mut s, mut w)
+        assert text_at(path) == "from_a_later_strata = \"kept\"\ngroup_by_type = true\nmode = \"theme\"\nshow_hidden = true\ntheme = \"tokyo-night\"\n"
+        assert !s.is_unsaved()
+
+        // A folder in its place: the save fails, is tried again, and the user hears of it once.
+        let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, "$path\0", 0) catch { std.os.Errno { .. } => 0i32 }
+        strata.sys.make_dirs(path)
+        s.now.folder_peeking = true
+        let _ = s.commit(mut w)
+        let notice = settle(mut s, mut w).notice ?? SaveNotice { title: "", text: "" }
+        assert notice.title == "Settings can't be saved" && notice.text.starts_with("Strata couldn't write “$path”: ") && notice.text.ends_with(". It tries again with each change.")
+        let _ = s.commit(mut w)
+        assert settle(mut s, mut w).notice is .None && s.is_unsaved()
+        clear(path)
+        assert s.commit(mut w).is_empty()
+        let _ = settle(mut s, mut w)
+        assert !s.is_unsaved() && on_disk(path).bool_of("folder_peeking") == .Some(true)
+
+        // Only the last of two saves counts.
+        let lock = lock_folder(stored(d), 0)
+        s.now.group_by_type = false
+        let _ = s.commit(mut w)
+        s.now.show_hidden = false
+        let _ = s.commit(mut w)
+        let _ = strata.sys.Sys.close(lock)
+        let _ = settle(mut s, mut w)
+        assert !s.is_unsaved() && on_disk(path).bool_of("show_hidden") == .Some(false) && on_disk(path).bool_of("group_by_type") == .Some(false)
+
+        // A size of its own comes and goes.
+        s.now.list_thumbnail_size = .Some(40)
+        let _ = s.commit(mut w)
+        let _ = settle(mut s, mut w)
+        assert on_disk(path).int_of("list_thumbnail_size") == .Some(40)
+        s.now.list_thumbnail_size = .None
+        let _ = s.commit(mut w)
+        let _ = settle(mut s, mut w)
+        assert !on_disk(path).has("list_thumbnail_size")
+        w.close()
+        clear(d)
+    }
+}
+
+test "values that make no sense are put right with the next save" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-repair")
+        let path = "$d/settings.toml"
+        put_text(path, "theme = \"nord\"\nshow_hidden = \"yes\"\ntext_size = 900\nbrowser_mode = \"spiral\"\nfile_icon_colors = \"loud\"\nwindow_size = [0, 10]\nsidebar_order = [\"home\", 3, \"trash\"]\nfrom_a_later_strata = \"kept\"\nauto_refresh_interval = 5\npreview_volume = 0.25\nplugins_enabled = false\n")
+        let w = Writer.new()
+        let s = Store.open(stored(path), w)
+        assert !s.now.show_hidden && s.now.text_size == 48 && s.now.view is .Columns && s.now.window_size is .None && words_of(s.now.sidebar_order) == "home trash"
+        // Nothing is written until something changes.
+        assert s.commit(mut w).is_empty() && !w.is_busy()
+        s.now.reduce_motion = true
+        let _ = s.commit(mut w)
+        let _ = settle(mut s, mut w)
+        assert_text_eq(text_at(path), """
+            browser_mode = "spiral"
+            file_icon_colors = "brand"
+            from_a_later_strata = "kept"
+            plugins_enabled = false
+            preview_volume = 0.25
+            reduce_motion = true
+            show_hidden = false
+            sidebar_order = [
+                "home",
+                "trash",
+            ]
+            text_size = 48
+            theme = "nord"
+
+            """)
+        w.close()
+        clear(d)
+    }
+}
+
+test "what others write is read, and never lost" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-reload")
+        let path = "$d/settings.toml"
+        put_text(path, "${COMPLETE}show_hidden = false\n")
+        let w = Writer.new()
+        let s = Store.open(stored(path), w)
+        assert reloaded(mut s, mut w) == ""
+        s.now.show_hidden = true
+        let _ = s.commit(mut w)
+        let _ = settle(mut s, mut w)
+        // Its own save isn't news.
+        assert reloaded(mut s, mut w) == "" && s.now.show_hidden
+
+        put_text(path, "mode = \"theme\"\ntheme = \"nord\"\nshow_hidden = true\ntransparency_enabled = true\nbackground_transparency = 35\n")
+        assert reloaded(mut s, mut w) == "background_transparency theme transparency_enabled"
+        assert s.now.theme == "nord" && s.now.transparency_enabled && s.now.background_transparency == 35 && reloaded(mut s, mut w) == ""
+
+        // Someone writes while a save of ours waits for the lock: both are kept.
+        let lock = lock_folder(stored(d), 0)
+        s.now.folder_peeking = true
+        let _ = s.commit(mut w)
+        put_text(path, "mode = \"theme\"\ntheme = \"gruvbox\"\nshow_hidden = true\nfolder_peeking = false\n")
+        s.reload(mut w)
+        let _ = strata.sys.Sys.close(lock)
+        let _ = settle(mut s, mut w)
+        assert s.now.theme == "nord"
+        assert reloaded(mut s, mut w).contains("theme") && s.now.theme == "gruvbox" && s.now.folder_peeking && on_disk(path).bool_of("folder_peeking") == .Some(true)
+
+        // What was changed here but not committed yet wins too.
+        put_text(path, "mode = \"theme\"\ntheme = \"nord\"\n")
+        s.reload(mut w)
+        s.now.show_hidden = false
+        let _ = settle(mut s, mut w)
+        assert !s.now.show_hidden && s.now.theme == "gruvbox"
+        w.close()
+        clear(d)
+    }
+}
+
+test "a file that can't be read is left alone" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-broken")
+        let path = "$d/settings.toml"
+        put_text(path, BROKEN)
+        let w = Writer.new()
+        let s = Store.open(stored(path), w)
+        assert s.failure() is .Some(_) && !s.is_new
+        s.now.show_hidden = true
+        assert words_of(s.commit(mut w)) == "show_hidden" && !w.is_busy()
+        assert (s.unread_notice() ?? SaveNotice { title: "", text: "" }).title == "Settings file can't be read" && s.unread_notice() is .None
+        assert text_at(path) == BROKEN
+
+        put_text(path, "mode = \"theme\"\ntheme = \"nord\"\nshow_hidden = true\ntransparency_enabled = true\n")
+        let _ = reloaded(mut s, mut w)
+        assert s.failure() is .None && s.now.theme == "nord" && s.now.transparency_enabled
+        put_text(path, BROKEN)
+        assert reloaded(mut s, mut w) == "" && s.failure() is .Some(_) && s.now.theme == "nord"
+        let _ = strata.sys.Sys.unlinkat(strata.sys.AT_FDCWD, "$path\0", 0) catch { std.os.Errno { .. } => 0i32 }
+        let _ = reloaded(mut s, mut w)
+        assert s.failure() is .None && s.now.theme == "tokyo-night" && !s.now.transparency_enabled
+        w.close()
+        clear(d)
+    }
+}
+
+test "two programs keep each other's entries" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let d = test_dir("settings-entries")
+        let path = "$d/settings.toml"
+        put_text(path, "${COMPLETE}\n[folder_colors]\n\"/a\" = \"red\"\n")
+        let w = Writer.new()
+        let one = Store.open(stored(path), w)
+        let v = Writer.new()
+        let two = Store.open(stored(path), v)
+        one.now.folder_colors.set_str("/b", "blue")
+        assert words_of(one.commit(mut w)) == "folder_colors"
+        let _ = settle(mut one, mut w)
+        two.now.folder_colors.set_str("/c", "green")
+        two.now.folder_colors.remove("/a")
+        let _ = two.commit(mut v)
+        let _ = settle(mut two, mut v)
+        assert_text_eq(text_at(path), "mode = \"theme\"\ntheme = \"tokyo-night\"\n\n[folder_colors]\n\"/b\" = \"blue\"\n\"/c\" = \"green\"\n")
+        // The table goes with its last entry.
+        two.now.folder_colors.remove("/c")
+        let _ = two.commit(mut v)
+        let _ = settle(mut two, mut v)
+        let _ = reloaded(mut one, mut w)
+        one.now.folder_colors.remove("/b")
+        let _ = one.commit(mut w)
+        let _ = settle(mut one, mut w)
+        assert !on_disk(path).has("folder_colors")
+        w.close()
+        v.close()
+        clear(d)
+    }
+}
+
+test "the buttons of a window follow the desktop until they are set" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        for x in [("", true), ("GNOME", true), ("KDE", true), ("Hyprland", false), ("ubuntu:GNOME", true), ("sway", false), ("X:NIRI", false), ("i3", false), ("Hyprland-uwsm", true)] {
+            assert shows_window_buttons(x.0) == x.1
+        }
+        let t = strata.desktop.toml.Table.new()
+        for k in BY_DESKTOP { t.set_bool(k, true) }
+        assert first_settings(t, ["window_show_close"]).write(true) == "window_show_close = true\n"
+    }
+}
+
+test "single values are read as the original reads them" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = from_text("text_size = \"large\"\nscrollbar_hover_width = 99\ninterface_font_weight = 460\ninterface_font = \"  \"\ncorner_roundness = -5\nsearch_time_limit = 11\nsearch_entry_limit = 6000000\nthumbnail_workers = 0\nicons_thumbnail_size = 5\nlist_thumbnail_size = 4\ncolumns_thumbnail_size = 900\nchooser_column_width = 0\nwindow_size = [800, 600]\ncustom_date_format = \"%Q\"\nlanguage = \"pt-BR\"\nunfocused_transparency_multiplier = 9.5\nraised_surface_transparency = 101\n")
+        assert s.text_size == 15 && s.scrollbar_hover_width == 24 && s.interface_font_weight == 500 && s.interface_font is .None && s.corner_roundness == 0
+        assert s.search_time_limit == 30 && s.search_entry_limit == 0 && s.thumbnail_workers == 1 && s.icons_thumbnail_size == 32
+        assert s.list_thumbnail_size == .Some(16) && s.columns_thumbnail_size == .Some(64) && s.chooser_column_width is .None && s.window_size == .Some((800, 600))
+        assert s.custom_date_format == "%d.%m.%Y %H:%M" && s.language is .BrazilianPortuguese && s.unfocused_transparency == 200 && s.raised_surface_transparency == 100
+        assert from_text("text_size = \"small\"").text_size == 11 && from_text("text_size = \"huge\"").text_size == 13 && from_text("text_size = 3").text_size == 8
+
+        let o = from_text("sort_key = \"size\"\nsort_direction = \"descending\"\nnatural_sort = false").order
+        assert o.key is .Size && o.descending && !o.natural
+        o = from_text("sort_key = \"mass\"\nsort_direction = \"descending\"").order
+        assert o.key is .Name && !o.descending
+        o = from_text("sort_key = \"size\"\nsort_direction = \"sideways\"").order
+        assert o.key is .Name && !o.descending
+        assert from_text("browser_mode = \"grid\"").view is .Icons && from_text("browser_mode = \"explorer\"").view is .List && from_text("unfocused_transparency_multiplier = 1.254").unfocused_transparency == 125
+        // The names of clicks are those of the views' older names.
+        let c = from_text("list_file_clicks = 1\ngrid_folder_clicks = 1\nexplorer_folder_clicks = 7")
+        assert c.columns_file_clicks == 1 && c.icons_folder_clicks == 1 && c.list_file_clicks == 2 && c.list_folder_clicks == 2
+    }
+}
+
+test "columns of the list" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = from_text("list_column_order = [\"size\", \"name\", \"size\", \"weight\"]\nlist_hidden_columns = [\"name\", \"mode\", \"mode\"]\nlist_shown_columns = [\"created\"]\n[browser_list_columns]\nname = 300\n[chooser_list_columns]\nname = 0\n")
+        let names: Vec<str> = []
+        for c in s.list_column_order { names.push(c.kind().id.clone()) }
+        assert words_of(names) == "size name mode type modified duration dimensions created"
+        assert s.shows(.Name) && !s.shows(.Mode) && s.shows(.Created) && !s.shows(.Duration)
+        assert width_of(s.browser_list_columns, .Name) == .Some(300) && width_of(s.browser_list_columns, .Size) is .None && s.chooser_list_columns is .None
+        assert !Settings.new().table().has("list_column_order") && s.table().has("list_column_order")
+    }
+}
+
+test "places something was sent to" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let s = Settings.new()
+        for p in ["", "/absolute", "../up", "a/../b", "a//b", "."] { assert !s.remember_send_to("phone", p) }
+        for p in ["a", "b", "c/d", "e", "b"] { assert s.remember_send_to("phone", p) }
+        assert words_of(s.send_to("phone")) == "b e c/d" && s.send_to("tablet").is_empty()
+        assert s.remember_send_to("phone", "f", "e") && words_of(s.send_to("phone")) == "f b c/d"
+    }
+}
+
+test "sections of the sidebar" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let l: Vec<SidebarSection> = []
+        assert add_section(mut l, "  Work ") == .Some(1) && add_section(mut l, "Music") == .Some(2) && l[0].name == "Work"
+        assert section_name_problem(l, " ") == .Some(.Empty) && section_name_problem(l, "wORK") == .Some(.Taken) && section_name_problem(l, "wORK", .Some(1)) is .None
+        assert section_name_problem(l, "a\nb") == .Some(.ControlCharacter) && section_name_problem(l, std.text.repeat("ä", 40)) is .None && section_name_problem(l, std.text.repeat("ä", 41)) == .Some(.TooLong)
+        assert !rename_section(mut l, 1, "Work") && !rename_section(mut l, 1, "music") && rename_section(mut l, 1, "WORK")
+        assert !shift_section(mut l, 1, true) && shift_section(mut l, 1, false) && l[1].id == 1 && !can_shift_section(l, 1, false)
+        assert assign_pins(mut l, ["file:///a", "file:///b"], .Some(1)) && !assign_pins(mut l, ["file:///a"], .Some(1)) && !assign_pins(mut l, ["file:///a"], .Some(9))
+        assert assign_pins(mut l, ["file:///a"], .Some(2)) && section_of(l, "file:///a") == .Some(2) && section_of(l, "file:///b") == .Some(1)
+        assert assign_pins(mut l, ["file:///a"], .None) && section_of(l, "file:///a") is .None
+        assert collapse_section(mut l, 1, true) && !collapse_section(mut l, 1, true) && remove_section(mut l, 2) && !remove_section(mut l, 2) && l.len() == 1
+        assert add_section(mut l, "Other") == .Some(2)
+
+        // Edited by hand: one section for an id, a name for each, a pin only once.
+        let s = from_text("[[sidebar_sections]]\nid = 1\nname = \" A \"\npins = [\"x\", \"y\", 3]\n[[sidebar_sections]]\nid = 1\nname = \"B\"\n[[sidebar_sections]]\nid = 2\nname = \"\"\n[[sidebar_sections]]\nid = 3\nname = \"C\"\ncollapsed = true\npins = [\"y\", \"z\"]\n")
+        assert s.sidebar_sections.len() == 2 && s.sidebar_sections[0].name == "A" && words_of(s.sidebar_sections[0].pins) == "x y" && s.sidebar_sections[1].collapsed && words_of(s.sidebar_sections[1].pins) == "z"
+        assert from_text(s.table().write(true)).sidebar_sections == s.sidebar_sections
+    }
+}
+
+test "densities and shades" {
+    provide { std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } {
+        let custom: u32 = 0
+        assert density_of(0, mut custom, FRAME_DENSITY) is .Compact && density_of(4, mut custom, FRAME_DENSITY) is .Airy && custom == 0
+        assert density_of(40, mut custom, FRAME_DENSITY) is .Custom && custom == 12 && Density.Custom.px(200, CONTENT_DENSITY) == 16 && Density.Airy.px(0, CONTENT_DENSITY) == 8
+        let s = from_text("[omarchy_variants]\nnord = \"high_contrast\"\ngruvbox = \"original\"\nother = \"pink\"\n")
+        assert s.shade("nord") is .Contrast && s.shade("gruvbox") is .Lighter && s.shade("other") is .Darker && s.shade("none") is .Darker
+    }
+}

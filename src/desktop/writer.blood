@@ -1,0 +1,271 @@
+/// One thread that writes files, in the order they were given, and only while there are some to
+/// write. A file that is given again before its turn is written once, as it is at last.
+namespace strata.desktop
+
+/// How long a save waits for another process that is saving the same settings.
+const LOCK_WAIT: i64 = 500
+/// How long the end of the program waits for what isn't written yet.
+pub const FLUSH_WAIT: i64 = 10_000
+
+priv enum Work {
+    Whole { data: Vec<u8>, links: Links }
+    Gone { links: Links }
+    /// Puts the changed keys of the settings into what the file has.
+    Merge { table: strata.desktop.toml.Table, keys: Vec<str> }
+    Views { views: FolderViews, volumes: Vec<Removable>, which: Option<u64>, wait: i64 }
+    /// Reads the file if it isn't as it was when it was read or written here last.
+    Read
+    /// Reads the folder settings of an encrypted volume.
+    ReadVolume
+}
+
+priv struct Job { id: u64, path: Vec<u8>, work: Work }
+
+/// What became of it.
+pub struct Written {
+    pub id: u64,
+    pub path: Vec<u8>,
+    /// Why it wasn't written or read; empty when it was.
+    pub trouble: str = "",
+    /// Another process was saving its folder settings: try again in half a second.
+    pub busy: bool = false,
+    pub read: bool = false,
+    /// For `read`: what is in the file, `.None` when there is none. `same` says it is as before.
+    pub same: bool = false,
+    pub text: Option<str> = .None,
+    /// Folder settings together with those of other processes.
+    pub views: Option<FolderViews> = .None,
+}
+
+/// How a file was when this process read or wrote it last; `.None` when what others changed in it
+/// has yet to be read.
+priv struct Known { path: Vec<u8>, state: Option<DiskState> }
+
+priv linear struct Mail {
+    jobs: Vec<Job> = [],
+    done: Vec<Written> = [],
+    known: Vec<Known> = [],
+    busy: bool = false,
+    /// The thread, when it still hung on a disk as `Writer` was closed.
+    left: Vec<std.sys.Thread<()>>,
+}
+
+/// The last one with the mail joins the thread that was left; if it is that thread itself, it can
+/// only wait for the end of the process.
+priv fn release_mail(move mail: std.sync.Shared<std.sync.Mutex<Mail>>) needs { strata.sys.Sys } {
+    std.sync.Shared.release_mutex_with(move mail, { move m =>
+        let Mail { left, .. } = move m
+        if left.len_linear() > 0 {
+            while true {
+                let none: [strata.sys.PollFd; 0] = []
+                let _ = strata.sys.Sys.poll(mut none, -1) catch { std.os.Errno { .. } => 0i32 }
+            }
+        }
+        left.drain_with({ move t => t.join() })
+    })
+}
+
+priv linear struct Desk { mail: std.sync.Shared<std.sync.Mutex<Mail>>, ready: i32 }
+
+pub linear struct Writer {
+    priv mail: std.sync.Shared<std.sync.Mutex<Mail>>,
+    /// Readable when something is done.
+    pub fd: i32,
+    priv threads: Vec<std.sys.Thread<()>>,
+    priv last: u64 = 0,
+}
+
+pub fn Writer.new() -> Writer needs { strata.sys.Sys } {
+    let fd = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    Writer { mail: std.sync.Shared.new_mutex(Mail { left: Vec.new_linear() }), fd, threads: Vec.new_linear() }
+}
+
+priv fn Mail.note(mut m: Mail, path: [u8], state: Option<DiskState>) {
+    for i in 0..m.known.len() { if m.known[i].path == path.to_vec() { m.known[i].state = state; return } }
+    m.known.push(Known { path: path.to_vec(), state })
+}
+priv fn Mail.state(m: Mail, path: [u8]) -> Option<DiskState> {
+    for k in m.known { if k.path == path.to_vec() { return k.state } }
+    .None
+}
+/// Says how a file was that was just read on the main thread.
+pub fn Writer.note(w: Writer, path: [u8], state: DiskState) { std.sync.Shared.with_mutex(w.mail, { mut m => m.note(path, .Some(state)) }) }
+
+priv fn Writer.give(mut w: Writer, path: [u8], move work: Work) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    w.last += 1
+    let id = w.last
+    let job = Job { id, path: path.to_vec(), work }
+    let idle = std.sync.Shared.with_mutex(w.mail, { mut m =>
+        if !(job.work is .Read | .ReadVolume) { m.jobs.retain(|j| j.work is .Read | .ReadVolume || j.path != job.path) }
+        m.jobs.push(job.clone())
+        let was = m.busy
+        m.busy = true
+        !was
+    })
+    if idle {
+        while true { let t = w.threads.pop_linear() catch { _ => break }; t.join() }
+        let desk = Desk { mail: w.mail.share(), ready: w.fd }
+        let options = std.sys.Thread.Options { name: .Some("writer"), stack_bytes: .Some(262144) }
+        match std.sys.Thread.spawn(move desk, options, { move d => serve(move d) }) {
+            .Ok(thread) => w.threads.push_linear(thread),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move e
+                serve(move arg)
+            },
+        }
+    }
+    id
+}
+
+/// Replaces a file.
+pub fn Writer.write(mut w: Writer, path: [u8], move data: Vec<u8>, links: Links = .Refuse) -> u64 needs { strata.sys.Sys, std.sys.Threads } { w.give(path, .Whole { data, links }) }
+pub fn Writer.remove(mut w: Writer, path: [u8], links: Links = .Refuse) -> u64 needs { strata.sys.Sys, std.sys.Threads } { w.give(path, .Gone { links }) }
+/// Reads a file again; the answer is `same` when nobody else changed it.
+pub fn Writer.read(mut w: Writer, path: [u8]) -> u64 needs { strata.sys.Sys, std.sys.Threads } { w.give(path, .Read) }
+fn Writer.read_volume(mut w: Writer, path: [u8]) -> u64 needs { strata.sys.Sys, std.sys.Threads } { w.give(path, .ReadVolume) }
+fn Writer.merge(mut w: Writer, path: [u8], move table: strata.desktop.toml.Table, move keys: Vec<str>) -> u64 needs { strata.sys.Sys, std.sys.Threads } { w.give(path, .Merge { table, keys }) }
+fn Writer.views(mut w: Writer, path: [u8], move views: FolderViews, volumes: Vec<Removable>, which: Option<u64>, wait: i64) -> u64 needs { strata.sys.Sys, std.sys.Threads } {
+    w.give(path, .Views { views, volumes: volumes.clone(), which, wait })
+}
+
+/// What is done since the last time. Never waits.
+pub fn Writer.take(mut w: Writer) -> Vec<Written> needs { strata.sys.Sys, std.sys.Threads } {
+    let b: [u8; 8] = [0; 8]
+    let _ = strata.sys.get(w.fd, mut b)
+    std.sync.Shared.with_mutex(w.mail, { mut m => std.mem.take(mut m.done) })
+}
+/// Whether something is on its way.
+pub fn Writer.is_busy(w: Writer) -> bool { std.sync.Shared.with_mutex(w.mail, { mut m => m.busy }) }
+
+/// Waits until everything is written, but no longer than `most` milliseconds.
+pub fn Writer.flush(mut w: Writer, most: i64 = FLUSH_WAIT) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + most
+    while w.is_busy() {
+        let left = end - strata.sys.now_ms()
+        if left <= 0 { return false }
+        // The thread rings for each file; the last ring may come just before it says it is done.
+        let _ = strata.sys.wait(w.fd, std.num.min(left, 20).to_i32(), strata.sys.POLLIN)
+        let b: [u8; 8] = [0; 8]
+        let _ = strata.sys.get(w.fd, mut b)
+    }
+    true
+}
+
+pub fn Writer.close(move w: Writer) needs { strata.sys.Sys, std.sys.Threads } {
+    let flushed = w.flush()
+    let Writer { mail, fd, threads, .. } = move w
+    if flushed {
+        threads.drain_with({ move t => t.join() })
+        if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+    } else {
+        while true {
+            let t = threads.pop_linear() catch { _ => break }
+            std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) })
+        }
+        threads.drain_with({ move t => t.join() })
+    }
+    release_mail(move mail)
+}
+
+/// The thread.
+priv fn serve(move d: Desk) needs { strata.sys.Sys, std.sys.Threads } {
+    while true {
+        let next: Option<Job> = std.sync.Shared.with_mutex(d.mail, { mut m =>
+            if m.jobs.is_empty() { m.busy = false; return Option<Job>.None }
+            let j = m.jobs.remove(0) catch { _ => { m.busy = false; return Option<Job>.None } }
+            Option<Job>.Some(j)
+        })
+        let job = next ?? break
+        let done = d.perform(job)
+        std.sync.Shared.with_mutex(d.mail, { mut m => m.done.push(done.clone()) })
+        let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+        let _ = strata.sys.put(d.ready, one)
+    }
+    let Desk { mail, .. } = move d
+    release_mail(move mail)
+}
+
+priv fn Desk.known(d: Desk, path: [u8]) -> Option<DiskState> { std.sync.Shared.with_mutex(d.mail, { mut m => m.state(path) }) }
+priv fn Desk.note(d: Desk, path: [u8], state: Option<DiskState>) { std.sync.Shared.with_mutex(d.mail, { mut m => m.note(path, state) }) }
+
+priv fn Desk.perform(d: Desk, move job: Job) -> Written needs { strata.sys.Sys } {
+    let out = Written { id: job.id, path: job.path.clone() }
+    match move job.work {
+        .Whole { data, links } => {
+            let state = write_file(out.path, data, links) catch { Refused { why } => { out.trouble = why; .None } }
+            if state is .Some(_) { d.note(out.path, state) }
+        },
+        .Gone { links } => {
+            remove_file(out.path, links) catch { Refused { why } => out.trouble = why }
+            if out.trouble.is_empty() { d.note(out.path, .Some(disk_state(out.path))) }
+        },
+        .Merge { table, keys } => d.merge(table, keys, mut out),
+        .Views { views, volumes, which, wait } => {
+            // On an encrypted volume the file goes into a folder that only this user can read.
+            let fd = if which is .Some(_) { own_folder(parent(out.path), true) } else { -1 }
+            if which is .Some(_) && fd < 0 { out.trouble = "no folder on the volume"; return out }
+            let at = if fd >= 0 { std.bytes.of_str("/proc/self/fd/$fd/$VIEWS_FILE") } else { out.path.clone() }
+            save_views(views, volumes, which, wait, at, mut out)
+            if fd >= 0 { let _ = strata.sys.Sys.close(fd) }
+        },
+        .ReadVolume => {
+            out.read = true
+            let fd = own_folder(parent(out.path), false)
+            if fd < 0 { return out }
+            out.text = read_text(std.bytes.of_str("/proc/self/fd/$fd/$VIEWS_FILE")) catch { Refused { why } => { out.trouble = why; .None } }
+            let _ = strata.sys.Sys.close(fd)
+        },
+        .Read => {
+            out.read = true
+            let state = disk_state(out.path)
+            if d.known(out.path) == .Some(state) { out.same = true; return out }
+            out.text = read_text(out.path) catch { Refused { why } => { out.trouble = why; .None } }
+            d.note(out.path, .Some(state))
+        },
+    }
+    out
+}
+
+priv fn Desk.merge(d: Desk, table: strata.desktop.toml.Table, keys: Vec<str>, mut out: Written) needs { strata.sys.Sys } {
+    let folder = parent(out.path)
+    make_folders(folder)
+    let lock = lock_folder(folder, LOCK_WAIT)
+    let before = disk_state(out.path)
+    // When someone else wrote meanwhile, their changes are merged into the file, but not known here.
+    let mine = lock >= 0 && d.known(out.path) == .Some(before)
+    let text = read_text(out.path) catch { Refused { why } => { out.trouble = why; .None } }
+    if out.trouble.is_empty() {
+        let merged = match text {
+            .Some(t) => {
+                let there = strata.desktop.toml.parse(t) catch { e => { out.trouble = e.text(); strata.desktop.toml.Table.new() } }
+                merge_keys(mut there, table, keys)
+                there
+            },
+            .None => first_settings(table, keys),
+        }
+        if out.trouble.is_empty() {
+            let state = write_file(out.path, std.bytes.of_str(merged.write(true)), .Follow) catch { Refused { why } => { out.trouble = why; .None } }
+            d.note(out.path, if mine && state is .Some(_) { state } else { .None })
+        }
+    }
+    if lock >= 0 { let _ = strata.sys.Sys.close(lock) }
+}
+
+priv fn save_views(views: FolderViews, volumes: Vec<Removable>, which: Option<u64>, wait: i64, path: Vec<u8>, mut out: Written) needs { strata.sys.Sys } {
+    let folder = parent(path)
+    make_folders(folder)
+    let lock = lock_folder(folder, wait)
+    if lock < 0 && wait == 0 { out.busy = true; return }
+    let root = match which { .Some(i) => volumes[i].root.clone(), .None => "" }
+    let text = read_text(path) catch { Refused { why } => { out.trouble = why; .None } }
+    let all = views.clone()
+    if out.trouble.is_empty() {
+        if text is .Some(t) {
+            let saved = FolderViews.parse(t, root) catch { e => { out.trouble = e.text(); FolderViews {} } }
+            all = views.merged_over(saved.only(volumes, which))
+            if !all.same_views(views) { out.views = .Some(all.clone()) }
+        }
+        if out.trouble.is_empty() { let _ = write_file(path, std.bytes.of_str(all.write(root)), .Refuse) catch { Refused { why } => { out.trouble = why; .None } } }
+    }
+    if lock >= 0 { let _ = strata.sys.Sys.close(lock) }
+}

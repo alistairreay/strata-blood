@@ -1,0 +1,204 @@
+/// `settings.toml`: read at the start, saved with each change, and read again when someone else
+/// changed it.
+///
+/// A save puts only what was changed here into the file, so that what other processes changed and
+/// what this program doesn't know stays.
+namespace strata.desktop
+
+/// Tables whose entries are saved one by one.
+const BY_ENTRY: [str; 7] = ["pin_aliases", "omarchy_variants", "omarchy_corner_roundness", "folder_colors", "custom_icons", "send_to_recent_destinations", "device_labels"]
+/// Not in a new file unless they were changed: they follow the desktop.
+const BY_DESKTOP: [str; 3] = ["window_show_close", "window_show_minimize", "window_show_maximize"]
+/// No longer used; saves take them out.
+const RETIRED: [str; 2] = ["auto_refresh_interval", "omarchy_variant"]
+/// Names in these are kept when this version doesn't know them.
+const OPEN: [str; 9] = ["mode", "browser_mode", "browser_density", "frame_density", "sort_key", "sort_direction", "cross_volume_drop_strategy", "date_format", "release_channel"]
+/// Between the name of a table and that of an entry in it.
+const WITHIN: str = "\u{1}"
+
+/// What the user should be told: changes don't last.
+@derive(Eq)
+pub struct SaveNotice { pub title: str, pub text: str }
+pub fn save_notice_summary() -> str needs { strata.sys.Sys } { strata.words.t("Changes last only until Strata closes") }
+
+priv fn save_notice(path: [u8], why: str, writing: bool, folders: bool) -> SaveNotice needs { strata.sys.Sys } {
+    let title = if folders { if writing { "Folder settings can't be saved" } else { "Folder settings file can't be read" } }
+        else if writing { "Settings can't be saved" } else { "Settings file can't be read" }
+    let reason = why.split("\n")[0].clone()
+    while reason.ends_with(".") { reason = reason[0..reason.len() - 1].clone() }
+    let key = if writing { "Strata couldn't write “%{path}”: %{reason}. It tries again with each change." }
+        else { "Strata couldn't read “%{path}” when it started: %{reason}. To keep the file as it is, Strata won't save over it. Fix or remove the file, then restart Strata." }
+    SaveNotice { title: strata.words.t(title), text: strata.words.t2(key, "path", shown(path), "reason", reason) }
+}
+
+pub struct Store {
+    /// Change values here, then call `commit`.
+    pub now: Settings,
+    pub path: Vec<u8>,
+    /// There was no file: this is the first start.
+    pub is_new: bool = false,
+    /// Why nothing is saved: the file is there and can't be read.
+    failure: Option<str> = .None,
+    /// How the values were at the last commit.
+    base: strata.desktop.toml.Table,
+    /// Changed or put right since a save last worked.
+    dirty: Vec<str> = [],
+    /// The number of the save that counts, 0 when nothing is owed.
+    saving: u64 = 0,
+    owed: bool = false,
+    reading: u64 = 0,
+    /// The user knows that saving doesn't work.
+    told: bool = false,
+}
+
+pub fn settings_path() -> Vec<u8> needs { strata.sys.Sys } { join_str(config_dir(), "settings.toml") }
+
+/// Reads the settings, on this thread: the first window depends on them.
+pub fn Store.open(path: [u8], w: Writer) -> Store needs { strata.sys.Sys } {
+    let state = disk_state(path)
+    w.note(path, state)
+    let s = Store { now: Settings.new(), path: path.to_vec(), base: strata.desktop.toml.Table.new() }
+    let text = read_text(path) catch { Refused { why } => { s.failure = .Some(why); .None } }
+    if s.failure is .None { s.is_new = text is .None; s.load(text) }
+    s.base = s.now.table()
+    s
+}
+
+/// Takes values from the text of the file.
+priv fn Store.load(mut s: Store, text: Option<str>) needs { strata.sys.Sys } {
+    let there = strata.desktop.toml.parse(text ?? "") catch { m => { s.failure = .Some(m.text()); return } }
+    let now = Settings.new()
+    let met = now.read(there)
+    s.failure = .None
+    s.now = now
+    s.base = s.now.table()
+    s.dirty = []
+    for key in met {
+        let old = there.get(key) ?? continue
+        let new = s.base.get(key)
+        if new == .Some(old.clone()) || s.dirty.contains(key) { continue }
+        if old is .Str(_) { if is_in(OPEN, key) { continue } }
+        if new is .None && is_nothing(old) { continue }
+        s.dirty.push(key.clone())
+    }
+}
+fn is_in(names: [str], name: str) -> bool { for n in names { if n == name { return true } }; false }
+priv fn is_nothing(v: strata.desktop.toml.Value) -> bool { match v { .List(l) => l.is_empty(), .Table(t) => t.is_empty(), _ => false } }
+
+pub fn Store.failure(s: Store) -> Option<str> { s.failure.clone() }
+/// Whether something that was changed isn't in the file yet.
+pub fn Store.is_unsaved(s: Store) -> bool { s.owed }
+
+/// Notes what is different since the last commit and has it saved. The keys of what changed, as the
+/// file names them; those of single entries of a table are reported as the table's.
+pub fn Store.commit(mut s: Store, mut w: Writer) -> Vec<str> needs { strata.sys.Sys, std.sys.Threads } {
+    let table = s.now.table()
+    let changed = changes(s.base, table)
+    if changed.is_empty() && !s.owed { return [] }
+    s.base = table.clone()
+    for k in changed { if !s.dirty.contains(k) { s.dirty.push(k.clone()) } }
+    if s.failure is .None {
+        let keys = s.dirty.clone()
+        for r in RETIRED { keys.push(r.clone()) }
+        s.saving = w.merge(s.path, table, keys)
+        s.owed = true
+    }
+    whole_keys(changed)
+}
+
+/// Every key whose value differs, or in a table that is saved by entry `table WITHIN entry`.
+priv fn changes(a: strata.desktop.toml.Table, b: strata.desktop.toml.Table) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.keys.len() || j < b.keys.len() {
+        let left = i < a.keys.len() && (j >= b.keys.len() || a.keys[i] <= b.keys[j])
+        let right = j < b.keys.len() && (i >= a.keys.len() || b.keys[j] <= a.keys[i])
+        let key: str = if left { a.keys[i].clone() } else { b.keys[j].clone() }
+        if !(left && right && a.values[i] == b.values[j]) {
+            if is_in(BY_ENTRY, key) {
+                let old = if left { a.table_of(key) ?? strata.desktop.toml.Table.new() } else { strata.desktop.toml.Table.new() }
+                let new = if right { b.table_of(key) ?? strata.desktop.toml.Table.new() } else { strata.desktop.toml.Table.new() }
+                for e in changes(old, new) { out.push("$key$WITHIN$e") }
+            } else { out.push(key) }
+        }
+        if left { i += 1 }
+        if right { j += 1 }
+    }
+    out
+}
+priv fn whole_keys(changed: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in changed {
+        let whole = k.split(WITHIN)[0].clone()
+        if !out.contains(whole) { out.push(whole) }
+    }
+    out
+}
+
+/// Puts the named values of `from` into `there`; those that `from` doesn't have are taken out.
+fn merge_keys(mut there: strata.desktop.toml.Table, from: strata.desktop.toml.Table, keys: Vec<str>) {
+    for k in keys {
+        let parts = k.split(WITHIN)
+        let key = parts[0].clone()
+        if parts.len() == 1 {
+            if from.get(key) is .Some(v) { there.set(key, v) } else { there.remove(key) }
+            continue
+        }
+        let entry = parts[1].clone()
+        let t = there.table_of(key) ?? strata.desktop.toml.Table.new()
+        let mine = from.table_of(key) ?? strata.desktop.toml.Table.new()
+        if mine.get(entry) is .Some(v) { t.set(entry, v) } else { t.remove(entry) }
+        if t.is_empty() { there.remove(key) } else { there.set(key, .Table(t)) }
+    }
+}
+fn first_settings(from: strata.desktop.toml.Table, keys: Vec<str>) -> strata.desktop.toml.Table {
+    let out = from.clone()
+    for k in BY_DESKTOP { if !keys.contains(k) { out.remove(k) } }
+    out
+}
+
+/// Has the file read again, when nothing of ours waits to be saved. Call it when the file changed;
+/// the answer comes to `written`.
+pub fn Store.reload(mut s: Store, mut w: Writer) needs { strata.sys.Sys, std.sys.Threads } { if !s.owed { s.reading = w.read(s.path) } }
+
+pub struct Heard {
+    /// Keys of values that someone else changed in the file; `now` has them already.
+    pub changed: Vec<str> = [],
+    /// To be shown to the user, once until a save works again.
+    pub notice: Option<SaveNotice> = .None,
+}
+
+/// Call this with everything the writer has done. `.None` when it wasn't about the settings.
+pub fn Store.written(mut s: Store, done: Written) -> Option<Heard> needs { strata.sys.Sys } {
+    let out = Heard {}
+    if done.id == s.reading && done.id != 0 {
+        s.reading = 0
+        // What was changed here meanwhile is saved over the file, not lost to it.
+        if done.same || s.owed || !changes(s.base, s.now.table()).is_empty() { return .Some(out) }
+        if !done.trouble.is_empty() { s.failure = .Some(done.trouble.clone()); return .Some(out) }
+        let before = s.base.clone()
+        s.load(done.text)
+        if s.failure is .None { out.changed = whole_keys(changes(before, s.base)); s.told = false }
+        return .Some(out)
+    }
+    if done.path != s.path || done.read { return .None }
+    if done.id != s.saving { return .Some(out) }
+    if done.trouble.is_empty() {
+        s.owed = false
+        s.dirty = []
+        s.told = false
+    } else if !s.told {
+        s.told = true
+        out.notice = .Some(save_notice(s.path, done.trouble, true, false))
+    }
+    .Some(out)
+}
+
+/// To be shown when something was changed that can't be saved because the file couldn't be read.
+pub fn Store.unread_notice(mut s: Store) -> Option<SaveNotice> needs { strata.sys.Sys } {
+    if s.told { return .None }
+    let why = s.failure ?? return .None
+    s.told = true
+    .Some(save_notice(s.path, why, false, false))
+}

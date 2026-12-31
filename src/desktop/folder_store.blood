@@ -1,0 +1,133 @@
+/// The folder settings of this process: when they are saved, and what comes from others.
+namespace strata.desktop
+
+const VIEWS_FILE: str = "folder-views.toml"
+const SAVE_AFTER: i64 = 500
+/// Opening a folder changes only when it was used last; that can wait for other changes.
+const SAVE_USES_AFTER: i64 = 60_000
+/// Another process saves in milliseconds; one that hangs must not hold up the end of this one.
+const LAST_LOCK_WAIT: i64 = 1000
+
+pub struct FolderStore {
+    /// Change them here, then call `changed` or `used`.
+    pub views: FolderViews,
+    pub path: Vec<u8>,
+    /// Encrypted volumes that keep the settings of their folders themselves.
+    volumes: Vec<Removable> = [],
+    failure: Option<str> = .None,
+    due: i64 = std.i64.MAX,
+    saving: u64 = 0,
+    /// The edits that are in the save on its way.
+    edits: u64 = 0,
+    reading: u64 = 0,
+    told: bool = false,
+}
+
+pub fn folder_views_path() -> Vec<u8> needs { strata.sys.Sys } { join_str(state_dir(), VIEWS_FILE) }
+
+/// Reads them, on this thread: the first folder that is shown depends on them.
+pub fn FolderStore.open(path: [u8], w: Writer) -> FolderStore needs { strata.sys.Sys } {
+    w.note(path, disk_state(path))
+    let s = FolderStore { views: FolderViews {}, path: path.to_vec() }
+    let text = read_text(path) catch { Refused { why } => { s.failure = .Some(why); .None } }
+    if text is .Some(t) { s.views = FolderViews.parse(t) catch { m => { s.failure = .Some(m.text()); FolderViews {} } } }
+    s
+}
+pub fn FolderStore.failure(s: FolderStore) -> Option<str> { s.failure.clone() }
+
+/// Something was changed: it is saved in half a second.
+pub fn FolderStore.changed(mut s: FolderStore, now: i64) { s.due = std.num.min(s.due, now + SAVE_AFTER) }
+/// Folders were only opened.
+pub fn FolderStore.used(mut s: FolderStore, now: i64) { s.due = std.num.min(s.due, now + SAVE_USES_AFTER) }
+pub fn FolderStore.due(s: FolderStore) -> i64 { s.due }
+
+/// Saves what is due. The notice is for the user: nothing can be saved, because the file couldn't
+/// be read.
+pub fn FolderStore.run(mut s: FolderStore, mut w: Writer, now: i64) -> Option<SaveNotice> needs { strata.sys.Sys, std.sys.Threads } {
+    if now < s.due { return .None }
+    s.save(mut w, 0)
+    if s.failure is .Some(why) { if !s.told { s.told = true; return .Some(save_notice(s.path, why, false, true)) } }
+    .None
+}
+/// At the end of the program, before the writer is closed.
+pub fn FolderStore.finish(mut s: FolderStore, mut w: Writer) needs { strata.sys.Sys, std.sys.Threads } { if s.views.has_unsaved() { s.save(mut w, LAST_LOCK_WAIT) } }
+
+priv fn volume_file(root: str) -> Vec<u8> needs { strata.sys.Sys } { join_str(std.bytes.of_str(root), ".strata-${strata.sys.Sys.geteuid()}/$VIEWS_FILE") }
+
+priv fn FolderStore.save(mut s: FolderStore, mut w: Writer, wait: i64) needs { strata.sys.Sys, std.sys.Threads } {
+    s.due = std.i64.MAX
+    for i in 0..s.volumes.len() {
+        let part = s.views.only(s.volumes, .Some(i))
+        if part.has_unsaved() { let _ = w.views(volume_file(s.volumes[i].root), part, s.volumes, .Some(i), std.num.max(wait, LAST_LOCK_WAIT)) }
+    }
+    if s.failure is .Some(_) { return }
+    s.edits = s.views.edits
+    s.saving = w.views(s.path, s.views.only(s.volumes, .None), s.volumes, .None, wait)
+}
+
+/// Has the file read again; call it when it changed.
+pub fn FolderStore.reload(mut s: FolderStore, mut w: Writer) needs { strata.sys.Sys, std.sys.Threads } { s.reading = w.read(s.path) }
+
+/// Takes over what others saved, below what was changed here.
+priv fn FolderStore.adopt(mut s: FolderStore, saved: FolderViews) -> bool {
+    let new = s.views.only(s.volumes, .None).merged_over(saved.only(s.volumes, .None))
+    for i in 0..s.volumes.len() { new.join(s.views.only(s.volumes, .Some(i))) }
+    let changed = !new.same_views(s.views)
+    s.views = new
+    changed
+}
+
+pub struct ViewsHeard {
+    /// Folders look different now.
+    pub changed: bool = false,
+    pub notice: Option<SaveNotice> = .None,
+}
+
+/// Call this with everything the writer has done. `.None` when it wasn't about folders.
+pub fn FolderStore.written(mut s: FolderStore, done: Written, now: i64) -> Option<ViewsHeard> needs { strata.sys.Sys } {
+    let out = ViewsHeard {}
+    for i in 0..s.volumes.len() {
+        if done.path != volume_file(s.volumes[i].root) { continue }
+        if done.read {
+            let saved: Option<FolderViews> = .None
+            if done.text is .Some(t) { saved = .Some(FolderViews.parse(t, s.volumes[i].root) catch { _ => return .Some(out) }) }
+            out.changed = s.views.attach(s.volumes, i, saved)
+            if s.views.has_unsaved() { s.changed(now) }
+        }
+        return .Some(out)
+    }
+    if done.path != s.path { return .None }
+    if done.read {
+        if done.id != s.reading || done.same || !done.trouble.is_empty() { return .Some(out) }
+        let saved = FolderViews.parse(done.text ?? "") catch { _ => return .Some(out) }
+        out.changed = s.adopt(saved)
+        return .Some(out)
+    }
+    if done.busy { s.changed(now); return .Some(out) }
+    if done.id != s.saving { return .Some(out) }
+    if !done.trouble.is_empty() {
+        if !s.told { s.told = true; out.notice = .Some(save_notice(s.path, done.trouble, true, true)) }
+        return .Some(out)
+    }
+    s.told = false
+    if done.views is .Some(v) { out.changed = s.adopt(v) }
+    s.views.saved_through(s.edits)
+    .Some(out)
+}
+
+/// An encrypted volume was opened, or the drive it is on got a UUID (else empty).
+pub fn FolderStore.add_volume(mut s: FolderStore, root: str, uuid: str, mut w: Writer) needs { strata.sys.Sys, std.sys.Threads } {
+    s.volumes.retain(|v| v.root != root)
+    s.volumes.push(Removable { root: root.clone(), uuid: uuid.clone() })
+    let _ = w.read_volume(volume_file(root))
+}
+/// It was closed: what is known of its folders is forgotten.
+pub fn FolderStore.remove_volume(mut s: FolderStore, root: str) -> bool {
+    for i in 0..s.volumes.len() {
+        if s.volumes[i].root != root { continue }
+        let changed = s.views.detach(s.volumes, i)
+        let _ = s.volumes.remove(i) catch { _ => return changed }
+        return changed
+    }
+    false
+}
