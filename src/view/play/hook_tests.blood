@@ -1,0 +1,138 @@
+namespace strata.view.play
+
+/// A window that shows the folder /f with these files, and the player of one of them.
+priv fn open(names: [str], shown: str) -> strata.view.App needs { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, strata.preview.Kernel, std.sys.Threads } {
+    let app = strata.view.App.new()
+    app.open_tab(at("/f"))
+    let t = app.win.at
+    while true {
+        let asks = app.win.tabs[t].b.take_asks()
+        if asks.is_empty() { break }
+        for a in move asks {
+            if a is .Check { id, .. } { app.win.tabs[t].b.answer(.Checked { id, why: .None, stamp: strata.fs.Stamp {} }, 0, strata.fs.Types.none()); continue }
+            let .Load { id, at, .. } = a else { continue }
+            let l = strata.fs.Listing.new(at.clone())
+            for n in names { l.push(strata.fs.Entry { at: 0, len: 0, kind: if n.contains(".") { .File } else { .Folder } }, std.bytes.of_str(n)) }
+            app.win.tabs[t].b.answer(.Batch { id, listing: l }, 0, strata.fs.Types.none())
+            app.win.tabs[t].b.answer(.Done { id, loaded: strata.fs.Loaded {} }, 0, strata.fs.Types.none())
+        }
+    }
+    // The names say what they are, without this machine's list of types.
+    for (end, kind) in [("mp4", 1u8), ("mp3", 2), ("txt", 3)] { app.peek.play.ends.insert(end.clone(), kind) }
+    see(mut app, shown)
+    app
+}
+priv fn at(p: str) -> strata.fs.Location { strata.fs.Location.local(p) }
+/// The preview has come to that file.
+priv fn see(mut app: strata.view.App, name: str) {
+    app.win.peek.panel.stage.end()
+    app.win.peek.panel.stage.ended.clear()
+    let kind: Kind = if name.ends_with("mp3") { .Sound } else { .Video }
+    app.win.peek.panel.shown = .Some(strata.view.peek.Shown { at: at("/f/$name"), path: std.bytes.of_str("/f/$name"), name: std.bytes.of_str(name), e: strata.fs.Entry { at: 0, len: 0, kind: .File } })
+    app.win.peek.panel.stage.decks.push(Deck.open(Begin { path: std.bytes.of_str("/f/$name"), name: name.clone(), kind }, 0))
+    app.win.peek.panel.stage.decks[0].player.facts = strata.preview.media.Facts { length: 100 * SECOND, sound: true }
+    find_row(mut app)
+}
+priv fn cursor(app: strata.view.App) -> str {
+    let c: view strata.fs.browser.Column = app.win.tabs[app.win.at].b.columns[0]
+    let .Some(id) = c.cursor() else { return "" }
+    std.text.from_utf8_lossy(c.list.name_of(c.list.entries[id.to_u64()]))
+}
+priv fn kit() -> strata.ui.Ui needs { strata.ui.Kit } { strata.ui.Ui.new(strata.ui.derive(strata.ui.theme.plain(), strata.ui.Tastes {}, strata.ui.overrides.none())) }
+
+test "the next one is of the same kind, from where the cursor is, and not beyond the ends" {
+    provide { std.Unsafe } { provide { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, strata.preview.Kernel, std.sys.Threads.Live } {
+        let app = open(["a.mp4", "b.txt", "c.mp3", "d.mp4", "e", "f.mp3", "g.mp4"], "a.mp4")
+        let ui = kit()
+        let w = surroundings(app)
+        assert w.place == "1 of 3 in folder" && !w.before && w.after
+        step(mut ui, mut app, 1, false)
+        assert cursor(app) == "d.mp4"
+        // The preview comes later than keys that repeat.
+        step(mut ui, mut app, 1, false)
+        assert cursor(app) == "g.mp4"
+        step(mut ui, mut app, 1, false)
+        assert cursor(app) == "g.mp4"
+        step(mut ui, mut app, -1, false)
+        assert cursor(app) == "d.mp4"
+        see(mut app, "f.mp3")
+        let s = surroundings(app)
+        assert s.place == "2 of 2 in folder" && s.before && !s.after
+        app.close()
+    } }
+}
+
+priv fn wish(name: str, kind: Kind) -> Wish { Wish { path: std.bytes.of_str("/f/$name"), name: name.clone(), kind, at: at("/f/$name"), stamp: Stamp {} } }
+
+test "what begins by itself, and where" {
+    provide { std.Unsafe } { provide { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, strata.preview.Kernel, std.sys.Threads.Live } {
+        let app = open(["a.mp4", "d.mp4"], "a.mp4")
+        let ui = kit()
+        let saved = strata.desktop.Settings.new()
+        saved.preview_autoplay = false
+        saved.preview_video_start = 10
+        let (start, plays) = app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.mp4", .Video), saved, false)
+        assert start == .Percent(10) && !plays
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.mp3", .Sound), saved, false).0 == .At(0)
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.h264", .Video), saved, false).0 == .At(0)
+        // Where it was left.
+        app.peek.play.places.left(std.bytes.of_str("/f/a.mp4"), 40 * SECOND, 100 * SECOND, true)
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.mp4", .Video), saved, false).0 == .At(40 * SECOND)
+        // The next one plays when this one did, once.
+        app.win.peek.panel.stage.decks[0].player.play(0)
+        step(mut ui, mut app, 1, false)
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("d.mp4", .Video), saved, false).1
+        assert !app.win.peek.panel.stage.beginning(mut app.peek.play, wish("d.mp4", .Video), saved, false).1
+        // The same one, written anew.
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("d.mp4", .Video), saved, true).1
+        saved.preview_autoplay = true
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("d.mp4", .Video), saved, false).1
+        // Another program has it: it is quiet here, until another file comes.
+        app.win.peek.panel.stage.decks[0].player.seek(30 * SECOND, 0)
+        assert hands_over(mut ui, mut app) == .Some(30 * SECOND) && !app.win.peek.panel.stage.decks[0].playing()
+        assert !app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.mp4", .Video), saved, false).1
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("d.mp4", .Video), saved, false).1
+        assert app.win.peek.panel.stage.beginning(mut app.peek.play, wish("a.mp4", .Video), saved, false).1
+        app.close()
+    } }
+}
+
+test "commands of the window and those that need the keyboard here" {
+    provide { std.Unsafe } { provide { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, strata.preview.Kernel, std.sys.Threads.Live } {
+        let app = open(["a.mp4", "d.mp4"], "a.mp4")
+        let (ui, id) = (kit(), strata.ui.id("player"))
+        assert command(mut ui, mut app, id, .MediaPlayPause, false) && app.win.peek.panel.stage.decks[0].playing()
+        assert command(mut ui, mut app, id, .MediaSeekForward, false) && app.win.peek.panel.stage.decks[0].player.position(0) == 5 * SECOND
+        assert !command(mut ui, mut app, id, .MediaSeekEnd, false) && !command(mut ui, mut app, id, .TenxerMediaMute, false)
+        assert command(mut ui, mut app, id, .MediaSeekForwardPage, true) && app.win.peek.panel.stage.decks[0].player.position(0) == 35 * SECOND
+        // The volume is the settings', for all windows.
+        assert command(mut ui, mut app, id, .MediaVolumeDown, false) && app.saved.now.preview_volume == 90 && !app.saved.now.preview_muted
+        assert command(mut ui, mut app, id, .TenxerMediaMute, true) && app.saved.now.preview_muted && app.saved.now.preview_volume == 90
+        assert command(mut ui, mut app, id, .MediaNext, false) && cursor(app) == "d.mp4"
+        assert !command(mut ui, mut app, id, .Copy, true)
+        // Nothing plays: the keys are for whoever wants them.
+        app.win.peek.panel.stage.end()
+        assert !command(mut ui, mut app, id, .MediaPlayPause, false)
+        app.close()
+    } }
+}
+
+priv fn one(name: str) -> Known { Known { path: std.bytes.of_str(name), stamp: Stamp { size: 1 }, levels: [0.5] } }
+
+test "what was found out is kept for a file as it is, of the last ones" {
+    let (s, all) = (Shelf {}, strata.ui.canvas.Pictures {})
+    for i in 0..40 { s.put(mut all, one("/$i")) }
+    assert s.all.len() == 32 && s.take(std.bytes.of_str("/7"), Stamp { size: 1 }).is_none()
+    // Written to since: that doesn't count.
+    assert s.take(std.bytes.of_str("/9"), Stamp { size: 2 }).is_none() && s.take(std.bytes.of_str("/9"), Stamp { size: 1 }).is_some()
+    assert s.take(std.bytes.of_str("/9"), Stamp { size: 1 }).is_none()
+    // Small pictures of a few only.
+    for i in 0..6 {
+        let k = one("/v$i")
+        k.cells = [(0, all.add(2, 2, Vec.filled(4, 0xff000000)))]
+        s.put(mut all, k)
+    }
+    let kept: u64 = 0
+    for k in s.all { if !k.cells.is_empty() { kept += 1 } }
+    assert kept == 4 && s.all.len() == 32
+}
