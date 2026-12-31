@@ -1,0 +1,105 @@
+/// Document templates: files that the user added in the settings, kept as copies for the menu "New
+/// File". All of this reads the disk: call it on a thread, or ask `strata.desktop.actions.Actions`.
+namespace strata.desktop
+
+@derive(Eq)
+pub struct Template {
+    pub path: Vec<u8>,
+    pub name: str,
+}
+
+/// Before the name of a copy that isn't complete yet.
+priv const COMING: str = ".adding-"
+
+pub fn templates_folder() -> Vec<u8> needs { strata.sys.Sys } { join_str(data_home(), "strata/templates") }
+
+/// Sorted by the name without the ending first, so that `Report (1).docx` follows `Report.docx`.
+pub fn templates(folder: [u8]) -> Vec<Template> needs { strata.sys.Sys } {
+    let out: Vec<Template> = []
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return out }
+    let names: Vec<Vec<u8>> = []
+    strata.sys.each_name(fd) { name => names.push(name.to_vec()) }
+    let _ = strata.sys.Sys.close(fd)
+    for name in names {
+        let path = join(folder, name)
+        // A link to a file is as good as one.
+        if shown(name).starts_with(COMING) || !is_file(path) { continue }
+        out.push(Template { path, name: shown(name) })
+    }
+    out.sort_by { a, b => strata.fs.compare_names(a.name[0..stem_end(a.name)], b.name[0..stem_end(b.name)]).then(strata.fs.compare_names(a.name, b.name)).then(a.name.cmp(b.name)) }
+    out
+}
+priv fn is_file(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0 && s.mode.to_i32() & 0o170000 == IS_FILE
+}
+/// Where the ending begins, with its dot.
+priv fn stem_end(name: [u8]) -> u64 {
+    let at = name.len()
+    while at > 1 { at -= 1; if name[at] == '.' { return at } }
+    name.len()
+}
+
+priv fn not_added(error: i32) -> Refused needs { strata.sys.Sys } { Refused { why: strata.words.t1("Could not add the template: %{error}", "error", strata.words.error_detail(error)) } }
+/// Copies a file into the folder, with a number in its name if there is one of that name. Answers
+/// where it is.
+pub fn add_template(folder: [u8], source: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { Refused } {
+    let slash = source.len()
+    while slash > 0 && source[slash - 1] != '/' { slash -= 1 }
+    let name = source[slash..source.len()].to_vec()
+    if name.is_empty() || !is_file(source) { fail Refused { why: strata.words.t("This path is not a file.") } }
+    make_folders(folder)
+    let from = strata.sys.open_read(strata.sys.AT_FDCWD, source, 0)
+    if from < 0 { fail not_added(-from) }
+    let s = strata.sys.Stat.empty()
+    let _ = strata.sys.stat(strata.sys.AT_FDCWD, source, 0, mut s)
+    let coming = join_str(folder, "$COMING${strata.sys.Sys.getpid()}-${std.perf.now_ns()}")
+    let error = copy_out(from, coming, s.mode.to_i32() & 0o777)
+    let _ = strata.sys.Sys.close(from)
+    let to: Vec<u8> = []
+    let n: u64 = 0
+    while error == 0 {
+        to = join(folder, numbered(name, n))
+        error = link_file(coming, to)
+        if error == 0 { break }
+        if error == 17 { error = 0; n += 1 } // EEXIST
+    }
+    let _ = unlink(coming)
+    if error != 0 { fail not_added(error) }
+    to
+}
+priv fn numbered(name: [u8], n: u64) -> Vec<u8> {
+    if n == 0 { return name.to_vec() }
+    let at = stem_end(name)
+    let out = name[0..at].to_vec()
+    out.push_bytes(std.bytes.of_str(" ($n)"))
+    out.push_bytes(name[at..name.len()])
+    out
+}
+priv fn copy_out(from: i32, to: [u8], mode: i32) -> i32 needs { strata.sys.Sys } {
+    let fd = new_file(to, mode)
+    if fd < 0 { return -fd }
+    let d: Vec<u8> = Vec.filled(65536, 0)
+    let error: i32 = 0
+    while error == 0 {
+        let n = strata.sys.get(from, mut d.view_of_mut())
+        if n == 0 { break }
+        error = if n > 0 { put_all(fd, d[0..n.to_u64()]) } else { (-n).to_i32() }
+    }
+    let _ = strata.sys.Sys.close(fd)
+    error
+}
+priv fn link_file(from: [u8], to: [u8]) -> i32 needs { strata.sys.Sys } {
+    let a = std.bytes.Bytes.new()
+    strata.sys.cpath(mut a, from)
+    let b = std.bytes.Bytes.new()
+    strata.sys.cpath(mut b, to)
+    let _ = strata.sys.Sys.linkat(strata.sys.AT_FDCWD, a.view_of(), strata.sys.AT_FDCWD, b.view_of(), 0) catch { std.os.Errno { code } => return code }
+    0
+}
+/// Removes one that is in the folder.
+pub fn remove_template(folder: [u8], path: [u8]) needs { strata.sys.Sys } fails { Refused } {
+    let error = if parent(path) == folder.to_vec() { unlink(path) } else { 22 } // EINVAL
+    if error != 0 { fail Refused { why: strata.words.t1("Could not remove the template: %{error}", "error", strata.words.error_detail(error)) } }
+}
