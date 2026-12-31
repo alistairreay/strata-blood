@@ -838,3 +838,169 @@ test "a folder is left and entered again" {
     d.serve(mut b)
     assert chosen(b) == "b c" && cursor_at(b) == "c"
 }
+
+test "someone hears at once and once that a file is gone" {
+    for how in ["at rest", "during an operation", "in a burst"] {
+        for rename in [false, true] {
+            let d = disk([("/fx", ["old/", "z"]), ("/fx/old", []), ("/fx/new", [])])
+            let b = browser()
+            go(mut b, mut d, "/fx")
+            down(mut b, mut d, 0, "/fx/old")
+            heard(mut b)
+            if how == "during an operation" { b.hold(true, types()) }
+            if how == "in a burst" { b.flush_at = 100 }
+            d.tell(mut b, "/fx", [if rename { renamed("old", "new/") } else { removed("old") }])
+            let first = heard(mut b)
+            assert "$how $rename ${first.contains("vanished:/fx/old")}" == "$how $rename true"
+            if how != "at rest" { assert first == "vanished:/fx/old" && shown(b.columns[0]) == "old z" }
+            b.hold(false, types())
+            b.tick(100, types())
+            d.serve(mut b)
+            assert "$how $rename ${heard(mut b).contains("vanished")}" == "$how $rename false"
+            assert shown(b.columns[0]) == if rename { "new z" } else { "z" }
+            assert path_of(b) == if rename { "/fx /fx/new" } else { "/fx" }
+        }
+    }
+}
+
+test "the cursor after the open folder was removed" {
+    for (names, open, then) in [("alpha/ bravo/ charlie/", "bravo", "charlie"), (".hidden/ alpha/ charlie/", "charlie", "alpha"), (".hidden/ only/", "only", "-")] {
+        let d = disk([("/fx", names.split(" ")), ("/fx/$open", [])])
+        let b = browser()
+        b.go(loc("/fx"), .Nothing)
+        d.serve(mut b)
+        down(mut b, mut d, 0, "/fx/$open")
+        d.tell(mut b, "/fx", [removed(open)])
+        assert path_of(b) == "/fx" && cursor_at(b) == then
+    }
+}
+
+test "changes count for more than a list that was read before them" {
+    let b = browser()
+    b.go(loc("/fx"), .Nothing)
+    let watch = b.columns[0].watch
+    let id = b.columns[0].id
+    b.answer(.Batch { id, listing: listing("/fx", ["old"]) }, 0, types())
+    b.answer(.Changed { id: watch, changes: [renamed("old", "new"), removed("new"), .Upsert(item("new=42"))] }, 0, types())
+    b.answer(.Batch { id, listing: listing("/fx", ["new"]) }, 0, types())
+    b.answer(.Done { id, loaded: strata.fs.Loaded {} }, 0, types())
+    assert shown(b.columns[0]) == "new" && b.columns[0].list.entries[id_of(b.columns[0], "new").to_u64()].size == 42
+    // Read again because changes were lost: what the first reading still brings is nothing.
+    b.answer(.Rescan(watch), 0, types())
+    let second = b.columns[0].id
+    b.answer(.Batch { id, listing: listing("/fx", ["stale"]) }, 0, types())
+    b.answer(.Done { id, loaded: strata.fs.Loaded {} }, 0, types())
+    assert b.columns[0].busy() && second != id
+    b.answer(.Changed { id: watch, changes: [.Upsert(item("link=9"))] }, 0, types())
+    b.answer(.Batch { id: second, listing: listing("/fx", ["current", "link=1"]) }, 0, types())
+    b.answer(.Done { id: second, loaded: strata.fs.Loaded {} }, 0, types())
+    assert shown(b.columns[0]) == "current link" && b.columns[0].list.entries[id_of(b.columns[0], "link").to_u64()].size == 9
+}
+
+test "changes from before and during another reading are kept" {
+    for how in ["during an operation", "in a burst"] {
+        let d = disk([("/fx", ["current", "old"])])
+        let b = browser()
+        go(mut b, mut d, "/fx")
+        if how == "in a burst" { b.flush_at = 100 } else { b.hold(true, types()) }
+        d.tell(mut b, "/fx", [.Upsert(item("new"))])
+        d.held = true
+        b.refresh(0)
+        d.serve(mut b)
+        b.hold(false, types())
+        b.tick(100, types())
+        d.release(mut b)
+        assert "$how ${shown(b.columns[0])}" == "$how current new old"
+    }
+}
+
+/// A list of recent files; their names are paths.
+priv fn recent(mut d: Disk, paths: [str]) -> Browser {
+    let b = browser()
+    b.go(loc("recent:///"), .Nothing)
+    let l = strata.fs.Listing.new(loc("recent:///"))
+    for p in paths {
+        let folder = p.ends_with("/")
+        let at = if folder { p[0..p.len - 1].clone() } else { p.clone() }
+        let e = strata.fs.Entry { at: 0, len: 0, kind: if folder { .Folder } else { .File } }
+        l.push(e, strata.fs.base_name(std.bytes.of_str(at)), .Some(strata.fs.Extra { place: .Some(loc(at)), used: .Some(100 - l.len().to_i64()) }))
+    }
+    for a in b.take_asks() {
+        if a is .Load { id, watch, .. } {
+            d.watches.push((watch, "recent:///"))
+            b.answer(.Batch { id, listing: l.clone() }, 0, types())
+            b.answer(.Done { id, loaded: strata.fs.Loaded {} }, 0, types())
+        }
+    }
+    b
+}
+
+test "recent files that are gone elsewhere are gone there, too" {
+    let d = disk([("/fx", ["rm", "mv", "proj/", "kept", "old/"]), ("/fx/proj", []), ("/fx/proj2", [])])
+    let b = recent(mut d, ["/fx/rm", "/fx/mv", "/fx/old/in", "/fx/proj/", "/fx/kept", "/other/rm"])
+    assert shown(b.columns[0]) == "rm mv in proj kept rm"
+    down(mut b, mut d, 0, "/fx")
+    down(mut b, mut d, 1, "/fx/proj")
+    d.tell(mut b, "/fx", [removed("rm"), renamed("mv", "mv2"), removed("old")])
+    assert shown(b.columns[0]) == "proj kept rm"
+    d.tell(mut b, "/fx", [renamed("proj", "proj2/")])
+    assert shown(b.columns[0]) == "kept rm" && path_of(b) == "recent:/// /fx /fx/proj2"
+}
+
+test "recent files are looked at after an operation" {
+    let d = disk([])
+    let b = recent(mut d, ["/fx/a", "/fx/b", "/fx/c"])
+    d.serve(mut b)
+    d.fills.clear()
+    b.hold(true, types())
+    b.hold(false, types())
+    d.serve(mut b)
+    assert d.fills.len() == 1 && asked_for(b, d) == "a b c"
+    let id = fill_id(d)
+    b.answer(.Filled { id, rows: [strata.fs.Row { i: id_of(b.columns[0], "/fx/b"), entry: item("b").entry, gone: true }] }, 0, types())
+    b.answer(.FillDone { id, complete: true }, 0, types())
+    assert shown(b.columns[0]) == "a c"
+}
+
+test "recent files are sorted for as long as they are open" {
+    let d = disk([("/fx", ["a", "b/"])])
+    let b = recent(mut d, ["/fx/new", "/fx/dir/", "/fx/old"])
+    b.options.own_orders = true
+    // Last used first, and folders among the files.
+    assert shown(b.columns[0]) == "new dir old" && b.columns[0].order_wanted().key is .Used
+    b.sort(0, strata.fs.Order { key: .Used }, types())
+    assert shown(b.columns[0]) == "old dir new"
+    b.set_order(strata.fs.Order { key: .Size }, types())
+    assert shown(b.columns[0]) == "old dir new"
+    b.sort(0, strata.fs.Order { folders_first: true }, types())
+    assert shown(b.columns[0]) == "dir new old" && !b.columns[0].order.folders_first
+    // It is read again because a file was opened, and nobody is told to keep the order.
+    b.answer(.Rescan(d.watch_of("recent:///")), 0, types())
+    let order = b.columns[0].order
+    for a in b.take_asks() { if a is .Load { order: o, .. } { assert o == order } }
+    assert order.key is .Name && heard(mut b) == "went focus:0"
+    // Orders that only make sense there, or for photos in a camera.
+    go(mut b, mut d, "/fx")
+    b.sort(0, strata.fs.Order { key: .Used }, types())
+    b.sort(0, strata.fs.Order { key: .Device }, types())
+    assert b.columns[0].order_wanted().key is .Size && !heard(mut b).contains("sort")
+}
+
+test "photos sorted, and as the camera has them again" {
+    let b = browser()
+    let d = disk([])
+    b.go(loc("gphoto2://camera/"), .Nothing)
+    let id = b.columns[0].id
+    let l = strata.fs.Listing.new(loc("gphoto2://camera/"))
+    for n in ["z=20", "m=10", "b=5", "a=30"] { let i = item(n); let _ = l.push(i.entry, i.name) }
+    b.answer(.Batch { id, listing: l }, 0, types())
+    b.answer(.Done { id, loaded: strata.fs.Loaded {} }, 0, types())
+    choose(mut b, 0, ["m"])
+    heard(mut b)
+    assert shown(b.columns[0]) == "z m b a"
+    b.sort(0, strata.fs.Order { key: .Size }, types())
+    assert shown(b.columns[0]) == "b m z a" && chosen(b) == "m" && heard(mut b) == "sort"
+    b.sort(0, strata.fs.Order { key: .Device }, types())
+    assert shown(b.columns[0]) == "z m b a" && chosen(b) == "m" && heard(mut b) == ""
+    let _ = d
+}

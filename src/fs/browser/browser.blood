@@ -56,6 +56,8 @@ priv struct Waiting { watch: u64, changes: Vec<Change> }
 priv const BURST_ENTRIES: u64 = 100_000
 priv const BURST_GAP: i64 = 100
 priv const BURST_FLUSH: i64 = 100
+/// With more files gone than this the list of recent ones is looked through on a thread.
+priv const MOST_RETIRED: u64 = 64
 
 pub struct Browser {
     pub columns: Vec<Column> = [],
@@ -699,7 +701,11 @@ pub fn Browser.show_created(mut b: Browser, depth: u64, id: u32) {
 pub fn Browser.sort(mut b: Browser, depth: u64, order: strata.fs.Order, types: strata.fs.Types) {
     if depth >= b.columns.len() { return }
     let covered = b.uncover()
-    if !b.columns[depth].list.folder.is_recent_root() { b.sort_column(depth, order, true, types) }
+    let at: view strata.fs.Location = b.columns[depth].list.folder
+    let recent = at.is_recent_root()
+    let fits = match order.key { .Used => recent, .Device => at.is_camera_root(), _ => true }
+    // Recent has no folders before files, and keeps its order only as long as it is open.
+    if fits { b.sort_column(depth, if recent { strata.fs.Order { folders_first: false, ..order } } else { order }, !recent && !(order.key is .Device), types) }
     if covered { b.cover() }
 }
 
@@ -801,7 +807,10 @@ pub fn Browser.hold(mut b: Browser, on: bool, types: strata.fs.Types) {
     if b.holding == on { return }
     b.holding = on
     let covered = b.uncover()
-    if !on { b.flush(types) }
+    if !on {
+        b.flush(types)
+        for d in 0..b.columns.len() { if b.columns[d].list.folder.is_recent_root() { b.check_rows(d) } }
+    }
     if covered { b.cover() }
     if !on { b.check_found() }
 }
@@ -848,7 +857,7 @@ priv fn Browser.tick_all(mut b: Browser, now: i64, types: strata.fs.Types) {
 
 priv fn Browser.flush(mut b: Browser, types: strata.fs.Types) {
     for h in move std.mem.take(mut b.held) {
-        if b.watcher(h.watch) is .Some(depth) { b.change(depth, h.changes, types) }
+        if b.watcher(h.watch) is .Some(depth) { b.follow(depth, h.changes, types) }
     }
 }
 
@@ -900,7 +909,9 @@ priv fn Browser.hear(mut b: Browser, move a: Answer, now: i64, types: strata.fs.
         .Changed { id, changes } => {
             let .Some(d) = b.watcher(id) else { return }
             b.columns[d].watched = true
-            if b.waits(b.columns[d].list.len(), now) { b.wait(id, changes, now) } else { b.change(d, changes, types) }
+            // A preview of the file or a cut that waits for it can't wait for the list.
+            b.tell_vanished(d, changes)
+            if b.waits(b.columns[d].list.len(), now) { b.wait(id, changes, now) } else { b.follow(d, changes, types) }
         },
         .Rescan(id) => {
             let .Some(d) = b.watcher(id) else { return }
@@ -1143,6 +1154,39 @@ priv fn Browser.try_above(mut b: Browser, move rest: Vec<strata.fs.Location>) {
 
 /// Applies changes to a column and to those that show what is below it.
 pub fn Browser.change(mut b: Browser, d: u64, move changes: Vec<Change>, types: strata.fs.Types) {
+    b.tell_vanished(d, changes)
+    b.follow(d, changes, types)
+}
+
+priv fn Browser.tell_vanished(mut b: Browser, d: u64, changes: [Change]) {
+    let folder = b.columns[d].list.folder.clone()
+    // A file isn't gone because it isn't recent any more.
+    if folder.is_recent_root() { return }
+    for ch in changes { if ch is .Remove(key) | .Move(key, _) { b.events.push(.Vanished(place_of(folder, key))) } }
+}
+
+/// What was removed or renamed in a folder isn't where Recent has it.
+priv fn Browser.retire(mut b: Browser, folder: strata.fs.Location, changes: [Change], types: strata.fs.Types) {
+    for i in 0..b.columns.len() {
+        if !b.columns[i].list.folder.is_recent_root() || folder.is_recent_root() { continue }
+        let gone: Vec<strata.fs.Location> = []
+        for ch in changes { if ch is .Remove(key) | .Move(key, _) { gone.push(place_of(folder, key)) } }
+        if gone.is_empty() { return }
+        if gone.len() > MOST_RETIRED { b.check_rows(i); continue }
+        let out: Vec<Change> = []
+        for n in 0..b.columns[i].list.len() {
+            let id = n.to_u32()
+            if b.columns[i].list.is_gone(id) { continue }
+            let key: Vec<u8> = []
+            key.push_bytes(key_of(b.columns[i].list, id))
+            let place = strata.fs.Location.from_text(key)
+            if gone.any(|g| place.within(g)) { out.push(.Remove(key)) }
+        }
+        if !out.is_empty() { let _ = b.columns[i].change(out, types) }
+    }
+}
+
+priv fn Browser.follow(mut b: Browser, d: u64, move changes: Vec<Change>, types: strata.fs.Types) {
     let folder = b.columns[d].list.folder.clone()
     let moved: Vec<(strata.fs.Location, strata.fs.Location)> = []
     let shut = false
@@ -1150,12 +1194,10 @@ pub fn Browser.change(mut b: Browser, d: u64, move changes: Vec<Change>, types: 
     for ch in changes {
         match ch {
             .Remove(key) => {
-                if !folder.is_recent_root() { b.events.push(.Vanished(place_of(folder, key))) }
                 if !child.is_empty() && key == child { shut = true }
             },
             .Move(key, item) => {
                 let from = place_of(folder, key)
-                if !folder.is_recent_root() { b.events.push(.Vanished(from.clone())) }
                 let hides = item.entry.hidden() && !b.options.show_hidden
                 if !child.is_empty() && key == child {
                     if hides { shut = true } else {
@@ -1173,6 +1215,7 @@ pub fn Browser.change(mut b: Browser, d: u64, move changes: Vec<Change>, types: 
         let id = b.open_child(d)
         row = b.columns[d].row_of(id)
     }
+    b.retire(folder, changes, types)
     b.follow_found(d, changes, types)
     b.columns[d].change(changes, types)
     for (from, to) in moved { b.relocate(from, to) }
