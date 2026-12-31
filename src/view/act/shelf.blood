@@ -1,0 +1,397 @@
+/// The shelf: items out of any folders, put aside to be copied or moved together. Each window has its
+/// own, and it is forgotten with the window. It only notes where they are.
+namespace strata.view.act
+
+struct Shelved {
+    /// The number of its row.
+    id: u64,
+    item: Item,
+    /// Its path without links on the way to it. Empty until that was looked up, and on servers.
+    real: Vec<u8> = [],
+    /// What it was when it was put here.
+    was: Option<strata.ops.Mark> = .None,
+    /// Everything in the folder.
+    sum: Option<strata.fs.Summary> = .None,
+}
+fn Shelved.is_folder(s: Shelved) -> bool { s.item.entry.kind == strata.fs.Kind.Folder }
+
+/// Places by their text. A path begins with `/`, no address does.
+struct Places { known: std.Set<Vec<u8>> }
+fn Places.new() -> Places { Places { known: std.Set.new() } }
+fn Places.add(mut p: Places, s: Shelved) {
+    let _ = p.known.insert(s.item.at.text.clone())
+    if !s.real.is_empty() { let _ = p.known.insert(s.real.clone()) }
+}
+fn Places.has(p: Places, at: [u8], real: [u8]) -> bool { p.known.contains(at.to_vec()) || (!real.is_empty() && p.known.contains(real.to_vec())) }
+/// Whether it lies in one of them, at any depth.
+fn Places.cover(p: Places, at: [u8], real: [u8]) -> bool { p.above(at) || p.above(real) }
+priv fn Places.above(p: Places, text: [u8]) -> bool {
+    if p.known.len() == 0 { return false }
+    for i in 1..text.len() { if text[i] == '/' && p.known.contains(text[0..i].to_vec()) { return true } }
+    text.len() > 1 && text[0] == '/' && p.known.contains(text[0..1].to_vec())
+}
+
+/// Why items are looked at on the disk.
+enum Wanted {
+    /// To know them again later, and that they are still there.
+    Learn(Vec<u64>),
+    /// To put them on the shelf, unless it was emptied since.
+    Add(Vec<strata.fs.Location>, u32),
+    Put { ids: Vec<u64>, tab: u64, to: strata.fs.Location, kind: Kind, reveal: bool },
+}
+
+struct Shelf {
+    items: Vec<Shelved> = [],
+    open: bool = false,
+    /// What is selected in the drawer, the row with the cursor, and where a range began.
+    picked: Vec<u64> = [],
+    cursor: u64 = 0,
+    anchor: u64 = 0,
+    asked: Vec<(u64, Wanted)> = [],
+    /// The folder that is being added up, and under which number.
+    summing: u64 = 0,
+    sum_of: u64 = 0,
+    /// Goes up when it is emptied.
+    round: u32 = 0,
+    last: u64 = 0,
+    /// The drawer gets the keyboard in the next pass.
+    seek: bool = false,
+    /// Files are held over it.
+    held: bool = false,
+}
+
+fn Shelf.at(s: Shelf, id: u64) -> Option<u64> {
+    for i in 0..s.items.len() { if s.items[i].id == id { return .Some(i) } }
+    .None
+}
+priv fn Shelf.known(s: Shelf) -> Places { let p = Places.new(); for i in s.items { p.add(i) }; p }
+priv fn Shelf.folders(s: Shelf) -> Places { let p = Places.new(); for i in s.items { if i.is_folder() { p.add(i) } }; p }
+
+/// Whether it would take any of these.
+fn Shelf.takes(s: Shelf, places: [strata.fs.Location]) -> bool {
+    let (known, folders) = (s.known(), s.folders())
+    places.any(|p| !p.is_trash() && !known.has(p.text, []) && !folders.cover(p.text, []))
+}
+
+/// Puts items there. What is there already or lies in a folder that is there is left out; a folder
+/// takes the place of what is in it. What is in the trash isn't taken: it can't be copied from there
+/// as it is. Answers how many are new, and how many weren't taken.
+fn Shelf.add(mut s: Shelf, items: [Item]) -> (u64, u64) {
+    let first = s.last
+    let refused: u64 = 0
+    let (known, folders) = (s.known(), s.folders())
+    for i in items {
+        if i.at.is_trash() { refused += 1; continue }
+        if known.has(i.at.text, []) || folders.cover(i.at.text, []) { continue }
+        s.last += 1
+        let new = Shelved { id: s.last, item: i.clone() }
+        known.add(new)
+        s.items.push(new)
+    }
+    s.tidy()
+    let added: u64 = 0
+    for i in s.items { if i.id > first { added += 1 } }
+    (added, refused)
+}
+
+/// Leaves out what is there twice, by whatever path, and what lies in a folder that is there: else that
+/// would be moved, and then what isn't in it any more.
+fn Shelf.tidy(mut s: Shelf) {
+    let folders = s.folders()
+    let known = Places.new()
+    let rest: Vec<Shelved> = []
+    for i in move std.mem.take(mut s.items) {
+        if known.has(i.item.at.text, i.real) || folders.cover(i.item.at.text, i.real) { continue }
+        known.add(i)
+        rest.push(i)
+    }
+    s.items = rest
+    s.settle()
+}
+
+/// Rows have gone: the cursor stays where it was as well as it can.
+priv fn Shelf.settle(mut s: Shelf) {
+    let there: Vec<u64> = []
+    for p in s.picked { if s.at(p) is .Some(_) { there.push(p) } }
+    s.picked = there
+    if s.items.is_empty() { s.cursor = 0; s.anchor = 0; return }
+    if s.cursor != 0 && s.at(s.cursor) is .None {
+        // The first behind it, or the last.
+        let next = s.items[s.items.len() - 1].id
+        for i in s.items { if i.id > s.cursor { next = i.id; break } }
+        s.cursor = next
+        s.anchor = next
+        if s.picked.is_empty() { s.picked = [next] }
+    }
+}
+
+/// These are gone, or somewhere else now, with everything in them. Answers whether any was there.
+fn Shelf.forget(mut s: Shelf, gone: [strata.fs.Location]) -> bool {
+    if s.items.is_empty() || gone.is_empty() { return false }
+    let away = Places.new()
+    for g in gone { let _ = away.known.insert(g.text.clone()) }
+    let had = s.items.len()
+    s.items.retain { i => !away.has(i.item.at.text, i.real) && !away.cover(i.item.at.text, i.real) }
+    if s.items.len() == had { return false }
+    s.settle()
+    true
+}
+fn Shelf.take_out(mut s: Shelf, ids: [u64]) -> bool {
+    let had = s.items.len()
+    s.items.retain { i => !ids.any(|x| x == i.id) }
+    if s.items.len() == had { return false }
+    s.settle()
+    true
+}
+fn Shelf.empty(mut s: Shelf) -> bool {
+    s.round += 1
+    s.asked.retain { a => !(a.1 is .Add(_, _)) }
+    let had = !s.items.is_empty()
+    s.items = []
+    s.settle()
+    s.picked = []
+    had
+}
+
+/// What taking out is about: the selected rows, or the one with the cursor.
+fn Shelf.targets(s: Shelf) -> Vec<u64> {
+    if !s.picked.is_empty() { return s.picked.clone() }
+    if s.at(s.cursor) is .Some(_) { [s.cursor] } else { [] }
+}
+/// The cursor goes to a row. `extend` selects from where it began to there.
+fn Shelf.go(mut s: Shelf, row: u64, extend: bool) {
+    if row >= s.items.len() { return }
+    let id = s.items[row].id
+    s.cursor = id
+    if extend {
+        let from = s.at(s.anchor) ?? row
+        s.picked = []
+        for i in std.num.min(from, row)..std.num.max(from, row) + 1 { s.picked.push(s.items[i].id) }
+    } else { s.anchor = id; s.picked = [id] }
+}
+fn Shelf.flip(mut s: Shelf, id: u64) {
+    if s.picked.contains(id) { s.picked.retain { p => p != id } } else { s.picked.push(id) }
+    s.cursor = id
+    s.anchor = id
+}
+
+/// What was found out about an item on the disk.
+struct Seen {
+    found: Found = .Unknown,
+    real: Vec<u8> = [],
+    mark: strata.ops.Mark = strata.ops.Mark {},
+    traits: strata.ops.Traits = strata.ops.Traits {},
+    entry: strata.fs.Entry = strata.fs.Entry { at: 0, len: 0, kind: .Other },
+}
+@derive(Copy, Eq)
+enum Found { Gone, There, Unknown }
+
+/// Whether it is still what was put on the shelf. A file that was written to is; one that took its
+/// place isn't. Where nobody can tell it is taken for the same.
+fn Shelved.is_same(s: Shelved, l: Seen) -> bool {
+    if l.found == .Gone { return false }
+    if l.found == .Unknown { return true }
+    match s.was { .Some(m) => m.bare().compare(l.traits, l.mark.bare()) != .Different, .None => true }
+}
+
+/// Items were looked at again: those that are gone or are others now leave the shelf. Answers the ones
+/// that stay.
+fn Shelf.learn(mut s: Shelf, ids: [u64], looks: [Seen]) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    for k in 0..ids.len() {
+        if k >= looks.len() { break }
+        let .Some(i) = s.at(ids[k]) else { continue }
+        if !s.items[i].is_same(looks[k]) { gone.push(ids[k]); continue }
+        if looks[k].found != .There { continue }
+        s.items[i].real = looks[k].real.clone()
+        if s.items[i].was is .None { s.items[i].was = .Some(looks[k].mark) }
+        s.items[i].item.entry = looks[k].entry
+    }
+    if !gone.is_empty() { let _ = s.take_out(gone) }
+    s.tidy()
+    let left: Vec<u64> = []
+    for id in ids { if s.at(id) is .Some(_) { left.push(id) } }
+    left
+}
+
+/// What it says of its size: bytes, whether that is all, and whether it is still being added up.
+struct Weight { bytes: u64 = 0, partly: bool = false, busy: bool = false }
+fn Shelf.weight(s: Shelf) -> Weight {
+    let out = Weight {}
+    for i in s.items {
+        if i.is_folder() {
+            match i.sum {
+                .Some(x) => { out.bytes += x.size; if x.unreadable || x.timed_out || x.too_deep { out.partly = true } },
+                .None => if i.item.at.remote { out.partly = true } else { out.busy = true },
+            }
+        } else if i.item.entry.kind.is_link() {} else if i.item.entry.has_size() is .Yes { out.bytes += i.item.entry.size } else { out.partly = true }
+    }
+    out
+}
+fn Weight.text(w: Weight) -> str needs { strata.sys.Sys } {
+    if w.busy { return strata.words.t("Calculating…") }
+    if w.partly && w.bytes == 0 { return strata.words.t("unknown size") }
+    if w.partly { "≥ ${strata.words.size(w.bytes)}" } else { strata.words.size(w.bytes) }
+}
+/// What a row says at its end.
+fn Shelved.detail(s: Shelved) -> str needs { strata.sys.Sys } {
+    if s.is_folder() { return if s.sum is .Some(x) { strata.words.count("items", x.children) } else { "" } }
+    if s.item.entry.is_file() && !s.item.entry.kind.is_link() && s.item.entry.has_size() is .Yes { strata.words.size(s.item.entry.size) } else { "" }
+}
+
+// ---- on a thread
+
+fn look_at(paths: [Vec<u8>]) -> Vec<Seen> needs { strata.ops.Files, strata.ops.Job, strata.sys.Sys } {
+    let out: Vec<Seen> = Vec.with_capacity(paths.len())
+    for p in paths { out.push(look_at_one(p)) }
+    out
+}
+priv fn look_at_one(path: [u8]) -> Seen needs { strata.ops.Files, strata.ops.Job, strata.sys.Sys } {
+    let (up, name) = strata.ops.split_path(path)
+    if name.is_empty() { return Seen {} }
+    let dir = strata.ops.open_folder(up) catch { e => return Seen { found: missing(e) } }
+    defer strata.ops.let_go(dir)
+    let s = strata.ops.Files.stat(dir, name, true) catch { e => return Seen { found: missing(e) } }
+    let real = strata.ops.Files.readlink(strata.ops.CWD, std.bytes.of_str("/proc/self/fd/$dir")) catch { _ => Vec.new() }
+    let c = name.to_vec()
+    c.push(0)
+    let e = strata.fs.Entry { at: 0, len: 0, kind: match s.kind { .Folder => .Folder, .File => .File, .Link => .FileLink, _ => .Other } }
+    let _ = strata.fs.look_up(dir, c, mut e, strata.fs.Me.new())
+    Seen { found: .There, real: if real.is_empty() { real } else { strata.ops.join_path(real, name) }, mark: s.mark(), traits: strata.ops.traits_of(dir), entry: e }
+}
+priv fn missing(f: strata.ops.Fault) -> Found { match f { .Io(e) => if e == strata.sys.ENOENT || e == strata.fs.ENOTDIR { .Gone } else { .Unknown }, _ => .Unknown } }
+
+// ---- for the window
+
+/// Has items looked at on the disk. Those on servers are taken as they are.
+priv fn begin_look(mut app: strata.view.App, move paths: Vec<Vec<u8>>, move w: Wanted, now: i64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let o = Order { tab: 0, kind: .Look, work: .Look(paths), items: [] }
+    if app.act.desk.start(o, 0, [], app.files.activity, now) is .Ok(id) { app.win.act.shelf.asked.push((id, w)) }
+}
+/// Looks at those that are not on servers: their numbers and paths.
+priv fn Shelf.local(s: Shelf, only_new: bool) -> (Vec<u64>, Vec<Vec<u8>>) {
+    let (ids, paths): (Vec<u64>, Vec<Vec<u8>>) = ([], [])
+    for i in s.items { if !(only_new && i.was is .Some(_)) { if i.item.path() is .Some(p) { ids.push(i.id); paths.push(p) } } }
+    (ids, paths)
+}
+priv fn learn_new(mut app: strata.view.App, now: i64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let (ids, paths) = app.win.act.shelf.local(true)
+    if !ids.is_empty() { begin_look(mut app, paths, .Learn(ids), now) }
+}
+
+/// Puts items on the shelf of the window that is shown; how many are new, and how many it doesn't take.
+fn shelve(mut app: strata.view.App, items: [Item], now: i64) -> (u64, u64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let (added, refused) = app.win.act.shelf.add(items)
+    if added > 0 { learn_new(mut app, now) }
+    (added, refused)
+}
+/// The same for places that nothing may be known about: those that no open folder lists are asked first.
+fn shelve_places(mut app: strata.view.App, places: [strata.fs.Location], now: i64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let known: Vec<Item> = []
+    let (rest, paths): (Vec<strata.fs.Location>, Vec<Vec<u8>>) = ([], [])
+    for p in places {
+        if listed(app.win, p) is .Some(i) { known.push(i) } else if p.remote { known.push(Item { at: p.clone(), name: p.display_name(), entry: strata.fs.Entry { at: 0, len: 0, kind: .Other } }) } else { rest.push(p.clone()); paths.push(p.text.clone()) }
+    }
+    let _ = shelve(mut app, known, now)
+    if !rest.is_empty() { begin_look(mut app, paths, .Add(rest, app.win.act.shelf.round), now) }
+}
+/// What an open folder has at a place.
+priv fn listed(w: strata.view.Window, at: strata.fs.Location) -> Option<Item> {
+    let .Some(up) = at.parent() else { return .None }
+    for t in w.tabs {
+        let .Some(d) = t.b.depth_of(up) else { continue }
+        if t.b.columns[d].find(at) is .Some(id) { return .Some(items_of(t.b.columns[d], [id])[0].clone()) }
+    }
+    .None
+}
+
+/// Items were looked at that some window asked about.
+fn have_looked(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64, looks: Vec<Seen>) needs { strata.sys.Sys } {
+    for number in app.windows() {
+        app.turn_to(mut ui, number)
+        for k in 0..app.win.act.shelf.asked.len() {
+            if app.win.act.shelf.asked[k].0 != id { continue }
+            let .Some((_, w)) = app.win.act.shelf.asked.try_remove(k) else { return }
+            match move w {
+                .Learn(ids) => { let _ = app.win.act.shelf.learn(ids, looks) },
+                .Add(places, round) => {
+                    if round != app.win.act.shelf.round { return }
+                    let items: Vec<Item> = []
+                    let (marks, there): (Vec<strata.fs.Location>, Vec<Seen>) = ([], [])
+                    for i in 0..places.len() {
+                        if i >= looks.len() || looks[i].found == .Gone { continue }
+                        items.push(Item { at: places[i].clone(), name: places[i].display_name(), entry: looks[i].entry })
+                        marks.push(places[i].clone())
+                        there.push(looks[i].clone())
+                    }
+                    let _ = app.win.act.shelf.add(items)
+                    let (ids, known): (Vec<u64>, Vec<Seen>) = ([], [])
+                    for i in 0..marks.len() { for s in app.win.act.shelf.items { if s.was is .None && s.item.at == marks[i] { ids.push(s.id); known.push(there[i].clone()); break } } }
+                    let _ = app.win.act.shelf.learn(ids, known)
+                },
+                .Put { ids, tab, to, kind, reveal } => {
+                    let left = app.win.act.shelf.learn(ids, looks)
+                    let items: Vec<strata.fs.Location> = []
+                    for s in app.win.act.shelf.items { if left.contains(s.id) || s.item.at.remote { items.push(s.item.at.clone()) } }
+                    if !items.is_empty() && tab_at(app, tab) is .Some(_) { transfer(mut app, tab, items, to, kind, reveal, ui.now) }
+                },
+            }
+            return
+        }
+    }
+}
+
+/// Copies or moves what is on the shelf and still the same. Copies leave it as it is; what was moved
+/// leaves it when that is reported.
+fn put_shelf(mut app: strata.view.App, to: strata.fs.Location, moving: bool, reveal: bool, now: i64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    if app.win.act.shelf.items.is_empty() || app.win.act.shelf.asked.any(|a| a.1 is .Put { .. }) { return }
+    let (ids, paths) = app.win.act.shelf.local(false)
+    let tab = app.win.tabs[app.win.at].number
+    begin_look(mut app, paths, .Put { ids, tab, to: to.clone(), kind: if moving { .Move } else { .Copy }, reveal }, now)
+}
+/// Into the folder where a paste would go. False if there is none, or nothing to put there.
+fn put_shelf_here(mut app: strata.view.App, moving: bool, now: i64) -> bool needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let .Some(to) = paste_place(app) else { return false }
+    if app.win.act.shelf.items.is_empty() { return false }
+    put_shelf(mut app, to, moving, true, now)
+    true
+}
+/// The same for a folder that was typed; the cursor stays where it is.
+pub fn put_shelf_into(mut app: strata.view.App, to: strata.fs.Location, moving: bool, now: i64) needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } { put_shelf(mut app, to, moving, false, now) }
+/// What is on the shelf of the window that is shown.
+pub fn on_shelf(app: strata.view.App) -> Vec<Item> { let out: Vec<Item> = []; for s in app.win.act.shelf.items { out.push(s.item.clone()) }; out }
+
+/// Items are gone or somewhere else: no shelf has them any more.
+fn forget_shelved(mut app: strata.view.App, gone: [strata.fs.Location]) {
+    let _ = app.win.act.shelf.forget(gone)
+    for i in 0..app.others.len() { let _ = app.others[i].act.shelf.forget(gone) }
+}
+
+/// Adds up the next folder while the drawer is open.
+fn weigh_shelf(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    if !app.win.act.shelf.open {
+        if app.win.act.shelf.summing != 0 { app.files.cancel(app.win.act.shelf.summing); app.win.act.shelf.summing = 0 }
+        return
+    }
+    if app.win.act.shelf.summing != 0 {
+        if app.win.act.shelf.at(app.win.act.shelf.sum_of) is .Some(_) { return }
+        app.files.cancel(app.win.act.shelf.summing)
+        app.win.act.shelf.summing = 0
+    }
+    for i in 0..app.win.act.shelf.items.len() {
+        if !app.win.act.shelf.items[i].is_folder() || app.win.act.shelf.items[i].sum is .Some(_) { continue }
+        let .Some(p) = app.win.act.shelf.items[i].item.path() else { continue }
+        app.win.act.shelf.sum_of = app.win.act.shelf.items[i].id
+        app.win.act.shelf.summing = app.files.sum([p])
+        return
+    }
+}
+/// Whether that was for a shelf.
+fn have_weighed(mut w: strata.view.Window, id: u64, sum: strata.fs.Summary, done: bool) -> bool {
+    if w.act.shelf.summing != id { return false }
+    if done {
+        w.act.shelf.summing = 0
+        if w.act.shelf.at(w.act.shelf.sum_of) is .Some(i) { w.act.shelf.items[i].sum = .Some(sum) }
+    }
+    true
+}

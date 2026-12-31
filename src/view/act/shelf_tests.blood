@@ -1,0 +1,113 @@
+namespace strata.view.act
+
+priv fn thing(path: str, kind: strata.fs.Kind = .File, size: u64 = 0) -> Item {
+    let at = place(path)
+    let e = strata.fs.Entry { at: 0, len: 0, kind }
+    e.set_size(size)
+    Item { name: path.clone(), at, entry: e }
+}
+/// What is there, by the ends of the paths.
+priv fn held(s: Shelf) -> str {
+    let out = ""
+    for i in s.items { if !out.is_empty() { out.push(" ") }; out.push(std.text.from_utf8_lossy(i.item.at.text)) }
+    out
+}
+
+test "a folder on the shelf has what is in it" {
+    let s = Shelf {}
+    assert s.add([thing("/a/one"), thing("/a/b/two"), thing("/a/bc")]) == (3, 0)
+    assert s.add([thing("/a/one")]) == (0, 0)
+    // It takes the place of what is in it, and nothing else that begins alike.
+    assert s.add([thing("/a/b", .Folder)]) == (1, 0)
+    assert held(s) == "/a/one /a/bc /a/b"
+    assert s.add([thing("/a/b/three"), thing("/a/b/x/y")]) == (0, 0)
+    assert !s.takes([place("/a/b/three"), place("/a/one")])
+    assert s.takes([place("/a/b/three"), place("/a/other")])
+    // In one go, whatever comes first.
+    let t = Shelf {}
+    assert t.add([thing("/x/y/z"), thing("/x", .Folder), thing("/x/q")]).1 == 0
+    assert held(t) == "/x"
+    // A link to a folder isn't what is in it.
+    assert s.add([thing("/l", .FolderLink), thing("/l/one")]) == (2, 0)
+}
+
+test "the trash isn't taken" {
+    let s = Shelf {}
+    assert !s.takes([place("trash:///"), place("trash:///old.txt")])
+    assert s.add([thing("trash:///old.txt"), thing("/a")]) == (1, 1)
+    assert held(s) == "/a"
+}
+
+test "two ways to one file are one item" {
+    let s = Shelf {}
+    let _ = s.add([thing("/link/one"), thing("/real/one"), thing("/real/two")])
+    let same = Seen { found: .There, real: std.bytes.of_str("/real/one") }
+    let two = Seen { found: .There, real: std.bytes.of_str("/real/two") }
+    let _ = s.learn([1, 2, 3], [same.clone(), same.clone(), two])
+    assert held(s) == "/link/one /real/two"
+    // And what lies in a folder by its real path.
+    let _ = s.add([thing("/link", .Folder)])
+    let id = s.last
+    let _ = s.learn([id], [Seen { found: .There, real: std.bytes.of_str("/real"), entry: strata.fs.Entry { at: 0, len: 0, kind: .Folder } }])
+    assert held(s) == "/link"
+}
+
+test "what was moved or removed leaves, with all in it" {
+    let s = Shelf {}
+    let _ = s.add([thing("/a/one"), thing("/a/two"), thing("/b"), thing("/ab")])
+    s.go(1, false)
+    assert !s.forget([place("/c")])
+    assert s.forget([place("/a")])
+    assert held(s) == "/b /ab"
+    // The cursor goes on to the next.
+    assert s.cursor == 3 && s.picked == [3]
+    assert s.empty() && !s.empty()
+    assert s.round == 2 && s.cursor == 0 && s.picked.is_empty()
+}
+
+test "another file under the name isn't what was put there" {
+    let s = Shelf {}
+    let _ = s.add([thing("/a"), thing("/b"), thing("/c"), thing("/d")])
+    let was = strata.ops.Mark { kind: .File, facts: .Full, device: 1, inode: 7, size: 3, mtime: 5 }
+    let t = strata.ops.Traits { numbers: .Kept }
+    let first = Seen { found: .There, mark: was, traits: t }
+    assert s.learn([1, 2, 3, 4], [first.clone(), first.clone(), first.clone(), first.clone()]).len() == 4
+    let written = Seen { found: .There, mark: strata.ops.Mark { kind: .File, facts: .Full, device: 1, inode: 7, size: 9, mtime: 8 }, traits: t }
+    let other = Seen { found: .There, mark: strata.ops.Mark { kind: .File, facts: .Full, device: 1, inode: 8, size: 3, mtime: 5 }, traits: t }
+    // Written to, replaced, gone, and nobody knows.
+    assert s.learn([1, 2, 3, 4], [written, other, Seen { found: .Gone }, Seen {}]) == [1, 4]
+    assert held(s) == "/a /d"
+}
+
+test "selecting rows" {
+    let s = Shelf {}
+    let _ = s.add([thing("/a"), thing("/b"), thing("/c"), thing("/d")])
+    assert s.targets().is_empty()
+    s.go(1, false)
+    s.go(3, true)
+    assert s.targets() == [2, 3, 4] && s.anchor == 2
+    s.go(0, true)
+    assert s.targets() == [1, 2]
+    s.flip(4)
+    assert s.targets() == [1, 2, 4] && s.cursor == 4
+    s.flip(4)
+    assert s.targets() == [1, 2]
+    s.go(9, false)
+    assert s.cursor == 4
+    let _ = s.take_out(s.targets())
+    assert held(s) == "/c /d" && s.targets() == [4]
+}
+
+test "how much it holds" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = Shelf {}
+        let _ = s.add([thing("/a", .File, 1000), thing("/b", .Folder)])
+        assert s.weight().busy && s.weight().text() == "Calculating…"
+        assert s.items[1].detail() == ""
+        s.items[1].sum = .Some(strata.fs.Summary { size: 500, children: 2 })
+        assert s.weight().bytes == 1500 && !s.weight().busy && !s.weight().partly
+        assert s.items[1].detail() == "2 items"
+        s.items[1].sum = .Some(strata.fs.Summary { size: 500, children: 2, unreadable: true })
+        assert s.weight().text() == "≥ ${strata.words.size(1500)}"
+    }
+}
