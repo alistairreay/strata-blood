@@ -36,7 +36,7 @@ priv fn pdf_of(all: Vec<Vec<str>>, title: str = "", promised: u32 = 0, w: u32 = 
 fn Drawing.at(d: Drawing, x: u32, y: u32) -> u32 { d.bands[(y / BAND).to_u64()][(y % BAND * d.w + x).to_u64()] }
 
 struct Reading { pid: i64, line: i32, memory: i32, room: u64 }
-priv fn reading(d: [u8]) -> Option<Reading> needs { strata.sys.Sys, Kernel } {
+priv fn reading(d: [u8]) -> Option<Reading> needs { strata.sys.Sys, Kernel, std.os.Libc } {
     if strata.sys.library(["libpoppler-glib.so.8"]) == 0 { return .None }
     let q = Request { kind: .Pages }
     let file = shared_memory(std.num.max(d.len(), 1))
@@ -116,7 +116,7 @@ test "what a helper says that lies is refused"(seed: u64, m: [u8; 40]) {
 }
 
 test "a document is opened, drawn and read" {
-    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.os.Libc } {
         let d = pdf_of([["Hello World", "second line"], ["Page two"], []], "A title")
         let .Some(r) = reading(d) else { return }
         let .Book(b) = r.open() else { assert false; return }
@@ -157,14 +157,16 @@ test "a document is opened, drawn and read" {
 }
 
 test "documents that lie, and those that are none" {
-    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.os.Libc } {
         let whole = pdf_of([["One"], ["Two"]])
         // More pages than there are things in the file: poppler doesn't believe it. A few more, and it does.
         let many = pdf_of([["One"], ["Two"]], "", 1_000_000)
         let some = pdf_of([["One"], ["Two"]], "", 6)
         // Without its last words poppler looks for the parts by itself.
         let cut = whole[0..whole.len() - 20].to_vec()
-        for (d, want) in [(many, 0u32), (some, 1), (cut, 1), ([1u8, 2, 3], 0), (whole[0..60].to_vec(), 0), ([], 0)] {
+        // All behind its last object is gone, and with it what says which one is the root.
+        let short = whole[0..std.bytes.find(whole, 0, whole.len(), "xref")].to_vec()
+        for (d, want) in [(many, 0u32), (some, 1), (cut, 1), (short, 1), ([1u8, 2, 3], 0), (whole[0..60].to_vec(), 0), ([], 0)] {
             let .Some(r) = reading(d) else { return }
             match r.open() {
                 .Book(b) => {
@@ -181,8 +183,17 @@ test "documents that lie, and those that are none" {
     } }
 }
 
+priv fn root(d: str) -> str { match root_of(d) { .Some(r) => std.text.from_utf8_lossy(d[r.0..r.1]), .None => "-" } }
+test "the root of a document that lost its end" {
+    assert root("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj << /Type /Pages >> endobj") == "1 0"
+    // The last one counts, and what is in front of the type may be long.
+    assert root("1 0 obj << /Type /Catalog >> endobj 12  3 obj<</A << /B (x) >>/Type/Catalog>> endobj") == "12  3"
+    // A type of its own, a word in a text, no object, and an object that has ended.
+    for d in ["", "/Catalog", "1 0 obj /Catalog", "1 0 obj /Typed /Catalog", "/Type /Catalog", "obj /Type /Catalog", "0 obj /Type /Catalog", "1 0 obj << >> endobj /Type /Catalog"] { assert root(d) == "-" }
+}
+
 test "a wish that takes too long is ended, and the document stays open" {
-    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.os.Libc } {
         let lines: Vec<str> = []
         for i in 0..30_000u32 { lines.push("0123456789 abcdefghijklmnopqrstuvwxyz $i") }
         let .Some(r) = reading(pdf_of([lines, ["Two"]])) else { return }
@@ -237,6 +248,15 @@ test "a book: through the helper and its cages, with an operation that wants the
         let id = p.ask(at, show_of(at))
         let got = told(answered(mut p, id))
         assert got == "Reason.IsPages"
+        // A text and an empty file aren't PDF files, whatever they are called.
+        for words in ["only words", ""] {
+            assert strata.sys.replace_file(at, words)
+            let id = p.ask(at, ask)
+            let got = told(answered(mut p, id))
+            assert got == "Reason.IsText"
+            let id = p.ask(at, show_of(at))
+            assert answered(mut p, id) is .Some(.Text(_))
+        }
         assert strata.sys.replace_file(at, "%PDF-1.4\n%x\n")
         let id = p.ask(at, ask)
         let got = told(answered(mut p, id))
@@ -252,7 +272,7 @@ const LOCKED: str = "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovUHJvZHVjZXIgPDE4Zjg2OWJ
 const OWNED: str = "JVBERi0xLjMKJeLjz9MKMSAwIG9iago8PAovUHJvZHVjZXIgPDZjZmMxNmQyNjg+Cj4+CmVuZG9iagoyIDAgb2JqCjw8Ci9UeXBlIC9QYWdlcwovQ291bnQgMQovS2lkcyBbIDQgMCBSIF0KPj4KZW5kb2JqCjMgMCBvYmoKPDwKL1R5cGUgL0NhdGFsb2cKL1BhZ2VzIDIgMCBSCj4+CmVuZG9iago0IDAgb2JqCjw8Ci9UeXBlIC9QYWdlCi9SZXNvdXJjZXMgPDwKL0ZvbnQgPDwKL0YgPDwKL1R5cGUgL0ZvbnQKL1N1YnR5cGUgL1R5cGUxCi9CYXNlRm9udCAvSGVsdmV0aWNhCj4+Cj4+Cj4+Ci9NZWRpYUJveCBbIDAuMCAwLjAgMjAwIDEwMCBdCi9QYXJlbnQgMiAwIFIKL0NvbnRlbnRzIDUgMCBSCj4+CmVuZG9iago1IDAgb2JqCjw8Ci9MZW5ndGggMzUKPj4Kc3RyZWFtCrED5B2tyrDj9LoU6ho92JNgHmMlS2uUx8FnT1FBdUr9UpAnCmVuZHN0cmVhbQplbmRvYmoKNiAwIG9iago8PAovViAxCi9SIDIKL0xlbmd0aCA0MAovUCA0Mjk0OTY3MjkyCi9GaWx0ZXIgL1N0YW5kYXJkCi9PIDwwOTIwZjUwNDk3ODg2OTQ3MWE2NjIyMGY4YmYzYjE3ZDVmZGNmMDY2YWMzYzFiYjk2ZmFhN2M3ZTlmNzg2MDU0PgovVSA8MTMxNDA1ZDdhNGIzY2FmNTUzZjVjNjAxN2I5YmZlOWEzODNjODNlNWY0NzgzZTA4OTkxZTY1NDJiNWVmODNiNT4KPj4KZW5kb2JqCnhyZWYKMCA3CjAwMDAwMDAwMDAgNjU1MzUgZiAKMDAwMDAwMDAxNSAwMDAwMCBuIAowMDAwMDAwMDU5IDAwMDAwIG4gCjAwMDAwMDAxMTggMDAwMDAgbiAKMDAwMDAwMDE2NyAwMDAwMCBuIAowMDAwMDAwMzQ3IDAwMDAwIG4gCjAwMDAwMDA0MzIgMDAwMDAgbiAKdHJhaWxlcgo8PAovU2l6ZSA3Ci9Sb290IDMgMCBSCi9JbmZvIDEgMCBSCi9JRCBbIDw2NTY0MzYzNzY2NjMzNjYxMzUzOTM4NjE2NjY1MzA2MjYxMzczMzY0MzYzMDY2MzI2NDY2NjIzMDYxMzYzODMxPiA8NjU2NDM2Mzc2NjYzMzY2MTM1MzkzODYxNjY2NTMwNjI2MTM3MzM2NDM2MzA2NjMyNjQ2NjYyMzA2MTM2MzgzMT4gXQovRW5jcnlwdCA2IDAgUgo+PgpzdGFydHhyZWYKNjQ2CiUlRU9GCg=="
 
 test "a document with a password is locked, and one that only forbids things opens" {
-    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.os.Libc } {
         let .Some(r) = reading(strata.ops.fixture(LOCKED)) else { return }
         assert r.open() is .Failed(.Locked)
         r.end()

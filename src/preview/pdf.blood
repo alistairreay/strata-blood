@@ -20,6 +20,9 @@ priv const TEXT_ROOM: u64 = 4_194_304
 /// How long the sizes of pages are looked up before the first page is drawn, and texts before pages get their turn.
 priv const SIZES_FOR: i64 = 60
 priv const TEXTS_FOR: i64 = 120
+/// Files that were cut off are mended up to this size, and how far before its type an object may begin.
+priv const MEND_MOST: u64 = 134_217_728
+priv const OBJECT_MOST: u64 = 65_536
 
 /// What is wanted of an open document.
 @derive(Copy, Eq, Show)
@@ -79,7 +82,7 @@ pub fn page_high(w: f64, h: f64, wide: u32) -> u32 { std.num.max((h * (wide.to_f
 /// A document that poppler has open; `page` is memory for what functions answer besides.
 struct Pdf { lib: Library, at: u64, pages: u32, page: u64 }
 
-priv fn open_pdf() -> Result<Pdf, Reason> needs { strata.sys.Sys, Kernel } {
+priv fn open_pdf(q: Request) -> Result<Pdf, Reason> needs { strata.sys.Sys, Kernel, std.os.Libc } {
     // What it brings along, cairo and GLib, is found through it.
     let lib = Library { at: strata.sys.library(["libpoppler-glib.so.8"]) }
     if lib.at == 0 { return .Err(.NoProgram) }
@@ -90,6 +93,13 @@ priv fn open_pdf() -> Result<Pdf, Reason> needs { strata.sys.Sys, Kernel } {
     let page = strata.sys.map_pages(4096)
     if page == 0 { return .Err(.TooLarge) }
     if at == 0 { return .Err(.Damaged) }
+    let one = opened(lib, at, size, page)
+    if !(one is .Err(.Damaged)) || size > MEND_MOST { return one }
+    let (mended, n) = with_trailer(q)
+    if mended == 0 { one } else { opened(lib, mended, n, page) }
+}
+priv fn opened(lib: Library, at: u64, size: u64, page: u64) -> Result<Pdf, Reason> needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.copy_to(page, [0u8; 8], 8)
     let doc = lib.call("poppler_document_new_from_data", at, size, 0, page)
     if doc == 0 {
         // A GError: its domain, its number, its text. 1 is POPPLER_ERROR_ENCRYPTED.
@@ -101,6 +111,56 @@ priv fn open_pdf() -> Result<Pdf, Reason> needs { strata.sys.Sys, Kernel } {
     if n <= 0 { return .Err(.Damaged) }
     .Ok(Pdf { lib, at: doc, pages: std.num.min(n.to_u32(), PAGES_MOST), page })
 }
+
+/// The end of a file that was cut off says where the rest is. poppler finds the objects without it, but not which of
+/// them the document begins with: a copy of the file with that said once more behind it. (0, 0) when it isn't there.
+priv fn with_trailer(q: Request) -> (u64, u64) needs { strata.sys.Sys, Kernel, std.os.Libc } {
+    let map = Job { request: q.clone() }.whole(MEND_MOST) catch { _ => return (0, 0) }
+    let d = map.view_of()
+    let end = match root_of(d) { .Some(r) => "\ntrailer << /Root ${std.text.from_utf8_lossy(d[r.0..r.1])} R >>\n%%EOF\n", .None => "" }
+    let n = d.len()
+    let at = if end.is_empty() { 0 } else { strata.sys.map_pages(n + end.len()) }
+    if at != 0 {
+        let _ = strata.sys.Sys.copy_to(at, d, n)
+        let _ = strata.sys.Sys.copy_to(at + n, end[0..end.len()], end.len())
+    }
+    map.close() catch { _ => {} }
+    if at == 0 { (0, 0) } else { (at, n + end.len()) }
+}
+/// Where the numbers of the last object are that is the root of a document: "12 0" of "12 0 obj << /Type /Catalog".
+pub fn root_of(d: [u8]) -> Option<(u64, u64)> {
+    let i = d.len()
+    // A file that names it very often isn't one worth the time.
+    let tries: u32 = 64
+    while i > 0 && tries > 0 {
+        i -= 1
+        if d[i] != '/' || !name_at(d, i, "/Catalog") { continue }
+        tries -= 1
+        let k = i
+        while k > 0 && is_blank(d[k - 1]) { k -= 1 }
+        if k < 5 || !name_at(d, k - 5, "/Type") { continue }
+        k -= 5
+        let least = if k > OBJECT_MOST { k - OBJECT_MOST } else { 0 }
+        while k > least {
+            k -= 1
+            if d[k] != 'o' || !name_at(d, k, "obj") { continue }
+            // Backwards: the generation and the number.
+            let at = k
+            while at > 0 && is_blank(d[at - 1]) { at -= 1 }
+            let end = at
+            while at > 0 && d[at - 1] >= '0' && d[at - 1] <= '9' { at -= 1 }
+            let gap = at
+            while gap > 0 && is_blank(d[gap - 1]) { gap -= 1 }
+            let from = gap
+            while from > 0 && d[from - 1] >= '0' && d[from - 1] <= '9' { from -= 1 }
+            if end > at && at > gap && gap > from && end - from < 24 { return .Some((from, end)) }
+            // The end of the object before: what was found is in none.
+            break
+        }
+    }
+    .None
+}
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
 
 /// A page that is open, and its size in points; (0, 0) for one that isn't there or has none.
 priv fn Pdf.leaf(p: Pdf, i: u32) -> (u64, f64, f64) needs { strata.sys.Sys, Kernel } {
@@ -150,8 +210,8 @@ priv fn Pdf.letters(p: Pdf, leaf: (u64, f64, f64), places: bool) -> Letters need
 }
 
 /// `Kind.Image`: the first page on white, for the lists.
-priv fn first_page(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
-    let p = match open_pdf() { .Ok(p) => p, .Err(r) => return .Failed(r) }
+priv fn first_page(q: Request) -> Answer needs { strata.sys.Sys, Kernel, std.os.Libc } {
+    let p = match open_pdf(q) { .Ok(p) => p, .Err(r) => return .Failed(r) }
     let leaf = p.leaf(0)
     if leaf.1 == 0.0 { return .Failed(.Damaged) }
     let k = std.num.min(std.num.min(q.width.to_f64() / leaf.1, q.height.to_f64() / leaf.2), 63.0)
@@ -170,8 +230,8 @@ priv fn first_page(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
 priv const WRONG: u64 = 3
 
 /// `Kind.Pages`.
-priv fn pages(q: Request) -> Answer needs { strata.sys.Sys, Kernel } {
-    let p = match open_pdf() { .Ok(p) => p, .Err(r) => return .Failed(r) }
+priv fn pages(q: Request) -> Answer needs { strata.sys.Sys, Kernel, std.os.Libc } {
+    let p = match open_pdf(q) { .Ok(p) => p, .Err(r) => return .Failed(r) }
     let body = std.bytes.Bytes.new()
     for name in ["poppler_document_get_title", "poppler_document_get_author"] {
         let at = p.lib.call(name, p.at)
