@@ -1,0 +1,254 @@
+/// New files and folders, and renaming, also to a path whose folders are made for it.
+namespace strata.ops
+
+/// Why nothing can have this name, whatever the file system.
+pub fn name_problem(name: [u8]) -> str needs { strata.sys.Sys } {
+    if shown(name).trim() == "" { return strata.words.t("Enter a name") }
+    if std.bytes.find_byte(name, 0, name.len(), '/') < name.len() { return strata.words.t("Names cannot contain /") }
+    if name.eq(b".") || name.eq(b"..") { return strata.words.t("That name is reserved") }
+    if std.bytes.find_byte(name, 0, name.len(), 0) < name.len() { return strata.words.t("Names cannot contain NUL characters") }
+    ""
+}
+/// Why this folder's file system can't hold a name that someone typed, or nothing.
+pub fn typed_problem(dir: i32, name: [u8], folder: bool) -> str needs { Files, Job, strata.sys.Sys } {
+    let why = name_problem(name)
+    if why != "" { return why }
+    match refusal(name, mount_of(dir).names(), folder) {
+        .Some(.Characters(all)) => {
+            let list: Vec<str> = []
+            for c in all { list.push(strata.words.quoted(character(c))) }
+            strata.words.t1("Names in this location can’t contain %{characters}", "characters", strata.words.list(list))
+        }
+        .Some(.LeadingSpace) => strata.words.t("Names in this location can’t start with a space")
+        .Some(.TrailingDotOrSpace) => strata.words.t("Names in this location can’t end with a space or a period")
+        .Some(.Reserved(word)) => strata.words.t1("“%{name}” is a reserved name in this location", "name", seen(word))
+        .Some(.TooLong) => strata.words.t("The name is too long")
+        .None => ""
+    }
+}
+/// A character by itself, or its number if nobody could see it.
+priv fn character(c: u32) -> str {
+    let hidden = c <= 32 || (c >= 0x7f && c <= 0xa0) || c == 0xad || (c >= 0x300 && c < 0x370) || (c >= 0x600 && c < 0x606) || c == 0x61c || c == 0x1680 || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x1dc0 && c < 0x1e00) || (c >= 0x2000 && c < 0x2010) || (c >= 0x2028 && c < 0x2030) || (c >= 0x205f && c < 0x2070) || (c >= 0x20d0 && c < 0x2100) || c == 0x3000 || (c >= 0xd800 && c < 0xf900) || (c >= 0xfe00 && c < 0xfe10) || (c >= 0xfe20 && c < 0xfe30) || c == 0xfeff || (c >= 0xfff0 && c < 0xfffc) || c >= 0xe0000
+    if hidden {
+        let hex: Vec<u8> = []
+        let shift: u32 = if c > 0xffff { 20 } else { 12 }
+        loop {
+            let digit = (c >> shift) & 15
+            hex.push_scalar(if digit < 10 { digit + '0' } else { digit + 55 })
+            if shift == 0 { break }
+            shift -= 4
+        }
+        return "U+${shown(hex)}"
+    }
+    let v: Vec<u8> = []
+    v.push_scalar(c)
+    shown(v)
+}
+
+priv fn failed_report(why: str) -> Report { Report { why: why.clone() } }
+priv fn uncreated(name: [u8], f: Fault) -> str needs { strata.sys.Sys } { strata.words.t2("Could not create “%{name}”: %{error}", "name", seen(name), "error", fault_detail(f)) }
+
+/// Makes a file or a folder, with what is in `like` if that is a file. Unless `exact`, a name that is
+/// taken gets a number; the report's `made` has the path.
+pub fn make(parent: [u8], name: [u8], folder: bool, exact: bool, like: [u8] = b"") -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    let dir = open_folder(parent) catch { f => return failed_report(uncreated(name, f)) }
+    defer let_go(dir)
+    let why = if exact { typed_problem(dir, name, folder) } else { name_problem(name) }
+    if why != "" { return failed_report(why) }
+    let limit = mount_of(dir).names().limit
+    let used = name.to_vec()
+    let more = numbered(name, folder, limit)
+    let n: u64 = 0
+    loop {
+        if Job.cancelled() { return Report { cancelled: true } }
+        let r = if folder { try must(Files.mkdir(dir, used, 0o777)) } else { try made_file(dir, used, like) }
+        match r {
+            .Ok(_) => break
+            .Err(Fault.Cancelled) => return Report { cancelled: true }
+            .Err(f) => {
+                let taken = f == Fault.Exists || f is .Io(EXIST) || (!folder && f is .Io(ISDIR))
+                if taken && !exact {
+                    n += 1
+                    used = if like.len() > 0 { with_number(name, n, folder, limit) } else { more.take() catch { _ => return failed_report(uncreated(used, .Exists)) } }
+                    if n < 10_000 { continue }
+                }
+                return failed_report(if taken { strata.words.t1("“%{name}” already exists", "name", seen(used)) } else { uncreated(used, f) })
+            }
+        }
+    }
+    let path = join_path(parent, used)
+    Job.tell(News.Made(path.clone()))
+    Report { made: [path.clone()], done: [path.clone()], undo: .Some(Undo { deed: .Copy, made: [path] }) }
+}
+priv fn made_file(dir: i32, name: [u8], like: [u8]) needs { Files, Job } fails { Fault } {
+    let fd = Files.open(dir, name, WRONLY | CREAT | EXCL | nofollow(), 0o666, 0)?
+    let r = try fill_from(fd, like)
+    let closed = Files.close(fd)
+    if r is .Err(f) { let _ = Files.unlink(dir, name); fail f }
+    if closed != 0 { let _ = Files.unlink(dir, name); fail Fault.Io(closed) }
+}
+priv fn fill_from(fd: i32, like: [u8]) needs { Files, Job } fails { Fault } {
+    if like.len() == 0 { return }
+    let from = Files.open(CWD, like, RDONLY | NONBLOCK, 0, 0)?
+    defer let_go(from)
+    if Files.stat_fd(from)?.kind != .File { fail Fault.NotCopyable }
+    let buf: Vec<u8> = Vec.zeroed_u8(65536)
+    let at: u64 = 0
+    loop {
+        if Job.cancelled() { fail Fault.Cancelled }
+        let n = Files.read_at(from, mut buf[..], at)?
+        if n == 0 { return }
+        write_all(fd, buf[..n], at)?
+        at += n
+    }
+}
+
+/// The deepest folder that both are in.
+priv fn common_folder(a: [u8], b: [u8]) -> Vec<u8> {
+    let up = split_path(a).0.to_vec()
+    while !(path_within(b, up) && b.len() > up.len()) && up.len() > 1 { up = split_path(up).0.to_vec() }
+    up
+}
+
+/// Gives an item another name, or moves it to a path whose folders are made if they aren't there.
+/// `folder` says that it was typed as one, with a slash at its end: only a `fresh` file, which was
+/// just made and is empty, may become one. All folders that were made go again if it fails.
+pub fn rename(from: [u8], to: [u8], folder: bool = false, fresh: bool = false) -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    let r = Report { }
+    let (source_parent, source_name) = split_path(from)
+    let start = common_folder(from, to)
+    let source_dir = open_folder(source_parent) catch { f => return failed_report(fault_text(f)) }
+    defer let_go(source_dir)
+    let source = at(source_dir, source_name)
+    let old = source.stat() catch { f => return failed_report(fault_text(f)) }
+    let into = folder && !old.folder()
+    if into && !fresh { return failed_report(strata.words.t("An existing file can’t become a folder")) }
+    let names: Vec<Vec<u8>> = []
+    let at_byte: u64 = if start.len() == 1 { 1 } else { start.len() + 1 }
+    while at_byte < to.len() {
+        let end = std.bytes.find_byte(to, at_byte, to.len(), '/')
+        names.push(to[at_byte..end].to_vec())
+        at_byte = end + 1
+    }
+    if names.len() == 0 { return failed_report(strata.words.t("Invalid move destination")) }
+    let dirs: Vec<i32> = [open_folder(start) catch { f => return failed_report(fault_text(f)) }]
+    let made: Vec<Option<Mark>> = []
+    let last = names.len() - 1
+    let why = ""
+    for i in 0..names.len() {
+        // The rules of the folder it starts in: those below may not be there yet.
+        why = typed_problem(dirs[0], names[i], i < last || folder || old.folder())
+        if why != "" { break }
+    }
+    if why == "" {
+        for i in 0..last {
+            let e = Files.mkdir(dirs[i], names[i], 0o777)
+            if e != 0 && e != EXIST { why = uncreated(names[i], .Io(e)); break }
+            made.push(if e == 0 { match try at(dirs[i], names[i]).stat() { .Ok(s) => .Some(s.mark()), .Err(_) => Option<Mark>.None } } else { Option<Mark>.None })
+            let fd = Files.open(dirs[i], names[i], RDONLY | folder_flag() | nofollow(), 0, 0) catch {
+                Fault.Io(NOTDIR | LOOP) => { why = strata.words.t1("“%{name}” is not a folder", "name", seen(names[i])); break }
+                f => { why = uncreated(names[i], f); break }
+            }
+            dirs.push(fd)
+        }
+    }
+    let changed = true
+    if why == "" {
+        let target = at(dirs[last], names[last])
+        if into { why = folder_for_file(source, target) } else {
+            match try rename_in_place(source, target) {
+                .Ok(k) => changed = k != .Unchanged
+                .Err(s) => why = match rename_halt(source_name, names[last], s) { .Text(t) => t, _ => "" }
+            }
+        }
+    }
+    let outermost = to.to_vec()
+    if why != "" {
+        for k in 0..made.len() {
+            let i = made.len() - 1 - k
+            if made[i] is .Some(m) { let _ = remove_if(at(dirs[i], names[i]), m, true) }
+        }
+        r.why = why
+        r.failed.push(from.to_vec())
+    } else {
+        let path = start.clone()
+        for i in 0..made.len() {
+            path = join_path(path, names[i])
+            if made[i] is .Some(_) { outermost = path.clone(); break }
+        }
+        r.done.push(from.to_vec())
+        r.made.push(to.to_vec())
+        if changed {
+            Job.tell(News.Moved(from.to_vec(), to.to_vec(), false))
+            let moved: Vec<Shifted> = [Shifted { before: from.to_vec(), now: to.to_vec() }]
+            r.undo = .Some(if fresh { Undo { deed: .Copy, made: [outermost] } } else if !outermost.view_of().eq(to) { Undo { deed: .Group, moved, folder: outermost } } else { Undo { deed: if split_path(to).0.eq(source_parent) { .Rename } else { .Move }, moved } })
+        }
+    }
+    for d in dirs { let_go(d) }
+    r
+}
+/// Puts a folder where an empty file is, or elsewhere in its place. Answers what went wrong.
+priv fn folder_for_file(source: At, target: At) -> str needs { Files, Job, strata.sys.Sys } {
+    let changed = strata.words.t1("%{name} changed while the operation was in progress", "name", seen(source.name))
+    let s = source.fresh() catch { _ => return changed }
+    if s.kind != .File || s.size != 0 { return changed }
+    if !same_alias(source, target) && !(source.name.eq(target.name) && same_folder(source.dir, target.dir)) {
+        let e = Files.mkdir(target.dir, target.name, 0o777)
+        if e == EXIST { return strata.words.t1("“%{name}” already exists", "name", seen(target.name)) }
+        if e != 0 { return uncreated(target.name, .Io(e)) }
+        if !remove_if(source, s.mark(), false) { return changed }
+        return ""
+    }
+    if !remove_if(source, s.mark(), false) { return changed }
+    let e = Files.mkdir(target.dir, target.name, 0o777)
+    if e == 0 { return "" }
+    // The file comes back.
+    let_go(Files.open(source.dir, source.name, WRONLY | CREAT | EXCL | nofollow(), s.mode & 0o7777, 0) catch { _ => -1 })
+    if e == EXIST { return strata.words.t1("“%{name}” already exists", "name", seen(target.name)) }
+    uncreated(target.name, .Io(e))
+}
+
+/// Moves items into a folder that is made for them where the first one is. `made` starts with it.
+pub fn group(items: Vec<Vec<u8>>, name: [u8], bins: Bins) -> Report needs { Files, Job, std.tasks.Tasks, strata.sys.Sys } {
+    if items.len() == 0 { return Report { } }
+    let up = split_path(items[0]).0
+    let r = make(up, name, true, false)
+    if r.made.len() == 0 { r.done = Vec.new(); r.left = items.clone(); return r }
+    let folder = r.made[0].clone()
+    let out = paste(Paste { items: items.clone(), to: folder.clone(), how: .Move }, bins.clone())
+    if out.done.len() == 0 && out.undo is .None {
+        let (up, name) = split_path(folder)
+        if (try open_folder(up)) is .Ok(dir) { if Files.rmdir(dir, name) == 0 { Job.tell(News.Gone(folder.clone())) }; let_go(dir) }
+        return out
+    }
+    let all: Vec<Vec<u8>> = [folder.clone()]
+    for p in out.made { all.push(p.clone()) }
+    out.made = all
+    if out.undo.take() is .Some(u) { out.undo = Undo.into_folder(u, folder) }
+    out
+}
+
+/// Whether another item than `current` has that name already, to say so while someone types.
+pub fn rename_taken(current: [u8], wanted: [u8]) -> bool needs { Files } {
+    let (to_up, to_name) = split_path(wanted)
+    let to_dir = open_folder(to_up) catch { _ => return false }
+    defer let_go(to_dir)
+    if at(to_dir, to_name).gone() { return false }
+    let (up, name) = split_path(current)
+    let dir = open_folder(up) catch { _ => return true }
+    defer let_go(dir)
+    if name.eq(to_name) && same_folder(dir, to_dir) { return false }
+    alias_stat(at(dir, name), at(to_dir, to_name)) is .None
+}
+/// The first of these folders, each in the one before, that is there and no folder.
+pub fn blocked_folder(start: [u8], folders: Vec<Vec<u8>>) -> Option<Vec<u8>> needs { Files } {
+    let path = start.to_vec()
+    for f in folders {
+        path = join_path(path, f)
+        let s = at(CWD, path).stat() catch { _ => return .None }
+        if !s.folder() { return .Some(f.clone()) }
+    }
+    .None
+}

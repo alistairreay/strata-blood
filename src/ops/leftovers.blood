@@ -1,0 +1,266 @@
+/// What an operation that was cut off left behind: looking at it, and putting originals back.
+namespace strata.ops
+
+/// Sweeps know what they looked at already.
+pub struct Swept { priv seen: Map<Vec<u8>, i64> = Map.new() }
+/// How long a probe is left alone, as another program of ours may still use it.
+const PROBE_AGE: i64 = 3600
+
+/// Removes empty probes from a folder that was listed. Whatever goes wrong is of no matter.
+pub fn Swept.sweep(mut s: Swept, folder: [u8], names: Vec<Vec<u8>>) needs { Files, Job } {
+    let now = Files.now().sec
+    let dir = -1i32
+    for n in names {
+        if !(leftover_of(n) is .Some(.Probe)) { continue }
+        let path = join_path(folder, n)
+        if (s.seen.get(path) ?? 0) > now { continue }
+        if dir < 0 { dir = open_folder(folder) catch { _ => return } }
+        let _ = s.seen.insert(path.clone(), std.i64.MAX)
+        let a = at(dir, n)
+        let x = a.fresh() catch { _ => continue }
+        if !(x.folder() || (x.kind == .File && x.size == 0)) { continue }
+        if now - x.mtime.sec > PROBE_AGE { let _ = remove_if(a, x.mark(), x.folder()) } else { let _ = s.seen.insert(path, x.mtime.sec + PROBE_AGE) }
+    }
+    let_go(dir)
+}
+
+/// What is in one leftover.
+pub enum Inside {
+    /// It is an item itself.
+    Item,
+    /// Paths below it, in order, and how many more there are.
+    Items(Vec<Vec<u8>>, u64),
+    /// Nothing but files that a program still has open: in words.
+    StillOpen(str),
+    Gone,
+    Unreadable(str),
+}
+pub struct Reviewed { pub name: Vec<u8>, pub kind: Leftover, pub modified: i64 = 0, pub inside: Inside }
+const REVIEWED_ENTRIES: u64 = 1000
+
+/// Looks at the leftovers of a folder. Nothing is changed.
+pub fn review(folder: [u8], names: Vec<Vec<u8>>) -> Vec<Reviewed> needs { Files, Job, strata.sys.Sys } {
+    let out: Vec<Reviewed> = []
+    let dir = try open_folder(folder)
+    for n in names {
+        let kind = leftover_of(n) ?? continue
+        let d = match dir { .Ok(d) => d, .Err(f) => { out.push(Reviewed { name: n.clone(), kind, inside: .Unreadable(fault_text(f)) }); continue } }
+        let a = at(d, n)
+        match try a.stat() {
+            .Err(Fault.Io(NOENT)) => out.push(Reviewed { name: n.clone(), kind, inside: .Gone })
+            .Err(f) => out.push(Reviewed { name: n.clone(), kind, inside: .Unreadable(fault_text(f)) })
+            .Ok(s) => {
+                let inside = if s.folder() && (kind == .Originals || kind == .MergeOriginals) { looked_into(a, kind == .MergeOriginals) } else { Inside.Item }
+                out.push(Reviewed { name: n.clone(), kind, modified: s.mtime.sec, inside })
+            }
+        }
+    }
+    if dir is .Ok(d) { let_go(d) }
+    out
+}
+priv struct Looking { shown: Vec<Vec<u8>> = Vec.new(), more: u64 = 0, held: bool = false }
+priv fn looked_into(a: At, mirrors: bool) -> Inside needs { Files, Job, strata.sys.Sys } {
+    let l = Looking { }
+    let fd = open_child(a.dir, a.name) catch { f => return .Unreadable(fault_detail(f)) }
+    let r = try l.look(fd, b"", mirrors)
+    let_go(fd)
+    if r is .Err(f) { return .Unreadable(fault_detail(f)) }
+    if l.shown.len() == 0 && l.more == 0 && l.held { return .StillOpen(open_text(holder_below(a))) }
+    l.shown.sort_by { a, b => a.view_of().cmp(b) }
+    .Items(l.shown.clone(), l.more)
+}
+priv fn Looking.look(mut l: Looking, fd: i32, below: [u8], mirrors: bool) needs { Files, Job } fails { Fault } {
+    let names = Files.list(fd)?
+    for i in 0..names.len() {
+        let name = names.name(i)
+        if is_leftover(fd, name) { l.held = true; continue }
+        if l.shown.len() >= REVIEWED_ENTRIES { l.more += 1; continue }
+        let path = inner_path(below, name)
+        let folder = if mirrors { match try at(fd, name).stat() { .Ok(s) => s.folder(), .Err(_) => false } } else { false }
+        if folder {
+            let child = open_child(fd, name)?
+            let r = try l.look(child, path, mirrors)
+            let_go(child)
+            if r is .Err(f) { fail f }
+        } else { l.shown.push(path) }
+    }
+}
+
+/// Puts the originals of a hidden folder back beside it, each under its own name, or with a number
+/// where that is taken; one whose own name nobody knows becomes "Recovered item". Nothing is ever
+/// replaced. The hidden folder goes when it is empty.
+pub fn recover(container: [u8]) -> Report needs { Files, Job, strata.sys.Sys } {
+    Job.phase(.Working)
+    let r = Report { }
+    let (up, name) = split_path(container)
+    let kind = leftover_of(name) ?? { r.why = strata.words.t("Invalid local filesystem target"); return r }
+    let dir = open_folder(up) catch { f => { r.why = fault_text(f); return r } }
+    defer let_go(dir)
+    let a = at(dir, name)
+    if kind == .Original || kind == .MaybeOriginal { return recovered_item(a, container) }
+    if kind != .Originals && kind != .MergeOriginals { r.why = strata.words.t("Invalid local filesystem target"); return r }
+    let errors = Errors { }
+    let opened = try {
+        let m = a.fresh()?.mark()
+        (open_child(dir, name)?, m)
+    }
+    match opened {
+        .Err(f) => errors.about(name, recover_detail(dir, f))
+        .Ok(o) => {
+            let x = Recovery { up, container, mirrors: kind == .MergeOriginals, top: dir }
+            if x.empty(o.0, b"", mut r, mut errors) {
+                if x.remove(a, o.1, b"", false, mut r, mut errors) { Job.tell(News.Gone(container.to_vec())); r.done.push(container.to_vec()) }
+            }
+            let_go(o.0)
+        }
+    }
+    r.cancelled = Job.cancelled() && r.left.len() > 0
+    r.why = errors.summary(.Restore)
+    r
+}
+/// A disk that was pulled out mounts read-only until it was checked.
+priv fn recover_detail(dir: i32, f: Fault) -> str needs { Files, Job, strata.sys.Sys } {
+    if f is .Io(ROFS) && mount_of(dir).family == .Ntfs3 { return strata.words.t("The drive is read-only. It may need to be checked for errors after it was unplugged without being ejected.") }
+    fault_detail(f)
+}
+priv fn recovered_item(a: At, path: [u8]) -> Report needs { Files, Job, strata.sys.Sys } {
+    let r = Report { }
+    let s = a.fresh() catch { f => { r.why = fault_text(f); r.failed.push(path.to_vec()); return r } }
+    let name = raw(strata.words.t("Recovered item"))
+    let more = numbered(name, s.folder(), mount_of(a.dir).names().limit)
+    loop {
+        match try rename_in_place(a, at(a.dir, name)) {
+            .Ok(_) => break
+            .Err(.Place(Fault.Exists)) => name = more.take() catch { f => { r.why = fault_text(f); return r } }
+            .Err(e) => { if rename_halt(a.name, name, e) is .Text(t) { r.why = t }; r.failed.push(path.to_vec()); return r }
+        }
+    }
+    let to = join_path(split_path(path).0, name)
+    Job.tell(News.Moved(path.to_vec(), to.clone(), false))
+    r.done.push(path.to_vec())
+    r.made.push(to)
+    r
+}
+
+priv struct Recovery { up: [u8], container: [u8], mirrors: bool, top: i32 }
+/// The folder that `below` was in, made again if it is gone.
+priv fn Recovery.target(x: Recovery, below: [u8]) -> i32 needs { Files } fails { Fault } {
+    let fd = open_child(x.top, b".")?
+    let at_byte: u64 = 0
+    while at_byte < below.len() {
+        let end = std.bytes.find_byte(below, at_byte, below.len(), '/')
+        let name = below[at_byte..end]
+        let _ = Files.mkdir(fd, name, 0o777)
+        let next = try open_child(fd, name)
+        let_go(fd)
+        fd = next?
+        at_byte = end + 1
+    }
+    fd
+}
+/// Whether nothing stayed that must be said.
+priv fn Recovery.empty(x: Recovery, fd: i32, below: [u8], mut r: Report, mut errors: Errors) -> bool needs { Files, Job, strata.sys.Sys } {
+    let found = Files.list(fd) catch { f => { errors.about(if below.len() == 0 { split_path(x.container).1 } else { below }, recover_detail(fd, f)); return false } }
+    let names: Vec<Vec<u8>> = []
+    for i in 0..found.len() { names.push(found.name(i).to_vec()) }
+    names.sort_by { a, b => a.view_of().cmp(b) }
+    let clean = true
+    let to = -1i32
+    let broken = Option<Fault>.None
+    for n in names {
+        let path = inner_path(below, n)
+        let whole = join_path(x.container, path)
+        if Job.cancelled() { r.left.push(whole); clean = false; continue }
+        if is_leftover(fd, n) { continue }
+        let a = at(fd, n)
+        let s = a.fresh() catch {
+            Fault.Io(NOENT) => continue
+            f => { errors.about(path, recover_detail(fd, f)); r.failed.push(whole); clean = false; continue }
+        }
+        if x.mirrors && s.folder() {
+            let child = open_child(fd, n) catch { f => { errors.about(path, recover_detail(fd, f)); r.failed.push(whole); clean = false; continue } }
+            let kept = r.kept.len()
+            let ok = x.empty(child, path, mut r, mut errors)
+            let_go(child)
+            if !x.remove(a, s.mark(), path, !ok || r.kept.len() > kept, mut r, mut errors) { clean = false }
+            continue
+        }
+        if s.folder() && only_leftovers(a) {
+            r.kept.push(Kept { path: whole, why: .StillOpen, holder: holder_below(a) })
+            clean = false
+            continue
+        }
+        if to < 0 && broken is .None { match try x.target(below) { .Ok(t) => to = t, .Err(f) => broken = .Some(f) } }
+        if broken is .Some(f) { errors.about(path, recover_detail(x.top, f)); r.failed.push(whole); clean = false; continue }
+        match try x.put(a, s, to, n) {
+            .Ok(saved) => {
+                let now = join_path(x.up, inner_path(below, saved))
+                if !saved.view_of().eq(n) { r.renamed.push(Renamed { wanted: join_path(x.up, path), saved: now.clone(), cause: .Taken }) }
+                Job.tell(News.Moved(whole, now.clone(), false))
+                r.made.push(now)
+            }
+            .Err(f) => { errors.about(path, recover_detail(to, f)); r.failed.push(whole); clean = false }
+        }
+    }
+    let_go(to)
+    clean
+}
+priv fn Recovery.put(x: Recovery, a: At, s: Stat, to: i32, name: [u8]) -> Vec<u8> needs { Files, Job } fails { Fault } {
+    match try place_back(a, at(to, name), s.mark()) {
+        .Ok(_) => return name.to_vec()
+        .Err(Fault.Exists) => if one_item(a, at(to, name)) {
+            // A hard link that a step which was cut off left.
+            let e = Files.unlink(a.dir, a.name)
+            if e != 0 && e != NOENT { fail Fault.Io(e) }
+            return name.to_vec()
+        }
+        .Err(f) => fail f
+    }
+    let more = numbered(name, s.folder(), mount_of(to).names().limit)
+    loop {
+        let next = more.take()?
+        match try place_back(a, at(to, next), s.mark()) {
+            .Ok(_) => return next
+            .Err(Fault.Exists) => ()
+            .Err(f) => fail f
+        }
+    }
+}
+priv fn one_item(a: At, b: At) -> bool needs { Files, Job } {
+    let t = traits_of(b.dir)
+    if t.numbers != .Kept || t.made_up_births { return false }
+    let x = a.fresh() catch { _ => return false }
+    let y = b.fresh() catch { _ => return false }
+    !x.folder() && x.links > 1 && x.bare().is(y) && x.links == y.links && x.size == y.size && x.mtime == y.mtime && x.ctime == y.ctime
+}
+priv fn Recovery.remove(x: Recovery, a: At, m: Mark, below: [u8], said: bool, mut r: Report, mut errors: Errors) -> bool needs { Files, Job, strata.sys.Sys } {
+    let e = (try remove_folder(a, m.bare(), true))
+    let whole = if below.len() == 0 { x.container.to_vec() } else { join_path(x.container, below) }
+    match e {
+        .Ok(_) | .Err(.Os(NOENT)) => return true
+        .Err(.Os(NOTEMPTY | EXIST)) | .Err(.Changed) => ()
+        .Err(.Stopped) => if !said { r.left.push(whole) }
+        .Err(.StillOpen(code)) => {
+            let h = holder_below(a)
+            r.kept.push(if code == ACCES && h is .Unknown { Kept { path: whole, why: .Refused(code) } } else { Kept { path: whole, why: .StillOpen, holder: h } })
+        }
+        .Err(.Os(code)) => if !said {
+            if code == ROFS && mount_of(a.dir).family == .Ntfs3 { errors.about(if below.len() == 0 { a.name } else { below }, recover_detail(a.dir, .Io(code))); r.failed.push(whole) } else { r.kept.push(Kept { path: whole, why: .Refused(code) }) }
+        }
+    }
+    false
+}
+priv fn only_leftovers(a: At) -> bool needs { Files, Job } {
+    let fd = open_child(a.dir, a.name) catch { _ => return false }
+    defer let_go(fd)
+    let names = Files.list(fd) catch { _ => return false }
+    for i in 0..names.len() {
+        let n = names.name(i)
+        if is_leftover(fd, n) { continue }
+        let s = at(fd, n).stat() catch { _ => return false }
+        if !s.folder() || !only_leftovers(at(fd, n)) { return false }
+    }
+    names.len() > 0
+}
+/// `below/name`, or `name` if that is all.
+priv fn inner_path(below: [u8], name: [u8]) -> Vec<u8> { if below.len() == 0 { name.to_vec() } else { join_path(below, name) } }

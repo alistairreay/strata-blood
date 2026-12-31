@@ -1,0 +1,135 @@
+namespace strata.ops
+
+test "new files and folders get a free name" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        assert make(b.path, b"new folder", true, false).made[0] == b.at("new folder")
+        assert make(b.path, b"new folder", true, false).made[0] == b.at("new folder (1)")
+        assert make(b.path, b"a.txt", false, false).made[0] == b.at("a.txt")
+        assert make(b.path, b"a.txt", false, false).made[0] == b.at("a (1).txt")
+        b.write("like.md", "text")
+        assert make(b.path, b"like.md", false, false, b.at("like.md")).made[0] == b.at("like (1).md")
+        assert b.tree("") == "a (1).txt= a.txt= like (1).md=text like.md=text new folder/() new folder (1)/()"
+        // An exact name is that one or none.
+        let r = make(b.path, b"a.txt", false, true)
+        assert r.why == "“a.txt” already exists" && r.undo is .None
+        assert make(b.path, b"new folder", false, true).why == "“new folder” already exists"
+        for (name, why) in [("", "Enter a name"), ("  ", "Enter a name"), ("a/b", "Names cannot contain /"), ("..", "That name is reserved"), ("a\0b", "Names cannot contain NUL characters")] {
+            assert make(b.path, raw(name), false, true).why == why
+            assert make(b.path, raw(name), true, false).why == why
+        }
+        let r = make(b.at("none"), b"x", false, true)
+        assert r.why == "Could not create “x”: No such file or folder"
+        // Nothing half filled is left.
+        let r = make(b.path, b"from none", false, false, b.at("none"))
+        assert r.why == "Could not create “from none”: No such file or folder" && b.read("from none") == "(none)"
+        let r = make(b.path, b"from folder", false, false, b.at("new folder"))
+        assert r.why != "" && b.read("from folder") == "(none)"
+    } } }
+}
+
+test "typed names are refused where the file system can't hold them" {
+    let w = World.new(Trouble { kind: "vfat" })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        for (name, why) in [
+            ("a:b?c", "Names in this location can’t contain “:”, “?”"),
+            ("a\tb", "Names in this location can’t contain “U+0009”"),
+            ("end.", "Names in this location can’t end with a space or a period"),
+        ] { assert make(b.path, raw(name), false, true).why == why }
+        b.write("x", "1")
+        assert rename(b.at("x"), b.at("a:b")).why == "Names in this location can’t contain “:”"
+        assert b.tree("") == "x=1"
+    } } }
+}
+
+test "items are renamed, also into folders that are made for them" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        b.folder("home")
+        b.folder("in")
+        b.write("in/a", "1")
+        b.write("in/b", "2")
+        let r = rename(b.at("in/a"), b.at("in/c"))
+        assert r.why == "" && r.made[0] == b.at("in/c") && b.tree("in") == "b=2 c=1"
+        match r.undo { .Some(u) => { assert u.deed == .Rename; let x = revert(u.clone(), bin_of(b)); assert x.why == "" && b.tree("in") == "a=1 b=2" }, .None => { assert false } }
+        assert rename(b.at("in/a"), b.at("in/b")).why == "“b” already exists"
+        let same = rename(b.at("in/a"), b.at("in/a"))
+        assert same.why == "" && same.undo is .None
+        // `x/y/a`, whose folders are made and go again.
+        let r = rename(b.at("in/a"), b.at("in/x/y/z"))
+        assert r.why == "" && b.tree("in") == "b=2 x/(y/(z=1))"
+        match r.undo { .Some(u) => { assert u.deed == .Group && u.folder == b.at("in/x"); let x = revert(u.clone(), bin_of(b)); assert x.why == "" && b.tree("in") == "a=1 b=2" }, .None => { assert false } }
+        // `../n`, and through a folder that is there.
+        let r = rename(b.at("in/a"), b.at("n"))
+        assert r.why == "" && b.read("n") == "1"
+        let r = rename(b.at("n"), b.at("in/a"))
+        assert r.why == "" && b.tree("in") == "a=1 b=2"
+        // Folders that were made go again when it fails.
+        assert rename(b.at("in/a"), b.at("in/p/q/..")).why == "That name is reserved"
+        assert rename(b.at("in/a"), b.at("in/b/z")).why == "“b” is not a folder"
+        b.folder("in/d")
+        let r = rename(b.at("in/d"), b.at("in/d/e"))
+        assert r.why != "" && b.tree("in") == "a=1 b=2 d/()"
+        let r = rename(b.at("in/d"), b.at("in/p/q/d"))
+        assert r.why == "" && b.tree("in/p") == "q/(d/())"
+        assert rename(b.at("in/a"), b.at("in/f"), true).why == "An existing file can’t become a folder"
+        assert rename_taken(b.at("in/a"), b.at("in/b")) && !rename_taken(b.at("in/a"), b.at("in/a")) && !rename_taken(b.at("in/a"), b.at("in/zz"))
+        assert (blocked_folder(b.at("in"), [raw("p"), raw("q")]) ?? raw("-")) == raw("-")
+        assert (blocked_folder(b.at("in"), [raw("p"), raw("b")]) ?? raw("-")) == raw("-")
+        assert (blocked_folder(b.at("in"), [raw("b"), raw("q")]) ?? raw("-")) == raw("b")
+    } } }
+}
+
+test "a file that was just made becomes a folder" {
+    for (rule, at, text) in [
+        (Rule { op: "none" }, "f", "f/()"),
+        (Rule { op: "none" }, "g/f", "g/(f/())"),
+        (Rule { op: "mkdir", name: "f", code: NOSPC }, "f", "f="),
+        (Rule { op: "mkdir", name: "f", code: NOSPC }, "g/f", "f="),
+    ] {
+        let w = World.new(Trouble { })
+        defer World.drop(move w)
+        provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            defer b.drop()
+            b.write("f", "")
+            w.fails(rule.clone())
+            let r = rename(b.at("f"), b.at(at), true, true)
+            assert b.tree("") == text
+            assert (r.why == "") == (rule.op == "none")
+            if r.undo is .Some(u) { assert u.deed == .Copy && u.made[0] == b.at(at[..1]) }
+            // A file with something in it is not touched.
+            b.write("h", "text")
+            assert rename(b.at("h"), b.at("h"), true, true).why == "h changed while the operation was in progress"
+            assert b.read("h") == "text"
+        } } }
+    }
+}
+
+test "a selection goes into a folder of its own" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        laid(b)
+        let before = b.tree("from")
+        let r = group(some(b, ["from/a.txt", "from/dir"]), b"new folder", bin_of(b))
+        assert r.why == "" && r.made[0] == b.at("from/new folder") && r.made.len() == 3
+        assert b.tree("from/new folder") == "a.txt=new a dir/(sub/(z=new z) x=new x y=new y)"
+        let u = match move r.undo { .Some(u) => u, .None => { assert false; return } }
+        assert revert(u, bin_of(b)).why == "" && b.tree("from") == before
+        // Nothing to move: no folder is left.
+        let r = group(some(b, ["from/none"]), b"new folder", bin_of(b))
+        assert r.why != "" && b.tree("from") == before
+    } } }
+}
