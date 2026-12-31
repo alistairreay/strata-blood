@@ -36,6 +36,11 @@ priv enum Why {
     Trace { depth: u64 },
     /// To see whether it changed.
     Fresh { depth: u64 },
+    /// It was open the last time.
+    Saved { start: bool },
+    /// That one is missing. It was deleted if there is anything else in the folder it was in; an empty
+    /// one waits for something to be mounted.
+    Deleted { start: bool },
     /// It is gone, and this one above it may still be there; then the ones above that.
     Above { rest: Vec<strata.fs.Location> },
 }
@@ -73,6 +78,10 @@ pub struct Browser {
     /// A file that was asked for by its name and gets a preview when it is shown.
     priv to_preview: Option<strata.fs.Location> = .None,
     priv departure: Option<Departure> = .None,
+    /// See `session.blood`.
+    priv awaited: Option<strata.fs.Location> = .None,
+    priv pressed: Option<strata.fs.Location> = .None,
+    priv pressing: bool = false,
     priv held: Vec<Waiting> = [],
     priv holding: bool = false,
     priv burst_at: i64 = std.i64.MIN,
@@ -150,8 +159,10 @@ pub fn Browser.order_of(b: Browser, at: strata.fs.Location) -> strata.fs.Order {
 // Opening and closing columns.
 
 /// Another place is shown: what was being looked up for the last one doesn't matter any more.
-priv fn Browser.bump(mut b: Browser) {
+fn Browser.bump(mut b: Browser) {
     b.generation += 1
+    b.awaited = .None
+    if !b.pressing { b.pressed = .None }
     for c in std.mem.take(mut b.checks) { b.asks.push(.Drop(c.id)) }
 }
 /// Whether a place is being looked up to go there.
@@ -160,7 +171,7 @@ pub fn Browser.is_going(b: Browser) -> bool {
     false
 }
 
-priv fn Browser.check(mut b: Browser, move at: strata.fs.Location, move why: Why) {
+fn Browser.check(mut b: Browser, move at: strata.fs.Location, move why: Why) {
     let id = b.number()
     b.asks.push(.Check { id, at: at.clone() })
     b.checks.push(Check { id, at, why })
@@ -861,6 +872,7 @@ priv fn Browser.hear(mut b: Browser, move a: Answer, now: i64, types: strata.fs.
         .Batch { id, listing } => {
             if b.loader(id) is .Some(d) {
                 if b.columns[d].busy() { b.columns[d].not_responding = false; b.columns[d].add(listing, types); b.settle(d, types) }
+            } else if b.neighbours(id, listing.count()) {
             } else if std.mem.take(mut b.peek) is .Some(p) {
                 if p.column.id == id { p.column.add(listing, types) }
                 b.peek = .Some(p)
@@ -868,6 +880,7 @@ priv fn Browser.hear(mut b: Browser, move a: Answer, now: i64, types: strata.fs.
         },
         .Done { id, loaded } => {
             if b.loader(id) is .Some(d) { b.loaded(d, loaded, types) }
+            else if b.no_neighbours(id) {}
             else if std.mem.take(mut b.peek) is .Some(p) {
                 if p.column.id == id { p.column.finish(loaded, .None, types) }
                 b.peek = .Some(p)
@@ -875,6 +888,7 @@ priv fn Browser.hear(mut b: Browser, move a: Answer, now: i64, types: strata.fs.
         },
         .Failed { id, why } => {
             if b.loader(id) is .Some(d) { b.failed(d, why, types) }
+            else if b.no_neighbours(id) {}
             else if std.mem.take(mut b.peek) is .Some(p) {
                 if p.column.id == id { p.column.fail(why, false, types) }
                 b.peek = .Some(p)
@@ -944,6 +958,23 @@ priv fn Browser.pop_check(mut b: Browser, id: u64) -> Option<Check> {
         if b.checks[i].id == id { return .Some(b.checks.remove(i) catch { std.NotFound {} => return .None }) }
     }
     .None
+}
+
+/// Entries came from beside a place that is missing.
+priv fn Browser.neighbours(mut b: Browser, id: u64, n: u64) -> bool {
+    if !b.checks.any(|c| c.id == id && c.why is .Deleted { .. }) { return false }
+    if n == 0 { return true }
+    if b.pop_check(id) is .Some(c) {
+        if c.why is .Deleted { start } { b.events.push(.Astray { at: c.at, start }) }
+        b.asks.push(.Drop(id))
+    }
+    true
+}
+/// None did. The folder is shown and says itself what is the matter.
+priv fn Browser.no_neighbours(mut b: Browser, id: u64) -> bool {
+    if !b.checks.any(|c| c.id == id && c.why is .Deleted { .. }) { return false }
+    if b.pop_check(id) is .Some(c) { b.go(c.at, .First) }
+    true
 }
 
 priv fn Browser.loaded(mut b: Browser, d: u64, loaded: strata.fs.Loaded, types: strata.fs.Types) {
@@ -1050,7 +1081,17 @@ priv fn Browser.checked(mut b: Browser, move c: Check, move why: Option<Failure>
                 },
             }
         },
-        .Trace { .. } => {},
+        .Saved { start } => {
+            let .Some(f) = move why else { b.go(at, .First); return }
+            if f.not_folder { b.events.push(.Astray { at, start }); return }
+            if at.remote { b.events.push(.Rejected { at, why: f }); return }
+            let up = at.parent()
+            if !f.missing || f.unplugged || up.is_none() { b.go(at, .First); return }
+            let id = b.number()
+            if move up is .Some(folder) { b.asks.push(.Load { id, at: folder, order: strata.fs.Order {}, peek: true, watch: 0 }) }
+            b.checks.push(Check { id, at, why: .Deleted { start } })
+        },
+        .Trace { .. } | .Deleted { .. } => {},
         .Fresh { depth } => { if b.at(depth) is .Some(l) && l == at { b.looked(depth, why, stamp) } },
         .Above { rest } => {
             if why.is_none() { b.restore([at]); return }

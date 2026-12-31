@@ -1,0 +1,235 @@
+namespace strata.fs.browser
+
+priv fn named(b: Browser) -> str { if b.place() is .Some(l) { say(l) } else { "" } }
+/// What would be written: the places, and which of them is shown.
+priv fn kept(s: Session) -> str {
+    let out = "${s.shown_place()}:"
+    for l in s.places() { out.push(" ${say(l)}") }
+    out
+}
+priv fn tally(tabs: [Browser], shown: u64) -> Tally {
+    let t = Tally.new()
+    for i in 0..tabs.len() { t.add(tabs[i], i == shown) }
+    t
+}
+priv fn tab_at(mut d: Disk, at: str) -> Browser {
+    let b = browser()
+    go(mut b, mut d, at)
+    b
+}
+/// Opens what was kept and does what is to be done with what is gone, as the program does. `home` is
+/// where new windows start.
+priv fn come_back(mut d: Disk, places: [str], shown: u64, asking: bool = false) -> (Vec<Browser>, u64) {
+    let tabs: Vec<Browser> = []
+    for at in places { let b = browser(); b.open_saved(loc(at)); tabs.push(b) }
+    let front = shown
+    let i: u64 = 0
+    while i < tabs.len() {
+        d.serve(mut tabs[i])
+        let gone = false
+        for e in tabs[i].take() {
+            if e is .Astray { start, .. } {
+                gone = true
+                match after_astray(start, tabs.len(), asking) {
+                    .Close => {
+                        let _ = tabs.try_remove(i)
+                        if i < front || front == tabs.len() && front > 0 { front -= 1 }
+                    },
+                    .Start => tabs[i].open_saved(loc("/start"), true),
+                    .Home => tabs[i].go_to(loc("/home")),
+                }
+                break
+            }
+        }
+        if !gone { i += 1 }
+    }
+    (tabs, front)
+}
+priv fn all_named(tabs: [Browser]) -> str {
+    let out = ""
+    for t in tabs { out.push("${path_of(t)};") }
+    out
+}
+
+test "tabs are kept in their order, with the one that is shown" {
+    let d = disk([("/a", ["f"]), ("/b", []), ("/g", [])])
+    let tabs: Vec<Browser> = [tab_at(mut d, "/a"), tab_at(mut d, "/b"), tab_at(mut d, "/g")]
+    let s = Session.new()
+    assert s.keep(tally(tabs, 0)) && kept(s) == "0: /a /b /g"
+    assert !s.keep(tally(tabs, 0))
+    // The second is shown, and the first dragged behind the last.
+    tabs.swap(0, 1)
+    tabs.swap(1, 2)
+    assert s.keep(tally(tabs, 0)) && kept(s) == "0: /b /g /a"
+    let _ = tabs.try_remove(0)
+    assert s.keep(tally(tabs, 0)) && kept(s) == "0: /g /a"
+    // Only which one is shown.
+    assert s.keep(tally(tabs, 1)) && kept(s) == "1: /g /a"
+    // One that is nowhere yet doesn't count, and with nothing at all the last ones stay.
+    tabs.insert(0, browser()) catch { std.NotFound { .. } => () }
+    assert !s.keep(tally(tabs, 2)) && !s.keep(tally([], 0)) && kept(s) == "1: /g /a"
+    s.forget()
+    assert s.keep(tally(tabs, 2))
+}
+
+test "tabs come back, and those whose folders are gone don't" {
+    let d = disk([("/r", ["a/", "b/", "file"]), ("/r/a", ["x"]), ("/r/b", []), ("/start", []), ("/home", [])])
+    let (tabs, shown) = come_back(mut d, ["/r/gone", "/r/a", "/r/file", "/r/b"], 3)
+    assert all_named(tabs) == "/r/a;/r/b;" && shown == 1
+    let s = Session.new()
+    assert s.keep(tally(tabs, shown)) && kept(s) == "1: /r/a /r/b"
+    // The only tab goes to where windows start.
+    let (one, _) = come_back(mut d, ["/r/gone"], 0)
+    assert all_named(one) == "/start;"
+    // Behind a dialog nothing is closed.
+    let (two, _) = come_back(mut d, ["/r/gone", "/r/a"], 0, true)
+    assert all_named(two) == "/start;/r/a;"
+    // That folder is gone as well.
+    d.remove("/start")
+    d.put("/", ["r/", "home/"])
+    let (last, _) = come_back(mut d, ["/r/gone"], 0)
+    assert all_named(last) == "/home;"
+}
+
+test "a folder that may only not be mounted isn't given up" {
+    // Its place is empty, or gone too: a disk may be put there. The folder says that it isn't there.
+    let d = disk([("/media", [])])
+    let b = browser()
+    b.open_saved(loc("/media/stick"))
+    d.serve(mut b)
+    assert path_of(b) == "/media/stick" && b.columns[0].state is .Failed(f) && f.missing
+    assert !heard(mut b).contains("astray")
+    let c = browser()
+    c.open_saved(loc("/nowhere/stick"))
+    d.serve(mut c)
+    assert path_of(c) == "/nowhere/stick" && !heard(mut c).contains("astray")
+    // Others are mounted beside it.
+    let e = browser()
+    e.open_saved(loc("/media/stick"))
+    let asked = false
+    for a in e.take_asks() { if a is .Check { id, .. } { e.answer(.Checked { id, why: .Some(Failure { missing: true, unplugged: true }), stamp: strata.fs.Stamp {} }, 0, types()); asked = true } }
+    assert asked && path_of(e) == "/media/stick"
+    // Nor is one that may not be read or doesn't answer.
+    d.denied.push("/secret")
+    let f = browser()
+    f.open_saved(loc("/secret"))
+    d.serve(mut f)
+    assert path_of(f) == "/secret" && !heard(mut f).contains("astray")
+}
+
+test "a server's folder has its name before it is there" {
+    let d = disk([("/a", []), ("sftp://host/share", ["f"])])
+    d.held = true
+    let tabs: Vec<Browser> = [tab_at(mut d, "/a"), browser()]
+    tabs[1].open_saved(loc("sftp://host/share"))
+    d.serve(mut tabs[1])
+    assert named(tabs[1]) == "sftp://host/share" && tabs[1].here().is_none()
+    let s = Session.new()
+    assert s.keep(tally(tabs, 1)) && kept(s) == "1: /a sftp://host/share"
+    let waiting = std.mem.take(mut d.waiting)
+    d.held = false
+    for a in move waiting { if !(a is .Load { .. }) { d.reply(mut tabs[1], a) } }
+    d.serve(mut tabs[1])
+    assert path_of(tabs[1]) == "sftp://host/share" && named(tabs[1]) == "sftp://host/share"
+    assert !s.keep(tally(tabs, 1))
+    // It is there, so there is nothing to wait for.
+    assert !tabs[1].strand()
+}
+
+test "a server that can't be reached, and a password that isn't given" {
+    let d = disk([("/a", []), ("/start", [])])
+    d.unmounted.push("sftp://host/share")
+    let b = browser()
+    b.open_saved(loc("sftp://host/share"))
+    d.serve(mut b)
+    assert heard(mut b) == "rejected:sftp://host/share" && b.columns.is_empty()
+    // Someone is asked for the password meanwhile.
+    assert named(b) == "sftp://host/share"
+    assert b.strand() && named(b) == "" && !b.strand()
+    // It is connected: once more, and there it is.
+    let c = browser()
+    c.open_saved(loc("sftp://host/share"))
+    d.serve(mut c)
+    let _ = c.take()
+    d.unmounted.clear()
+    d.put("sftp://host/share", ["f"])
+    c.open_saved(loc("sftp://host/share"))
+    assert named(c) == "sftp://host/share"
+    d.serve(mut c)
+    assert path_of(c) == "sftp://host/share" && !c.strand()
+    // One that is gone from its server is an error to be read, not a tab that closes by itself.
+    let e = browser()
+    e.open_saved(loc("sftp://host/other"))
+    d.serve(mut e)
+    assert heard(mut e) == "rejected:sftp://host/other"
+}
+
+test "going elsewhere forgets where a tab was to go" {
+    let d = disk([("/a", [])])
+    d.held = true
+    let b = browser()
+    b.open_saved(loc("sftp://host/share"))
+    d.serve(mut b)
+    b.go_to(loc("sftp://other/place"))
+    assert named(b) == "" && !b.strand()
+    d.serve(mut b)
+    d.release(mut b)
+    assert b.columns.is_empty()
+}
+
+/// A folder and one in it, with the keyboard in that.
+priv fn two_open(mut d: Disk) -> Browser {
+    let b = browser()
+    go(mut b, mut d, "/p")
+    down(mut b, mut d, 0, "/p/a")
+    b
+}
+priv fn branches() -> Disk { disk([("/p", ["a/", "b/", "c/"]), ("/p/a", []), ("/p/b", []), ("/p/c", []), ("/r", [])]) }
+
+test "the title stays while a folder is pressed and until it is there" {
+    for how in ["there", "refused", "elsewhere", "let go"] {
+        let d = branches()
+        let b = two_open(mut d)
+        assert named(b) == "/p/a"
+        b.hold_place()
+        b.focus(0)
+        assert named(b) == "/p/a"
+        if how == "let go" { b.let_place(); assert "$how ${named(b)}" == "$how /p"; continue }
+        d.held = true
+        if how == "refused" { d.denied.push("/p/b") }
+        b.descend(0, loc("/p/b"), .First)
+        b.let_place()
+        d.serve(mut b)
+        assert "$how ${named(b)}" == "$how /p/a"
+        if how == "elsewhere" { b.go(loc("/r"), .First); assert named(b) == "/r" }
+        d.release(mut b)
+        let end = match how { "there" => "/p/b", "refused" => "/p", _ => "/r" }
+        assert "$how ${named(b)}" == "$how $end"
+    }
+}
+
+test "another press while a folder is looked up keeps the title, too" {
+    let d = branches()
+    let b = two_open(mut d)
+    d.held = true
+    b.hold_place()
+    b.focus(0)
+    b.descend(0, loc("/p/b"), .First)
+    b.let_place()
+    d.serve(mut b)
+    b.hold_place()
+    d.release(mut b)
+    // The first one is there, but the hand is on another row already.
+    assert path_of(b) == "/p /p/b" && named(b) == "/p/a"
+    b.focus(0)
+    b.descend(0, loc("/p/c"), .First)
+    b.let_place()
+    assert named(b) == "/p/a"
+    d.serve(mut b)
+    assert named(b) == "/p/c"
+    // What was held then has no meaning for the next one that is opened with the keys.
+    b.focus(0)
+    d.held = true
+    b.descend(0, loc("/p/a"), .First)
+    assert named(b) == "/p"
+}
