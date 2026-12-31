@@ -1,3 +1,155 @@
 # Strata in Blood
 
-A port of [Strata](https://github.com/lgse/strata), being written. See `docs/PARITY.md`.
+A port of [Strata](https://github.com/lgse/strata), the keyboard-first file
+manager for Omarchy and other Linux desktops, from Rust to
+[Blood](https://github.com/anomalyco/blood).
+
+It uses no toolkit. It speaks the Wayland and X11 protocols itself, draws in
+software or, where that would be too slow, with OpenGL ES 2, and paints only
+what changed. The only library it links is glibc. Others are loaded when
+something needs them: FreeType and HarfBuzz for other alphabets, GIO for
+servers, the driver for the GPU.
+
+It reads and writes the same settings, folder views, tabs, pins, themes and
+custom actions as the original, so either can take over from the other.
+
+This first build is the file manager itself, with previews of images and text.
+What it leaves out is [below](#what-is-missing).
+
+## Compared with the original
+
+|                                     | Original 1.5.1 | This port |
+|-------------------------------------|---------------:|----------:|
+| Program                             |       107.9 MB |    7.1 MB |
+| Start until the window appears      |         635 ms |    110 ms |
+| Memory (PSS), home folder           |          78 MB |     13 MB |
+| Memory (PSS), 100,000 files         |     156-178 MB |  29-30 MB |
+| CPU time to open those              |     600-730 ms | 100-130 ms |
+| CPU time, 150 rows down             | 1,620-1,820 ms |    200 ms |
+| CPU time, 40 pages down             |     650-680 ms | 110-120 ms |
+| CPU time, 3 s of scrolling          | 1,250-1,470 ms | 180-200 ms |
+| CPU when left open                  |              0 |         0 |
+
+Both ran on the same x86-64 virtual machine under Sway without a screen, two to
+four times each, while the machine was busy with other work, which slows both.
+There was no GPU: the original drew with Mesa's software renderer, the port with
+its own. On a machine with a GPU the original spends less CPU on drawing; that
+was not measured, and neither was what either takes of a GPU. `tools/compare`
+repeats all of this. The original also does more: see below.
+
+## Install
+
+On Omarchy, or any Arch Linux, x86-64:
+
+    curl -LO https://github.com/alistairreay/strata-blood/releases/latest/download/strata-blood-x86_64.pkg.tar.zst
+    sudo pacman -U strata-blood-x86_64.pkg.tar.zst
+
+On aarch64 the same with `strata-blood-aarch64.pkg.tar.zst`, and on 32-bit ARM,
+ARMv7 with NEON, such as the third iPad, with `strata-blood-armv7h.pkg.tar.zst`.
+The checksums are in `SHA256SUMS` beside them. To compile it yourself:
+
+    git clone https://github.com/alistairreay/strata-blood
+    cd strata-blood/pkgbuild
+    makepkg -si
+
+This fetches the Blood compiler (140 MB) for the build only and runs the tests.
+The compiler keeps a cache in `~/.cache/blood`, which you can delete.
+
+The program is called `strata`, like the original's, and `strata-blood` takes
+the place of the packages `strata` and `strata-bin`: pacman asks before it
+removes one of those. Your settings stay. To remove it again,
+`sudo pacman -R strata-blood`.
+
+Phones, network shares and drives need `gvfs` and `udisks2`, as with the
+original; pacman lists what else is optional.
+
+`.github/workflows/package.yml` builds the packages for all three architectures
+on GitHub when a version is tagged or when it is started by hand, and adds them
+to the [release](https://github.com/alistairreay/strata-blood/releases).
+
+### 32-bit ARM
+
+The package for ARMv7 is built on an x86-64 machine, with the
+[ARMv7 port of Blood](https://github.com/alistairreay/blood/releases/tag/v0.0.28-linux-armv7-neon):
+
+    pkgbuild/armv7
+
+`pkgbuild/armv7` lists what that needs. It leaves
+`dist/strata-blood-armv7h.pkg.tar.zst`. The program is built for speed and for
+the Cortex-A9 with NEON. It is tested under emulation; nobody has run it on a
+device yet.
+
+## Drawing
+
+The software draws unless it would take too long for a window of that size,
+which the first picture tells; then the GPU does. To choose:
+
+    STRATA_RENDERER=gpu strata
+    STRATA_RENDERER=software strata
+
+The GPU needs a compositor with version 4 of `linux-dmabuf`, such as Hyprland,
+Sway or GNOME, and a driver with GBM. If something is missing, or fails later,
+the software goes on. On X11 the software always draws.
+
+To see how evenly a machine scrolls, start it like this, scroll through a large
+folder and close the window:
+
+    STRATA_FRAMES=1 strata /usr/bin
+
+It then says how many pictures were shown, how many the screen had to wait for,
+what each cost, and what drew them.
+
+## What is missing
+
+Left for a later build:
+
+- plugins in Luau
+- previews of PDF, office documents, sheets, 3D models, audio, video, camera RAW
+  and archives; Markdown and HTML are shown as text
+- being the file chooser of other programs
+
+[docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and
+says what works here, what works in part, and what was never tried on real
+hardware.
+
+## Build by hand
+
+Needs Blood 0.0.28, Clang and lld:
+
+    tools/build
+
+That leaves `out/strata`, one file with its fonts and icons in it. To install
+the rest, see `package()` in `pkgbuild/PKGBUILD`.
+
+## Tests
+
+    blood test
+
+No display needed. File operations are tested on real files in folders of their
+own, with every step made to fail once. Some tests skip themselves where the
+system doesn't let them run: overlay file systems and small disks need root.
+
+    tools/test-as-user src/ops     # as an ordinary user, when you are root
+    tools/test-armv7 src/ops       # for ARMv7, under qemu
+    tools/pair SCRIPT              # the same steps here and in the original, pictures side by side
+    tools/monkey out/strata 1 120  # random keys and clicks in a cage
+    tools/compare out/strata       # what it costs
+
+## Layout
+
+    src/fs                      folders, sorting, searching, history, mounts, the trash's contents
+    src/ops                     copying, moving, deleting, undo, archives
+    src/remote, src/bus         servers, phones and drives, through GVfs and UDisks; D-Bus
+    src/desktop                 settings, keys, themes, programs, custom actions, updates
+    src/words                   20 languages
+    src/preview                 what is read of files, in a sandbox of its own
+    src/ui                      windows, drawing, text, controls
+    src/view                    what the file manager looks like and does
+    src/launch, src/run.blood   the command line, one process for all windows, the loop
+    docs                        parity with the original, and how the parts fit together
+    pkgbuild                    the Arch packages
+
+## License
+
+MIT, like the original, whose design, texts and icons it uses.
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) lists what else is in it.
