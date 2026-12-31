@@ -1,0 +1,112 @@
+/// The user's own actions: their rows in the menus, asking before one runs, and running it.
+namespace strata.view.act
+
+/// What is handed to an action, and those that fit it in the order of their rows.
+struct Fitting {
+    actions: Vec<strata.desktop.actions.Action> = [],
+    paths: Vec<Vec<u8>> = [],
+    /// The folder that is shown.
+    parent: Vec<u8> = [],
+    /// The files are none: it is about the folder itself.
+    background: bool = false,
+}
+
+/// Actions are for what has a path. `.None` when something hasn't.
+priv fn given(s: Scene) -> Option<(Vec<strata.desktop.actions.Input>, Fitting)> {
+    let parent = s.at.path()?.to_vec()
+    let inputs: Vec<strata.desktop.actions.Input> = []
+    let f = Fitting { parent, background: s.items.is_empty() }
+    if s.items.is_empty() {
+        inputs.push(strata.desktop.actions.Input { name: s.at.name()?.clone(), folder: true })
+        f.paths.push(f.parent.clone())
+    }
+    for i in s.items {
+        inputs.push(strata.desktop.actions.Input { name: i.at.name()?.clone(), folder: i.is_folder() })
+        f.paths.push(i.path()?)
+    }
+    .Some((inputs, f))
+}
+
+/// The rows of those that fit, and what they stand for.
+fn custom_rows(c: strata.desktop.actions.Catalog, types: strata.fs.Types, s: Scene) -> (Vec<strata.ui.MenuItem>, Fitting) needs { strata.sys.Sys } {
+    let out: Vec<strata.ui.MenuItem> = []
+    if c.actions.is_empty() || s.away { return (out, Fitting {}) }
+    let .Some((inputs, f)) = given(s) else { return (out, Fitting {}) }
+    let n: u64 = 0
+    for g in c.menu(inputs, types) {
+        let rows: Vec<strata.ui.MenuItem> = []
+        for a in g.actions {
+            let one = c.actions[a].clone()
+            rows.push(strata.ui.item("custom:${f.actions.len()}", one.what.name, icon: icon_of(one.what), enabled: one.lacks.is_empty()))
+            f.actions.push(one)
+        }
+        if g.label.is_empty() { out.append_move(rows) } else { out.push(strata.ui.item("custom-menu:$n", g.label, icon: "play", sub: move rows)); n += 1 }
+    }
+    (out, f)
+}
+
+/// The icons that an action can have.
+const ACTION_ICONS: [str; 24] = ["play", "terminal", "image", "file-code", "code-xml", "file-archive", "file-text", "copy", "scissors", "pencil", "refresh", "download",
+    "scale", "bug", "key", "lock", "printer", "search", "folder", "check", "triangle-alert", "globe", "plus", "monitor"]
+fn icon_of(d: strata.desktop.actions.Definition) -> str {
+    let .Some(name) = d.icon else { return "play" }
+    for i in ACTION_ICONS { if i == name { return name.clone() } }
+    "play"
+}
+
+/// Runs one of them, if it still is what the row said.
+fn run_custom(mut app: strata.view.App, tab: u64, f: Fitting, n: u64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if n >= f.actions.len() { return false }
+    let r = strata.desktop.actions.Request { action: f.actions[n].clone(), inputs: f.paths.clone(), parent: f.parent.clone(), background: f.background }
+    let id = app.act.actions.ask(.Check(r))
+    app.act.checking.push((id, tab))
+    true
+}
+
+/// What the actions answered. Whatever wasn't asked for here waits in `State.told`.
+fn hear_actions(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let was = app.act.actions.version
+    let (answers, jobs) = app.act.actions.take(ui.now)
+    let changed = jobs || !answers.is_empty()
+    for (id, a) in move answers {
+        let mine: Option<u64> = .None
+        for c in app.act.checking { if c.0 == id { mine = .Some(c.1) } }
+        let .Some(tab) = mine else { if !(a is .Read) { app.act.told.push((id, a)) }; continue }
+        app.act.checking.retain { c => c.0 != id }
+        let tab = tab_there(mut ui, mut app, tab)
+        match move a {
+            .Ready(r) => if r.action.what.confirm { ask_custom(mut app, tab, r) } else { begin_custom(mut ui, mut app, tab, r) },
+            .Trouble(why) => trouble(mut app, tab, strata.words.t("Unable to run action"), why),
+            _ => {},
+        }
+    }
+    if app.act.actions.version != was { refill_menus(mut ui, mut app) }
+    changed
+}
+
+priv fn ask_custom(mut app: strata.view.App, tab: u64, move r: strata.desktop.actions.Request) needs { strata.sys.Sys } {
+    let d = r.action.what
+    let text: Vec<str> = [strata.words.t2("This runs “%{value1}” on %{value2}.", "value1", d.name, "value2", strata.words.count("selected_items", r.inputs.len()))]
+    if d.description is .Some(more) { text.push(more.clone()) }
+    let n = app.ask.ask(tab, .Say(strata.view.ask.Say {
+        title: strata.words.t("Run this action?"), summary: d.name.clone(), icon: icon_of(d), danger: true, text,
+        buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Run") }], focus: 1,
+    }))
+    app.act.asked.push((n, .Custom { tab, what: r }))
+}
+fn begin_custom(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, r: strata.desktop.actions.Request) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = app.act.actions.run(r.clone(), ui.now) catch { strata.desktop.Refused { why } => { trouble(mut app, tab, strata.words.t("Unable to run action"), why); return } }
+    app.win.act.panel.began(id, r.action.what.panel)
+}
+
+/// Runs the action at a place of the list in Settings on what is selected, if it is for that.
+fn run_listed(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let _ = app.act.actions.ask(.Read)
+    if n >= app.act.actions.catalog.actions.len() { app.todo.push(.Say { text: strata.words.t1("No action %{digit}", "digit", "${n + 1}") }); return true }
+    let one: Option<(u64, Fitting)> = .None
+    if scene_here(app) is .Some(s) { if !s.items.is_empty() { if given(s) is .Some((inputs, f)) {
+        if app.act.actions.catalog.listed(n, inputs, app.files.types) is .Some(a) { f.actions = [app.act.actions.catalog.actions[a].clone()]; one = .Some((s.tab, f)) }
+    } } }
+    let .Some((tab, f)) = one else { app.todo.push(.Say { text: strata.words.t("No matching actions") }); return true }
+    run_custom(mut app, tab, f, 0)
+}

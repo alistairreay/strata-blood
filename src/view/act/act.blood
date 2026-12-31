@@ -12,10 +12,11 @@ enum About {
     Place { tab: u64, purpose: Purpose },
     /// Where they go is known once `to` has something.
     Restore { tab: u64, items: Vec<Item>, to: Vec<strata.ops.Restoring> },
+    Custom { tab: u64, what: strata.desktop.actions.Request },
 }
 
 priv fn About.tab(a: About) -> u64 {
-    match a { .Run { tab, .. } | .Conflict { tab, .. } | .Remove { tab, .. } | .Failed { tab, .. } | .Empty { tab } | .Place { tab, .. } | .Restore { tab, .. } => tab }
+    match a { .Run { tab, .. } | .Conflict { tab, .. } | .Remove { tab, .. } | .Failed { tab, .. } | .Empty { tab } | .Place { tab, .. } | .Restore { tab, .. } | .Custom { tab, .. } => tab }
 }
 /// Turns to the window of a tab. Answers whose dialogs tell what is to be said: the tab, or 0, for
 /// whoever is there, when it is gone.
@@ -30,6 +31,7 @@ pub struct Here {
     menu: Option<Opened> = .None,
     pasting: Option<Pasting> = .None,
     dock: Dock = Dock {},
+    panel: Panel = Panel {},
 }
 
 pub struct State {
@@ -45,21 +47,33 @@ pub struct State {
     desk: Desk,
     /// The number of the last card in any window.
     cards: u64 = 0,
+    /// The errand that looks up programs for the dialog that offers them.
+    choosing: u64 = 0,
     history: History = History {},
     awaited: Option<Awaited> = .None,
     /// Something new whose name is to be typed: for the files to take.
     pub to_name: Option<ToName> = .None,
     renaming: Option<Renaming> = .None,
     sending: Vec<Sending> = [],
-    /// The paths of the templates as they were when a menu was opened last.
-    templates: Vec<Vec<u8>> = [],
+    /// The user's own actions, their jobs, and the document templates. Whoever else asks it something
+    /// finds the answer with `answer_of`.
+    pub actions: strata.desktop.actions.Actions,
+    told: Vec<(u64, strata.desktop.actions.Answer)> = [],
+    /// Actions that are looked at before they run, and for which tab.
+    checking: Vec<(u64, u64)> = [],
     /// Items that were moved away, until the clipboard is told.
     gone: Vec<strata.fs.Location> = [],
 }
 
-pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new(), desk: Desk.new(strata.ops.Bins.here()) } }
-pub fn State.close(move s: State) needs { strata.sys.Sys } {
-    let State { servers, crew, desk, .. } = move s
+pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new(), desk: Desk.new(strata.ops.Bins.here()), actions: strata.desktop.actions.Actions.here() } }
+/// The answer to something that was asked of `actions`, once.
+pub fn State.answer_of(mut s: State, id: u64) -> Option<strata.desktop.actions.Answer> {
+    for i in 0..s.told.len() { if s.told[i].0 == id { return .Some((s.told.try_remove(i) ?? return .None).1) } }
+    .None
+}
+pub fn State.close(move s: State) needs { strata.sys.Sys, std.sys.Threads } {
+    let State { servers, crew, desk, actions, .. } = move s
+    actions.close()
     desk.close()
     servers.close()
     crew.close()
@@ -97,6 +111,17 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
         .Undo | .Redo => !ui.is_typing() && step(mut app, c == .Redo, ui.now),
         .Duplicate => { let .Some(s) = scene_here(app) else { return false }; if s.away { return false }; duplicate(mut ui, mut app, s) },
         .Terminal => { let .Some(at) = terminal_place(app) else { return false }; open_terminal_at(mut app, app.win.tabs[app.win.at].number, at); true },
+        .OpenWith => { let .Some(s) = scene_here(app) else { return false }; if s.away { return false }; open_with(mut app, s.tab, places_of(s.about())) },
+        .CustomAction1 => run_listed(mut ui, mut app, 0),
+        .CustomAction2 => run_listed(mut ui, mut app, 1),
+        .CustomAction3 => run_listed(mut ui, mut app, 2),
+        .CustomAction4 => run_listed(mut ui, mut app, 3),
+        .CustomAction5 => run_listed(mut ui, mut app, 4),
+        .CustomAction6 => run_listed(mut ui, mut app, 5),
+        .CustomAction7 => run_listed(mut ui, mut app, 6),
+        .CustomAction8 => run_listed(mut ui, mut app, 7),
+        .CustomAction9 => run_listed(mut ui, mut app, 8),
+        .CustomAction10 => run_listed(mut ui, mut app, 9),
         .ActionsTerminal => { let .Some(s) = scene_here(app) else { return false }; open_terminal_at(mut app, s.tab, s.at); true },
         _ => false,
     }
@@ -126,11 +151,11 @@ fn open_terminal_at(mut app: strata.view.App, tab: u64, at: strata.fs.Location) 
 }
 
 /// Asks before a file is run that may be anything.
-fn ask_to_run(mut app: strata.view.App, tab: u64, i: Item) needs { strata.sys.Sys } {
-    let .Some(path) = i.path() else { return }
+fn ask_to_run(mut app: strata.view.App, tab: u64, move path: Vec<u8>) needs { strata.sys.Sys } {
+    let name = strata.fs.Location.local(path).display_name()
     let n = app.ask.ask(tab, .Say(strata.view.ask.Say {
-        title: strata.words.t("Run this program?"), summary: i.name.clone(), icon: "terminal", danger: true,
-        text: [strata.words.t1("“%{name}” is an executable file. Only run programs you trust.", "name", i.name)],
+        title: strata.words.t("Run this program?"), summary: name, icon: "terminal", danger: true,
+        text: [strata.words.t1("“%{name}” is an executable file. Only run programs you trust.", "name", name)],
         buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Run"), icon: "play" }], focus: 1,
     }))
     app.act.asked.push((n, .Run { tab, path }))
@@ -142,11 +167,12 @@ pub fn fds(app: strata.view.App) -> Vec<i32> {
     let out = app.act.servers.files.fds()
     out.push(app.act.crew.ready)
     out.push(app.act.desk.ready)
+    out.push(app.act.actions.fd)
     out
 }
 /// Whether an operation runs that was started in a tab, or, with 0, in any.
 pub fn is_busy(app: strata.view.App, tab: u64) -> bool { app.act.desk.is_busy(tab) }
-pub fn due(app: strata.view.App) -> i64 { std.num.min(if app.act.awaited is .Some(a) { a.until } else { std.i64.MAX }, std.num.min(app.act.servers.files.due(), app.act.desk.due())) }
+pub fn due(app: strata.view.App) -> i64 { std.num.min(if app.act.awaited is .Some(a) { a.until } else { std.i64.MAX }, std.num.min(std.num.min(app.act.servers.files.due(), app.act.actions.due()), app.act.desk.due())) }
 pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.ops.Calls, std.sys.Threads } {
     let here = app.win.number
     let changed = hear_servers(mut ui, mut app, now)
@@ -158,11 +184,15 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
             .Nothing => {},
             .Started(pid) => app.act.started.push(pid),
             .Reached(found) => send_now(mut ui, mut app, id, found),
-            .Templates(all) => have_templates(mut ui, mut app, all),
+            .Programs(found) => have_programs(mut ui, mut app, id, tab, found),
+            .Ask(offer) => ask_program(mut app, tab, offer, true),
+            .Go(at) => if tab_at(app, tab) is .Some(t) { app.win.tabs[t].b.go_to(at) },
+            .Runs(path) => ask_to_run(mut app, tab, path),
             .Trouble(title, why) => trouble(mut app, tab, title, why),
         }
     }
     strata.sys.child.reap(mut app.act.started)
+    if hear_actions(mut ui, mut app) { changed = true }
     let at: u64 = 0
     while at < app.act.asked.len() {
         let .Some(a) = app.ask.answer(app.act.asked[at].0) else { at += 1; continue }
@@ -183,6 +213,7 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
 priv fn answered(mut ui: strata.ui.Ui, mut app: strata.view.App, move about: About, move a: strata.view.ask.Answer) needs { strata.ui.Kit, std.sys.Threads } {
     match move about {
         .Run { tab, path } => if a is .Button(1, _) { let _ = app.act.crew.send(tab, .Program { path, preferred: preferred_terminal(app.saved.now) }) },
+        .Custom { tab, what } => if a is .Button(1, _) { begin_custom(mut ui, mut app, tab, what) },
         .Conflict { job, .. } => answer_conflict(mut app, job, a, ui.now),
         .Remove { tab, items, for_good } => if a is .Yes { begin_removing(mut app, tab, items, for_good, ui.now) },
         .Failed { tab, again, show } => after_failure(mut app, tab, again, show, a),

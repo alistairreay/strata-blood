@@ -1,0 +1,100 @@
+namespace strata.view.act
+
+priv fn one(name: str, move d: strata.desktop.actions.Definition) -> strata.desktop.actions.Action {
+    d.name = name.clone()
+    strata.desktop.actions.Action { what: d, folder: b"/a".to_vec() }
+}
+priv fn plain(top: bool = true, move submenu: Option<str> = .None) -> strata.desktop.actions.Definition { strata.desktop.actions.Definition { id: "x", name: "", top, submenu } }
+
+test "the rows of the user's actions" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let c = strata.desktop.actions.Catalog { actions: [
+            one("Shrink", strata.desktop.actions.Definition { icon: .Some("image"), ..plain() }),
+            one("Send", strata.desktop.actions.Definition { icon: .Some("no such icon"), ..plain(false, .Some("Web")) }),
+            one("Only two", strata.desktop.actions.Definition { min_items: 2, ..plain() }),
+            one("Folders", strata.desktop.actions.Definition { kinds: [.Folder], ..plain(false) }),
+        ] }
+        c.actions[0].lacks = "python3 is missing"
+        let here = strata.fs.Location.local("/tmp/menus")
+        let s = Scene { tab: 1, depth: 0, at: here, items: [item("a.png")] }
+        let (rows, f) = custom_rows(c, strata.fs.Types.none(), s)
+        assert labels(rows) == "Shrink|Web" && !rows[0].enabled && rows[0].icon == "image" && rows[0].action == "custom:0"
+        assert labels(rows[1].sub) == "Send" && rows[1].sub[0].icon == "play" && rows[1].sub[0].action == "custom:1"
+        assert f.actions[1].what.name == "Send" && f.paths == [b"/tmp/menus/a.png".to_vec()] && f.parent == b"/tmp/menus".to_vec() && !f.background
+        // Of the folder itself.
+        s.items = []
+        let (ground, g) = custom_rows(c, strata.fs.Types.none(), s)
+        assert g.background && g.paths == [b"/tmp/menus".to_vec()]
+        assert labels(ground[ground.len() - 1].sub) == "Folders" || labels(ground[ground.len() - 2].sub) == "Folders"
+        // What has no path can't be given to one.
+        s.at = strata.fs.Location.uri("sftp://host/a")
+        let (none, _) = custom_rows(c, strata.fs.Types.none(), s)
+        assert none.is_empty()
+    }
+}
+
+/// Waits until the actions have answered, or a job is over.
+priv fn wait(mut a: strata.desktop.actions.Actions, job: bool) -> Option<strata.desktop.actions.Answer> needs { strata.sys.Sys, std.sys.Threads } {
+    let end = strata.sys.now_ms() + 20_000
+    while strata.sys.now_ms() < end {
+        let _ = strata.sys.wait(a.fd, 50, strata.sys.POLLIN)
+        let (all, _) = a.take(strata.sys.now_ms())
+        for x in move all { return .Some(x.1) }
+        if job && !a.jobs.is_busy() { return .None }
+    }
+    .None
+}
+
+test "an action runs, and the button and the list say how it went" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["actions", "actions/list", "run", "templates", "Pictures"] { b.folder(f) }
+        b.write("actions/list/action.toml", "schema_version = 1\nid = \"list\"\nname = \"Shrink\"\nmenu = \"top\"\n[when]\nkinds = [\"file\"]\n[run]\nruntime = \"command\"\nprogram = \"/bin/ls\"\nargs = [\"{paths}\"]\n")
+        b.write("Pictures/a.png", "x")
+        let a = strata.desktop.actions.Actions.new(b.at("actions"), b.at("run"), b.at("templates"))
+        let _ = a.ask(.Read)
+        let _ = wait(mut a, false)
+        assert a.catalog.broken.is_empty()
+        let home = strata.fs.Location.local(b.at(""))
+        let at = strata.fs.Location.local(b.at("Pictures"))
+        let (rows, f) = custom_rows(a.catalog, strata.fs.Types.none(), Scene { tab: 1, depth: 0, at, items: [Item { at: strata.fs.Location.local(b.at("Pictures/a.png")), name: "a.png", entry: strata.fs.Entry { at: 0, len: 0, kind: .File } }] })
+        assert labels(rows) == "Shrink" && rows[0].enabled
+        let _ = a.ask(.Check(strata.desktop.actions.Request { action: f.actions[0].clone(), inputs: f.paths.clone(), parent: f.parent.clone() }))
+        let id: u64 = 0
+        if wait(mut a, false) is .Some(.Ready(r)) {
+            assert jobs_label(a.jobs) == ""
+            id = a.run(r.clone(), strata.sys.now_ms()) catch { strata.desktop.Refused { .. } => 0 }
+        }
+        assert jobs_label(a.jobs) == "1 job running"
+        let _ = wait(mut a, true)
+        assert jobs_label(a.jobs) == "1 job finished"
+        let j = a.jobs.list[0].clone()
+        assert j.id == id && j.status == .Done && job_details(j) == std.text.from_utf8_lossy(b.at("Pictures/a.png"))
+
+        j.what.parent = b"/home/me/Pictures".to_vec()
+        home = strata.fs.Location.local("/home/me")
+        j.began = 1000
+        j.over = 0
+        j.status = .Running
+        assert status_text(j, 4500) == "Running for 3s" && job_meta(j, home) == "~/Pictures"
+        j.part = .Some((2, .Some(5)))
+        j.said = "half"
+        assert job_meta(j, home) == "half · 2/5 · ~/Pictures"
+        j.status = .Failed
+        j.over = 3000
+        j.trouble = "Process exited with status 1"
+        assert status_text(j, 90000) == "Failed after 2s" && job_details(j).starts_with("Process exited with status 1\n/")
+        a.jobs.list.push(j.clone())
+        assert jobs_label(a.jobs) == "2 jobs finished · failures"
+        let p = Panel {}
+        p.began(id, .OnError)
+        p.look(a.jobs)
+        assert p.opens && p.first == id && p.quiet.is_empty()
+        a.close()
+    } }
+}
+
+test "what a terminal would do isn't shown" {
+    assert without_codes("a\u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}b\r\n") == "aredb\n"
+}

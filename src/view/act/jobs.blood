@@ -1,0 +1,270 @@
+/// The jobs of the user's actions: a button in the footer that says how many there are, and above it
+/// the list of them with what they wrote.
+namespace strata.view.act
+
+/// What one window shows of them.
+struct Panel {
+    /// The list is to open as soon as its button is there.
+    opens: bool = false,
+    /// The job that was begun here last is the first in the list.
+    first: u64 = 0,
+    /// Jobs that open it only if they go wrong.
+    quiet: Vec<u64> = [],
+    /// Those whose output is shown.
+    wide: Vec<u64> = [],
+}
+
+/// A job was begun in this window.
+fn Panel.began(mut p: Panel, id: u64, how: strata.desktop.actions.Panel) {
+    p.first = id
+    match how { .Always => p.opens = true, .OnError => p.quiet.push(id), .Never => {} }
+}
+/// Looks whether one has gone wrong that should be seen then.
+fn Panel.look(mut p: Panel, jobs: strata.desktop.actions.Jobs) {
+    let bad: u64 = 0
+    for j in jobs.list { if j.status == .Failed && p.quiet.contains(j.id) { bad = j.id } }
+    p.quiet.retain { id => jobs.list.any(|j| j.id == id && !j.status.is_over()) }
+    if bad != 0 { p.first = bad; p.opens = true }
+}
+
+/// "1 job running · 2 queued"
+fn jobs_label(l: strata.desktop.actions.Jobs) -> str needs { strata.sys.Sys } {
+    let (running, waiting) = (l.running(), l.count(.Waiting))
+    let parts: Vec<str> = []
+    if running > 0 { parts.push(strata.words.count("jobs_running", running)) }
+    if waiting > 0 { parts.push(strata.words.t1("%{count} queued", "count", "$waiting")) }
+    if !parts.is_empty() { return std.text.join(parts, " · ") }
+    if l.list.is_empty() { return "" }
+    let done = strata.words.count("jobs_finished", l.list.len())
+    if l.count(.Failed) > 0 { strata.words.t1("%{jobs} · failures", "jobs", done) } else { done }
+}
+
+fn status_text(j: strata.desktop.actions.Job, now: i64) -> str needs { strata.sys.Sys } {
+    let took = if j.began == 0 { 0 } else { std.num.max((if j.over != 0 { j.over } else { now }) - j.began, 0) }
+    let time = strata.words.duration((took / 1000).to_u64())
+    match j.status {
+        .Waiting => strata.words.t("Queued"),
+        .Running => strata.words.t1("Running for %{elapsed}", "elapsed", time),
+        .Stopping => strata.words.t("Cancelling…"),
+        .Done => strata.words.t1("Done in %{elapsed}", "elapsed", time),
+        .Failed => strata.words.t1("Failed after %{elapsed}", "elapsed", time),
+        .Stopped => strata.words.t1("Cancelled after %{elapsed}", "elapsed", time),
+    }
+}
+/// What the script says, how many files, and where.
+fn job_meta(j: strata.desktop.actions.Job, home: strata.fs.Location) -> str needs { strata.sys.Sys } {
+    let parts: Vec<str> = []
+    if !j.said.is_empty() { parts.push(j.said.clone()) }
+    if j.count() is .Some((done, all)) {
+        parts.push("${strata.words.integer(done)}/${strata.words.integer(all)}")
+        if j.bad > 0 && j.what.action.what.per_item { parts.push(strata.words.t1("%{count} failed", "count", "${j.bad}")) }
+    }
+    let at = strata.fs.Location.local(j.what.parent)
+    parts.push(if at == home { strata.words.t("Home") } else { compact(at, home) })
+    std.text.join(parts, " · ")
+}
+/// What it wrote, and why it went wrong if it didn't say so itself.
+fn job_details(j: strata.desktop.actions.Job) -> str needs { strata.sys.Sys } {
+    let log = without_codes(std.text.trim_end(j.output()))
+    if !j.trouble.is_empty() && j.status != .Done && !log.contains(j.trouble) { log = std.text.trim_end("${j.trouble}\n$log").clone() }
+    if log.is_empty() { strata.words.t("No output yet.") } else { log }
+}
+/// Without what tells a terminal about colours and the like.
+fn without_codes(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c != 0x1b { if c >= 32 && c != 127 || c == 10 || c == 9 { out.push(c) }; continue }
+        if i >= b.len() { break }
+        let kind = b[i]
+        i += 1
+        if kind == '[' { while i < b.len() && !(b[i] >= 0x40 && b[i] <= 0x7e) { i += 1 }; i += 1 }
+        else if kind == ']' { while i < b.len() && b[i] != 7 && b[i] != 0x1b { i += 1 }; i += if i < b.len() && b[i] == 0x1b { 2 } else { 1 } }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- how it looks
+
+priv const LIST_WIDE: f64 = 500.0
+priv const LIST_HIGH: f64 = 420.0
+priv const OUTPUT_HIGH: f64 = 160.0
+/// More aren't shown.
+priv const ROWS: u64 = 12
+priv const BEZEL: f64 = 28.0
+
+/// The button, cut off the right end of the footer, and the list when it is open. Nothing while
+/// there are no jobs.
+pub fn jobs_button(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    app.win.act.panel.look(app.act.actions.jobs)
+    let id = strata.ui.id("jobs")
+    let list = id.with("list")
+    let label = jobs_label(app.act.actions.jobs)
+    if label.is_empty() { ui.close(list); return }
+    let st = ui.look.small.in_color(ui.look.text_base)
+    let r = b.cut_right(ui.text_width(label, st).ceil() + 2.0 * ui.look.sm + 2.0, ui.look.lg)
+    r = r.center(r.w, std.num.min(ui.look.control, 22.0))
+    if std.mem.replace(mut app.win.act.panel.opens, false) { ui.open(list, r) }
+    let t = ui.press(id, r)
+    let (open, accent, round) = (ui.is_open(list), ui.look.text_accent, ui.look.round(4.0))
+    if open || t.hovered { ui.fill(r, strata.ui.color.fade(accent, if open || t.down { 0.22 } else { 0.15 }), round) }
+    if open { ui.frame(r, accent, round) }
+    let _ = ui.label(r, label, st, .Center)
+    ui.say(id, .Button, label, r, if open { strata.ui.EXPANDED } else { 0 }, strata.words.t("Show background jobs"))
+    ui.focus_ring(id, r, round)
+    if t.clicked { if open { ui.close(list) } else { ui.open(list, r) } }
+    show_jobs(mut ui, mut app, list)
+}
+
+priv fn show_jobs(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id) needs { strata.ui.Kit, std.sys.Threads } {
+    let order = app.act.actions.jobs.order()
+    let first = app.win.act.panel.first
+    for n in 0..order.len() { if app.act.actions.jobs.list[order[n]].id == first { let one = order.try_remove(n) ?? 0; order.insert(0, one) catch { std.NotFound { .. } => () }; break } }
+    let shown = std.num.min(order.len(), ROWS)
+    let highs: Vec<f64> = []
+    let all = 0.0
+    let inner = LIST_WIDE - 2.0 - 2.0 * ui.look.xl - BEZEL - ui.look.lg
+    for n in 0..shown { let h = job_height(mut ui, app.act.actions.jobs.list[order[n]], app.win.act.panel, inner); highs.push(h); all += h }
+    let note = if order.len() > ROWS { strata.words.count("older_jobs_hidden", order.len() - ROWS) } else { "" }
+    let small = ui.look.small
+    if !note.is_empty() { all += small.line + 2.0 * ui.look.lg }
+
+    let .Some(p) = ui.popover(id, LIST_WIDE, true, 0.0) else { return }
+    let head = p.body.cut_top(BEZEL + 2.0 * ui.look.lg + 1.0)
+    if show_head(mut ui, mut app, head, id) { ui.close(id) }
+    let b = p.body.cut_top(std.num.min(all, LIST_HIGH - head.h))
+    let v = ui.scroll(id.with("rows"), b, b.w, all)
+    let y = 0.0
+    let press: Option<(u64, u64)> = .None
+    for n in 0..shown {
+        let r = v.at(0.0, y, b.w, highs[n])
+        if n > 0 { ui.fill(r.high(1.0), ui.look.border_muted) }
+        let what = show_job(mut ui, app, app.act.actions.jobs.list[order[n]], r, id.with("row"))
+        if what != 0 { press = .Some((app.act.actions.jobs.list[order[n]].id, what)) }
+        y += highs[n]
+    }
+    if !note.is_empty() { let _ = ui.label(v.at(ui.look.xl, y, b.w - 2.0 * ui.look.xl, small.line + 2.0 * ui.look.lg), note, small.in_color(ui.look.text_muted)) }
+    ui.scroll_end(v)
+    ui.popover_end(move p)
+    if press is .Some((job, what)) {
+        if what == STOP { app.act.actions.stop(job, ui.now) }
+        if what == FORGET { let _ = app.act.actions.jobs.dismiss(job) }
+        if what == DETAILS { if app.win.act.panel.wide.contains(job) { app.win.act.panel.wide.retain { j => j != job } } else { app.win.act.panel.wide.push(job) } }
+        ui.again()
+    }
+}
+priv const STOP: u64 = 1
+priv const FORGET: u64 = 2
+priv const DETAILS: u64 = 3
+
+/// The line above them. True when the list is to close.
+priv fn show_head(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box, id: strata.ui.Id) -> bool needs { strata.ui.Kit } {
+    let (xl, lg, md) = (ui.look.xl, ui.look.lg, ui.look.md)
+    let r = b.trim(left: xl, right: xl, top: lg, bottom: lg + 1.0)
+    ui.fill(strata.ui.box(b.x, b.bottom() - 1.0, b.w, 1.0), ui.look.border_muted)
+    bezel(mut ui, r.cut_left(BEZEL, md), "list-checks")
+    let bold = ui.look.ui.in_font(strata.ui.UI_BOLD)
+    let small = ui.look.small
+    let title = strata.words.t("Jobs")
+    let _ = ui.label(r.cut_left(ui.text_width(title, bold).ceil(), md), title, bold)
+    let l = app.act.actions.jobs
+    let (running, waiting) = (l.running(), l.count(.Waiting))
+    let done = l.list.len() - running - waiting
+    let parts: Vec<str> = []
+    if running > 0 { parts.push(strata.words.t1("%{count} running", "count", "$running")) }
+    if waiting > 0 { parts.push(strata.words.t1("%{count} queued", "count", "$waiting")) }
+    let busy = std.text.join(parts, " · ")
+    if !busy.is_empty() { let _ = ui.label(r.cut_left(ui.text_width(busy, small).ceil(), md), busy, small.in_color(ui.look.text_accent)) }
+    let end = r.cut_right(20.0, md)
+    let close = ui.icon_button(id.with("minimize"), end.center(20.0, 20.0), "minus", strata.words.t("Minimize"), size: ui.look.icon_md)
+    if done > 0 {
+        let f = strata.words.t1("%{count} finished", "count", "$done")
+        if !busy.is_empty() { f = "· $f" }
+        let _ = ui.label(r.cut_left(ui.text_width(f, small).ceil(), md), f, small.in_color(ui.look.text_muted))
+        let clear = strata.words.t("Clear finished")
+        let w = ui.button_width(clear, "trash", 0.0)
+        if ui.button(id.with("clear"), r.cut_right(w).center(w, 24.0), clear, kind: .Ghost, icon: "trash") {
+            let _ = app.act.actions.jobs.clear()
+            if app.act.actions.jobs.list.is_empty() { close = true }
+            ui.again()
+        }
+    }
+    close
+}
+priv fn bezel(mut ui: strata.ui.Ui, b: strata.ui.Box, icon: str) needs { strata.ui.Kit } {
+    let r = b.high(BEZEL)
+    ui.fill(r, ui.look.layer_02, ui.look.round(7.0))
+    ui.frame(r, ui.look.border_base, ui.look.round(7.0))
+    ui.icon(r, icon, ui.look.icon_accent, ui.look.icon_md)
+}
+
+priv const BAR: f64 = 6.0
+priv fn job_height(mut ui: strata.ui.Ui, j: strata.desktop.actions.Job, p: Panel, w: f64) -> f64 needs { strata.ui.Kit } {
+    let h = std.num.max(ui.look.ui.line, 20.0) + ui.look.sm + ui.look.small.line
+    if !j.status.is_over() { h += ui.look.sm + BAR }
+    if p.wide.contains(j.id) {
+        h += ui.look.sm + std.num.min(ui.paragraph_height(w, job_details(j), ui.look.mono, anywhere: true), OUTPUT_HIGH)
+        if !j.made.is_empty() { h += ui.look.sm + ui.paragraph_height(w, made_text(j), ui.look.small, anywhere: true) }
+    }
+    std.num.max(h, BEZEL) + 2.0 * ui.look.lg
+}
+priv fn made_text(j: strata.desktop.actions.Job) -> str needs { strata.sys.Sys } { strata.words.t1("Reported %{value1} created.", "value1", strata.words.count("items", j.made.len())) }
+
+/// Answers what was pressed.
+priv fn show_job(mut ui: strata.ui.Ui, app: strata.view.App, j: strata.desktop.actions.Job, b: strata.ui.Box, rows: strata.ui.Id) -> u64 needs { strata.ui.Kit } {
+    let id = rows.at(j.id)
+    let out: u64 = 0
+    let (md, sm) = (ui.look.md, ui.look.sm)
+    let r = b.trim(left: ui.look.xl, right: ui.look.xl, top: ui.look.lg, bottom: ui.look.lg)
+    bezel(mut ui, r.cut_left(BEZEL, ui.look.lg), icon_of(j.what.action.what))
+    let small = ui.look.small
+    let bold = ui.look.ui.in_font(strata.ui.UI_BOLD)
+    let name = j.what.action.what.name
+    let (status, meta) = (status_text(j, ui.now), job_meta(j, app.home))
+    ui.say(id, .Group, name, b, 0, "$status · $meta")
+    if !j.status.is_over() && j.began != 0 { ui.again_in((1000 - (ui.now - j.began) % 1000).to_f64()) }
+
+    let head = r.cut_top(std.num.max(ui.look.ui.line, 20.0), sm)
+    let accent = ui.look.icon_accent
+    let button = head.cut_right(20.0, sm)
+    if j.status.is_over() {
+        if ui.icon_button(id.with("dismiss"), button.center(20.0, 20.0), "x", strata.words.t("Dismiss"), size: ui.look.icon_md, color: accent) { out = FORGET }
+        button = head.cut_right(20.0, sm)
+    }
+    if j.status != .Waiting {
+        let wide = app.win.act.panel.wide.contains(j.id)
+        if ui.icon_button(id.with("details"), button.center(20.0, 20.0), if wide { "eye-off" } else { "eye" }, strata.words.t(if wide { "Hide" } else { "Details" }), size: ui.look.icon_md, color: accent) { out = DETAILS }
+        button = head.cut_right(20.0, sm)
+    }
+    if j.status == .Waiting || j.status == .Running {
+        if ui.icon_button(id.with("stop"), button.center(20.0, 20.0), "x", strata.words.t(if j.status == .Waiting { "Remove" } else { "Cancel" }), size: ui.look.icon_md, color: accent) { out = STOP }
+    }
+    let mark: str = match j.status { .Done => "check", .Failed | .Stopped => "x", _ => "" }
+    let wide = ui.text_width(status, small).ceil() + (if mark.is_empty() { 0.0 } else { md + ui.look.icon_sm })
+    let w = std.num.min(ui.text_width(name, bold).ceil(), std.num.max(head.w - wide - md, 0.0))
+    let _ = ui.label(head.cut_left(w, md), name, bold)
+    let _ = ui.label(head.cut_left(ui.text_width(status, small).ceil(), md), status, small.in_color(ui.look.text_accent))
+    if !mark.is_empty() { ui.icon(head.cut_left(ui.look.icon_sm), mark, accent, ui.look.icon_sm) }
+
+    let _ = ui.label(r.cut_top(small.line, sm), meta, small.in_color(ui.look.text_muted))
+    if !j.status.is_over() { ui.progress(id.with("bar"), r.cut_top(BAR, sm), j.fraction() ?? -1.0) }
+    if app.win.act.panel.wide.contains(j.id) {
+        let text = job_details(j)
+        let mono = ui.look.mono.in_color(ui.look.text_base)
+        let all = ui.paragraph_height(r.w, text, mono, anywhere: true)
+        let place = r.cut_top(std.num.min(all, OUTPUT_HIGH), sm)
+        let own = id.with("output")
+        // It stays at the end while more comes, unless somebody scrolled up.
+        let at_end = ui.scroll_offset(own).1 >= ui.scroll_most(own).1 - 1.0
+        let v = ui.scroll(own, place, place.w, all)
+        let _ = ui.paragraph(v.at(0.0, 0.0, place.w, all), text, mono, anywhere: true)
+        ui.scroll_end(v)
+        if at_end && all > place.h { ui.scroll_to(own, 0.0, all - place.h) }
+        ui.say(own, .Label, text, place, 0, if j.cut { strata.words.t("Older output was discarded to bound memory") } else { "" })
+        if !j.made.is_empty() { let _ = ui.paragraph(r, made_text(j), small.in_color(ui.look.text_muted), anywhere: true) }
+    }
+    out
+}

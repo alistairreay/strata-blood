@@ -10,6 +10,10 @@ priv struct Opened {
     /// What the rows with numbers stand for.
     devices: Vec<Device> = [],
     templates: Vec<Vec<u8>> = [],
+    custom: Fitting = Fitting {},
+    /// The programs for the files, from the errand with this number; an error is why there are none.
+    errand: u64 = 0,
+    offer: Option<Result<strata.desktop.apps.Offer, str>> = .None,
 }
 
 /// Opens the menu of a row, or of the folder's blank space with `.None`, under a place of the window.
@@ -18,33 +22,50 @@ pub fn menu(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, row: Opt
     let t = app.win.at
     if app.win.tabs[t].b.active != depth { let _ = app.win.tabs[t].b.focus(depth) }
     strata.view.files.focus(mut ui, app)
-    let m = Opened { s, devices: devices_of(app.shell.devices), templates: app.act.templates.clone() }
-    let groups = groups_of(ui, app, m)
+    let m = Opened { s, devices: devices_of(app.shell.devices) }
+    let groups = groups_of(ui, app, mut m)
     let s = m.s
     let header: Vec<str> = if s.items.is_empty() { [s.at.display_name(), compact(s.at, app.home)] } else { item_header(s.items, app.home) }
     ui.open_menu(strata.ui.id(MENU), x, y, joined(groups), header: header, least: (LEAST * ui.look.ui_compact.size / 13.0).round())
-    if m.s.can_create() && app.saved.now.document_templates { let _ = app.act.crew.send(m.s.tab, .Templates { folder: strata.fs.join_path(strata.desktop.Dirs.here().data, "templates") }) }
+    if !m.s.away {
+        let _ = app.act.actions.ask(.Read)
+        let files = places_of(m.s.items)
+        if !files.is_empty() && never_opens(files).is_empty() { m.errand = look_for_programs(mut app, m.s.tab, files) }
+    }
     app.win.act.menu = .Some(m)
 }
-priv fn groups_of(ui: strata.ui.Ui, app: strata.view.App, m: Opened) -> Vec<Vec<strata.ui.MenuItem>> needs { strata.sys.Sys } {
-    let s = m.s
+priv fn groups_of(ui: strata.ui.Ui, app: strata.view.App, mut m: Opened) -> Vec<Vec<strata.ui.MenuItem>> needs { strata.sys.Sys } {
+    let s = m.s.clone()
     if s.away { return unreachable_rows(app.keys, s.items.len(), app.saved.now.show_hidden) }
-    let groups = if s.items.is_empty() { ground_rows(app.keys, ground_of(ui, app, s)) } else { item_rows(app.keys, facts_of(app, s), [], device_rows(m.devices, app.saved.now)) }
+    let (own, custom) = custom_rows(app.act.actions.catalog, app.files.types, s)
+    m.custom = custom
+    let groups = if s.items.is_empty() { ground_rows(app.keys, ground_of(ui, app, s), own) } else { item_rows(app.keys, facts_of(app, s), own, device_rows(m.devices, app.saved.now)) }
+    if m.offer is .Some(o) { with_programs(mut groups, o) }
+    m.templates = []
     if app.saved.now.document_templates {
         let names: Vec<str> = []
-        for t in m.templates { names.push(strata.ops.seen(strata.fs.base_name(t))) }
+        for t in app.act.actions.templates { names.push(t.name.clone()); m.templates.push(t.path.clone()) }
         with_templates(mut groups, app.keys, names)
     }
     groups
 }
-/// The templates were read again: the menu that is open shows those that are there.
-fn have_templates(mut ui: strata.ui.Ui, mut app: strata.view.App, move all: Vec<Vec<u8>>) needs { strata.sys.Sys } {
-    if all == app.act.templates { return }
-    app.act.templates = all.clone()
+/// The menu that is open shows what is known now.
+priv fn refill_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
     let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
-    m.templates = all
-    ui.set_menu(strata.ui.id(MENU), joined(groups_of(ui, app, m)))
+    ui.set_menu(strata.ui.id(MENU), joined(groups_of(ui, app, mut m)))
     app.win.act.menu = .Some(m)
+}
+/// The templates or the user's actions have changed.
+fn refill_menus(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+    for w in app.windows() { app.turn_to(mut ui, w); refill_menu(mut ui, mut app) }
+}
+/// Which programs open the files that the menu is about.
+fn menu_has_programs(mut ui: strata.ui.Ui, mut app: strata.view.App, errand: u64, move found: Result<strata.desktop.apps.Offer, str>) needs { strata.sys.Sys } {
+    if !(app.win.act.menu is .Some(m) && m.errand == errand) { return }
+    let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
+    m.offer = .Some(found)
+    app.win.act.menu = .Some(m)
+    refill_menu(mut ui, mut app)
 }
 
 priv fn facts_of(app: strata.view.App, s: Scene) -> Facts {
@@ -73,12 +94,18 @@ fn show_menu(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.K
     let id = strata.ui.id(MENU)
     let .Some(action) = ui.menu(id) else { return }
     let .Some(m) = std.mem.replace(mut app.win.act.menu, .None) else { return }
-    let Opened { s, devices, templates } = move m
+    let Opened { s, devices, templates, custom, offer, .. } = move m
     if action.starts_with("send:") { let _ = send_to(mut app, s, devices, action); return }
     if action.starts_with("template:") {
         let n = std.text.parse_u64(action[9..action.len].clone()) ?? return
         if n < templates.len() { let _ = make_new(mut ui, mut app, s, false, templates[n]) }
         return
+    }
+    if action.starts_with("custom:") { let _ = run_custom(mut app, s.tab, custom, std.text.parse_u64(action[7..action.len].clone()) ?? return); return }
+    // The dialog needn't look again for what the menu knows.
+    if offer is .Some(.Ok(o)) {
+        if action == "open-with" { ask_program(mut app, s.tab, o, false); return }
+        if action == "open" && s.items.len() > 1 && o.choices.default is .Some(one) { let first = one.clone(); open_files_with(mut app, s.tab, o, first, false); return }
     }
     if !act(mut ui, mut app, s, action) { ui.toast(strata.words.t("Unable to complete operation"), danger: true) }
 }
@@ -125,7 +152,8 @@ fn act(mut ui: strata.ui.Ui, mut app: strata.view.App, move s: Scene, action: st
         "copy-path" => { put_text(mut ui, mut app, paths_text(s.about())); true },
         "copy-name" => { put_text(mut ui, mut app, names_text(s.about())); true },
         "open" => { open_items(mut ui, mut app, s); true },
-        "run" => { ask_to_run(mut app, s.tab, s.items[0]); true },
+        "open-with" => open_with(mut app, s.tab, places_of(s.about())),
+        "run" => { ask_to_run(mut app, s.tab, s.items[0].path() ?? return false); true },
         "terminal" => { open_terminal_at(mut app, s.tab, s.about()[0].at); true },
         "open-in-tab" => { for i in s.about() { if i.is_folder() { app.todo.push(.NewTab { to: i.at.clone(), behind: false }) } }; true },
         "open-in-window" => { for i in s.about() { if i.is_folder() { app.todo.push(.NewWindow { to: i.at.clone() }) } }; true },
