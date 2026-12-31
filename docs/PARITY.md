@@ -6,7 +6,7 @@ The first build is the file manager with previews of images and text. These wait
 written of them is on the branch named:
 
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
-- `[>]` Previews of Markdown as a page, PDF, office documents, sheets, 3D models and routes (`later-documents`)
+- `[>]` Previews of Markdown as a page, office documents, sheets, 3D models and routes (`later-documents`)
 - `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW (`later-media`)
 - `[>]` The file chooser for other programs (XDG portal), with windows that belong to another program's
 

@@ -112,7 +112,9 @@ cut with "…"), `paragraph(b, s, st, max: 3, align: .Center, anywhere: true)`, 
 `icon(b, "folder", color, size)`, `color_icon(..)` (in the icon's own colours, for the `ctp-` ones), `picture(b, id, radius)`. Names of icons are those in
 `data/interface-icons` without `strata-`. Pictures: `ui.c.pictures.add(w, h, pixels)` answers the id, `drop(id)` frees it; `strata.ui.fit(b, w, h)` is the box
 that keeps the sides. For the frames of an animation `replace(id, w, h, pixels)` keeps the id. A picture is scaled when it is painted, whole: of one that is
-enlarged beyond the window, cut out what is visible.
+enlarged beyond the window, cut out what is visible. `ui.stretch(b, id)` paints one that is made larger or smaller all the time (a page while it is
+zoomed): blurred between its pixels and without corners, but nothing is made anew for another size. Large ones go in bands of 256 rows, so that only
+those in sight are given to the GPU. `pictures.add_as(w, h, pixels, solid)` is for those of which one knows whether they let something through.
 
 `effect(b, shader, data)` draws a box with a fragment shader of OpenGL ES 2, for decoration that may be missing: `ui.effects` says whether it can be shown.
 `Canvas.effect` in `src/ui/pictures.blood` says what the shader finds; pass the time in `data`, and `ui.again_in(8.0)` keeps it moving.
@@ -175,7 +177,7 @@ as the original has it in the menus of files only).
     ui.list_end(rows)
 
 `rows.row_at(y)`; `reveal_row(id, row, high, pad, smooth)`, `reveal(id, box, margin, smooth)`, `scroll_to(id, x, y, smooth)`, `scroll_offset(id)`,
-`is_scrolling(id)`, `scroll_keys(id)`. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it,
+`is_scrolling(id)`, `scroll_keys(id)`; `keep_scroll(id, x, y)` before `ui.scroll` puts it there in this pass, for what is dragged or changes its size. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it,
 as fast as the times say at which the window system saw them. What you move yourself goes by `ui.tick`, which is as even as the screen's pictures.
 
 `tools/ui-demo && out/ui-demo --bench [SECONDS] [software|gpu] [paint [whole]]` rolls through 100,000 rows and says how many pictures were
