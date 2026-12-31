@@ -1,0 +1,206 @@
+/// The notes of a release, laid out: headings, lists, paragraphs and code with links in them.
+namespace strata.view.settings
+
+/// Text in one style on one line.
+@derive(Copy)
+priv struct Word { x: f64, y: f64, w: f64, from: u32, len: u32, style: u16 = 0, big: f64 = 1.0, link: u32 = 0 }
+
+struct Written {
+    /// Which text this is, and what it was laid out for.
+    key: str = "",
+    doc: Option<strata.preview.doc.Doc> = .None,
+    fit: Option<(f64, f64, u32)> = .None,
+    pieces: Vec<Word> = [],
+    /// Frames of code, and lines between paragraphs, which are one high.
+    frames: Vec<strata.ui.Box> = [],
+    high: f64 = 0.0,
+    /// How high the card around it was.
+    card: f64 = 0.0,
+}
+
+/// How many points of a list there are.
+fn Written.changes(n: Written) -> u64 { let k: u64 = 0; let .Some(d) = n.doc else { return 0 }; for b in d.blocks { if b.kind == .Item { k += 1 } }; k }
+
+fn Written.read(mut n: Written, key: str, text: str) {
+    if n.key == key { return }
+    n.doc = .Some(strata.preview.doc.release_notes(text))
+    n.key = key.clone()
+    n.fit = .None
+}
+
+priv const STEP: f64 = 18.0
+/// How far a list of that depth is moved in; deep ones stay where they can be read.
+fn indent(depth: u8) -> f64 { std.num.min(depth, 8u8).to_f64() * STEP }
+
+priv fn style_of(ui: strata.ui.Ui, style: u16, big: f64) -> strata.ui.Style {
+    let (bold, italic, mono) = (style & strata.preview.doc.BOLD != 0 || style & strata.preview.doc.ACCENT != 0, style & strata.preview.doc.ITALIC != 0, style & strata.preview.doc.MONO != 0)
+    let font = if mono { if bold { strata.ui.MONO_BOLD } else if italic { strata.ui.MONO_ITALIC } else { strata.ui.MONO } } else if bold && italic { strata.ui.UI_BOLD_ITALIC } else if bold { strata.ui.UI_BOLD } else if italic { strata.ui.UI_ITALIC } else { strata.ui.UI }
+    let s = ui.look.gtk(big, font).in_color(ui.look.text_muted)
+    s.strike = style & strata.preview.doc.STRIKE != 0
+    s.under = style & (strata.preview.doc.UNDERLINE | strata.preview.doc.LINK) != 0
+    s
+}
+
+/// Puts everything in its place, in a column of that width.
+priv fn Written.lay(mut n: Written, mut ui: strata.ui.Ui, d: strata.preview.doc.Doc, w: f64) needs { strata.ui.Kit } {
+    let base = plain(ui)
+    let fit: Option<(f64, f64, u32)> = .Some((w, base.size, ui.look.text_muted))
+    if n.fit == fit { return }
+    n.fit = fit
+    n.pieces.clear()
+    n.frames.clear()
+    let y: f64 = 0.0
+    for b in d.blocks {
+        let kind = if b.kind == .ItemPart { b.within } else { b.kind }
+        let x = if b.kind == .ItemPart { indent(b.depth) + STEP } else if b.kind == .Item { indent(b.depth) } else { 0.0 }
+        if !(kind is .Heading | .Paragraph | .Item | .Code | .Rule) && b.kind != .ItemPart { continue }
+        if y > 0.0 { y += 6.0 }
+        if kind == .Rule { n.frames.push(strata.ui.box(x, y + 4.0, w - x, 1.0)); y += 9.0; continue }
+        let big = if kind != .Heading { 1.0 } else if b.level <= 1 { 1.18 } else { 1.08 }
+        let line = (style_of(ui, 0, big).line * 1.3).round()
+        let top = y
+        let within = w
+        if kind == .Code { x += 9.0; y += 9.0; within -= 9.0 }
+        if kind == .Heading { y += 2.0 }
+        let at = x
+        for k in b.runs.first..b.runs.first + b.runs.count {
+            let r = d.runs[k.to_u64()]
+            let style = r.style | (if kind == .Heading { strata.preview.doc.BOLD } else if kind == .Code { strata.preview.doc.MONO } else { 0 })
+            let st = style_of(ui, style, big)
+            let text = std.text.from_utf8_lossy(d.text[r.at.to_u64()..(r.at + r.len).to_u64()])
+            if style & strata.preview.doc.ACCENT != 0 {
+                // The marker of a list; its text stands beside it in all lines.
+                let mark = text.trim()
+                let wide = ui.text_width(mark, st)
+                n.pieces.push(Word { x: at, y, w: wide, from: r.at, len: mark.len().to_u32(), style, big })
+                x = at + wide + 8.0
+                at = x
+                continue
+            }
+            let link = if style & strata.preview.doc.LINK != 0 { r.of } else { 0 }
+            let from: u64 = 0
+            // Whole words go to the next line, and what begins a line has no space before it.
+            while from < text.len() {
+                let (to, ends) = fits(mut ui, text, from, st, within - at, at > x)
+                if to > from {
+                    let wide = ui.text_width(text[from..to].clone(), st)
+                    n.pieces.push(Word { x: at, y, w: wide, from: r.at + from.to_u32(), len: (to - from).to_u32(), style, big, link })
+                    at += wide
+                }
+                from = to
+                if ends || from < text.len() {
+                    y += line
+                    at = x
+                    while from < text.len() && d_at(text, from) == '\n' { from += 1; if ends { break } }
+                    while !ends && from < text.len() && d_at(text, from) == ' ' { from += 1 }
+                }
+            }
+        }
+        y += line
+        if kind == .Code { y += 9.0; n.frames.push(strata.ui.box(x - 9.0, top, w - x + 9.0, y - top)) }
+    }
+    n.high = y
+}
+/// Where the part of a text ends that fits, from `from` on, and whether its line ends there anyway. A
+/// word that is longer than a line is broken; `more` says that something stands in this one already.
+priv fn fits(mut ui: strata.ui.Ui, text: str, from: u64, st: strata.ui.Style, room: f64, more: bool) -> (u64, bool) needs { strata.ui.Kit } {
+    let d: [u8] = text
+    let end = std.bytes.find_byte(d, from, d.len(), '\n')
+    if ui.text_width(text[from..end].clone(), st) <= room { return (end, end < d.len()) }
+    let good = from
+    let at = from
+    while at < end {
+        let next = std.num.min(std.bytes.find_byte(d, at + 1, end, ' '), end)
+        if ui.text_width(text[from..next].clone(), st) > room { break }
+        good = next
+        at = next
+    }
+    if good > from || more { return (good, false) }
+    at = from
+    while at < end {
+        let next = at + 1
+        while next < end && d[next] & 0xc0 == 0x80 { next += 1 }
+        if at > from && ui.text_width(text[from..next].clone(), st) > room { break }
+        at = next
+    }
+    (at, false)
+}
+
+/// Draws the notes at the top of a box and answers how high they are.
+fn notes(mut ui: strata.ui.Ui, mut app: strata.view.App, mut n: Written, id: strata.ui.Id, b: strata.ui.Box) -> f64 needs { strata.ui.Kit, std.sys.Threads } {
+    let none = strata.preview.doc.Doc {}
+    let d = std.mem.replace(mut n.doc, .None) ?? none
+    if d.blocks.is_empty() { n.doc = .Some(d); return ui.paragraph(b, strata.words.t("No release notes were provided for this release."), plain(ui).in_color(ui.look.text_muted)) }
+    n.lay(mut ui, d, b.w)
+    let l = ui.look
+    for f in n.frames {
+        let at = strata.ui.box(b.x + f.x, b.y + f.y, f.w, f.h)
+        if f.h > 1.0 { ui.fill(at, strata.ui.color.fade(l.bg_base, 0.58), l.round(4.0)); ui.frame(at, strata.ui.color.fade(l.std_border, 0.24), l.round(4.0)) } else { ui.fill(at, strata.ui.color.fade(l.std_border, 0.4)) }
+    }
+    let to: Option<str> = .None
+    for i in 0..n.pieces.len() {
+        let p = n.pieces[i]
+        let st = style_of(ui, p.style, p.big)
+        let high = (st.line * 1.3).round()
+        let at = strata.ui.box(b.x + p.x, b.y + p.y, p.w, high)
+        if at.bottom() < 0.0 || at.y > ui.h { continue }
+        let text = std.text.from_utf8_lossy(d.text[p.from.to_u64()..(p.from + p.len).to_u64()])
+        if p.style & strata.preview.doc.ACCENT != 0 { st.color = l.text_accent }
+        if p.style & strata.preview.doc.LINK != 0 {
+            st.color = l.text_accent
+            let url = address_of(d, p.link)
+            if !url.is_empty() {
+                let own = id.at(i)
+                let t = ui.press(own, at)
+                ui.say(own, .Link, text, at)
+                ui.tip(own, at, url)
+                if t.hovered { ui.cursor(.Hand) }
+                if ui.ring(own) { ui.frame(at.inset(-1.0), l.border_focus, 2.0, 1.5) }
+                if t.clicked { to = .Some(url) }
+            }
+        }
+        let _ = ui.text(at.x, at.y + ((high - st.line) / 2.0).round(), text, st)
+    }
+    n.doc = .Some(d)
+    if to is .Some(url) { open_link(mut app, url) }
+    n.high
+}
+/// Where a link leads, "" when that is no address on the web.
+fn address_of(d: strata.preview.doc.Doc, link: u32) -> str {
+    if link.to_u64() >= d.links.len() { return "" }
+    let c = d.links[link.to_u64()].target
+    let url = std.text.from_utf8_lossy(d.text[c.at.to_u64()..(c.at + c.len).to_u64()])
+    if url.starts_with("https://") || url.starts_with("http://") { url } else { "" }
+}
+
+/// Words with a line below them that lead somewhere.
+fn link_word(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, x: f64, y: f64, text: str, url: str) -> f64 needs { strata.ui.Kit, std.sys.Threads } {
+    let st = plain(ui).in_color(ui.look.text_accent)
+    st.under = true
+    let w = ui.text_width(text, st).ceil()
+    let b = strata.ui.box(x, y, w, st.line.ceil() + 11.0)
+    let t = ui.press(id, b)
+    ui.say(id, .Link, text, b)
+    if ui.ring(id) { ui.frame(b, ui.look.border_focus, ui.look.round(4.0), 2.0) }
+    let _ = ui.text(x, y + 6.0, text, st)
+    if t.clicked { open_link(mut app, url) }
+    w
+}
+
+/// "2026-01-31T10:00:00Z" as a day in the program's language, or its first part when it isn't one.
+fn day_of(published: str) -> str needs { strata.sys.Sys } {
+    let first = published[0..published.find("T") ?? published.len()].clone()
+    let n: Vec<i32> = []
+    for p in first.split("-") { n.push((std.text.parse_u64(p) catch { _ => return first }).to_i32()) }
+    if n.len() != 3 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 31 { return first }
+    strata.words.here().date(strata.sys.Local { second: 0, minute: 0, hour: 12, day: n[2], month: n[1] - 1, year: n[0] }, "dates.older")
+}
+/// "3 changes · published May 2, 2026"
+fn summary_of_release(changes: u64, published: Option<str>) -> str needs { strata.sys.Sys } {
+    let day = if published is .Some(p) { day_of(p) } else { "" }
+    if changes == 0 { return if day.is_empty() { strata.words.t("Release notes") } else { strata.words.t1("Published %{date}", "date", day) } }
+    let many = strata.words.count("changes", changes)
+    if day.is_empty() { many } else { strata.words.t2("%{changes} · published %{date}", "changes", many, "date", day) }
+}
+@inline
+priv fn d_at(s: str, i: u64) -> u8 { let d: [u8] = s; d[i] }
