@@ -185,6 +185,19 @@ A grid shares the width among cells of at least `least`:
 icons: `ui.caption(b, name, style, lines)` breaks them where names are broken, leaves out the middle of those that are too long, and
 answers the lines and the width, for a fill behind them (`ui.c.caption(name, style, w, lines)` first, then `ui.draw_caption(b, caption, style)`).
 
+## Text of many lines
+
+    let src = strata.ui.source(text)                    // kept with your state
+    src.spans = ...                                     // Span { at, len, ink }: Ink is what a piece of code is
+    let c = ui.code(id, b, mut src, "Source", CodeLook { numbers:, wrap:, edits:, ends:, bars:, style: })
+
+A text to read, or with `edits` to write: only rows in sight are laid out, so a file of megabytes scrolls as a small one. It selects with the pointer,
+by words, by lines (also from the numbers) and with Shift and the arrows, and copies; what is selected is `ui.selection(id)` and `ui.select(id, from, to)`,
+in bytes. `c` has `changed`, `focused`, `left` (the left arrow in a text that is only read: leave it), `menu` (where the right button was; an edited
+text shows its own menu) and `at_end`. `src.set_text(..)`, `src.append(more, most)` for a log, then `ui.scroll_to(id, 0.0, 1e9)` if it was `at_end`.
+`src.find(words)` marks what it finds in `src.found`; `ui.code_reveal(id, src, at, row_height)` brings a place into sight. In a text that is written Tab
+indents and Ctrl+Tab leads out; `ui.editor_frame(id, b)` draws a frame and answers the room in it. After `changed` give it new spans: `src.turn` counts.
+
 ## The clipboard and dragging
 
     ui.copy_text(s)   ui.copy_as(clips)          // clips: Clip { to: NOBODY, kind, bytes }, the same thing as each of several kinds
@@ -219,4 +232,4 @@ costs nothing while no one listens.
 
 ## Coming
 
-In this order: `code`, `editor`; AT-SPI; X11.
+In this order: touch and scale 2 checked; pictures that move; AT-SPI; X11.

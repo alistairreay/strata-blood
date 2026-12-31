@@ -1,0 +1,641 @@
+/// Source text: colours, line numbers, selecting, finding, wrapping; and the same text to edit. Only
+/// the rows in sight are laid out.
+namespace strata.ui
+
+/// What a piece of code is, for its colour.
+@derive(Copy, Eq)
+pub enum Ink { Plain, Comment, String, Constant, Keyword, Kind, Preprocessor, Heading, Error, Inserted, Deleted }
+
+/// A piece of the text of one kind, in bytes.
+@derive(Copy)
+pub struct Span { pub at: u32, pub len: u32, pub ink: Ink }
+
+pub fn Look.code_color(l: Look, i: Ink) -> u32 {
+    let c = l.code
+    match i {
+        .Plain => l.text_base, .Comment => c.comment, .String => c.string, .Constant => c.constant, .Keyword => c.keyword, .Kind => c.kind,
+        .Preprocessor => c.preprocessor, .Heading => c.heading, .Error => c.error, .Inserted => c.inserted, .Deleted => c.deleted,
+    }
+}
+
+/// A row on the screen: bytes `from..to` of the line `line`, which it begins if not `more`.
+@derive(Copy)
+struct Strip { from: u32, to: u32, line: u32, more: bool = false }
+
+/// A text to show with `ui.code`. After changing `text` yourself, call `touch`.
+pub struct Source {
+    pub text: str,
+    /// In their order, without overlaps. What none covers is plain.
+    pub spans: Vec<Span> = [],
+    /// What is marked as found, from and to, in their order; see `find`.
+    pub found: Vec<(u32, u32)> = [],
+    /// Counts the changes of the text, for whoever makes the spans.
+    pub turn: u32 = 0,
+    rows: Vec<Strip> = [],
+    lines: u64 = 0,
+    /// The most columns that a row has, and at how many rows are broken; 0 for never.
+    columns: u64 = 0,
+    per: u64 = 0,
+    made: bool = false,
+    /// Whether a break at the end begins one more line: where one can write.
+    open_end: bool = false,
+    /// Bytes taken off the front by `append` since it was last shown.
+    lost: u64 = 0,
+}
+pub fn source(move text: str) -> Source { Source { text } }
+
+pub fn Source.touch(mut s: Source) { s.made = false; s.turn += 1 }
+pub fn Source.set_text(mut s: Source, move text: str) { s.text = text; s.spans.clear(); s.found.clear(); s.touch() }
+
+/// Adds to the end, as of a log that grows. Whole lines leave at the front when it gets longer than
+/// `most` bytes; spans and what was found move along.
+pub fn Source.append(mut s: Source, more: str, most: u64) {
+    s.text.push(more)
+    s.touch()
+    if s.text.len() <= most { return }
+    let d: [u8] = s.text
+    let cut = s.text.len() - most
+    while cut < d.len() && d[cut - 1] != '\n' { cut += 1 }
+    while cut < d.len() && d[cut] & 0xc0 == 0x80 { cut += 1 }
+    s.text = s.text[cut..].clone()
+    s.lost += cut
+    let off = cut.to_u32()
+    let spans: Vec<Span> = []
+    for p in s.spans { if p.at >= off { spans.push(Span { at: p.at - off, len: p.len, ink: p.ink }) } }
+    s.spans = move spans
+    let found: Vec<(u32, u32)> = []
+    for (a, b) in s.found { if a >= off { found.push((a - off, b - off)) } }
+    s.found = move found
+}
+
+/// Tabs lead to the next multiple of so many columns.
+priv const TABS: u64 = 4
+/// A line of more bytes is shown in several rows even when lines aren't wrapped.
+priv const CHUNK: u64 = 2048
+
+/// How many columns of a fixed font a character takes; what other fonts will draw counts as two.
+fn columns_of(cp: u32) -> u64 {
+    if cp < 0x300 { return 1 }
+    if cp < 0x370 || cp >= 0x200b && cp <= 0x200f || cp >= 0xfe00 && cp <= 0xfe0f || cp >= 0x20d0 && cp <= 0x20ff { return 0 }
+    if cp <= 0x52f || cp >= 0x1d00 && cp <= 0x1dbf || cp >= 0x1e00 && cp <= 0x1fff || cp >= 0x2010 && cp <= 0x205f || cp >= 0x2190 && cp <= 0x25ff || cp >= 0x2c60 && cp <= 0x2c7f || cp >= 0x2de0 && cp <= 0x2dff || cp >= 0xa640 && cp <= 0xa69f || cp >= 0xa720 && cp <= 0xa7ff || cp >= 0xab30 && cp <= 0xab6f { return 1 }
+    2
+}
+
+/// Finds the rows of the text, broken at `per` columns: after a space if there is one, else anywhere.
+fn Source.lay(mut s: Source, per: u64) {
+    if s.made && s.per == per { return }
+    s.made = true
+    s.per = per
+    s.rows.clear()
+    s.columns = 0
+    let d: [u8] = s.text
+    let (at, line) = (0u64, 0u32)
+    while true {
+        let from = at
+        let (column, gap, gap_column) = (0u64, 0u64, 0u64)
+        let more = false
+        let first = at
+        while at < d.len() && d[at] != '\n' {
+            let b = d[at]
+            let was = at
+            let wide: u64 = 1
+            if b < 0x80 { if b == '\t' { wide = TABS - column % TABS }; at += 1 } else { wide = columns_of(strata.ui.canvas.next_char(d, mut at)) }
+            if per > 0 && column + wide > per && was > from && b != ' ' {
+                // Back to the last gap, or here.
+                let cut = if gap > from { gap } else { was }
+                s.rows.push(Strip { from: from.to_u32(), to: cut.to_u32(), line, more })
+                s.columns = std.num.max(s.columns, column)
+                more = true
+                column = if gap > from { column - gap_column } else { 0 }
+                from = cut
+                gap = cut
+            } else if per == 0 && was - from >= CHUNK {
+                s.rows.push(Strip { from: from.to_u32(), to: was.to_u32(), line, more })
+                s.columns = std.num.max(s.columns, column)
+                more = true
+                column = 0
+                from = was
+            }
+            column += wide
+            if b == ' ' || b == '\t' { gap = at; gap_column = column }
+        }
+        let to = if at > first && at > from && d[at - 1] == '\r' { at - 1 } else { at }
+        s.rows.push(Strip { from: from.to_u32(), to: to.to_u32(), line, more })
+        s.columns = std.num.max(s.columns, column)
+        line += 1
+        if at >= d.len() { break }
+        at += 1
+        // A break at the very end begins no other line, except where one can be typed.
+        if at >= d.len() && !s.open_end { break }
+    }
+    s.lines = line.to_u64()
+}
+
+/// The row that a place of the text is in.
+fn Source.row_of(s: Source, at: u64) -> u64 {
+    let (lo, hi) = (0u64, s.rows.len())
+    while lo < hi { let m = (lo + hi) / 2; if s.rows[m].from.to_u64() <= at { lo = m + 1 } else { hi = m } }
+    std.num.max(lo, 1) - 1
+}
+/// The first and the last row of a line that the row `r` is of, plus one.
+priv fn Source.row_range(s: Source, r: u64) -> (u64, u64) {
+    let (a, b) = (r, r + 1)
+    while a > 0 && s.rows[a].more { a -= 1 }
+    while b < s.rows.len() && s.rows[b].more { b += 1 }
+    (a, b)
+}
+/// Where the line of a row begins, and where the next one does.
+fn Source.line_range(s: Source, r: u64) -> (u64, u64) {
+    let (a, b) = s.row_range(r)
+    (s.rows[a].from.to_u64(), if b < s.rows.len() { s.rows[b].from.to_u64() } else { s.text.len() })
+}
+
+/// Marks where `query` is, whatever its capitals, and answers how often.
+pub fn Source.find(mut s: Source, query: str) -> u64 {
+    s.found = matches(s.text, query)
+    s.found.len()
+}
+/// Where `query` is in a text, from and to, without looking at capitals and accents' spelling.
+pub fn matches(text: str, query: str) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    if query.is_empty() { return out }
+    let want: Vec<u32> = []
+    let q: [u8] = query
+    let i: u64 = 0
+    while i < q.len() { let _ = lower_into(mut want, strata.ui.canvas.next_char(q, mut i)) }
+    let d: [u8] = text
+    let first = want[0]
+    // Most of a text is ASCII, and most of that doesn't begin a match.
+    let other = if first < 0x80 { (if first >= 'a' && first <= 'z' { first - 32 } else { first }).to_u8() } else { 0u8 }
+    let at: u64 = 0
+    let have: Vec<u32> = []
+    while at < d.len() {
+        let b = d[at]
+        if b < 0x80 && b.to_u32() != first && b != other || b & 0xc0 == 0x80 { at += 1; continue }
+        let (k, n) = (at, 0u64)
+        let same = true
+        while n < want.len() {
+            if k >= d.len() { same = false; break }
+            have.clear()
+            let _ = lower_into(mut have, strata.ui.canvas.next_char(d, mut k))
+            for h in have { if n >= want.len() || want[n] != h { same = false; break }; n += 1 }
+            if !same { break }
+        }
+        if same { out.push((at.to_u32(), k.to_u32())); at = std.num.max(k, at + 1) } else { at += 1 }
+    }
+    out
+}
+priv fn lower_into(mut out: Vec<u32>, cp: u32) -> bool {
+    if cp < 0x80 { out.push(if cp >= 'A' && cp <= 'Z' { cp + 32 } else { cp }); return true }
+    let l: u32 = std.text.lower_char(std.text.Char(cp))
+    out.push(if l == 0x3c2 { 0x3c3 } else { l })
+    true
+}
+
+// ---- showing it
+
+/// `numbers` shows those of the lines; `wrap` breaks long ones; `edits` lets the user write;
+/// `ends` has Home and End go to the ends of the text instead of those of the line, as a page that
+/// is only read does; `ground` is what is under it, for the numbers to cover what scrolls.
+pub struct CodeLook {
+    pub numbers: bool = true,
+    pub wrap: bool = false,
+    pub edits: bool = false,
+    pub ends: bool = false,
+    pub bars: Bars = .Plain,
+    pub style: Option<Style> = .None,
+}
+
+/// What became of it in this pass. `left`: the left arrow, which has nowhere to go in a text that is
+/// only read. `menu` is where the right button went down, when there is no selection to be lost by it.
+@derive(Copy)
+pub struct Coded {
+    pub changed: bool = false,
+    pub focused: bool = false,
+    pub left: bool = false,
+    pub menu: Option<(f64, f64)> = .None,
+    /// Whether the last row is in sight: a log that grows then stays there with `ui.scroll_to(id, 0, 1e9)`.
+    pub at_end: bool = false,
+}
+
+/// Where the cursor can stand in a row, and how far from its left.
+priv fn Ui.row_edges(mut ui: Ui, s: Source, r: u64, st: Style, advance: f64) -> Vec<strata.ui.canvas.Edge> needs { Kit } {
+    let out: Vec<strata.ui.canvas.Edge> = []
+    let (from, to) = (s.rows[r].from.to_u64(), s.rows[r].to.to_u64())
+    let d: [u8] = s.text
+    let (at, x) = (from, 0.0f64)
+    while true {
+        let end = at
+        while end < to && d[end] != '\t' { end += 1 }
+        let last = x
+        if end > at { for e in ui.c.edges(s.text[at..end].clone(), st) { if e.at < end - at { out.push(strata.ui.canvas.Edge { at: at + e.at, x: x + e.x }) } else { last = std.num.max(last, x + e.x) } } }
+        x = last
+        if end >= to { break }
+        out.push(strata.ui.canvas.Edge { at: end, x })
+        x = after_tab(x, advance)
+        at = end + 1
+    }
+    out.push(strata.ui.canvas.Edge { at: to, x })
+    out
+}
+/// How many columns there is room for, or 0 where rows aren't broken.
+priv fn room(wrap: bool, w: f64, advance: f64) -> u64 { if wrap { std.num.max((std.num.max(w, 0.0) / advance).to_u64(), 8) } else { 0 } }
+priv fn after_tab(x: f64, advance: f64) -> f64 { let tab = advance * TABS.to_f64(); ((x / tab + 0.01).floor() + 1.0) * tab }
+
+/// How wide the column with the numbers is.
+pub fn Ui.numbers_width(mut ui: Ui, lines: u64, st: Style, pad: f64) -> f64 needs { Kit } {
+    (ui.c.width("0".repeat(std.num.max("$lines".len(), 2)), st) + 2.0 * pad).ceil()
+}
+
+/// Shows a text in a box, to read or to edit. Scroll it with `scroll_to(id, ..)`, select with
+/// `select(id, from, to)`, bring a place into sight with `code_reveal`.
+pub fn Ui.code(mut ui: Ui, id: Id, b: Box, mut s: Source, name: str, with: CodeLook = CodeLook {}) -> Coded needs { Kit } {
+    let CodeLook { numbers, wrap, edits, ends, bars, style } = with
+    let out = Coded {}
+    let l = ui.look
+    let bar = l.scroll.bar_width
+    let mono = l.mono
+    mono.size = l.body.size
+    let st = style ?? mono
+    let high = if st.line > 0.0 { st.line } else { (st.size * 1.5).round() }
+    let (advance, pad, top): (f64, f64, f64) = (ui.c.width("0000000000", st) / 10.0, if edits { 12.0 } else { l.md }, if edits { 10.0 } else { 0.0 })
+    if s.open_end != edits { s.open_end = edits; s.made = false }
+    let side = 0.0
+    if numbers {
+        // How many lines there are is known only once it was laid out.
+        if !s.made { s.lay(room(wrap, b.w - pad * 2.0 - bar, advance)) }
+        side = ui.numbers_width(s.lines, st, if edits { 6.0 } else { pad })
+    }
+    let per = room(wrap, b.w - side - pad * 2.0 - bar, advance)
+    s.lay(per)
+    let n = ui.edit_index(id)
+    let e = std.mem.replace(mut ui.win.edits[n], Edit { id })
+    e.seen = ui.win.pass
+    if s.lost > 0 {
+        // The front went away under the selection.
+        e.cursor = if e.cursor > s.lost { e.cursor - s.lost } else { 0 }
+        e.anchor = if e.anchor > s.lost { e.anchor - s.lost } else { 0 }
+        s.lost = 0
+    }
+    let t = ui.area(id, b, DRAGS)
+    let focused = ui.focusable(id)
+    out.focused = focused
+    if focused && !e.focused { e.typed = ui.now }
+    e.cursor = floor_char(s.text, e.cursor)
+    e.anchor = floor_char(s.text, e.anchor)
+    let follow = false
+    if e.wanted is .Some((from, to)) { e.anchor = floor_char(s.text, from); e.cursor = floor_char(s.text, to); e.wanted = .None; follow = true }
+
+    // ---- the keyboard
+    if focused && edits { ui.win.types_next = true }
+    if focused && ui.layer >= ui.win.keys {
+        let had = e.cursor
+        if edits { if ui.code_edit(mut e, mut s, st, advance, high) { out.changed = true; s.touch(); s.lay(per) } }
+        else { out.left = ui.code_keys(id, mut e, s, st, advance, ends) }
+        if e.cursor != had || out.changed { follow = true }
+    }
+
+    let whole = s.columns
+    let text_w = if wrap { b.w - side } else { std.num.max(b.w - side, (whole.to_f64() + (if edits { 1.0 } else { 0.0 })) * advance + 2.0 * pad) }
+    let text_h = s.rows.len().to_f64() * high + top * 2.0
+    let page = box(b.x + side, b.y, b.w - side, b.h)
+    if follow {
+        let r = s.row_of(e.cursor)
+        ui.size_scroll(id, page.w, page.h, text_w, text_h)
+        let x = place(ui.row_edges(s, r, st, advance), e.cursor)
+        ui.reveal(id, box(if x <= page.w - pad * 2.0 - advance { 0.0 } else { x }, top + r.to_f64() * high, advance + pad * 2.0, high), if edits { top } else { 0.0 })
+    }
+
+    // ---- the pointer
+    let v = ui.scroll(id, page, text_w, text_h, bars)
+    let rows = s.rows.len()
+    let on_numbers = numbers && t.from_x < b.x + side
+    if t.pressed || t.down && t.dragging {
+        let (px, py) = v.of(t.x, t.y)
+        let r = std.num.min(std.num.max((py - top) / high, 0.0).to_u64(), rows - 1)
+        let at = if py < top { 0u64 } else if py - top >= rows.to_f64() * high { s.text.len() } else { nearest(ui.row_edges(s, r, st, advance), px - pad) }
+        if t.pressed {
+            e.typed = ui.now
+            e.last = .None
+            e.goal = -1.0
+            e.by = if on_numbers || t.count >= 3 { 3 } else { t.count }
+            if e.by == 1 { e.cursor = at; if t.mods & SHIFT == 0 { e.anchor = at } }
+            else if e.by == 2 { let (from, to) = word_at(s.text, at); e.first = (from, to); e.anchor = from; e.cursor = to }
+            else {
+                let (from, to) = s.line_range(r)
+                if on_numbers && t.mods & SHIFT != 0 && e.cursor != e.anchor {
+                    // From the line where the selection began.
+                    let (a0, a1) = s.line_range(s.row_of(e.anchor))
+                    e.first = if e.cursor < e.anchor && a0 == e.anchor && a0 > 0 { s.line_range(s.row_of(e.anchor - 1)) } else { (a0, a1) }
+                    if from < e.first.0 { e.anchor = e.first.1; e.cursor = from } else { e.anchor = e.first.0; e.cursor = to }
+                } else { e.first = (from, to); e.anchor = from; e.cursor = to }
+            }
+        } else {
+            let (from, to) = if e.by == 1 { (at, at) } else if e.by == 2 { word_at(s.text, at) } else { s.line_range(r) }
+            if e.by == 1 { e.cursor = at } else if from < e.first.0 { e.anchor = e.first.1; e.cursor = from } else { e.anchor = e.first.0; e.cursor = std.num.max(to, e.first.1) }
+            // Beyond the edge it goes on, faster further away.
+            let (dx, dy) = (if on_numbers || wrap { 0.0 } else { past(t.x, page.x, page.right()) }, past(t.y, page.y, page.bottom()))
+            if dx != 0.0 || dy != 0.0 {
+                let ms = std.num.clamp(ui.tick - e.tick, 0.0, 50.0)
+                e.tick = ui.tick
+                let (mx, my) = ui.scroll_most(id)
+                let (x, y) = (std.num.clamp(v.x + creep(dx, ms), 0.0, mx), std.num.clamp(v.y + creep(dy, ms), 0.0, my))
+                if ms > 0.0 && (x != v.x || y != v.y) { ui.scroll_to(id, x, y); ui.again = false }
+                ui.move_on()
+            } else { e.tick = ui.tick }
+        }
+    }
+    if t.released && e.cursor != e.anchor { let (from, to) = e.selected(); ui.copy_text(s.text[from..to].clone(), true) }
+    if t.middle && edits { ui.paste(id, [], true) }
+    if t.hovered || t.down { ui.cursor(if ui.win.x < b.x + side { .Hand } else { .Text }) }
+    if t.right { ui.focus(id); out.menu = .Some((t.x, t.y)); if edits { ui.field_menu(id, t.x, t.y, e, s.text, false) } }
+    if edits { if ui.menu(id.with("menu")) is .Some(what) { let text = std.mem.take(mut s.text); let had = ui.field_do(what, mut e, mut text, false); s.text = move text; if had { out.changed = true; s.touch(); s.lay(per) } } }
+
+    // ---- drawing
+    let first = std.num.min(std.num.max((v.y - top) / high, 0.0).to_u64(), s.rows.len())
+    let end = std.num.min(std.num.max(((v.y + page.h - top) / high).ceil(), 0.0).to_u64(), s.rows.len())
+    let (from, to) = e.selected()
+    let selection = strata.ui.color.fade(l.bg_accent, if ui.win.active || !focused { 0.35 } else { 0.22 })
+    let down = ((high - ui.c.line_height(st)) / 2.0).round()
+    let composing = focused && edits && !ui.win.preedit.is_empty()
+    for r in first..end {
+        let row = s.rows[r]
+        let (a, z) = (row.from.to_u64(), row.to.to_u64())
+        let line = v.at(0.0, top + r.to_f64() * high, text_w, high)
+        let x = line.x + pad
+        // Up to the next row it is one stretch, so that breaks show as selected too.
+        let next = if r + 1 < s.rows.len() { s.rows[r + 1].from.to_u64() } else { s.text.len() }
+        let marked = to > from && from < std.num.max(next, a + 1) && to > a && !composing
+        let k = first_match(s.found, a.to_u32())
+        let has = k < s.found.len() && s.found[k].0.to_u64() < z
+        if marked || has {
+            let edges = ui.row_edges(s, r, st, advance)
+            while k < s.found.len() && s.found[k].0.to_u64() < z {
+                let (f0, f1) = (place(edges, std.num.max(s.found[k].0.to_u64(), a)), place(edges, std.num.min(s.found[k].1.to_u64(), z)))
+                ui.c.fill(box(x + f0, line.y, f1 - f0, high), l.fill_highlight)
+                k += 1
+            }
+            if marked {
+                if from <= a && to >= next && next > z || e.by == 3 && from <= a && to >= next { ui.c.fill(box(line.x, line.y, std.num.max(line.w, page.w), high), selection) }
+                else {
+                    for (s0, s1) in stretches(edges, from, to, z) { ui.c.fill(box(x + s0, line.y, s1 - s0, high), selection) }
+                    if to > z && next > z { ui.c.fill(box(x + place(edges, z), line.y, advance, high), selection) }
+                }
+            }
+        }
+        if composing && e.cursor >= a && (e.cursor < next || r + 1 == s.rows.len()) {
+            // What an input method composes pushes the rest of the row aside.
+            let own = ui.c.text(ui.code_run(s, a, e.cursor, x, x, line.y + down, st, advance), line.y + down, ui.win.preedit.clone(), Style { under: true, ..st })
+            let _ = ui.code_run(s, e.cursor, z, own, x, line.y + down, st, advance)
+            continue
+        }
+        let _ = ui.code_run(s, a, z, x, x, line.y + down, st, advance)
+    }
+    if focused && edits {
+        let r = s.row_of(e.cursor)
+        let at = place(ui.row_edges(s, r, st, advance), e.cursor)
+        let line = v.at(pad + at, top + r.to_f64() * high, 1.0, high)
+        if from == to && ui.blinks(e) { ui.c.fill(box(line.x.round(), line.y + 1.0, 1.0, high - 2.0), l.text_accent) }
+        let (l0, l1) = s.line_range(r)
+        ui.win.typing = .Some(Typing { at: line, text: s.text[l0..l1].clone(), cursor: e.cursor - l0, anchor: std.num.clamp(e.anchor, l0, l1) - l0, secret: false })
+    }
+    ui.scroll_end(v)
+
+    // ---- the numbers, which only scroll up and down
+    if numbers {
+        let gutter = box(b.x, b.y, side, b.h)
+        let _ = ui.area(id, gutter, SCROLLS | PASSIVE)
+        let faint = l.text_muted
+        if edits { ui.c.fill(gutter, strata.ui.color.mix(strata.ui.color.opaque(l.bg_base), strata.ui.color.opaque(l.layer_01), 0.3)) }
+        let was = ui.c.clip_to(gutter)
+        let slid = ui.c.slide(id.with("numbers").n, ui.c.px(gutter.x), ui.c.px(b.y) - ui.c.px(v.y))
+        for r in first..end {
+            let y = b.y + top + r.to_f64() * high - v.y
+            let right = b.x + side - (if edits { 6.0 } else { pad })
+            if !s.rows[r].more { let no = "${s.rows[r].line + 1}"; let w = ui.c.width(no, st); let _ = ui.c.text(right - w, y + down, no, st.in_color(faint)) }
+            else if !wrap { ui.c.icon_in(box(right - l.icon_sm, y, l.icon_sm, high), l.icon_sm, "corner-down-right", faint) }
+        }
+        ui.c.slide_in(slid)
+        ui.c.clip = was
+        ui.c.fill(box(b.x + side - 1.0, b.y, 1.0, b.h), if edits { strata.ui.color.fade(l.std_border, 0.3) } else { l.border_base })
+    }
+    if !edits && ui.ring(id) { ui.c.frame(b, l.border_focus, 0.0, 2.0) }
+    ui.say(id, .Field, name, b, if edits { EDITABLE | LINES } else { LINES }, "")
+    let (_, most) = ui.scroll_most(id)
+    out.at_end = v.y >= most - 1.0
+    e.focused = focused
+    ui.win.edits[ui.edit_index(id)] = move e
+    if out.changed { ui.again = true }
+    out
+}
+
+/// How far beyond an edge something is, 8 at least.
+priv fn past(at: f64, lo: f64, hi: f64) -> f64 { if at < lo { std.num.min(at - lo, -8.0) } else if at > hi { std.num.max(at - hi, 8.0) } else { 0.0 } }
+priv fn creep(d: f64, ms: f64) -> f64 { std.num.clamp(d * 10.0, -4000.0, 4000.0) * ms / 1000.0 }
+
+/// Draws `from..to` of a row that begins at `left`, in the colours of the spans. Answers where it ends.
+priv fn Ui.code_run(mut ui: Ui, s: Source, from: u64, to: u64, x: f64, left: f64, y: f64, st: Style, advance: f64) -> f64 needs { Kit } {
+    let x = x
+    let d: [u8] = s.text
+    // The first span that ends after `from`.
+    let (lo, hi) = (0u64, s.spans.len())
+    while lo < hi { let m = (lo + hi) / 2; if (s.spans[m].at + s.spans[m].len).to_u64() <= from { lo = m + 1 } else { hi = m } }
+    let at = from
+    let right = ui.c.clip.x1.to_f64() / ui.c.scale
+    while at < to && x < right {
+        if d[at] == '\t' { x = left + after_tab(x - left, advance); at += 1; continue }
+        let end = to
+        let ink: Ink = .Plain
+        if lo < s.spans.len() {
+            let p = s.spans[lo]
+            let (p0, p1) = (p.at.to_u64(), (p.at + p.len).to_u64())
+            if at < p0 { end = std.num.min(end, p0) } else if at < p1 { ink = p.ink; end = std.num.min(end, p1) } else { lo += 1; continue }
+        }
+        let k = at
+        while k < end && d[k] != '\t' { k += 1 }
+        x = ui.c.text(x, y, s.text[at..k].clone(), st.in_color(ui.look.code_color(ink)))
+        at = k
+    }
+    x
+}
+
+/// The first match that ends after a place.
+priv fn first_match(found: Vec<(u32, u32)>, at: u32) -> u64 {
+    let (lo, hi) = (0u64, found.len())
+    while lo < hi { let m = (lo + hi) / 2; if found[m].1 <= at { lo = m + 1 } else { hi = m } }
+    lo
+}
+
+/// What the bytes `from..to` cover in a row whose last edge is at `z`. Text from right to left can
+/// have several stretches.
+priv fn stretches(edges: Vec<strata.ui.canvas.Edge>, from: u64, to: u64, z: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if e.at < from || e.at >= to || e.at >= z || i + 1 >= edges.len() { continue }
+        let (a, b) = (std.num.min(e.x, edges[i + 1].x), std.num.max(e.x, edges[i + 1].x))
+        let n = out.len()
+        if n > 0 && (out[n - 1].1 - a).abs() < 0.01 { out[n - 1] = (out[n - 1].0, b) } else if n > 0 && (out[n - 1].0 - b).abs() < 0.01 { out[n - 1] = (a, out[n - 1].1) } else { out.push((a, b)) }
+    }
+    out
+}
+
+/// Scrolls so that a place of the text is in sight, with some lines around it, as for what was found.
+pub fn Ui.code_reveal(mut ui: Ui, id: Id, s: Source, at: u64, high: f64) {
+    let r = s.row_of(at).to_f64()
+    let (_, shown) = ui.shown_size(id)
+    let (x, y) = ui.scroll_offset(id)
+    if r * high < y || (r + 1.0) * high > y + shown { ui.scroll_to(id, x, std.num.max(r * high - shown / 3.0, 0.0)) }
+}
+
+/// The keys of a text that is only read. Answers whether the left arrow was pressed.
+priv fn Ui.code_keys(mut ui: Ui, id: Id, mut e: Edit, s: Source, st: Style, advance: f64, ends: bool) -> bool needs { Kit } {
+    let .Some(k) = ui.win.stroke else { return false }
+    let c = k.chord()
+    if c.mods & (ALT | SUPER) != 0 { return false }
+    let (ctrl, shift) = (c.mods & CTRL != 0, c.mods & SHIFT != 0)
+    let (from, to) = e.selected()
+    let go: Option<u64> = .None
+    let (_, my) = ui.scroll_most(id)
+    let (x, y) = ui.scroll_offset(id)
+    match c.sym {
+        'a' => if ctrl && !shift { e.anchor = 0; e.cursor = s.text.len(); e.by = 0; ui.take_key(); return false },
+        'c' => if ctrl && !shift && to > from { ui.copy_text(s.text[from..to].clone()); ui.take_key(); return false },
+        INSERT => if ctrl && to > from { ui.copy_text(s.text[from..to].clone()); ui.take_key(); return false },
+        LEFT => if !shift && !ctrl { ui.take_key(); return true } else if shift { go = .Some(if ctrl { word_left(s.text, e.cursor) } else { before(ui.near_edges(s, e.cursor, st, advance), e.cursor) }) },
+        RIGHT => if shift { go = .Some(if ctrl { word_right(s.text, e.cursor) } else { after(ui.near_edges(s, e.cursor, st, advance), e.cursor) }) } else if !ctrl && to > from { go = .Some(to) },
+        UP => if shift && !ctrl { go = .Some(ui.above(mut e, s, st, advance, -1)) } else if !ctrl { ui.scroll_to(id, x, y - 40.0, true); ui.take_key() },
+        DOWN => if shift && !ctrl { go = .Some(ui.above(mut e, s, st, advance, 1)) } else if !ctrl { ui.scroll_to(id, x, std.num.min(y + 40.0, my), true); ui.take_key() },
+        PAGE_UP => if !ctrl && !shift { ui.scroll_to(id, x, y - ui.shown_size(id).1 * 0.9, true); ui.take_key() },
+        PAGE_DOWN => if !ctrl && !shift { ui.scroll_to(id, x, std.num.min(y + ui.shown_size(id).1 * 0.9, my), true); ui.take_key() },
+        HOME => if ctrl { go = .Some(0) } else if ends && !shift { ui.scroll_to(id, x, 0.0); ui.take_key() } else { go = .Some(s.line_range(s.row_of(e.cursor)).0) },
+        END => if ctrl { go = .Some(s.text.len()) } else if ends && !shift { ui.scroll_to(id, x, my); ui.take_key() } else { go = .Some(line_end(s.text, e.cursor)) },
+        _ => {},
+    }
+    if go is .Some(at) {
+        if c.sym != UP && c.sym != DOWN { e.goal = -1.0 }
+        e.cursor = std.num.min(at, s.text.len())
+        if !shift { e.anchor = e.cursor }
+        e.by = 0
+        if e.cursor != e.anchor { let (a, z) = e.selected(); ui.copy_text(s.text[a..z].clone(), true) }
+        ui.take_key()
+    }
+    false
+}
+
+/// The places around a cursor, over the ends of its row too.
+priv fn Ui.near_edges(mut ui: Ui, s: Source, at: u64, st: Style, advance: f64) -> Vec<strata.ui.canvas.Edge> needs { Kit } {
+    let r = s.row_of(at)
+    let out: Vec<strata.ui.canvas.Edge> = []
+    for k in (if r > 0 { r - 1 } else { 0 })..std.num.min(r + 2, s.rows.len()) { for e in ui.row_edges(s, k, st, advance) { out.push(e) } }
+    out
+}
+
+/// Where the cursor comes to so many rows further.
+priv fn Ui.above(mut ui: Ui, mut e: Edit, s: Source, st: Style, advance: f64, by: i64) -> u64 needs { Kit } {
+    let r = s.row_of(e.cursor)
+    if e.goal < 0.0 { e.goal = place(ui.row_edges(s, r, st, advance), e.cursor) }
+    let to = r.to_i64() + by
+    if to < 0 { return 0 }
+    if to >= s.rows.len().to_i64() { return s.text.len() }
+    let k = to.to_u64()
+    let at = nearest(ui.row_edges(s, k, st, advance), e.goal)
+    // The end of a broken row is the beginning of the next one.
+    if k + 1 < s.rows.len() && s.rows[k + 1].more && at == s.rows[k].to.to_u64() { before(ui.row_edges(s, k, st, advance), at) } else { at }
+}
+
+/// The keys of a text that is written.
+priv fn Ui.code_edit(mut ui: Ui, mut e: Edit, mut s: Source, st: Style, advance: f64, high: f64) -> bool needs { Kit } {
+    if ui.win.stroke is .Some(k) {
+        let c = k.chord()
+        // With Ctrl it leads out of the text.
+        if c.sym == TAB && c.mods & CTRL != 0 { let out = k; out.mods &= ~CTRL; ui.win.stroke = .Some(out); return false }
+        let shift = c.mods & SHIFT != 0
+        if c.mods & (ALT | SUPER | CTRL) == 0 {
+            let far = match c.sym { UP => -1i64, DOWN => 1i64, PAGE_UP | PAGE_DOWN => { let n = std.num.max((ui.shown_size(e.id).1 / high).to_i64() - 1, 1); if c.sym == PAGE_UP { 0 - n } else { n } }, _ => 0i64 }
+            if far != 0 {
+                e.cursor = ui.above(mut e, s, st, advance, far)
+                if !shift { e.anchor = e.cursor }
+                e.last = .None
+                e.typed = ui.now
+                ui.take_key()
+                return false
+            }
+            let text = std.mem.take(mut s.text)
+            let took = true
+            if c.sym == RETURN && !shift {
+                let (from, to) = e.selected()
+                let start = line_start(text, from)
+                let d: [u8] = text
+                let k = start
+                while k < from && (d[k] == ' ' || d[k] == '\t') { k += 1 }
+                e.put(mut text, from, to, "\n${text[start..k]}", .Other, ui.now)
+            } else if c.sym == TAB && !shift { e.indent(mut text, ui.now) } else if c.sym == TAB { e.outdent(mut text, ui.now) } else { took = false }
+            s.text = move text
+            if took { ui.take_key(); return true }
+        }
+    }
+    let stops: Vec<strata.ui.canvas.Edge> = if ui.win.stroke.is_some() { ui.near_edges(s, e.cursor, st, advance) } else { [] }
+    let text = std.mem.take(mut s.text)
+    let changed = ui.edit(mut e, mut text, stops, false, true, 0)
+    s.text = move text
+    changed
+}
+
+/// Four columns further: the lines of a selection over several, or what follows the cursor.
+fn Edit.indent(mut e: Edit, mut text: str, now: i64) {
+    let (from, to) = e.selected()
+    if !text[from..to].contains("\n") {
+        let d: [u8] = text
+        let column: u64 = 0
+        let at = line_start(d, from)
+        while at < from { if d[at] == '\t' { column += TABS - column % TABS; at += 1 } else { column += columns_of(strata.ui.canvas.next_char(d, mut at)) } }
+        e.put(mut text, from, to, " ".repeat(TABS - column % TABS), .Other, now)
+        return
+    }
+    e.each_line(mut text, now, true)
+}
+/// As many back: the lines of the selection, or that of the cursor, which stays at its character.
+fn Edit.outdent(mut e: Edit, mut text: str, now: i64) {
+    let (from, to) = e.selected()
+    if from != to { e.each_line(mut text, now, false); return }
+    let start = line_start(text, from)
+    let gone = margin(text[start..])
+    if gone == 0 { return }
+    e.put(mut text, start, start + gone, "", .Other, now)
+    e.cursor = from - std.num.min(gone, from - start)
+    e.anchor = e.cursor
+}
+priv fn margin(line: [u8]) -> u64 {
+    if !line.is_empty() && line[0] == '\t' { return 1 }
+    let n: u64 = 0
+    while n < TABS && n < line.len() && line[n] == ' ' { n += 1 }
+    n
+}
+priv fn Edit.each_line(mut e: Edit, mut text: str, now: i64, more: bool) {
+    let (from, to) = e.selected()
+    let start = line_start(text, from)
+    let d: [u8] = text
+    let end = line_end(text, if to > from && d[to - 1] == '\n' { to - 1 } else { to })
+    let out = std.text.with_capacity(end - start + 64)
+    let i: u64 = 0
+    let block = text[start..end].clone()
+    for l in block.split("\n") {
+        if i > 0 { out.push("\n") }
+        i += 1
+        if more { if !l.is_empty() { out.push(" ".repeat(TABS)) }; out.push(l) } else { let n = margin(l); out.push(l[n..l.len()]) }
+    }
+    let len = out.len()
+    e.put(mut text, start, end, out, .Other, now)
+    e.anchor = start
+    e.cursor = start + len
+}
+
+/// A frame around a text that is edited, as `ui.code` with `edits` belongs in; answers the room in it.
+pub fn Ui.editor_frame(mut ui: Ui, id: Id, b: Box) -> Box {
+    let l = ui.look
+    let r = l.round(6.0)
+    ui.c.fill(b, strata.ui.color.fade(l.bg_base, 0.3), r)
+    ui.c.frame(b, if ui.has_focus(id) { l.bg_accent } else { strata.ui.color.fade(l.std_border, 0.4) }, r)
+    b.inset(1.0)
+}
