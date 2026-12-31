@@ -1,0 +1,253 @@
+/// Drives: what one is, and making a new file system on it.
+namespace strata.view.ask
+
+/// Properties of a drive.
+struct Drive {
+    row: strata.remote.Row,
+    /// "/dev/sdb1", or empty.
+    device: str,
+    /// Of the question for `facts`.
+    job: u32 = 0,
+    facts: Option<strata.remote.DriveFacts> = .None,
+}
+
+/// The dialog that asks how a drive is to be formatted, and then whether it really is.
+struct Erase {
+    row: strata.remote.Row,
+    device: str,
+    job: u32 = 0,
+    facts: Option<strata.remote.DriveFacts> = .None,
+    /// The label that is typed.
+    at: At = At { text: [""] },
+    system: strata.remote.FileSystem = .Fat32,
+    quick: bool = true,
+    /// The last question is asked.
+    sure: bool = false,
+    refocus: bool = false,
+}
+
+@derive(Copy, Eq)
+enum Step { Stay, Close, Label, Release, Format }
+
+/// Opens Properties of a drive.
+pub fn drive_properties(mut app: strata.view.App, row: strata.remote.Row) { app.ask.wants.push(.Properties(row.clone())) }
+/// Opens the dialog that formats a drive. Nothing happens to it before that was confirmed.
+pub fn format_drive(mut app: strata.view.App, row: strata.remote.Row) { if row.can_format { app.ask.wants.push(.Format(row.clone())) } }
+
+/// Does what was chosen for drives. Answers whether there was anything.
+fn do_wanted(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, std.sys.Threads, strata.remote.Calls, strata.remote.Glib } {
+    let all = std.mem.take(mut app.ask.wants)
+    let any = !all.is_empty()
+    for w in move all {
+        match move w {
+            .Properties(row) => {
+                let device = app.devices.block_device(row)
+                let job = app.devices.facts(row, false)
+                open_page(mut app, .Drive(Drive { row, device, job }))
+            },
+            .Format(row) => {
+                let device = app.devices.block_device(row)
+                let job = app.devices.facts(row, true)
+                open_page(mut app, .Erase(Erase { row, device, job }))
+            },
+            .Erase(e) => {
+                let name = e.name()
+                let op = app.devices.format(e.row, name, e.system, e.at.text[0], e.quick, now)
+                if op != 0 { strata.view.act.format_began(mut app, op, name, now) }
+            },
+        }
+    }
+    any
+}
+
+/// The answer about a drive: `.None` when it isn't for the dialog that is open. Else the programs
+/// that are missing.
+fn State.drive_heard(mut s: State, job: u32, f: strata.remote.DriveFacts) -> Option<Vec<strata.remote.FileSystem>> {
+    let .Some(page) = std.mem.replace(mut s.page, .None) else { return .None }
+    let Page { id, tab, what } = move page
+    let out: Option<Vec<strata.remote.FileSystem>> = .None
+    let back: Body = match move what {
+        .Drive(d) => { if d.job == job { d.facts = .Some(f.clone()); out = .Some([]) }; .Drive(d) },
+        .Erase(e) => { if e.job == job { e.learned(f); out = .Some(f.missing.clone()) }; .Erase(e) },
+        other => other,
+    }
+    s.page = .Some(Page { id, tab, what: back })
+    out
+}
+fn Erase.learned(mut e: Erase, f: strata.remote.DriveFacts) {
+    e.system = strata.remote.FileSystem.like(f.filesystem)
+    e.facts = .Some(f.clone())
+    e.refocus = true
+}
+
+/// The programs that make file systems, with their packages.
+fn makers(of: Vec<strata.remote.FileSystem>) -> Missing needs { strata.sys.Sys } {
+    let tools: Vec<Tool> = []
+    for f in of { tools.push(Tool { name: f.tool(), pacman: f.package("pacman"), apt: f.package("apt"), dnf: f.package("dnf"), zypper: f.package("zypper") }) }
+    Missing { text: strata.words.t("Formatting drives requires additional filesystem tools."), tools }
+}
+
+// ---- properties
+
+/// What is shown of a drive, as names that are still to be translated and values. `label` is the
+/// user's own.
+fn drive_rows(d: Drive, label: str) -> Vec<(str, str)> needs { strata.sys.Sys } {
+    let out: Vec<(str, str)> = [("System name", d.row.name.clone())]
+    if !d.row.label_key.is_empty() { out.push(("Strata label", if label.is_empty() { strata.words.t("Not set") } else { label.clone() })) }
+    out.push(("Device", if d.device.is_empty() { NOTHING.clone() } else { d.device.clone() }))
+    let .Some(f) = d.facts else {
+        out.push(("Filesystem", NOTHING.clone()))
+        if d.row.root is .Some(_) { out.push(("Mount point", point_words(d.row.mount_point() ?? []))); out.push(("Status", strata.words.t("Mounted"))) }
+        else { out.push(("Status", NOTHING.clone())) }
+        out.push(("Capacity", NOTHING.clone()))
+        out.push(("Used", NOTHING.clone()))
+        return out
+    }
+    out.push(("Filesystem", if f.filesystem.is_empty() { strata.words.t("Unknown") } else { f.filesystem.clone() }))
+    if !f.mounted {
+        out.push(("Status", strata.words.t("Not mounted")))
+        if f.size > 0 { out.push(("Capacity", strata.words.size(f.size))) }
+        out.push(("Used", strata.words.t("Unavailable (not mounted)")))
+        return out
+    }
+    out.push(("Mount point", point_words(f.mount_point)))
+    out.push(("Status", strata.words.t("Mounted")))
+    let all = if f.total > 0 { f.total } else { f.size }
+    out.push(("Capacity", if all == 0 { strata.words.t("Unavailable") } else { strata.words.size(all) }))
+    if all == 0 { return out }
+    out.push(("Used", if f.total == 0 { strata.words.t("Unavailable") } else { strata.words.size(f.used) }))
+    if f.total > 0 { out.push(("Free", strata.words.size(f.total.saturating_sub(f.used)))) }
+    out
+}
+priv fn point_words(path: [u8]) -> str { if path.is_empty() { NOTHING.clone() } else { shown_name(std.text.from_utf8_lossy(path)) } }
+
+/// The buttons: what they do, their word and icon. The way out is there but can't be pressed when
+/// the drive has none now.
+fn drive_tools(r: strata.remote.Row) -> Vec<(Step, str, str, bool)> {
+    let out: Vec<(Step, str, str, bool)> = []
+    if !r.label_key.is_empty() { out.push((.Label, "Set label", "pencil", true)) }
+    let leave = strata.view.shell.release_word(r.release)
+    if r.can_format || !leave.is_empty() { out.push((.Release, if leave.is_empty() { "Eject" } else { leave }, "eject", !leave.is_empty())) }
+    if r.can_format { out.push((.Format, "Format", "shredder", true)) }
+    out
+}
+
+priv const DRIVE_WIDTH: f64 = 384.0
+
+fn show_drive(mut ui: strata.ui.Ui, id: strata.ui.Id, d: Drive, app: strata.view.App, mut out: Step) -> Option<Sheet> needs { strata.ui.Kit } {
+    let label = app.saved.now.device_labels.str_of(d.row.label_key) ?? ""
+    let .Some(s) = sheet(mut ui, id, strata.words.t("Properties"), strata.ui.DialogLook { subtitle: if label.is_empty() { d.row.name.clone() } else { label.clone() }, icon: "info", width: DRIVE_WIDTH }) else { return .None }
+    let rows = drive_rows(d, label)
+    let small = ui.look.gtk(0.82).in_color(ui.look.text_muted)
+    let wide: f64 = 0.0
+    for (name, _) in rows { wide = std.num.max(wide, ui.text_width(strata.words.t(name), small).ceil()) }
+    for (name, value) in rows {
+        let b = s.cut(ui.look.gtk().line.ceil(), 8.0)
+        let words = strata.words.t(name)
+        ui.say(id.with(name), .Label, "$words: $value", b)
+        let _ = ui.label(b.cut_left(wide, 12.0), words, small)
+        let _ = ui.label(b, value, ui.look.gtk())
+    }
+    if d.facts is .Some(f) { if f.mounted && f.total > 0 { s.fullness(mut ui, f.used, f.total) } }
+    let tools = drive_tools(d.row)
+    if tools.is_empty() { if s.p.closing || s.p.outside || ui.key("Escape") { out = .Close } } else {
+        let buttons: Vec<Button> = []
+        for (_, name, icon, on) in tools { buttons.push(Button { label: strata.words.t(name), icon: icon.clone(), enabled: on }) }
+        let least: f64 = 0.0
+        for b in buttons { least = std.num.max(least, tool_width(mut ui, b.label)) }
+        let n = buttons.len().to_f64()
+        match s.tools(mut ui, buttons, std.num.max(least, (s.p.box.w - 42.0 - 8.0 * (n - 1.0)) / n)) { .Nothing => {}, .Close => out = .Close, .One(i) => out = tools[i].0 }
+    }
+    // Enter mustn't eject or format anything.
+    if s.fresh { ui.focus(if d.row.label_key.is_empty() { id.with("close") } else { id.at(0) }, ui.by_keys()) }
+    .Some(s)
+}
+
+/// How much of the drive is used, with a bar.
+priv fn Sheet.fullness(mut s: Sheet, mut ui: strata.ui.Ui, used: u64, all: u64) needs { strata.ui.Kit } {
+    let l = ui.look
+    let words = "${strata.words.size(used)} / ${strata.words.size(all)}"
+    let head = s.cut(l.small.line.ceil(), 8.0 + l.sm)
+    let amount = ui.text_width(words, l.small).ceil()
+    let _ = ui.label(head.cut_right(amount, l.sm), words, l.small)
+    let _ = ui.label(head, strata.words.t("Used"), l.small.in_color(l.text_muted))
+    let b = s.cut(8.0, l.xs)
+    ui.say(s.id().with("full"), .Progress, strata.words.t("Used"), b, 0, words)
+    ui.fill(b, strata.ui.color.fade(l.bg_base, 0.72), l.round(5.0))
+    let part = std.num.clamp(used.to_f64() / all.to_f64(), 0.0, 1.0)
+    let inner = b.inset(1.0)
+    if part > 0.0 { ui.fill(inner.wide(std.num.max(inner.w * part, 1.0)), l.border_active, l.round(4.0)) }
+    ui.frame(b, strata.ui.color.fade(l.std_border, 0.42), l.round(5.0))
+}
+
+// ---- formatting
+
+priv const ERASE_WIDTH: f64 = 562.0
+
+/// "Backup (/dev/sdb1)": so nobody takes one drive for another.
+fn Erase.name(e: Erase) -> str needs { strata.sys.Sys } { "${e.row.name} (${e.device_words()})" }
+priv fn Erase.device_words(e: Erase) -> str needs { strata.sys.Sys } { if e.device.is_empty() { strata.words.t("unknown device") } else { e.device.clone() } }
+
+/// All of what is going to happen.
+fn Erase.summary(e: Erase) -> str needs { strata.sys.Sys } {
+    let size: u64 = if e.facts is .Some(f) { f.size } else { 0 }
+    strata.words.tf("Drive: %{value1} (%{value2}, %{value3})\nFilesystem: %{value4}\nLabel: %{value5}\nMode: %{value6}", [
+        ("value1", e.row.name.clone()), ("value2", e.device_words()), ("value3", if size == 0 { strata.words.t("unknown size") } else { strata.words.size(size) }),
+        ("value4", e.system.name()), ("value5", if e.at.text[0].is_empty() { strata.words.t("(none)") } else { e.at.text[0].clone() }),
+        ("value6", strata.words.t(if e.quick { "Quick format" } else { "Full format" })),
+    ])
+}
+/// Shortens the label to what the file system takes.
+fn fit_label(f: strata.remote.FileSystem, mut label: str) {
+    while f.label_size(label) > f.label_max() {
+        let d: [u8] = label
+        let n = d.len() - 1
+        while n > 0 && d[n] & 0xc0 == 0x80 { n -= 1 }
+        label = label[0..n].clone()
+    }
+}
+
+fn show_erase(mut ui: strata.ui.Ui, id: strata.ui.Id, mut e: Erase, mut out: Step) -> Option<Sheet> needs { strata.ui.Kit } {
+    let .Some(s) = sheet(mut ui, id, strata.words.t("Format Drive"), strata.ui.DialogLook { subtitle: e.name(), icon: "triangle-alert", width: ERASE_WIDTH, danger: true }) else { return .None }
+    let ready = e.facts is .Some(_)
+    let again = std.mem.replace(mut e.refocus, false)
+    let good = ready
+    if ready && e.sure {
+        s.write(mut ui, e.summary(), ui.look.gtk())
+        s.banner(mut ui, strata.words.t("This permanently erases ALL DATA on this volume. This cannot be undone."))
+    } else if ready {
+        let now: str = if e.facts is .Some(f) { f.filesystem.clone() } else { "" }
+        let names: Vec<str> = []
+        let on: u64 = 0
+        for i in 0..strata.remote.FILE_SYSTEMS.len() {
+            let f = strata.remote.FILE_SYSTEMS[i]
+            names.push(if f.name() == now { strata.words.t1("%{filesystem} (current)", "filesystem", f.name()) } else { f.name() })
+            if f.name() == e.system.name() { on = i }
+        }
+        s.label(mut ui, strata.words.t("Filesystem"))
+        let which = id.with("system")
+        if ui.dropdown(which, s.cut(FIELD, GROUP), strata.words.t("Filesystem"), names, on) is .Some(i) { e.system = strata.remote.FILE_SYSTEMS[i]; fit_label(e.system, mut e.at.text[0]) }
+        if again { ui.focus(which, ui.by_keys()) }
+        let _ = s.entry(mut ui, mut e.at, 0, strata.words.t("Filesystem label"), hint: strata.words.t("Volume label (optional)"), near: GROUP)
+        fit_label(e.system, mut e.at.text[0])
+        let left = e.system.label_max() - e.system.label_size(e.at.text[0])
+        let small = ui.look.gtk(0.82).in_color(ui.look.text_muted)
+        let _ = ui.label(s.cut(small.line.ceil(), NEAR), strata.words.count("chars_remaining", left), small, .Right)
+        let why = e.system.label_error(e.at.text[0])
+        s.wrong(mut ui, why)
+        good = why.is_empty()
+        let words = strata.words.t("Quick format")
+        let b = s.cut(CHECK)
+        let _ = ui.check(id.with("quick"), strata.ui.box(b.x, b.y, std.num.min(ui.check_width(words), b.w), b.h), words, mut e.quick)
+        if e.row.root is .Some(_) { s.say(mut ui, strata.words.t("This volume is currently mounted. It will be unmounted to format it; click it in the sidebar afterwards to mount it again.")) }
+    }
+    if again && e.sure { ui.focus(id.at(1), true) }
+    let go = Button { label: strata.words.t(if e.sure { "Format" } else { "Continue" }), enabled: good }
+    match s.buttons(mut ui, [button(strata.words.t("Cancel")), go], danger: true, focus: .Some(0), enter: true) {
+        .Nothing => {},
+        .Close | .One(0) => out = .Close,
+        .One(_) => if e.sure { out = .Format } else { e.sure = true; e.refocus = true; ui.again() },
+    }
+    .Some(s)
+}
+

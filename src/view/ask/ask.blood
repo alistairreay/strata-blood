@@ -50,6 +50,39 @@ priv fn show_page(mut ui: strata.ui.Ui, mut app: strata.view.App) -> Option<Shee
             if props_do(mut ui, mut app, mut p, c) { app.ask.page = .Some(Page { id: number, tab, what: .Props(p) }) } else if p.sum != 0 { app.ask.stop.push(p.sum) }
             out
         },
+        .Server(v) => {
+            let pressed = Pressed.Nothing
+            let out = show_server(mut ui, id, mut v, mut pressed)
+            let there: Option<strata.fs.Location> = if pressed == .One(1) { server_go(mut ui, mut app, mut v, tab, ui.now) } else { .None }
+            app.ask.page = .Some(Page { id: number, tab, what: .Server(v) })
+            if pressed != .Nothing { ui.again() }
+            if there is .Some(at) { server_done(mut ui, mut app, at) } else if pressed == .Close || pressed == .One(0) {
+                for n in 0..app.win.tabs.len() { if app.win.tabs[n].number == tab { app.win.tabs[n].b.stay() } }
+                app.ask.close_page()
+            }
+            out
+        },
+        .Drive(d) => {
+            let step = Step.Stay
+            let out = show_drive(mut ui, id, d, app, mut step)
+            if step == .Stay { app.ask.page = .Some(Page { id: number, tab, what: .Drive(d) }); return out }
+            ui.again()
+            match step {
+                .Label => strata.view.shell.name_device(mut app, d.row),
+                .Release => strata.view.shell.release_device(mut app, d.row),
+                .Format => app.ask.wants.push(.Format(d.row.clone())),
+                _ => {},
+            }
+            out
+        },
+        .Erase(e) => {
+            let step = Step.Stay
+            let out = show_erase(mut ui, id, mut e, mut step)
+            if step == .Stay { app.ask.page = .Some(Page { id: number, tab, what: .Erase(e) }); return out }
+            ui.again()
+            if step == .Format { app.ask.wants.push(.Erase(e)) }
+            out
+        },
     }
 }
 
@@ -61,6 +94,7 @@ fn State.page_heard(mut s: State, id: u64, sum: strata.fs.Summary, done: bool) -
     let back: Body = match move what {
         .Props(p) => { if p.hear(id, sum, done) { out = .Some(false) }; .Props(p) },
         .Many(m) => { if m.hear(id, sum, done) { out = .Some(done) }; .Many(m) },
+        other => other,
     }
     s.page = .Some(Page { id: number, tab, what: back })
     out
@@ -73,7 +107,7 @@ priv fn State.page_waits(s: State, job: u64) -> bool {
 priv fn page_found(mut app: strata.view.App, job: u64, move f: Found) needs { strata.sys.Sys, std.sys.Threads } {
     let .Some(page) = std.mem.replace(mut app.ask.page, .None) else { return }
     let Page { id, tab, what } = move page
-    let .Props(p) = move what else { return }
+    let p = match move what { .Props(p) => p, other => { app.ask.page = .Some(Page { id, tab, what: other }); return } }
     if p.found(mut app.files, job, move f) is .Some(errno) { app.ask.tell(tab, Trouble { title: strata.words.t("Unable to change permissions"), text: strata.words.error(errno) }) }
     app.ask.page = .Some(Page { id, tab, what: .Props(p) })
 }
@@ -85,7 +119,8 @@ fn open_page(mut app: strata.view.App, move what: Body) {
 }
 fn State.close_page(mut s: State) {
     let .Some(p) = std.mem.replace(mut s.page, .None) else { return }
-    let sum = match p.what { .Props(x) => x.sum, .Many(m) => m.sum }
+    let Page { what, .. } = move p
+    let sum = match move what { .Props(x) => x.sum, .Many(m) => m.sum, .Server(v) => { v.stop(mut s.links); 0 }, .Drive(_) | .Erase(_) => 0 }
     if sum != 0 { s.stop.push(sum) }
 }
 
@@ -105,7 +140,7 @@ priv fn show_one(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.I
         .Password(p) => return show_password(mut ui, id, p, mut o.at, mut answer),
         .Place(p) => return show_place(mut ui, mut app, id, p, mut o.at, mut answer),
         .Remote(p) => return show_remote(mut ui, id, p, mut o.at, mut answer),
-        _ => { answer = .Some(no(o.q)); return .None },
+        .Missing(m) => return show_missing(mut ui, id, m, mut o.at, mut answer),
     }
     let out = show_say(mut ui, id, say, mut o.at, mut answer)
     if answer is .Some(.Button(n, all)) {
@@ -129,6 +164,7 @@ priv fn begin(mut app: strata.view.App, mut o: Open) needs { strata.sys.Sys, std
             o.at.sum = app.files.sum(paths)
         },
         .Empty => o.at.job = app.hands.ask(.Trash),
+        .Missing(_) => o.at.job = app.hands.ask(.Installer),
         _ => (),
     }
 }
@@ -177,9 +213,18 @@ fn State.summed(mut s: State, i: u64, move sum: strata.fs.Summary) needs { strat
 /// What its background work is waited for with, when it wants to be called at the latest, and that
 /// call: it answers whether anything shown has changed.
 pub fn fds(app: strata.view.App) -> Vec<i32> { if app.hands.ready >= 0 { [app.hands.ready] } else { [] } }
-pub fn due(app: strata.view.App) -> i64 { std.i64.MAX }
-pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
-    let changed = false
+pub fn due(app: strata.view.App) -> i64 { app.ask.server_due() }
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.remote.Calls, std.sys.Threads } {
+    let changed = app.ask.server_tick(now)
+    if do_wanted(mut app, now) { changed = true }
+    let i: u64 = 0
+    while i < app.ask.links.offers.len() {
+        let (q, tab, to) = app.ask.links.offers[i].clone()
+        let .Some(a) = app.ask.answer(q) else { i += 1; continue }
+        let _ = app.ask.links.offers.try_remove(i)
+        if !(a is .Offer(_)) { continue }
+        for n in 0..app.win.tabs.len() { if app.win.tabs[n].number == tab { app.win.tabs[n].b.go_to(to.clone()); changed = true } }
+    }
     for (id, f) in move app.hands.take() {
         changed = true
         if app.ask.page_waits(id) { page_found(mut app, id, move f); continue }
@@ -188,6 +233,7 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
             app.ask.open[i].at.job = 0
             match move f {
                 .Trash(paths) => if paths.is_empty() { app.ask.settle(app.ask.open[i].id, .No) } else { app.ask.open[i].at.sum = app.files.sum(paths) },
+                .Installer(name) => app.ask.open[i].at.installer = name,
                 _ => {},
             }
             break
@@ -198,7 +244,8 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
 }
 
 /// Sums that nobody waits for any more.
-priv fn stop_sums(mut app: strata.view.App) {
+priv fn stop_sums(mut app: strata.view.App) needs { strata.sys.Sys } {
+    for op in std.mem.take(mut app.ask.links.stop) { app.devices.cancel(op) }
     for id in std.mem.take(mut app.ask.stop) { app.files.cancel(id) }
     while app.ask.ways.try_pop() is .Some(w) { let way = w; way.find.stop(mut app.files) }
 }

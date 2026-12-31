@@ -1,0 +1,377 @@
+/// Servers that aren't connected yet: opening a place on one, the dialog for an address, and what is
+/// said when a place can't be opened.
+namespace strata.view.ask
+
+/// A connection that is made because a tab wants to go somewhere.
+struct Try {
+    op: u32,
+    tab: u64,
+    at: strata.fs.Location,
+    /// It is opened beside this folder; else the tab goes there.
+    beside: Option<strata.fs.Location> = .None,
+    /// Only what is shown already is to be read again.
+    again: bool = false,
+}
+
+/// The name and password out of an address: for the first question of that server, and then no more.
+struct Secret { at: strata.fs.Location, with: strata.remote.Credentials }
+
+struct Links {
+    tries: Vec<Try> = [],
+    secret: Option<Secret> = .None,
+    /// Tabs on their way to a place that was connected for them. If that isn't connected now either,
+    /// it isn't tried once more.
+    done: Vec<(u64, strata.fs.Location)> = [],
+    /// "Open as Administrator": the question, the tab, and where it leads.
+    offers: Vec<(u64, u64, strata.fs.Location)> = [],
+    /// Operations that nobody waits for any more.
+    stop: Vec<u32> = [],
+}
+
+/// How long the dialog says "Connecting…" at least, so that people see that it was tried.
+const LEAST_WAIT: i64 = 1000
+
+/// The dialog "Connect to server".
+struct Server {
+    /// The address, and whether it is to be pinned.
+    at: At = At { text: [""] },
+    pin: bool = false,
+    error: str = "",
+    wait: Option<Wait> = .None,
+    /// The field gets the keyboard again.
+    refocus: bool = false,
+}
+struct Wait {
+    to: strata.fs.Location,
+    since: i64,
+    /// The operation of `strata.remote.Devices`; 0 while the folder itself is looked at.
+    op: u32 = 0,
+    /// It was connected; what is wrong now is something else.
+    mounted: bool = false,
+    /// Why it failed.
+    why: str = "",
+}
+
+fn Secret.new(at: strata.fs.Location, move s: strata.fs.browser.TypedSecret) -> Secret {
+    let password: Vec<u8> = []
+    password.push_bytes(s.password)
+    s.password.zeroize()
+    Secret { at: at.clone(), with: strata.remote.Credentials { user: s.user.clone(), domain: s.domain.clone(), password } }
+}
+fn Links.forget_secret(mut l: Links) {
+    if std.mem.replace(mut l.secret, .None) is .Some(s) { let Secret { with, .. } = move s; wipe(mut with.password) }
+}
+/// What was typed for this place, once.
+fn Links.secret_for(mut l: Links, at: strata.fs.Location) -> Option<strata.remote.Credentials> {
+    let .Some(s) = std.mem.replace(mut l.secret, .None) else { return .None }
+    let Secret { at: place, with } = move s
+    if same_place(place, at) { return .Some(with) }
+    wipe(mut with.password)
+    .None
+}
+/// A place on a server is the same with and without a slash at its end.
+fn same_place(a: strata.fs.Location, b: strata.fs.Location) -> bool { a == b || a.remote && b.remote && bare(a.uri_text()) == bare(b.uri_text()) }
+priv fn bare(s: str) -> str {
+    let n = s.len()
+    while n > 0 && std.bytes.of_str(s)[n - 1] == '/' { n -= 1 }
+    s[0..n].clone()
+}
+
+/// The next question of the server that `at` is on is answered with this. For an address that was
+/// typed with a name and a password; the tab has yet to go there.
+pub fn sign_in_with(mut app: strata.view.App, at: strata.fs.Location, move secret: strata.fs.browser.TypedSecret) {
+    app.ask.links.forget_secret()
+    app.ask.links.secret = .Some(Secret.new(at, secret))
+}
+
+// ---- tabs
+
+/// What a browser tells that has to do with places that don't open. Answers whether it was for here.
+pub fn went(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, e: strata.fs.browser.Event) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    let tab = app.win.tabs[n].number
+    match e {
+        .Went { .. } => {
+            let here: Option<strata.fs.Location> = match app.win.tabs[n].b.here() { .Some(l) => .Some(l.to_owned()), .None => .None }
+            app.ask.links.moved(tab, app.win.tabs[n].b)
+            if here is .Some(l) { arrived(mut ui, mut app, tab, l) }
+            false
+        },
+        .Rejected { at, why } => { refused(mut ui, mut app, n, at, why); true },
+        .NotFound(at) => {
+            app.ask.tell(tab, Trouble { title: strata.words.t("Unable to select file"), text: strata.words.t1("%{path} is not available in the loaded folder.", "path", at.display()) })
+            true
+        },
+        .Unreachable(_) => { app.ask.tell(tab, Trouble { title: strata.words.t("Unable to open location"), text: strata.words.t("The location is not mounted") }); true },
+        _ => false,
+    }
+}
+
+/// People went somewhere else: what a tab was waiting for is given up.
+fn Links.moved(mut l: Links, tab: u64, b: strata.fs.browser.Browser) {
+    let i: u64 = 0
+    while i < l.tries.len() {
+        let t: view Try = l.tries[i]
+        let stays = t.tab != tab || t.again || match t.beside { .Some(up) => b.depth_of(up) is .Some(_), .None => false }
+        if stays { i += 1; continue }
+        l.stop.push(t.op)
+        let _ = l.tries.try_remove(i)
+    }
+    l.done.retain(|d| d.0 != tab)
+}
+
+priv fn refused(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, at: strata.fs.Location, why: strata.fs.browser.Failure) needs { strata.sys.Sys, std.sys.Threads } {
+    let tab = app.win.tabs[n].number
+    let tried = false
+    for (t, l) in app.ask.links.done { tried = tried || t == tab && same_place(l, at) }
+    app.ask.links.done.retain(|d| d.0 != tab)
+    let connect = why.not_mounted && !tried
+    if app.ask.server_waits(tab) {
+        if connect && server_connects(mut app, at) { return }
+        app.ask.links.forget_secret()
+        app.ask.server_failed(why.message)
+        return
+    }
+    let listed = beside(app.win.tabs[n].b, at)
+    if connect {
+        let with = app.ask.links.secret_for(at)
+        let op = app.devices.connect(at, with, false)
+        if op != 0 { app.ask.links.tries.push(Try { op, tab, at: at.clone(), beside: listed }); return }
+    }
+    app.ask.links.forget_secret()
+    app.win.tabs[n].b.forget_reveal()
+    let stranded = app.win.tabs[n].b.strand()
+    let t = Trouble { title: strata.words.t(if listed is .Some(_) { "Unable to open directory" } else { "Unable to open location" }), text: explained(app.keys, at, why.message) }
+    let admin: Option<strata.fs.Location> = if why.denied { app.win.tabs[n].b.as_administrator(at) } else { .None }
+    if admin is .Some(to) {
+        t.offers = [strata.words.t("Open as Administrator")]
+        t.offer_icon = "lock"
+        let q = app.ask.ask(tab, .Trouble(t))
+        app.ask.links.offers.push((q, tab, to))
+    } else { app.ask.tell(tab, t) }
+    if stranded { let _ = strata.view.shell.went(mut ui, mut app, n, .Astray { at: at.clone(), start: false }) }
+}
+
+/// The folder that is open and lists `at`, if there is one.
+priv fn beside(b: strata.fs.browser.Browser, at: strata.fs.Location) -> Option<strata.fs.Location> {
+    let .Some(up) = at.parent() else { return .None }
+    if b.depth_of(up) is .Some(_) { .Some(up) } else { .None }
+}
+
+/// Where the network can't be looked through, an address still leads there.
+priv fn explained(keys: strata.desktop.keys.Keys, at: strata.fs.Location, message: str) -> str needs { strata.sys.Sys } {
+    if !at.is_network_root() { return message.clone() }
+    let k = keys.hint(.Location)
+    if k.is_empty() { return message.clone() }
+    "$message\n${strata.words.t1("Press %{keys} to enter an address instead.", "keys", k)}"
+}
+
+/// Connects what a folder is on that is open and can't be read, and reads it again.
+pub fn reconnect(mut app: strata.view.App, n: u64, at: strata.fs.Location) -> bool needs { strata.sys.Sys } {
+    if !at.remote { return false }
+    let op = app.devices.connect(at, .None, false)
+    if op == 0 { return false }
+    app.ask.links.tries.push(Try { op, tab: app.win.tabs[n].number, at: at.clone(), again: true })
+    true
+}
+
+/// What happens to the connections that this part makes. The rest is given back.
+pub fn device_heard(mut ui: strata.ui.Ui, mut app: strata.view.App, move e: strata.remote.Event) -> Option<strata.remote.Event> needs { strata.sys.Sys, std.sys.Threads } {
+    let own = app.ask.server_op()
+    match e {
+        // The dialog says it itself.
+        .Began { op, .. } => if own != 0 && op == own { return .None },
+        .Opened { op, at, .. } => {
+            for i in 0..app.win.tabs.len() { app.win.tabs[i].b.connected(at.mount_root() ?? at.clone()) }
+            if own != 0 && op == own { server_connected(mut app, at); return .None }
+            let mine: Vec<Try> = []
+            for t in app.ask.links.tries { if t.op == op { mine.push(t.clone()) } }
+            app.ask.links.tries.retain(|t| t.op != op)
+            for t in mine { opened(mut app, t, at) }
+        },
+        .Failed { op, message, .. } => if own != 0 && op == own {
+            let why = explained(app.keys, app.ask.server_place() ?? app.home.clone(), message)
+            app.ask.server_failed(why)
+            return .None
+        },
+        .Facts { op, facts } => {
+            let .Some(lacking) = app.ask.drive_heard(op, facts) else { return .Some(e) }
+            if !lacking.is_empty() {
+                app.ask.close_page()
+                let n = app.ask.ask(0, .Missing(makers(lacking)))
+                app.ask.unasked(n)
+            }
+            return .None
+        },
+        .Formatted { op } => { strata.view.act.format_ended(mut app, op, true, ui.now); return .None },
+        .Ended { op } => {
+            // Nothing to do for one that is done.
+            strata.view.act.format_ended(mut app, op, false, ui.now)
+            if own != 0 && op == own { app.ask.server_let_go(); return .None }
+            for i in 0..app.ask.links.tries.len() {
+                if app.ask.links.tries[i].op != op { continue }
+                let t = app.ask.links.tries[i].clone()
+                let _ = app.ask.links.tries.try_remove(i)
+                if !t.again { given_up(mut ui, mut app, t.tab, t.at) }
+                break
+            }
+        },
+        _ => {},
+    }
+    .Some(e)
+}
+
+/// The tab goes where it wanted to.
+priv fn opened(mut app: strata.view.App, t: Try, at: strata.fs.Location) needs { strata.sys.Sys } {
+    for n in 0..app.win.tabs.len() {
+        if app.win.tabs[n].number != t.tab { continue }
+        if t.again {
+            for d in 0..app.win.tabs[n].b.columns.len() { if app.win.tabs[n].b.columns[d].list.folder.within(at) && app.win.tabs[n].b.columns[d].state is .Failed(_) { app.win.tabs[n].b.refresh(d) } }
+            return
+        }
+        let beside: Option<u64> = match t.beside { .Some(up) => app.win.tabs[n].b.depth_of(up), .None => .None }
+        if beside is .Some(d) {
+            // It may stand there already, empty, as it couldn't be read.
+            if app.win.tabs[n].b.is_open_child(d, t.at) && !(app.win.tabs[n].b.columns[d + 1].state is .Listed) { app.win.tabs[n].b.close_from(d + 1) }
+            app.win.tabs[n].b.descend(d, at.clone(), .First)
+        } else if app.win.tabs[n].b.here() is .None { app.win.tabs[n].b.open_saved(at.clone()) } else { app.win.tabs[n].b.go_typed(at.clone()) }
+        app.ask.links.done.push((t.tab, at.clone()))
+    }
+}
+/// It wasn't connected. A tab that has nothing to show yet goes where it can.
+priv fn given_up(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, at: strata.fs.Location) needs { strata.sys.Sys, std.sys.Threads } {
+    for n in 0..app.win.tabs.len() {
+        if app.win.tabs[n].number != tab { continue }
+        app.win.tabs[n].b.forget_reveal()
+        if app.win.tabs[n].b.strand() { let _ = strata.view.shell.went(mut ui, mut app, n, .Astray { at: at.clone(), start: false }) }
+        return
+    }
+}
+
+// ---- the dialog
+
+/// Opens the dialog "Connect to server".
+pub fn connect(mut app: strata.view.App) { open_page(mut app, .Server(Server {})) }
+
+/// The dialog, if it is open.
+priv fn State.server(mut s: State) -> Option<(Page, Server)> {
+    let .Some(p) = std.mem.replace(mut s.page, .None) else { return .None }
+    let Page { id, tab, what } = move p
+    match move what {
+        .Server(v) => .Some((Page { id, tab, what: .Server(Server {}) }, v)),
+        other => { s.page = .Some(Page { id, tab, what: other }); .None },
+    }
+}
+priv fn State.server_back(mut s: State, move p: Page, move v: Server) { let Page { id, tab, .. } = move p; s.page = .Some(Page { id, tab, what: .Server(v) }) }
+
+fn State.server_wait(s: State) -> Option<Wait> {
+    if s.page is .Some(p) { if p.what is .Server(v) { return v.wait.clone() } }
+    .None
+}
+fn State.server_op(s: State) -> u32 { match s.server_wait() { .Some(w) => w.op, .None => 0 } }
+fn State.server_place(s: State) -> Option<strata.fs.Location> { match s.server_wait() { .Some(w) => .Some(w.to), .None => .None } }
+/// Whether the dialog waits for this tab to get somewhere.
+fn State.server_waits(s: State, tab: u64) -> bool {
+    if s.page is .Some(p) { p.tab == tab && s.server_wait() is .Some(w) && w.why.is_empty() } else { false }
+}
+fn State.server_failed(mut s: State, why: str) {
+    let .Some((p, v)) = s.server() else { return }
+    if v.wait is .Some(w) { v.wait = .Some(Wait { to: w.to.clone(), since: w.since, why: if why.is_empty() { " " } else { why.clone() } }) }
+    s.server_back(p, v)
+}
+/// Its question was answered with no: the address can be changed.
+fn State.server_let_go(mut s: State) {
+    let .Some((p, v)) = s.server() else { return }
+    if v.wait is .Some(w) { if w.why.is_empty() && !w.mounted { v.wait = .None; v.refocus = true } }
+    s.server_back(p, v)
+}
+
+/// What the address leads to isn't connected: that comes first, once.
+priv fn server_connects(mut app: strata.view.App, at: strata.fs.Location) -> bool needs { strata.sys.Sys } {
+    let .Some(w) = app.ask.server_wait() else { return false }
+    if w.mounted { return false }
+    let with = app.ask.links.secret_for(at)
+    let op = app.devices.connect(at, with, false)
+    if op == 0 { return false }
+    let .Some((p, v)) = app.ask.server() else { return false }
+    v.wait = .Some(Wait { to: at.clone(), since: w.since, op })
+    app.ask.server_back(p, v)
+    true
+}
+priv fn server_connected(mut app: strata.view.App, at: strata.fs.Location) {
+    let .Some((p, v)) = app.ask.server() else { return }
+    let tab = p.tab
+    if v.wait is .Some(w) { v.wait = .Some(Wait { to: at.clone(), since: w.since, mounted: true }) }
+    app.ask.server_back(p, v)
+    for n in 0..app.win.tabs.len() { if app.win.tabs[n].number == tab { app.win.tabs[n].b.go_typed(at.clone()) } }
+}
+/// A tab is somewhere else: is it where the dialog wanted it?
+priv fn arrived(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, here: strata.fs.Location) needs { strata.sys.Sys, std.sys.Threads } {
+    if !app.ask.server_waits(tab) { return }
+    let .Some(to) = app.ask.server_place() else { return }
+    // A file is shown in its folder.
+    let there = same_place(to, here) || match to.parent() { .Some(up) => same_place(up, here), .None => false }
+    if there { server_done(mut ui, mut app, here) }
+}
+/// It is open: the folder is pinned if that was wanted, and the dialog goes away.
+priv fn server_done(mut ui: strata.ui.Ui, mut app: strata.view.App, at: strata.fs.Location) needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some((p, v)) = app.ask.server() else { return }
+    if v.pin { strata.view.shell.pin(mut app, at, pin_name(at)) }
+    app.ask.links.forget_secret()
+    v.wait = .None
+    app.ask.server_back(p, v)
+    app.ask.close_page()
+    ui.again()
+}
+fn pin_name(at: strata.fs.Location) -> str needs { strata.sys.Sys } { let n = at.display_name(); if n.is_empty() { at.display() } else { n } }
+
+/// The address was given.
+priv fn server_go(mut ui: strata.ui.Ui, mut app: strata.view.App, mut v: Server, tab: u64, now: i64) -> Option<strata.fs.Location> needs { strata.sys.Sys } {
+    v.error = ""
+    let (text, secret) = strata.fs.browser.split_secret(v.at.text[0].trim())
+    // A password isn't shown any longer than it has to be.
+    if secret is .Some(_) { v.at.text[0].zeroize(); v.at.text[0] = text.clone() }
+    let p = strata.fs.browser.typed_place(text, .None, app.home.text) catch {
+        strata.fs.browser.BadPlace { why } => { v.error = why; v.refocus = true; return .None },
+    }
+    app.ask.links.forget_secret()
+    if move secret is .Some(s) { app.ask.links.secret = .Some(Secret.new(p.at, s)) }
+    for n in 0..app.win.tabs.len() {
+        if app.win.tabs[n].number != tab { continue }
+        if app.win.tabs[n].b.here() is .Some(l) && same_place(l, p.at) { return .Some(p.at) }
+        v.wait = .Some(Wait { to: p.at.clone(), since: now })
+        app.win.tabs[n].b.go_typed(p.at.clone())
+    }
+    .None
+}
+/// Closing it gives up what it was waiting for.
+fn Server.stop(mut v: Server, mut l: Links) {
+    if v.wait is .Some(w) { if w.op != 0 { l.stop.push(w.op) } }
+    v.at.text[0].zeroize()
+    l.forget_secret()
+}
+
+/// When it has to be looked at again: a failure is said a while after it was tried.
+fn State.server_due(s: State) -> i64 { if s.server_wait() is .Some(w) { if !w.why.is_empty() { return w.since + LEAST_WAIT } }; std.i64.MAX }
+fn State.server_tick(mut s: State, now: i64) -> bool {
+    if s.server_due() > now { return false }
+    let .Some((p, v)) = s.server() else { return false }
+    if std.mem.replace(mut v.wait, .None) is .Some(w) { v.error = std.text.trim(w.why).clone(); v.refocus = true }
+    s.server_back(p, v)
+    true
+}
+
+fn show_server(mut ui: strata.ui.Ui, id: strata.ui.Id, mut v: Server, mut out: Pressed) -> Option<Sheet> needs { strata.ui.Kit } {
+    let busy = v.wait is .Some(_)
+    let .Some(d) = sheet(mut ui, id, strata.words.t("Connect to server"), strata.ui.DialogLook { subtitle: strata.words.t("Connect to a share or remote server"), icon: "network", width: SERVER_WIDTH, busy: if busy { strata.words.t("Connecting…") } else { "" } }) else { return .None }
+    if d.entry(mut ui, mut v.at, 0, strata.words.t("Server address"), first: true, hint: "smb://server/share", wrong: v.error.clone(), enabled: !busy, near: 5.0).changed { v.error = "" }
+    if std.mem.replace(mut v.refocus, false) { ui.focus(d.id().with("text").at(0)) }
+    let words = strata.words.t("Pin to sidebar")
+    let b = d.cut(CHECK)
+    let _ = ui.check(d.id().with("pin"), strata.ui.box(b.x, b.y, std.num.min(ui.check_width(words), b.w), b.h), words, mut v.pin, !busy)
+    let go = Button { label: strata.words.t("Connect"), enabled: !busy }
+    out = d.buttons(mut ui, [button(strata.words.t("Cancel")), go], enter: true, stays: busy || !std.text.trim(v.at.text[0]).is_empty())
+    .Some(d)
+}
+/// The row of a box to tick.
+const CHECK: f64 = 24.0
+priv const SERVER_WIDTH: f64 = 522.0
