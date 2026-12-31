@@ -9,10 +9,13 @@ button or a pointer that rests.
 touches turns it on, a click or wheel of a mouse, or a touchpad, turns it off; a pointer that only moves changes nothing. At the start
 it is on when the seat has a touchscreen and no pointer. A change is taken at once but never under a finger that is down.
 With `off`, and with a mouse, everything looks exactly as it does without this: comparing with the original goes on.
+`STRATA_TOUCH=1` or `0` settles it for trying, whatever the setting says. The original leaves `touch_mode` in the settings file when it
+saves (tried with 1.5.1); this port writes it only when it isn't `auto`.
 
 **Measures.** `ui.look.target` is the least height and width of anything that is pressed: 44 with fingers, `ui.look.control` otherwise.
-What is drawn may be smaller than its area. 8 between two things that do different things. Text is 15, not 13. Take rows,
-bars, icons and controls from `ui.look`, never from numbers of your own, and most of it comes by itself.
+What is drawn may be smaller than its area. 8 between two things that do different things. Text is 15, not 13, unless a
+larger size was chosen; targets grow with text that is larger than that. Take rows (`row_list`), bars (`bar`), icons (`icon_md`) and
+controls (`control`, and `button_high()` in dialogs) from `ui.look`, never from numbers of your own, and most of it comes by itself.
 
 **Nothing is hidden.** What shows up only under a pointer (sizes, close buttons, handles) is always there or somewhere else. Every
 command of a context menu that people need is reachable without a long press as well.
