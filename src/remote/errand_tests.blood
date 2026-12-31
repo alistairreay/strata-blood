@@ -1,0 +1,340 @@
+/// Errands on the real GVfs, with a WebDAV and an FTP server of this machine, and what is on the disks afterwards.
+namespace strata.remote
+
+/// Does it, and answers every question with `answer`.
+priv fn does(w: strata.ops.World, answer: strata.ops.Choice, move e: Errand) -> strata.ops.Report needs { strata.sys.Sys, std.sys.Threads, Glib, strata.ops.Files, std.tasks.Tasks } {
+    std.sync.Shared.with_mutex(w.board, { mut b =>
+        let stop = b.stop_at
+        b = strata.ops.Board { always: .Some(strata.ops.Answer { what: answer }), stop_at: stop }
+    })
+    run_errand(move e, w.board, w.mounts)
+}
+priv fn copying(items: Vec<str>, to: str, moves: bool = false) -> Errand {
+    let list: Vec<strata.fs.Location> = []
+    for i in items { list.push(place(i)) }
+    .Transfer { items: list, to: place(to), moves, choice: .Ask }
+}
+priv fn place(s: str) -> strata.fs.Location { strata.fs.Location.from_text(s) }
+/// Everything in a folder of this machine.
+priv fn tree_of(path: str) -> str needs { strata.ops.Files } {
+    let fd = strata.ops.open_folder(path) catch { _ => return "(none)" }
+    defer strata.ops.let_go(fd)
+    strata.ops.Bench { path: strata.ops.raw(path), fd }.tree("")
+}
+priv fn fill(dir: str) needs { strata.sys.Sys } {
+    strata.sys.make_dirs("$dir/tree/deep")
+    let _ = strata.sys.replace_file("$dir/one.txt", "one")
+    let _ = strata.sys.replace_file("$dir/tree/two", "two")
+    let _ = strata.sys.replace_file("$dir/tree/deep/ü #1", "three")
+}
+/// Where the things are now, by their last names.
+priv fn made(o: strata.ops.Report) -> str {
+    let out = ""
+    for l in o.made { out.push("${strata.ops.shown(strata.fs.Location.from_text(l).name() ?? [])} ") }
+    out
+}
+/// Items and bytes, each done and expected, and how often it asked.
+priv fn count_of(w: strata.ops.World) -> str { std.sync.Shared.with_mutex(w.board, { mut b => "${b.count.items}/${b.count.total_items} ${b.count.bytes}/${b.count.total_bytes} ${b.asked}" }) }
+
+test "to a WebDAV server and back" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("errand") else { return }
+    v.enter()
+    let dav = "dav://me@${v.dav}"
+    assert v.connect(place("$dav/"))
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let mine = "${v.dir}/mine"
+    let theirs = "${v.dir}/files/sub"
+    fill(mine)
+
+    let o = does(w, .Skip, copying(["$mine/one.txt", "$mine/tree"], "$dav/sub"))
+    assert o.why == ""
+    assert o.good()
+    assert o.done.len() == 2 && made(o) == "one.txt tree "
+    assert tree_of(theirs) == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    assert count_of(w) == "3/3 11/11 0"
+
+    // Once more, beside them.
+    o = does(w, .KeepBoth, copying(["$mine/one.txt", "$mine/tree"], "$dav/sub"))
+    assert o.why == "" && made(o) == "one (1).txt tree (1) "
+    assert tree_of(theirs) == "one (1).txt=one one.txt=one tree/(deep/(ü #1=three) two=two) tree (1)/(deep/(ü #1=three) two=two)"
+    assert count_of(w).ends_with(" 2")
+
+    // In the place of them.
+    let _ = strata.sys.replace_file("$mine/one.txt", "ONE")
+    let _ = strata.sys.replace_file("$mine/tree/two", "TWO")
+    v.put("sub/tree/more", "more")
+    o = does(w, .Replace, copying(["$mine/one.txt", "$mine/tree"], "$dav/sub"))
+    assert o.why == "" && o.kept.len() == 0
+    assert tree_of(theirs) == "one (1).txt=one one.txt=ONE tree/(deep/(ü #1=three) two=TWO) tree (1)/(deep/(ü #1=three) two=two)"
+
+    // Into them: what is only there stays.
+    v.put("sub/tree/more", "more")
+    let _ = strata.sys.replace_file("$mine/tree/two", "2")
+    o = does(w, .Merge, copying(["$mine/tree"], "$dav/sub"))
+    assert o.why == ""
+    assert tree_of("$theirs/tree") == "deep/(ü #1=three) more=more two=2"
+
+    // Within the server, by renaming and by copying.
+    o = does(w, .Skip, .Delete { items: [place("$dav/sub/tree (1)"), place("$dav/sub/one (1).txt")] })
+    assert o.why == "" && o.done.len() == 2
+    o = does(w, .Skip, .Folder { parent: place("$dav/sub"), name: "New Folder", exact: false })
+    assert made(o) == "New Folder "
+    o = does(w, .Skip, .Folder { parent: place("$dav/sub"), name: "New Folder", exact: false })
+    assert made(o) == "New Folder (1) "
+    o = does(w, .Skip, .Folder { parent: place("$dav/sub"), name: "New Folder", exact: true })
+    assert o.why == "“New Folder” already exists"
+    o = does(w, .Skip, copying(["$dav/sub/tree"], "$dav/sub/New Folder", true))
+    assert o.why == "" && made(o) == "tree "
+    o = does(w, .Skip, copying(["$dav/sub/one.txt"], "$dav/sub/New Folder"))
+    assert o.why == ""
+    o = does(w, .Skip, copying(["$dav/sub/one.txt"], "$dav/sub"))
+    assert o.why == "" && made(o) == "one (1).txt " && count_of(w).ends_with(" 0")
+    assert tree_of(theirs) == "New Folder/(one.txt=ONE tree/(deep/(ü #1=three) more=more two=2)) New Folder (1)/() one (1).txt=ONE one.txt=ONE"
+    // Where it is already.
+    o = does(w, .Skip, copying(["$dav/sub/one.txt"], "$dav/sub", true))
+    assert o.why == "" && o.done.len() == 1 && made(o) == "one.txt "
+    // A folder into itself.
+    o = does(w, .Skip, copying(["$dav/sub/New Folder"], "$dav/sub/New Folder/tree", true))
+    assert o.why == "" && o.done.len() == 1
+
+    // And back.
+    strata.sys.make_dirs("$mine/back")
+    o = does(w, .Skip, copying(["$dav/sub/New Folder/tree", "$dav/sub/one.txt"], "$mine/back"))
+    assert o.why == ""
+    assert tree_of("$mine/back") == "one.txt=ONE tree/(deep/(ü #1=three) more=more two=2)"
+    assert count_of(w) == "4/4 13/13 0"
+    o = does(w, .KeepBoth, copying(["$dav/sub/New Folder"], "$mine/back", true))
+    assert o.why == "" && o.kept.len() == 0
+    assert tree_of(theirs) == "New Folder (1)/() one (1).txt=ONE one.txt=ONE"
+    assert tree_of("$mine/back/New Folder") == "one.txt=ONE tree/(deep/(ü #1=three) more=more two=2)"
+    w.drop()
+    v.stop()
+} } } }
+
+test "names, new files and what isn't there on a server" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("names") else { return }
+    v.enter()
+    let ftp = "ftp://me@${v.ftp}"
+    assert v.connect(place("$ftp/"))
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let _ = strata.sys.replace_file("${v.dir}/like.txt", "like this")
+    let o = does(w, .Skip, .File { parent: place("$ftp/sub"), name: "New.txt", exact: true, like: .Some(place("${v.dir}/like.txt")) })
+    assert o.why == "" && made(o) == "New.txt "
+    o = does(w, .Skip, .File { parent: place("$ftp/sub"), name: "New.txt", exact: false, like: .None })
+    assert o.why == "" && made(o) == "New (1).txt "
+    assert tree_of("${v.dir}/files/sub") == "New (1).txt= New.txt=like this"
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/New (1).txt"), name: "New.txt" })
+    assert tree_of("${v.dir}/files/sub") == "New (1).txt= New.txt=like this"
+    assert o.why == "“New.txt” already exists"
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/New (1).txt"), name: "a/b" })
+    assert o.why == "Names cannot contain /"
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/New (1).txt"), name: "ä b" })
+    assert o.why == "" && made(o) == "ä b "
+    v.put("sub/Ä b", "another")
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/%C3%A4%20b"), name: "Ä b" })
+    assert o.why == "“Ä b” already exists"
+    o = does(w, .Skip, .Delete { items: [place("$ftp/sub/Ä b")] })
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/ä b"), name: "Ä b" })
+    assert o.why == "" && made(o) == "Ä b "
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/Ä b"), name: "ä b" })
+    assert o.why == "" && made(o) == "ä b "
+    assert tree_of("${v.dir}/files/sub") == "New.txt=like this ä b="
+    o = does(w, .Skip, .Delete { items: [place("$ftp/sub/none"), place("$ftp/sub/New.txt")] })
+    assert o.why == "1 item could not be deleted. The remaining items were processed.\n\n• none: No such file or folder\n\nSome entries were already deleted."
+    assert o.done.len() == 1 && o.failed.len() == 1 && !o.good()
+    o = does(w, .Skip, .Trash { items: [place("$ftp/sub/ä b")] })
+    assert o.why == "1 item could not be moved to Trash. The remaining items were processed.\n\n• ä b: This location doesn't support Trash."
+    assert o.retry.len() == 1
+
+    // The same as with WebDAV, where everything is asked for in another way.
+    let mine = "${v.dir}/mine"
+    fill(mine)
+    o = does(w, .Skip, copying(["$mine/one.txt", "$mine/tree"], "$ftp/sub", true))
+    assert o.why == "" && o.kept.len() == 0
+    assert tree_of(mine) == ""
+    assert tree_of("${v.dir}/files/sub") == "one.txt=one tree/(deep/(ü #1=three) two=two) ä b="
+    strata.sys.make_dirs("$mine/tree")
+    let _ = strata.sys.replace_file("$mine/tree/two", "2")
+    o = does(w, .Merge, copying(["$mine/tree"], "$ftp/sub", true))
+    assert o.why == ""
+    assert tree_of("${v.dir}/files/sub/tree") == "deep/(ü #1=three) two=2"
+    o = does(w, .Skip, copying(["$ftp/sub/tree", "$ftp/sub/one.txt"], mine, true))
+    assert o.why == "" && o.kept.len() == 0
+    assert tree_of("${v.dir}/files/sub") == "ä b="
+    assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=2)"
+    w.drop()
+    v.stop()
+} } } }
+
+test "from a server in the place of what is here" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("here") else { return }
+    v.enter()
+    let dav = "dav://me@${v.dav}"
+    assert v.connect(place("$dav/"))
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let mine = "${v.dir}/mine"
+    fill("${v.dir}/files/sub")
+    strata.sys.make_dirs("$mine/tree/deep")
+    let _ = strata.sys.replace_file("$mine/one.txt", "old")
+    let _ = strata.sys.replace_file("$mine/tree/two", "old two")
+    let _ = strata.sys.replace_file("$mine/tree/mine", "only here")
+    let was = tree_of(mine)
+
+    // Merged and replaced, and taken back again.
+    let o = does(w, .Merge, copying(["$dav/sub/tree"], mine))
+    assert o.why == ""
+    assert tree_of(mine) == "one.txt=old tree/(deep/(ü #1=three) mine=only here two=two)"
+    let .Some(u) = o.undo else { assert false; return }
+    assert !needs_server(u)
+    o = does(w, .Skip, .Turn { undo: u, again: false })
+    assert o.why == ""
+    assert tree_of(mine) == was
+    o = does(w, .Replace, copying(["$dav/sub/tree", "$dav/sub/one.txt"], mine))
+    assert o.why == "" && made(o) == "tree one.txt "
+    assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Copy }, again: false })
+    assert o.why == ""
+    assert tree_of(mine) == was
+
+    // Moved here in the place of others, and back to the server.
+    o = does(w, .Replace, copying(["$dav/sub/tree", "$dav/sub/one.txt"], mine, true))
+    assert o.why == "" && o.kept.len() == 0
+    assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    assert tree_of("${v.dir}/files/sub") == ""
+    let .Some(moved) = o.undo else { assert false; return }
+    assert needs_server(moved) && moved.moved.len() == 2
+    o = does(w, .Skip, .Turn { undo: moved, again: false })
+    assert o.why == ""
+    assert tree_of(mine) == was
+    assert tree_of("${v.dir}/files/sub") == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    // And once more: again something is in the way.
+    o = does(w, .Replace, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Move }, again: true })
+    assert o.why == ""
+    assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    assert tree_of("${v.dir}/files/sub") == ""
+    w.drop()
+    v.stop()
+} } } }
+
+test "undoing on a server" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("undo") else { return }
+    v.enter()
+    let ftp = "ftp://me@${v.ftp}"
+    assert v.connect(place("$ftp/"))
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let there = "${v.dir}/files"
+    let mine = "${v.dir}/mine"
+    fill(mine)
+    let o = does(w, .Skip, copying(["$mine/tree", "$mine/one.txt"], "$ftp/sub", true))
+    assert o.why == "" && tree_of(mine) == ""
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Move }, again: false })
+    assert o.why == "" && o.done.len() == 2
+    assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=two)" && tree_of("$there/sub") == ""
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Move }, again: true })
+    assert o.why == "" && tree_of(mine) == "" && tree_of("$there/sub") == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+
+    o = does(w, .Skip, .Rename { at: place("$ftp/sub/one.txt"), name: "eins.txt" })
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Rename }, again: false })
+    assert o.why == "" && made(o) == "one.txt "
+    // A copy has no trash to go to, so that is asked for first.
+    o = does(w, .Skip, copying(["$ftp/sub/one.txt"], ftp))
+    o = does(w, .Skip, .Turn { undo: o.undo ?? strata.ops.Undo { deed: .Copy }, again: false })
+    assert o.retry.len() == 1 && strata.ops.shown(o.retry[0]) == "$ftp/one.txt"
+    // Something new is where it was.
+    o = does(w, .Skip, copying(["$ftp/sub/tree"], "$ftp/", true))
+    assert o.why == ""
+    strata.sys.make_dirs("$there/sub/tree")
+    v.put("sub/tree/new", "new")
+    let u = o.undo ?? strata.ops.Undo { deed: .Move }
+    o = does(w, .Skip, .Turn { undo: u.clone(), again: false })
+    assert o.why == "" && o.done.len() == 0
+    assert std.sync.Shared.with_mutex(w.board, { mut b => b.heard.len() == 1 && b.heard[0].undoing && !b.heard[0].mergeable && b.heard[0].replaceable })
+    o = does(w, .Replace, .Turn { undo: u, again: false })
+    assert o.why == ""
+    assert tree_of("$there/sub") == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+    w.drop()
+    v.stop()
+} } } }
+
+/// A file of so many MiB.
+priv fn big(name: str, mib: u64) needs { strata.sys.Sys } {
+    let some = "0123456789abcde\n"
+    while some.len() < 1 << 20 { some = "$some$some" }
+    let all = ""
+    for _ in 0..mib { all = "$all$some" }
+    let _ = strata.sys.replace_file(name, all)
+}
+
+test "cancelled at one step after the other" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("halted") else { return }
+    v.enter()
+    let dav = "dav://me@${v.dav}"
+    assert v.connect(place("$dav/"))
+    let there = "${v.dir}/files/sub"
+    let mine = "${v.dir}/mine"
+    fill(mine)
+    big("$mine/tree/much", 8)
+    // Cancelled at each of its steps, nothing half done stays, and nothing is lost.
+    let ended = false
+    let at: i64 = 1
+    while !ended && at < 400 {
+        let w = strata.ops.World.new(strata.ops.Trouble {})
+        std.sync.Shared.with_mutex(w.board, { mut b => b.stop_at = at })
+        let o = does(w, .Skip, copying(["$mine/one.txt", "$mine/tree"], "$dav/sub", true))
+        ended = !o.cancelled
+        assert o.why == ""
+        assert !tree_of(there).contains(".strata-") && !tree_of(mine).contains(".strata-")
+        // Each file is somewhere whole.
+        for f in ["one.txt", "tree/two", "tree/deep/ü #1", "tree/much"] { assert strata.sys.exists("$mine/$f") || strata.sys.exists("$there/$f") }
+        assert o.done.len() + o.failed.len() + o.left.len() == 2
+        w.drop()
+        let _ = strata.sys.child.run(["rm", "-r", "-f", "$mine", "$there"])
+        strata.sys.make_dirs(there)
+        fill(mine)
+        big("$mine/tree/much", 8)
+        at = at + 1 + at / 8
+    }
+    assert ended
+    v.stop()
+} } } }
+
+test "a download that is cut off, and a file that is changed while it is moved" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls, Glib, strata.ops.Calls } { provide { strata.ops.Files.Live, std.tasks.PoolTasks } {
+    let .Some(v) = Servers.start("cut") else { return }
+    v.enter()
+    assert v.connect(place("dav://me@${v.dav}/"))
+    assert v.connect(place("ftp://me@${v.ftp}/"))
+    let w = strata.ops.World.new(strata.ops.Trouble {})
+    let there = "${v.dir}/files/sub"
+    let mine = "${v.dir}/mine"
+    strata.sys.make_dirs(mine)
+    for server in ["dav://me@${v.dav}", "ftp://me@${v.ftp}"] {
+        fill(there)
+        let was = tree_of(there)
+        let _ = strata.sys.replace_file("${v.dir}/cut", "")
+        for moves in [false, true] {
+            let o = does(w, .Skip, copying(["$server/sub/one.txt"], mine, moves))
+            assert !o.good() && o.why != ""
+            assert tree_of(mine) == ""
+            o = does(w, .Skip, copying(["$server/sub/tree"], mine, moves))
+            assert !o.good()
+            assert tree_of(there) == was && !tree_of(mine).contains("three")
+            let _ = strata.sys.child.run(["rm", "-r", "-f", "$mine/tree"])
+        }
+        // What is here stays when what is to replace it doesn't arrive.
+        let _ = strata.sys.replace_file("$mine/one.txt", "mine")
+        let o = does(w, .Replace, copying(["$server/sub/one.txt"], mine, true))
+        assert !o.good() && tree_of(mine) == "one.txt=mine" && tree_of(there) == was
+        let _ = strata.sys.child.run(["rm", "$mine/one.txt", "${v.dir}/cut"])
+
+        // Changed after it was read: what is on the server is newer than the copy, so it stays.
+        let _ = strata.sys.replace_file("${v.dir}/edit", "")
+        o = does(w, .Skip, copying(["$server/sub/one.txt", "$server/sub/tree"], mine, true))
+        assert o.why == ""
+        assert o.kept.len() >= 2 && o.beyond_undo.len() == 2
+        assert tree_of(there) == "one.txt=one+ tree/(deep/(ü #1=three+) two=two+)"
+        assert tree_of(mine) == "one.txt=one tree/(deep/(ü #1=three) two=two)"
+        let _ = strata.sys.child.run(["rm", "-r", "-f", "${v.dir}/edit", "$mine/one.txt", "$mine/tree", "$there/one.txt", "$there/tree"])
+    }
+    w.drop()
+    v.stop()
+} } } }

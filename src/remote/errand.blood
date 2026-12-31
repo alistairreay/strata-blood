@@ -1,0 +1,950 @@
+/// What people do with files on servers and devices, as one operation: a thread of its own does it, and tells through
+/// `strata.ops.Job` how far it is and asks there about names that are taken. Everything is asked before anything is
+/// touched. It stops at the first item that fails; what was done until then stays done.
+namespace strata.remote
+
+pub enum Errand {
+    /// Into a folder. At least one of the places isn't on this machine.
+    /// `choice`: what to do about taken names instead of asking.
+    Transfer { items: Vec<strata.fs.Location>, to: strata.fs.Location, moves: bool, choice: strata.ops.Choice }
+    /// A new folder or file. `exact`: the name was typed, so another one won't do. `like` is a file whose contents
+    /// the new one gets.
+    Folder { parent: strata.fs.Location, name: str, exact: bool }
+    File { parent: strata.fs.Location, name: str, exact: bool, like: Option<strata.fs.Location> }
+    Rename { at: strata.fs.Location, name: str }
+    Trash { items: Vec<strata.fs.Location> }
+    Delete { items: Vec<strata.fs.Location> }
+    /// Undoes what an errand did, and with what that answers does it again. `again` changes some words.
+    Turn { undo: strata.ops.Undo, again: bool }
+}
+/// Whether undoing this needs a server.
+pub fn needs_server(u: strata.ops.Undo) -> bool { u.made.any({ p => far_away(p) }) || u.moved.any({ m => far_away(m.now) || far_away(m.before) }) }
+priv fn far_away(path: [u8]) -> bool { strata.fs.Location.from_text(path).remote }
+
+/// One of the items.
+priv struct Thing {
+    at: strata.fs.Location,
+    file: u64,
+    name: Vec<u8>,
+    /// What it is to be called there.
+    wanted: Vec<u8>,
+    state: State = State {},
+    broken: Option<Failure> = .None,
+    /// From another server or disk, so that its name may have to change.
+    crossing: bool,
+    /// A copy into the folder that it is in.
+    twin: bool = false,
+    /// It is there already.
+    idle: bool = false,
+    /// From this machine to this machine.
+    ours: bool = false,
+    /// Another of the items may get the same name.
+    variant: bool = false,
+    saved: Vec<u8> = [],
+    cause: strata.ops.Cause = .None,
+    /// `Ask` where its name is free.
+    choice: strata.ops.Choice = .Ask,
+}
+
+/// Names for an item: its own, and with `more` those with numbers.
+priv struct Tries { first: bool = true, name: Vec<u8>, more: Vec<strata.ops.Numbered> = [] }
+priv fn Tries.next(mut t: Tries) -> Vec<u8> needs { strata.sys.Sys } fails { Failure } {
+    if t.first { t.first = false; return t.name.clone() }
+    if t.more.is_empty() { fail Failure.new(EXISTS, "") }
+    t.more[0].take() catch { _ => fail own_words(say("Could not find an unused duplicate name")) }
+}
+priv fn Carrier.tries(c: Carrier, t: Thing, number: bool) -> Tries {
+    Tries { name: t.saved.clone(), more: if number { [strata.ops.numbered(t.saved, t.state.folder(), c.rules.limit)] } else { [] } }
+}
+
+priv fn server_of(l: strata.fs.Location) -> str { if l.remote { strata.fs.Uri.parse(l.uri_text()).map({ move u => "${u.scheme}://${u.host}:${u.port}" }) ?? l.scheme() } else { "" } }
+
+// Copying and moving.
+
+/// `names` are what they are to be called there, or empty.
+priv fn Carrier.transfer(mut c: Carrier, items: Vec<strata.fs.Location>, names: Vec<Vec<u8>>, choice: strata.ops.Choice) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib, std.tasks.Tasks } fails { Failure } {
+    let folder = c.g.file(c.to)
+    let things: Vec<Thing> = []
+    let r = try c.all(items, names, folder, mut things, choice)
+    for t in things { c.g.drop(t.file) }
+    c.g.drop(folder)
+    if c.barrier is .Some(b) { c.barrier = .None; b.drop() }
+    r?
+}
+
+priv fn Carrier.all(mut c: Carrier, items: Vec<strata.fs.Location>, names: Vec<Vec<u8>>, folder: u64, mut things: Vec<Thing>, choice: strata.ops.Choice) needs { strata.ops.Job, strata.ops.Files, strata.sys.Sys, strata.remote.Glib, std.tasks.Tasks } fails { Failure } {
+    let rest = c.out.left.clone()
+    c.leaves(items, 0, rest)
+    for i in 0..items.len() { things.push(c.look_at(items[i], if names.is_empty() { .None } else { .Some(names[i].clone()) }, folder)?) }
+    c.name(mut things)?
+    c.decide(mut things, folder, choice)?
+    if c.here { c.prepare_disk()? }
+    for t in things {
+        if t.idle || t.ours || t.choice == .Skip || t.broken is .Some(_) { continue }
+        if c.may_rename(t) { strata.ops.Job.expect(1, 0) } else { c.count(t.file, t.state)? }
+    }
+    strata.ops.Job.phase(.Working)
+    for i in 0..things.len() {
+        c.go_on()?
+        let t = things[i]
+        c.leaves(items, i + 1, rest)
+        if t.choice == .Skip { continue }
+        if t.idle { c.out.done.push(t.at.text.clone()); c.out.made.push(t.at.text.clone()); continue }
+        if t.ours { c.ours(t)?; continue }
+        let (kept, renamed) = (c.out.kept.len(), c.out.renamed.len())
+        match try c.place(t, folder) {
+            .Ok(at) => c.settled(t, at, kept, renamed),
+            .Err(f) => {
+                if f.refuses_link() { c.leave_out_top(t); continue }
+                c.out.failed.push(t.at.text.clone())
+                fail f
+            },
+        }
+    }
+    if c.barrier is .Some(b) && !c.moves { strata.ops.Job.phase(.Flushing); b.reach() catch { f => fail not_written(f) } }
+}
+/// What nothing was done about yet.
+priv fn Carrier.leaves(mut c: Carrier, items: Vec<strata.fs.Location>, from: u64, rest: Vec<Vec<u8>>) {
+    c.out.left = rest.clone()
+    for l in items[from..] { c.out.left.push(l.text.clone()) }
+}
+/// Writes down what became of an item, and how it is undone. `kept` and `renamed`: how much was in the report before.
+priv fn Carrier.settled(mut c: Carrier, t: Thing, now: Vec<u8>, kept: u64, renamed: u64) needs { strata.ops.Job } {
+    let before = t.at.text.clone()
+    c.out.done.push(before.clone())
+    c.out.made.push(now.clone())
+    if !c.moves {
+        strata.ops.Job.tell(.Made(now.clone()))
+        // What was replaced on a server is gone: taking the copy away would leave nothing.
+        if t.choice == .Ask || t.choice == .KeepBoth { c.undo.made.push(now.clone()) }
+        return
+    }
+    if c.out.kept[kept..].any({ k => strata.fs.path_within(k.path, before) }) {
+        c.undo.moved = c.undo.moved.filter({ m => m.before != before })
+        c.out.beyond_undo.push(before)
+        return
+    }
+    strata.ops.Job.tell(.Moved(before.clone(), now.clone(), t.choice == .Merge))
+    // Here, those who put it in its place have written down how that is undone.
+    if t.choice == .Merge || (c.here && t.choice == .Replace) { return }
+    let names: Vec<(Vec<u8>, Vec<u8>)> = []
+    for x in c.out.renamed[renamed..] {
+        if x.saved == now || !strata.fs.path_within(x.saved, now) { continue }
+        let below = x.saved[now.len() + 1..].to_vec()
+        if c.to.remote { below = strata.fs.unescape(below) ?? below }
+        names.push((below, strata.fs.Location.from_text(x.wanted).name() ?? []))
+    }
+    c.undo.moved.push(strata.ops.Shifted { before, now: now.clone(), names })
+}
+priv fn Carrier.leave_out_top(mut c: Carrier, t: Thing) needs { strata.ops.Job } {
+    let path = t.at.text.clone()
+    if c.moves { c.out.kept.push(strata.ops.Kept { path, why: .NotCopied(.Link) }) } else { c.out.skipped.push(strata.ops.Skipped { path, kind: .Link }) }
+    strata.ops.Job.finished(1)
+}
+
+/// A move deletes only what is on the disk, and a disk that can be pulled out is waited for.
+priv fn Carrier.prepare_disk(mut c: Carrier) needs { strata.ops.Files, strata.sys.Sys, strata.ops.Job } fails { Failure } {
+    let path = c.to.path() ?? []
+    let dir = strata.ops.open_folder(path) catch { f => fail of_fault(f) }
+    defer strata.ops.let_go(dir)
+    if !c.moves && !strata.ops.is_removable(dir) { return }
+    c.each = c.moves && strata.ops.flushes_each(strata.ops.mount_of(dir), strata.ops.kernel())
+    c.barrier = .Some(strata.ops.Barrier.open(dir, path) catch { f => fail of_fault(f) })
+}
+
+priv fn Carrier.look_at(mut c: Carrier, l: strata.fs.Location, move wanted: Option<Vec<u8>>, folder: u64) -> Thing needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    c.go_on()?
+    let name = l.name() ?? []
+    if name.is_empty() { fail own_words(say("A clipboard item has no file name")) }
+    let t = Thing { at: l.clone(), file: c.g.file(l), wanted: wanted ?? name.clone(), name, crossing: server_of(l) != server_of(c.to), ours: c.here && !l.remote }
+    let i = c.g.info(t.file, FOR_COPY, false) catch { f => { if f.is_cancelled() { c.g.drop(t.file); fail f }; t.broken = .Some(f); 0 } }
+    if i != 0 { t.state = c.g.state(i); c.g.drop(i) }
+    let up = c.g.parent(t.file)
+    let same = up != 0 && c.g.same(up, folder)
+    c.g.drop(up)
+    t.twin = same && !c.moves
+    t.idle = (same && c.moves && t.wanted == t.name) || c.g.same(t.file, folder) || c.g.within(folder, t.file)
+    t
+}
+
+/// Gives each item a name that the folder can hold and that none of the others gets.
+priv fn Carrier.name(mut c: Carrier, mut things: Vec<Thing>) needs { strata.sys.Sys } fails { Failure } {
+    let plan: Vec<strata.ops.Planned> = []
+    let of: Vec<u64> = []
+    for i in 0..things.len() {
+        things[i].saved = things[i].wanted.clone()
+        if things[i].twin || things[i].idle { continue }
+        plan.push(strata.ops.Planned { name: things[i].wanted.clone(), folder: things[i].state.folder(), fixing: things[i].crossing, repeatable: true })
+        of.push(i)
+    }
+    strata.ops.plan_names(mut plan, c.rules, true) catch { f => fail of_fault(f) }
+    let keys: Map<Vec<u8>, u64> = Map.new()
+    for k in 0..of.len() {
+        let i = of[k]
+        things[i].saved = plan[k].target.clone()
+        things[i].cause = plan[k].cause
+        let key = strata.ops.collision_key(plan[k].target)
+        let other = keys.get_view(key).map({ move n => n + 0 }) ?? UNKNOWN
+        if other != UNKNOWN { things[i].variant = true; things[other].variant = true } else { let _ = keys.insert(key, i) }
+    }
+}
+
+/// With more items than this, reading the folder is faster than asking for each name.
+priv const ASK_FOR_EACH: u64 = 8
+
+priv fn kind_of(s: State) -> strata.ops.Kind { match s.kind { IS_FILE => .File, IS_FOLDER => .Folder, IS_SYMLINK => .Link, _ => .Unknown } }
+priv fn side_of(at: strata.fs.Location, s: State) -> strata.ops.Side {
+    let sec = if s.facts[1] == UNKNOWN { 0 } else { std.num.min(s.facts[1], 1 << 60).to_i64() }
+    strata.ops.Side { path: at.text.clone(), kind: kind_of(s), size: s.size() ?? 0, mtime: strata.ops.Time { sec } }
+}
+
+/// Looks for what is there under the names, and asks about it.
+priv fn Carrier.decide(mut c: Carrier, mut things: Vec<Thing>, folder: u64, choice: strata.ops.Choice) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    let free: Vec<bool> = []
+    if things.len() > ASK_FOR_EACH {
+        let names: Set<Vec<u8>> = Set.new()
+        for x in c.children(folder)? { let _ = names.insert(strata.ops.collision_key(x.name)) }
+        for t in things { free.push(!names.contains(strata.ops.collision_key(t.saved))) }
+    }
+    let met: Vec<(u64, State, bool)> = []
+    for i in 0..things.len() {
+        let t = things[i]
+        if t.twin || t.idle || t.broken is .Some(_) || (i < free.len() && free[i]) { continue }
+        c.go_on()?
+        let at = c.g.child(folder, t.saved)
+        defer c.g.drop(at)
+        let info = c.g.info(at, FOR_COPY, false) catch { f => { if f.is_code(NOT_FOUND) { continue }; fail f } }
+        defer c.g.drop(info)
+        let there = c.g.state(info)
+        // The server doesn't let go of it, or it holds the item that comes.
+        let fixed = !c.here && c.g.flag(info, CAN_RENAME) == .Some(false)
+        met.push((i, there, fixed || c.g.same(at, t.file)))
+        if there.folder() && t.state.folder() && c.g.within(at, t.file) { things[i].broken = .Some(into_itself()) }
+    }
+    let always: Vec<strata.ops.Choice> = []
+    if choice != .Ask { always.push(choice) }
+    for k in 0..met.len() {
+        let (i, there, fixed) = met[k]
+        let t = things[i]
+        if t.broken is .Some(_) { continue }
+        let admin = c.to.is_administrator()
+        let alike = t.state.folder() == there.folder()
+        let replaceable = alike && !fixed && !(admin && there.folder())
+        // A folder may not be merged into one that is in it, nor replaced by one that is in it.
+        let target = c.g.child(folder, t.saved)
+        let inside = c.g.within(t.file, target)
+        c.g.drop(target)
+        if inside { replaceable = false }
+        let mergeable = alike && there.folder() && !admin && !inside && !c.undoing
+        let what: Option<strata.ops.Choice> = .None
+        for a in always { if what is .None && offers(a, mergeable, replaceable) { what = .Some(a) } }
+        if what is .None {
+            let there_at = c.to.child(t.saved) ?? c.to.clone()
+            let trash = c.here && c.has_trash()
+            let a = strata.ops.Job.ask(strata.ops.Question {
+                coming: side_of(t.at, t.state), there: side_of(there_at, there), mergeable, replaceable, more: met.len() - k - 1,
+                others: things.len() > met.len() || k + 1 < met.len() || things[..i].any({ x => x.choice != .Ask && x.choice != .Skip }),
+                saved_as: if t.cause == .None { .None } else { .Some(t.saved.clone()) }, moving: c.moves, trash, fixed: alike && !replaceable, undoing: c.undoing, again: c.again,
+                renames_inside: mergeable && t.crossing && c.rules != strata.ops.Rules { limit: c.rules.limit, learns: c.rules.learns },
+            })
+            if strata.ops.Job.cancelled() || a.what == .Ask { fail cancelled() }
+            what = .Some(if offers(a.what, mergeable, replaceable) { a.what } else { .Skip })
+            if a.all { always.push(a.what) }
+        }
+        things[i].choice = what ?? .Skip
+    }
+}
+priv fn offers(a: strata.ops.Choice, mergeable: bool, replaceable: bool) -> bool { match a { .Merge => mergeable, .Replace => replaceable, _ => true } }
+priv fn Carrier.has_trash(c: Carrier) -> bool needs { strata.ops.Files, strata.sys.Sys, strata.ops.Job } {
+    let path = c.to.path() ?? []
+    let dir = strata.ops.open_folder(path) catch { _ => return false }
+    defer strata.ops.let_go(dir)
+    let t = strata.ops.Trash.new(strata.ops.Bins.here())
+    defer t.close()
+    t.serves(dir, path)
+}
+
+/// GIO would copy and delete such an item itself, without checking what it copied. Only the trash gives its items
+/// back by a rename.
+priv fn Carrier.may_rename(c: Carrier, t: Thing) -> bool { c.moves && t.at.remote && (!c.here || t.at.is_trash()) && t.choice != .Merge && (t.choice != .Replace || !t.crossing) }
+
+/// Puts one item where it belongs, and answers where that is.
+priv fn Carrier.place(mut c: Carrier, t: Thing, folder: u64) -> Vec<u8> needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files, std.tasks.Tasks } fails { Failure } {
+    if t.broken is .Some(f) { fail f.clone() }
+    c.fixes = t.crossing
+    let at = c.g.child(folder, t.saved)
+    defer c.g.drop(at)
+    match t.choice {
+        .Merge | .Replace => {
+            if c.here { c.over_here(t)?; return c.text(at) }
+            if t.choice == .Merge { c.merge(t, at)? } else { c.replace(t, at)? }
+            c.text(at)
+        },
+        _ => {
+            let name = c.fresh(t, folder, t.twin || t.variant || t.choice == .KeepBoth)?
+            let now = (c.to.child(name) ?? c.to.clone()).text
+            if t.cause != .None { c.out.renamed.push(strata.ops.Renamed { wanted: (c.to.child(t.wanted) ?? c.to.clone()).text, saved: now.clone(), cause: t.cause }) }
+            now
+        },
+    }
+}
+
+/// Under a name that nothing has. Answers it.
+priv fn Carrier.fresh(mut c: Carrier, t: Thing, folder: u64, number: bool) -> Vec<u8> needs { strata.ops.Job, strata.sys.Sys, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    if c.may_rename(t) {
+        let flags = ALL_METADATA | NOFOLLOW | (if c.here { 0 } else { ONLY_MOVE })
+        let names = c.tries(t, number)
+        strata.ops.Job.at_file(t.name)
+        loop {
+            c.go_on()?
+            let name = names.next()?
+            let at = c.g.child(folder, name)
+            defer c.g.drop(at)
+            if number && c.is_there(at)? { continue }
+            c.g.set_cell(c.cell, c.bytes >> 10)
+            match try c.g.transfer(t.file, at, true, flags, c.cell) {
+                .Ok(_) => { strata.ops.Job.finished(1); return name },
+                .Err(f) => {
+                    c.g.set_cell(c.cell, c.bytes >> 10)
+                    if f.wants_copy() { break }
+                    if !number || !f.is_code(EXISTS) { fail f }
+                },
+            }
+        }
+        c.count(t.file, t.state)?
+        strata.ops.Job.finished(1)
+    }
+    let name = c.copied(t, folder, number)?
+    if c.moves { c.give_up(t)? }
+    name
+}
+
+priv fn Carrier.copied(mut c: Carrier, t: Thing, folder: u64, number: bool) -> Vec<u8> needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    let names = c.tries(t, number)
+    if !c.here && !t.state.folder() {
+        // Hidden until everything has arrived.
+        let stage = c.g.child(folder, strata.ops.hidden(strata.ops.HIDDEN_COPY))
+        defer c.g.drop(stage)
+        c.note(t.file, t.state)
+        c.fill(t, stage) catch { f => fail if f.refuses_link() { f } else { c.discard(stage, f) } }
+        loop {
+            let name = names.next() catch { f => fail c.discard(stage, f) }
+            let at = c.g.child(folder, name)
+            defer c.g.drop(at)
+            if number && (c.is_there(at) catch { f => fail c.discard(stage, f) }) { continue }
+            c.rename(stage, at) catch { f => { if number && f.is_code(EXISTS) { continue }; fail c.discard(stage, f) } }
+            return name
+        }
+    }
+    loop {
+        let name = names.next()?
+        let at = c.g.child(folder, name)
+        defer c.g.drop(at)
+        if number && c.is_there(at)? { continue }
+        c.note(t.file, t.state)
+        if !t.state.folder() {
+            c.file(t.file, at, t.state) catch { f => { if number && f.is_code(EXISTS) { continue }; fail f } }
+            return name
+        }
+        c.make(at) catch { f => { if number && f.is_code(EXISTS) { continue }; fail f } }
+        c.inside(t.file, at) catch { f => fail if f.is_cancelled() { c.discard(at, f) } else if f.is_code(EXISTS) { own_words(f.message()) } else { f } }
+        return name
+    }
+}
+/// A file that others may not read stays hidden from them while it is on its way.
+priv fn Carrier.fill(mut c: Carrier, t: Thing, stage: u64) needs { strata.ops.Job, strata.sys.Sys, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    if t.state.kind != IS_FILE || t.state.mode == UNKNOWN || t.state.mode & 4 != 0 { c.file(t.file, stage, t.state)?; return }
+    c.go_on()?
+    let s = c.g.create(stage, PRIVATE)?
+    c.g.close_output(s)?
+    c.stream(t.file, stage, OVERWRITE, t.state.size(), t.at.remote)?
+}
+
+/// Deletes the source of a move once its copy is safe.
+priv fn Carrier.give_up(mut c: Carrier, t: Thing) needs { strata.sys.Sys, strata.ops.Files, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    if c.barrier is .Some(b) { b.reach() catch { f => fail not_written(f) } }
+    c.delete_source(t.file, t.at.scheme().starts_with("ftp"))?
+}
+
+priv fn Carrier.replace(mut c: Carrier, t: Thing, to: u64) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    if c.g.same(t.file, to) { return }
+    if c.g.within(t.file, to) || c.g.within(to, t.file) { fail into_itself() }
+    // Looked at again, as people may take their time with an answer.
+    match c.look(to)? { .Some(there) => if there.folder() != t.state.folder() { fail unlike() }, .None => { let _ = c.fresh_at(t)?; return } }
+    if c.to.is_administrator() {
+        if t.state.folder() { fail own_words(say("Safe replacement is unavailable at this destination")) }
+        c.note(t.file, t.state)
+        c.stream(t.file, to, OVERWRITE, t.state.size(), t.at.remote)?
+        if c.moves { c.give_up(t)? }
+        return
+    }
+    if c.may_rename(t) && c.swapped(t, to)? { strata.ops.Job.finished(1); return }
+    if c.may_rename(t) { c.count(t.file, t.state)?; strata.ops.Job.finished(1) }
+    let stage = c.beside(to, strata.ops.HIDDEN_COPY)?
+    defer c.g.drop(stage)
+    let r = try c.tree(t.file, stage, t.state)
+    if r is .Ok(_) && c.moves && t.at.remote { r = try c.refuse_beside(t.file, stage) }
+    if r is .Ok(_) { r = try c.swap_in(stage, to) }
+    if r is .Err(f) { fail if f.refuses_link() { f } else { c.discard(stage, f) } }
+    if c.moves { c.give_up(t)? }
+}
+/// What was there is gone.
+priv fn Carrier.fresh_at(mut c: Carrier, t: Thing) -> Vec<u8> needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    let folder = c.g.file(c.to)
+    defer c.g.drop(folder)
+    c.fresh(Thing { choice: .Ask, ..t.clone() }, folder, false)?
+}
+/// The folder that the item is in may be the target under another name.
+priv fn Carrier.refuse_beside(c: Carrier, file: u64, stage: u64) needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    let up = c.g.parent(file)
+    defer c.g.drop(up)
+    let to = c.g.parent(stage)
+    defer c.g.drop(to)
+    if up != 0 && !c.g.same(up, to) { c.refuse_same(up, stage)? }
+}
+/// Moves an item over another on its server. False where it has to be copied.
+priv fn Carrier.swapped(mut c: Carrier, t: Thing, to: u64) -> bool needs { strata.sys.Sys, strata.ops.Files, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    let stage = c.beside(to, strata.ops.HIDDEN_RENAME)?
+    defer c.g.drop(stage)
+    c.go_on()?
+    let stop = c.hold()
+    let r = try c.rename(t.file, stage)
+    c.loosen(stop)
+    if r is .Err(f) { if f.wants_copy() { return false }; fail f }
+    c.swap_in(stage, to) catch { f => {
+        let held = c.hold()
+        let back = try c.rename(stage, t.file)
+        c.loosen(held)
+        fail if back is .Ok(_) { f } else { c.kept_as(t.file, stage, f) }
+    } }
+    true
+}
+
+// Merging.
+
+/// What a merge does with one item, found out before anything is touched.
+priv struct Joining { from: u64, to: u64, state: State, over: bool }
+
+priv fn Carrier.merge(mut c: Carrier, t: Thing, to: u64) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    if !t.state.folder() { fail own_words(say("Only folders can be merged")) }
+    if c.g.same(t.file, to) { return }
+    let steps: Vec<Joining> = []
+    let r = try c.merge_with(t, to, mut steps)
+    for s in steps { c.g.drop(s.from); c.g.drop(s.to) }
+    r?
+}
+priv fn Carrier.merge_with(mut c: Carrier, t: Thing, to: u64, mut steps: Vec<Joining>) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    c.note(t.file, t.state)
+    c.survey(t.file, to, mut steps)?
+    if c.moves && t.at.remote {
+        let probe = c.g.child(to, strata.ops.hidden(strata.ops.HIDDEN_PROBE))
+        defer c.g.drop(probe)
+        c.make(probe)?
+        let r = try c.refuse_same(t.file, probe)
+        let stop = c.hold()
+        let gone = try c.g.delete(probe)
+        c.loosen(stop)
+        r?
+        gone?
+    }
+    for s in steps { c.one(s.from, s.to, s.state, s.over)? }
+    if c.moves { c.give_up(t)? }
+}
+priv fn Carrier.survey(mut c: Carrier, from: u64, to: u64, mut steps: Vec<Joining>) needs { strata.ops.Job, strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    c.go_on()?
+    let list = c.items(from)?
+    c.fit(mut list)?
+    let there: Map<Vec<u8>, State> = Map.new()
+    for x in c.children(to)? { let _ = there.insert(if c.rules.folds { strata.ops.collision_key(x.name) } else { x.name.clone() }, x.state) }
+    for x in list {
+        let a = c.g.child(from, x.name)
+        let b = c.g.child(to, x.saved)
+        match there.get_view(if c.rules.folds { strata.ops.collision_key(x.saved) } else { x.saved.clone() }) {
+            .None => steps.push(Joining { from: a, to: b, state: x.state, over: false }),
+            .Some(s) => {
+                if s.folder() && x.state.folder() {
+                    c.note(a, x.state)
+                    let r = try c.survey(a, b, mut steps)
+                    c.g.drop(a)
+                    c.g.drop(b)
+                    r?
+                    continue
+                }
+                steps.push(Joining { from: a, to: b, state: x.state, over: true })
+                if s.folder() != x.state.folder() { fail unlike() }
+            },
+        }
+        if x.cause != .None {
+            let wanted = c.g.child(to, x.name)
+            c.out.renamed.push(strata.ops.Renamed { wanted: c.text(wanted), saved: c.text(b), cause: x.cause })
+            c.g.drop(wanted)
+        }
+    }
+}
+
+// Deleting.
+
+priv fn Carrier.remove(mut c: Carrier, items: Vec<strata.fs.Location>, trash: bool) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } {
+    strata.ops.Job.expect(items.len(), 0)
+    strata.ops.Job.phase(.Working)
+    let wrong: Vec<str> = []
+    for i in 0..items.len() {
+        let l = items[i]
+        if strata.ops.Job.cancelled() { c.out.cancelled = true; c.leaves(items, i, []); return }
+        strata.ops.Job.at_file(l.name() ?? [])
+        let file = c.g.file(l)
+        defer c.g.drop(file)
+        let r = if trash { try c.g.trash(file) } else { try c.wipe(file) }
+        strata.ops.Job.finished(1)
+        let .Err(f) = r else { c.out.done.push(l.text.clone()); strata.ops.Job.tell(.Gone(l.text.clone())); continue }
+        c.out.failed.push(l.text.clone())
+        if f.is_cancelled() { c.out.cancelled = true; c.leaves(items, i + 1, []); return }
+        let name = "${l.display_name()}${f.name}"
+        if trash && f.is_code(NOT_SUPPORTED) { c.out.retry.push(l.text.clone()) }
+        let key = if !trash || !(f.domain is .Io) { "" } else { match f.code {
+            15 => "%{name}: This location doesn't support Trash.",
+            21 => "%{name}: This location is read-only.",
+            12 => "%{name}: Not enough space to move to Trash.",
+            _ => "",
+        } }
+        wrong.push(if key.is_empty() { say_with("%{name}: %{error}", [("name", name), ("error", f.detail())]) } else { say_with(key, [("name", name)]) })
+    }
+    if wrong.is_empty() { return }
+    c.out.why = say_with(if trash { "%{items} could not be moved to Trash. The remaining items were processed." } else { "%{items} could not be deleted. The remaining items were processed." }, [("items", strata.words.count("items", wrong.len()))])
+    for i in 0..std.num.min(wrong.len(), MOST_DETAILS) { c.out.why = "${c.out.why}\n\n• ${wrong[i]}" }
+    if wrong.len() > MOST_DETAILS { c.out.why = "${c.out.why}\n\n${strata.words.count("more_items", wrong.len() - MOST_DETAILS)}" }
+    if !trash && !c.out.done.is_empty() { c.out.why = "${c.out.why}\n\n${say("Some entries were already deleted.")}" }
+}
+priv const MOST_DETAILS: u64 = 8
+
+// Making and naming.
+
+/// Why this can't be a name there, or an empty string.
+priv fn refused_name(name: str, r: strata.ops.Rules, folder: bool) -> str needs { strata.sys.Sys } {
+    if std.text.trim(name).is_empty() { return say("Enter a name") }
+    if name.contains("/") { return say("Names cannot contain /") }
+    if name == "." || name == ".." { return say("That name is reserved") }
+    if name.contains("\0") { return say("Names cannot contain NUL characters") }
+    match strata.ops.refusal(name, r, folder) {
+        .None => "",
+        .Some(.LeadingSpace) => say("Names in this location can’t start with a space"),
+        .Some(.TrailingDotOrSpace) => say("Names in this location can’t end with a space or a period"),
+        .Some(.TooLong) => say("The name is too long"),
+        .Some(.Reserved(word)) => say_with("“%{name}” is a reserved name in this location", [("name", strata.ops.shown(word))]),
+        .Some(.Characters(list)) => {
+            let shown: Vec<str> = []
+            for n in list {
+                let one = if n < 32 || (n >= 127 && n <= 160) { "U+00${strata.words.upper(hex2(n))}" } else { let s = ""; if std.text.Char.check(n) is .Some(ch) { s.push_char(ch) }; s }
+                shown.push(strata.words.quoted(one))
+            }
+            say_with("Names in this location can’t contain %{characters}", [("characters", say_list(shown))])
+        },
+    }
+}
+
+priv fn hex2(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let (a, b) = (((n >> 4) & 15).to_u64(), (n & 15).to_u64())
+    "${digits[a..a + 1]}${digits[b..b + 1]}"
+}
+
+priv fn Carrier.create(mut c: Carrier, name: str, exact: bool, folder: bool, like: Option<strata.fs.Location>) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    strata.ops.Job.phase(.Working)
+    let why = refused_name(name, if exact { c.rules } else { strata.ops.Rules.posix(0) }, folder)
+    if !why.is_empty() { fail own_words(why) }
+    let up = c.g.file(c.to)
+    defer c.g.drop(up)
+    for n in 0..10_000u64 {
+        c.go_on()?
+        let now = if n == 0 { strata.ops.raw(name) } else { strata.ops.with_number(name, n, folder, c.rules.limit) }
+        let file = c.g.child(up, now)
+        defer c.g.drop(file)
+        let r = if folder { try c.make(file) } else { try c.make_file(file, like) }
+        let .Err(f) = r else { c.out.made.push(c.text(file)); c.undo.made.push(c.text(file)); strata.ops.Job.tell(.Made(c.text(file))); return }
+        let taken = f.is_code(EXISTS) || (!folder && f.is_code(IS_DIRECTORY))
+        if taken && !exact { continue }
+        let shown = strata.ops.shown(now)
+        if taken { fail own_words(say_with("“%{name}” already exists", [("name", shown)])) }
+        if f.is_cancelled() { fail f }
+        fail own_words(say_with("Could not create “%{name}”: %{error}", [("name", shown), ("error", f.detail())]))
+    }
+    fail Failure.new(EXISTS, "")
+}
+/// The file has its name from the start: only making it says for sure that nobody else has the name.
+priv fn Carrier.make_file(mut c: Carrier, file: u64, like: Option<strata.fs.Location>) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    let out = c.g.create(file)?
+    let r = match like { .Some(l) => try c.pour(l, out), .None => Result<(), Failure>.Ok(()) }
+    let closed = try c.g.close_output(out)
+    if r is .Ok(_) { r = closed }
+    let .Err(f) = r else { return }
+    let stop = c.hold()
+    let _ = try c.g.delete(file)
+    c.loosen(stop)
+    fail if f.is_code(EXISTS) { own_words(f.message()) } else { f }
+}
+priv fn Carrier.pour(c: Carrier, from: strata.fs.Location, out: u64) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    let file = c.g.file(from)
+    defer c.g.drop(file)
+    let input = c.g.read_from(file)?
+    defer c.g.close_input(input)
+    let some: Vec<u8> = Vec.zeroed_u8(65536)
+    loop {
+        c.go_on()?
+        let n = c.g.read(input, mut some)?
+        if n == 0 { return }
+        c.g.write(out, some[..n])?
+    }
+}
+
+/// Whether something else has the name.
+priv fn Carrier.taken(mut c: Carrier, folder: u64, old: [u8], name: str) -> bool needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    if !strata.ops.collision_key(old).view_of().eq(strata.ops.collision_key(name)) {
+        let other = c.g.child(folder, name)
+        defer c.g.drop(other)
+        return c.is_there(other)?
+    }
+    // Asked for by this name, a server that doesn't tell upper from lower case answers with the item itself.
+    for x in c.children(folder)? { if x.name.view_of().eq(strata.ops.raw(name)) { return true } }
+    false
+}
+priv fn Carrier.name_anew(mut c: Carrier, at: strata.fs.Location, name: str) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    strata.ops.Job.phase(.Working)
+    let file = c.g.file(at)
+    defer c.g.drop(file)
+    let why = refused_name(name, c.rules, false)
+    if !why.is_empty() { fail own_words(why) }
+    let old = at.name() ?? []
+    // FTP would rename over what is there.
+    let up = c.g.parent(file)
+    if up == 0 { fail own_words(say("The destination has no parent directory")) }
+    defer c.g.drop(up)
+    if !old.view_of().eq(strata.ops.raw(name)) && c.taken(up, old, name)? { fail own_words(say_with("“%{name}” already exists", [("name", name.clone())])) }
+    c.go_on()?
+    let now = c.g.rename(file, name) catch { f => fail if f.is_code(EXISTS) { own_words(say_with("“%{name}” already exists", [("name", name.clone())])) } else { f } }
+    let (before, after) = (at.text.clone(), c.text(now))
+    c.out.done.push(before.clone())
+    c.out.made.push(after.clone())
+    strata.ops.Job.tell(.Moved(before.clone(), after.clone(), false))
+    c.undo.deed = .Rename
+    c.undo.moved.push(strata.ops.Shifted { before, now: after })
+    c.g.drop(now)
+}
+
+// The thread.
+
+/// What the thread and who waits for it share.
+priv struct Between { cell: u64 = 0, get: u64 = 0, stop: u64 = 0, pull: u64 = 0, drop: u64 = 0, free: u64 = 0, out: Option<strata.ops.Report> = .None, bytes: u64 = 0 }
+priv linear struct Order2 { e: Errand, between: std.sync.Shared<std.sync.Mutex<Between>>, bell: i32, board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>>, mounts: std.sync.Shared<std.sync.Mutex<strata.ops.Mounts>> }
+
+priv fn rules_of(at: strata.fs.Location) -> strata.ops.Rules needs { strata.ops.Files, strata.ops.Job } {
+    if at.remote { return strata.ops.Rules.gvfs(at.scheme()) }
+    let dir = strata.ops.open_folder(at.path() ?? []) catch { _ => return strata.ops.Rules.posix(255) }
+    defer strata.ops.let_go(dir)
+    strata.ops.mount_of(dir).names()
+}
+
+priv fn carry_out(move o: Order2) needs { strata.sys.Sys, Glib, strata.ops.Files, std.tasks.Tasks } {
+    let Order2 { e, between, bell, board, mounts } = move o
+    let (out, bytes) = provide { strata.ops.Job.Live(move board, move mounts) } { carry(e, between) }
+    std.sync.Shared.with_mutex(between, { mut b => b.out = .Some(out); b.bytes = bytes })
+    ring(bell)
+    std.sync.Shared.release_mutex(move between)
+}
+priv fn carry(e: Errand, between: std.sync.Shared<std.sync.Mutex<Between>>) -> (strata.ops.Report, u64) needs { strata.sys.Sys, Glib, strata.ops.Job, strata.ops.Files, std.tasks.Tasks } {
+    let bytes: u64 = 0
+    let out = match Gio.open() {
+        .None => strata.ops.Report { why: say(UNEXPECTED) },
+        .Some(g) => {
+            let cell = g.new_cell()
+            let (get, stop, pull, drop, free) = (g.f[GET], g.stop, g.f[STOP], g.f[UNREF], g.f[FREE])
+            std.sync.Shared.with_mutex(between, { mut b => b.cell = cell; b.get = get; b.stop = stop; b.pull = pull; b.drop = drop; b.free = free })
+            let (to, moves) = match e {
+                .Transfer { to, moves, .. } => (to.clone(), moves),
+                .Folder { parent, .. } | .File { parent, .. } => (parent.clone(), false),
+                // Only for what kind of place it is.
+                .Rename { at, .. } => (at.clone(), false),
+                .Turn { .. } => (strata.fs.Location.local("/"), true),
+                .Trash { items } | .Delete { items } => (if items.is_empty() { strata.fs.Location.local("/") } else { items[0].clone() }, false),
+            }
+            let here = !to.remote
+            let rules = rules_of(to)
+            let c = Carrier { g, cell, moves, to, here, rules }
+            if moves { c.undo.deed = .Move }
+            let r = try c.does(e)
+            if r is .Err(f) { if f.is_cancelled() { c.out.cancelled = true } else { c.out.why = clean_message(f.message()) } }
+            bytes = c.bytes
+            c.g.stop = stop
+            c.g.close()
+            if !c.undo.empty() { c.out.undo = .Some(c.undo.clone()) }
+            c.out
+        },
+    }
+    (out, bytes)
+}
+priv fn Carrier.does(mut c: Carrier, e: Errand) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job, strata.ops.Files, std.tasks.Tasks } fails { Failure } {
+    let admin = c.to.is_administrator()
+    if e is .Transfer { items, .. } { for l in items { admin = admin || l.is_administrator() } }
+    if e is .Turn { undo, .. } { admin = undo.made.any({ p => strata.fs.Location.from_text(p).is_administrator() }) || undo.moved.any({ m => strata.fs.Location.from_text(m.now).is_administrator() || strata.fs.Location.from_text(m.before).is_administrator() }) }
+    if admin { c.g.mount_admin() catch { f => { if !f.is_code(ALREADY_MOUNTED) { fail f } } } }
+    match e {
+        .Transfer { items, choice, .. } => c.transfer(items, [], choice)?,
+        .Folder { name, exact, .. } => c.create(name, exact, true, .None)?,
+        .File { name, exact, like, .. } => c.create(name, exact, false, like)?,
+        .Rename { at, name } => c.name_anew(at, name)?,
+        .Trash { items } => c.remove(items, true),
+        .Delete { items } => c.remove(items, false),
+        .Turn { undo, again } => c.turn(undo, again)?,
+    }
+}
+
+/// How often it is looked how far a file is, and whether all of this is still wanted.
+priv const WATCH_EVERY: i32 = 100
+/// Folders in folders are gone through by calls in calls. The memory is taken only when it is used.
+priv const STACK: u64 = 4 << 20
+
+/// Does it all. To be called on a thread: this one watches over another that waits for the server. Questions, the way to
+/// cancel and how far it is are in `board`, as `strata.ops.Job.Live` has it.
+pub fn run_errand(move e: Errand, board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>>, mounts: std.sync.Shared<std.sync.Mutex<strata.ops.Mounts>>) -> strata.ops.Report needs { strata.sys.Sys, std.sys.Threads, Glib, strata.ops.Files, std.tasks.Tasks } {
+    let between = std.sync.Shared.new_mutex(Between {})
+    let bell = doorbell()
+    let options = std.sys.Thread.Options { name: .Some("errand"), stack_bytes: .Some(STACK) }
+    let out = match std.sys.Thread.spawn(move Order2 { e, between: between.share(), bell, board: board.share(), mounts: mounts.share() }, options, { move o => carry_out(move o) }) {
+        .Ok(t) => {
+            provide { strata.ops.Job.Live(board.share(), mounts.share()) } { attend(between, bell) }
+            t.join()
+            std.sync.Shared.with_mutex(between, { mut b => b.out.take() }) ?? strata.ops.Report {}
+        },
+        .Err(x) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move x
+            let Order2 { between: theirs, board: b, mounts: m, .. } = move arg
+            std.sync.Shared.release_mutex(move theirs)
+            std.sync.Shared.release_mutex(move b)
+            std.sync.Shared.release_mutex(move m)
+            strata.ops.Report { why: say(UNEXPECTED) }
+        },
+    }
+    let _ = strata.sys.Sys.close(bell)
+    std.sync.Shared.release_mutex(move between)
+    out
+}
+/// Until it is done.
+priv fn attend(between: std.sync.Shared<std.sync.Mutex<Between>>, bell: i32) needs { strata.sys.Sys, strata.ops.Job } {
+    let told: u64 = 0
+    let pulled = false
+    loop {
+        let _ = strata.sys.wait(bell, WATCH_EVERY, strata.sys.POLLIN)
+        let (cell, get, stop, pull, done) = std.sync.Shared.with_mutex(between, { mut b => (b.cell, b.get, b.stop, b.pull, b.out.is_some()) })
+        if done { break }
+        if cell != 0 {
+            let now = (strata.sys.call(get, cell) & 0xffff_ffff) << 10
+            if now > told { strata.ops.Job.moved(now - told); told = now }
+        }
+        if !pulled && stop != 0 && strata.ops.Job.cancelled() { pulled = true; let _ = strata.sys.call(pull, stop) }
+    }
+    let (bytes, cell, free, stop, drop) = std.sync.Shared.with_mutex(between, { mut b => (b.bytes, b.cell, b.free, b.stop, b.drop) })
+    if cell != 0 { let _ = strata.sys.call(free, cell) }
+    if stop != 0 { let _ = strata.sys.call(drop, stop) }
+    if bytes > told { strata.ops.Job.moved(bytes - told) }
+}
+
+// What ends on this machine.
+
+/// For work of others that is a part of this: how far it is was told already.
+priv layer strata.ops.Job.Within(): strata.ops.Job needs { strata.ops.Job } {
+    fn cancelled() -> bool { strata.ops.Job.cancelled() }
+    fn steady(on: bool) { strata.ops.Job.steady(on) }
+    fn phase(p: strata.ops.Phase) {}
+    fn expect(items: u64, bytes: u64) {}
+    fn moved(bytes: u64) {}
+    fn finished(items: u64) {}
+    fn at_file(name: [u8]) {}
+    fn tell(move n: strata.ops.News) {}
+    fn ask(move q: strata.ops.Question) -> strata.ops.Answer { strata.ops.Job.ask(q) }
+    fn mount(key: u64) -> Option<strata.ops.Mount> { strata.ops.Job.mount(key) }
+    fn learn(m: strata.ops.Mount) { strata.ops.Job.learn(m) }
+    fn patience(budget: i64) -> i64 { strata.ops.Job.patience(budget) }
+}
+priv fn Carrier.pasting(c: Carrier, t: Thing, path: Vec<u8>) -> strata.ops.Paste {
+    strata.ops.Paste { items: [path.clone()], to: (c.to.path() ?? []).to_vec(), how: if c.moves { .Move } else { .Copy }, choice: t.choice, names: [t.saved.clone()] }
+}
+/// One that never leaves this machine.
+priv fn Carrier.ours(mut c: Carrier, t: Thing) needs { strata.sys.Sys, std.tasks.Tasks, strata.ops.Job, strata.ops.Files } fails { Failure } {
+    let r = strata.ops.paste(c.pasting(t, (t.at.path() ?? []).to_vec()), strata.ops.Bins.here())
+    c.takes_in(r)?
+}
+/// Makes a report of others a part of this one.
+priv fn Carrier.takes_in(mut c: Carrier, r: strata.ops.Report) fails { Failure } {
+    for p in r.done { c.out.done.push(p.clone()) }
+    for p in r.failed { c.out.failed.push(p.clone()) }
+    for p in r.made { c.out.made.push(p.clone()) }
+    for x in r.renamed { c.out.renamed.push(x.clone()) }
+    for x in r.skipped { c.out.skipped.push(x.clone()) }
+    for x in r.kept { c.out.kept.push(x.clone()) }
+    for x in r.kept_in_trash { c.out.kept_in_trash.push(x.clone()) }
+    for x in r.beyond_undo { c.out.beyond_undo.push(x.clone()) }
+    for x in r.retry { c.out.retry.push(x.clone()) }
+    for x in r.blockers { c.out.blockers.push(x.clone()) }
+    if r.undo is .Some(u) { c.adds(u) }
+    if r.cancelled || !r.why.is_empty() { for p in r.left { c.out.left.push(p.clone()) } }
+    if r.cancelled { fail cancelled() }
+    if !r.why.is_empty() { fail own_words(r.why.clone()) }
+}
+priv fn Carrier.adds(mut c: Carrier, u: strata.ops.Undo) {
+    let first = c.undo.proofs.len().to_u32()
+    if u.deed == .Merge { c.undo.deed = .Merge }
+    for m in u.moved { c.undo.moved.push(m.clone()) }
+    for p in u.made { c.undo.made.push(p.clone()) }
+    for x in u.thrown { c.undo.thrown.push(x.clone()) }
+    for x in u.covered { c.undo.covered.push(strata.ops.Covered { proof: if x.proof == strata.ops.NOTHING { x.proof } else { x.proof + first }, ..x.clone() }) }
+    for r in u.proofs { c.undo.proofs.push(r.clone()) }
+    c.undo.weight += u.weight
+}
+
+/// Puts what comes from a server in the place of an item of this machine, or into a folder of it: first into a hidden
+/// folder beside that, and from there as if it had always been here. So what is replaced goes to the trash, and all of
+/// it can be undone.
+priv fn Carrier.over_here(mut c: Carrier, t: Thing) needs { strata.ops.Files, strata.sys.Sys, strata.ops.Job, std.tasks.Tasks, strata.remote.Glib } fails { Failure } {
+    let into = (c.to.path() ?? []).to_vec()
+    let room = strata.ops.join_path(into, strata.ops.hidden(strata.ops.HIDDEN_COPY))
+    let e = strata.ops.Files.mkdir(strata.ops.CWD, room, 0o700)
+    if e != 0 { fail own_words(strata.words.error(e)) }
+    let folder = c.g.file(strata.fs.Location.local(room))
+    defer c.g.drop(folder)
+    let r = try c.through(t, room)
+    if r is .Err(f) { fail if f.refuses_link() { let _ = c.discard(folder, f.clone()); f } else { c.discard(folder, f) } }
+    let stop = c.hold()
+    c.wipe(folder) catch { f => c.keep(folder, .Refused(f.errno())) }
+    c.loosen(stop)
+}
+priv fn Carrier.through(mut c: Carrier, t: Thing, room: Vec<u8>) needs { strata.sys.Sys, strata.ops.Job, std.tasks.Tasks, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    let staged = strata.ops.join_path(room, t.saved)
+    let (kept, renamed, skipped) = (c.out.kept.len(), c.out.renamed.len(), c.out.skipped.len())
+    let stage = c.g.file(strata.fs.Location.local(staged))
+    defer c.g.drop(stage)
+    c.tree(t.file, stage, t.state)?
+    let r = provide { strata.ops.Job.Within() } { strata.ops.paste(c.pasting(t, staged), strata.ops.Bins.here()) }
+    let there = strata.ops.join_path(c.to.path() ?? [], t.saved)
+    for i in renamed..c.out.renamed.len() {
+        c.out.renamed[i].wanted = rebased(c.out.renamed[i].wanted, staged, there)
+        c.out.renamed[i].saved = rebased(c.out.renamed[i].saved, staged, there)
+    }
+    for i in skipped..c.out.skipped.len() { c.out.skipped[i].path = rebased(c.out.skipped[i].path, staged, there) }
+    // Whatever didn't make it from the hidden folder is still on the server.
+    let whole = r.good() && !r.done.is_empty() && r.kept.is_empty() && r.skipped.is_empty()
+    for x in r.kept { c.out.kept.push(strata.ops.Kept { path: t.at.text.clone(), why: x.why }) }
+    for x in r.skipped { c.out.skipped.push(strata.ops.Skipped { path: rebased(x.path, staged, there), kind: x.kind }) }
+    for x in r.kept_in_trash { c.out.kept_in_trash.push(x.clone()) }
+    if r.undo is .Some(u) {
+        let back = u.clone()
+        for i in 0..back.moved.len() { if back.moved[i].before == staged { back.moved[i].before = t.at.text.clone() } }
+        // Until the original is deleted, taking this away again loses nothing.
+        c.adds(back)
+    }
+    if r.cancelled { fail cancelled() }
+    if !r.why.is_empty() { fail own_words(r.why.clone()) }
+    if c.moves && whole { c.give_up(t)? }
+}
+priv fn rebased(path: Vec<u8>, from: Vec<u8>, to: Vec<u8>) -> Vec<u8> {
+    if path == from { return to.clone() }
+    if !strata.fs.path_within(path, from) { return path.clone() }
+    let out = to.clone()
+    out.push_bytes(path[from.len()..])
+    out
+}
+
+// Undoing.
+
+/// What is on servers is done here, the rest by those who do it for this machine: before it what makes room, and after
+/// it what takes the room that became free.
+priv fn Carrier.turn(mut c: Carrier, undo: strata.ops.Undo, again: bool) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, std.tasks.Tasks, strata.remote.Glib } fails { Failure } {
+    c.undoing = true
+    c.again = again
+    c.undo.deed = undo.deed
+    let first = undo.clone()
+    first.made = []
+    first.moved = []
+    let last = strata.ops.Undo { deed: undo.deed }
+    let away: Vec<strata.fs.Location> = []
+    for p in undo.made { let l = strata.fs.Location.from_text(p); if l.remote { away.push(l) } else { first.made.push(p.clone()) } }
+    let groups: Vec<(Vec<u8>, Vec<u64>)> = []
+    for i in 0..undo.moved.len() {
+        let m = undo.moved[i]
+        let l = strata.fs.Location.from_text(m.before)
+        if !l.remote && !far_away(m.now) { last.moved.push(m.clone()); continue }
+        let up = match l.parent() { .Some(u) => u.text, .None => fail own_words(say("The destination has no parent directory")) }
+        let k = groups.len()
+        for g in 0..groups.len() { if groups[g].0 == up { k = g } }
+        if k == groups.len() { groups.push((up, [i])) } else { groups[k].1.push(i) }
+    }
+    if far_away(undo.folder) { first.folder = [] }
+    // What is still to be undone, so that it can be tried again.
+    let rest = strata.ops.Undo { deed: undo.deed, folder: undo.folder.clone() }
+    let r = try c.revert(first, mut rest)
+    let went = r is .Ok(_)
+    if went { r = try c.turn_all(undo, away, groups, mut last.thrown) }
+    for m in undo.moved { if (far_away(m.now) || far_away(m.before)) && !c.out.done.contains(m.now) { rest.moved.push(m.clone()) } }
+    // Also after a failure: the originals of what did go back have their places again.
+    if went && !last.thrown.is_empty() { let e = try c.revert(strata.ops.Undo { deed: undo.deed, thrown: last.thrown.clone() }, mut rest); last.thrown = []; if r is .Ok(_) { r = e } }
+    if r is .Ok(_) { r = try c.revert(last, mut rest) } else { for m in last.moved { rest.moved.push(m.clone()) } }
+    if !rest.empty() && (r is .Err(_) || !c.out.failed.is_empty()) { c.out.rest = .Some(rest) }
+    r?
+}
+/// The part of an undo that is on this machine.
+priv fn Carrier.revert(mut c: Carrier, u: strata.ops.Undo, mut rest: strata.ops.Undo) needs { strata.ops.Files, strata.ops.Job, std.tasks.Tasks, strata.sys.Sys } fails { Failure } {
+    if u.empty() { return }
+    let r = strata.ops.revert(u.clone(), strata.ops.Bins.here(), c.again)
+    if r.rest is .Some(x) {
+        let mine = std.mem.replace(mut rest, x.clone())
+        for m in mine.moved { rest.moved.push(m.clone()) }
+        for t in mine.thrown { rest.thrown.push(t.clone()) }
+    }
+    c.takes_in(r)?
+}
+priv fn Carrier.turn_all(mut c: Carrier, undo: strata.ops.Undo, away: Vec<strata.fs.Location>, groups: Vec<(Vec<u8>, Vec<u64>)>, mut covered: Vec<strata.ops.Thrown>) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib, std.tasks.Tasks } fails { Failure } {
+    if !away.is_empty() { c.remove(away, true); if c.out.cancelled { fail cancelled() } }
+    for g in groups {
+        c.to = strata.fs.Location.from_text(g.0)
+        c.here = !c.to.remote
+        c.rules = rules_of(c.to)
+        c.no_links = false
+        let one = undo.moved[g.1[0]]
+        let at = strata.fs.Location.from_text(one.now)
+        let name = strata.fs.Location.from_text(one.before).name() ?? []
+        if undo.deed == .Rename && g.1.len() == 1 {
+            c.name_anew(at, strata.ops.shown(name))?
+        } else {
+            let items: Vec<strata.fs.Location> = []
+            let names: Vec<Vec<u8>> = []
+            for i in g.1 {
+                items.push(strata.fs.Location.from_text(undo.moved[i].now))
+                names.push(strata.fs.Location.from_text(undo.moved[i].before).name() ?? [])
+            }
+            c.transfer(items, names, .Ask)?
+        }
+        for i in g.1 {
+            let m = undo.moved[i]
+            if !c.out.done.contains(m.now) { continue }
+            c.names_back(m)
+            if m.replaced is .Some(x) { covered.push(x.clone()) }
+        }
+    }
+    if !undo.folder.is_empty() && far_away(undo.folder) {
+        // Only if nothing else was put into it.
+        let folder = c.g.file(strata.fs.Location.from_text(undo.folder))
+        defer c.g.drop(folder)
+        if (try c.g.delete(folder)) is .Ok(_) { strata.ops.Job.tell(.Gone(undo.folder.clone())) }
+    }
+}
+/// Items below that had to change their names get them back, the innermost first, as far as that works.
+priv fn Carrier.names_back(mut c: Carrier, m: strata.ops.Shifted) needs { strata.sys.Sys, strata.remote.Glib } {
+    let top = c.g.file(strata.fs.Location.from_text(m.before))
+    defer c.g.drop(top)
+    for k in 0..m.names.len() {
+        let (path, name) = m.names[m.names.len() - 1 - k]
+        let at = strata.fs.Location.from_text(m.before)
+        for part in strata.ops.shown(path).split("/") { at = at.child(part) ?? at }
+        let item = c.g.file(at)
+        defer c.g.drop(item)
+        if (try c.g.rename(item, strata.ops.shown(name))) is .Ok(now) { c.g.drop(now) }
+    }
+}

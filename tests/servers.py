@@ -2,7 +2,8 @@
 """A WebDAV and an FTP server on this machine that serve one folder, for the tests of src/remote: just enough of
 both for GVfs. `servers.py DIR` serves DIR/files to user "me" with the password "secret", writes the ports to DIR/ports
 and what it was asked to DIR/asked. While DIR/slow exists, files arrive slowly; while DIR/stuck exists,
-nothing is answered."""
+nothing is answered. While DIR/cut exists, the connection ends in the middle of a file; while DIR/edit exists, a file
+is changed as soon as it was read."""
 import base64
 import http.server
 import os
@@ -27,6 +28,16 @@ def pace():
         time.sleep(0.05)
     if os.path.exists(os.path.join(DIR, "slow")):
         time.sleep(0.05)
+
+
+def asks(what):
+    return os.path.exists(os.path.join(DIR, what))
+
+
+def edited(at):
+    if asks("edit"):
+        with open(at, "a") as f:
+            f.write("+")
 
 
 class Dav(http.server.BaseHTTPRequestHandler):
@@ -102,9 +113,16 @@ class Dav(http.server.BaseHTTPRequestHandler):
         if self.command == "HEAD":
             return
         with open(at, "rb") as f:
+            if asks("cut"):
+                self.wfile.write(f.read(size // 2))
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.close_connection = True
+                return
             while d := f.read(65536):
                 pace()
                 self.wfile.write(d)
+        edited(at)
 
     do_HEAD = do_GET
 
@@ -180,9 +198,12 @@ class Ftp(socketserver.StreamRequestHandler):
 
     def send(self, c, at):
         with open(at, "rb") as f:
+            if asks("cut"):
+                return c.sendall(f.read(os.path.getsize(at) // 2))
             while d := f.read(65536):
                 pace()
                 c.sendall(d)
+        edited(at)
 
     def store(self, c, at):
         with open(at, "wb") as f:

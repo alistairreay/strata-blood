@@ -1,0 +1,396 @@
+/// Copying and moving items with GIO: to a server, from it, and between servers. Nothing is written over what is
+/// there: a file gets its name when all of it has arrived, and what is replaced leaves only after that. Runs on a
+/// thread; every step may wait for a server.
+namespace strata.remote
+
+const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+
+/// What tells whether an item is still the same. Servers give times in seconds, and some of them in minutes.
+@derive(Copy)
+struct State { kind: u64 = 0, facts: [u64; 6] = [UNKNOWN; 6], mode: u64 = UNKNOWN }
+priv const FACTS: [u64; 6] = [SIZE, MODIFIED, MODIFIED_PART, CHANGED, CHANGED_PART, INODE]
+
+fn Gio.state(g: Gio, info: u64) -> State needs { strata.sys.Sys, strata.remote.Glib } {
+    let s = State { kind: g.number(info, KIND) ?? 0, mode: g.number(info, MODE) ?? UNKNOWN }
+    for i in 0..6 { s.facts[i] = g.number(info, FACTS[i]) ?? UNKNOWN }
+    s
+}
+fn State.folder(s: State) -> bool { s.kind == IS_FOLDER }
+fn State.size(s: State) -> Option<u64> { if s.facts[0] == UNKNOWN { .None } else { .Some(s.facts[0]) } }
+fn State.differs(a: State, now: State) -> bool {
+    if a.kind != now.kind { return true }
+    if a.folder() { return false }
+    for i in 0..6 { if a.facts[i] != UNKNOWN && now.facts[i] != UNKNOWN && a.facts[i] != now.facts[i] { return true } }
+    false
+}
+
+/// An item of a folder, and the name it gets.
+struct Child { name: Vec<u8>, state: State, saved: Vec<u8> = [], cause: strata.ops.Cause = .None }
+
+priv const SET_ASIDE: str = ".strata-replaced-"
+/// Folders that were read to count what is in them are kept for the copy, up to so many items.
+priv const MOST_KEPT: u64 = 50_000
+/// Of `Domain.Other`: the target holds no links.
+priv const NO_LINK: i32 = -2
+
+fn Failure.refuses_link(f: Failure) -> bool { f.domain is .Other && f.code == NO_LINK }
+fn own_words(text: str) -> Failure { Failure.new(FAILED, text) }
+fn cancelled() -> Failure { Failure.new(CANCELLED, "") }
+fn Failure.detail(f: Failure) -> str needs { strata.sys.Sys } { strata.words.detail(clean_message(f.message())) }
+/// The system's number for what GIO says, for a report that has only numbers.
+fn Failure.errno(f: Failure) -> i32 {
+    if !(f.domain is .Io) { return 5 }
+    match f.code { 1 => 2, 2 => 17, 5 => 39, 9 => 36, 12 => 28, 13 => 22, 14 => 13, 15 => 95, 21 => 30, 24 => 110, 26 => 16, _ => 5 }
+}
+fn of_fault(f: strata.ops.Fault) -> Failure needs { strata.sys.Sys } {
+    match f {
+        .Cancelled => cancelled(),
+        .Exists => Failure.new(EXISTS, ""),
+        .InvalidName => Failure.new(INVALID_FILENAME, ""),
+        .Io(e) => own_words(strata.words.error(e)),
+        _ => own_words(say(UNEXPECTED)),
+    }
+}
+fn into_itself() -> Failure needs { strata.sys.Sys } { own_words(say("Can’t put a folder inside itself")) }
+fn unlike() -> Failure needs { strata.sys.Sys } { own_words(say("A file and a folder cannot safely replace one another")) }
+
+struct Carrier {
+    g: Gio,
+    /// Where GIO says how far it is.
+    cell: u64,
+    /// What has arrived.
+    bytes: u64 = 0,
+    moves: bool,
+    to: strata.fs.Location,
+    /// Whether that is on this machine.
+    here: bool,
+    /// The names that the target can hold, and whether those of the item at hand may have to change.
+    rules: strata.ops.Rules,
+    fixes: bool = false,
+    /// Putting items back, for the first time or once more.
+    undoing: bool = false,
+    again: bool = false,
+    no_links: bool = false,
+    /// What was read, by address, as it was before that; and the links that were left out.
+    read: Map<Vec<u8>, State> = Map.new(),
+    links: Set<Vec<u8>> = Set.new(),
+    lists: Map<Vec<u8>, Vec<Child>> = Map.new(),
+    listed: u64 = 0,
+    /// Opened before anything is written to a disk that has to be waited for.
+    barrier: Option<strata.ops.Barrier> = .None,
+    /// Whether that disk wants to be told about every file.
+    each: bool = false,
+    /// Places are in it as `strata.fs.Location` has them in its text: servers as URIs, this machine as paths.
+    out: strata.ops.Report = strata.ops.Report {},
+    undo: strata.ops.Undo = strata.ops.Undo { deed: .Copy },
+}
+
+fn Carrier.text(c: Carrier, file: u64) -> Vec<u8> needs { strata.sys.Sys } { c.g.location(file).text }
+fn Carrier.keep(mut c: Carrier, file: u64, why: strata.ops.Why) needs { strata.sys.Sys } { c.out.kept.push(strata.ops.Kept { path: c.text(file), why }) }
+
+fn Carrier.go_on(c: Carrier) needs { strata.ops.Job } fails { Failure } { if strata.ops.Job.cancelled() { fail cancelled() } }
+
+/// From here on nothing is cancelled any more, until `loosen`: GVfs answers what is cancelled at once, and the server
+/// may still do it.
+fn Carrier.hold(mut c: Carrier) -> u64 { std.mem.replace(mut c.g.stop, 0) }
+fn Carrier.loosen(mut c: Carrier, stop: u64) { c.g.stop = stop }
+
+/// Only a server that says so has nothing there: after any other answer, writing or renaming could go over a file.
+fn Carrier.is_there(c: Carrier, file: u64) -> bool needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } { c.look(file)? is .Some(_) }
+/// For telling people about what may have been left behind.
+fn Carrier.may_be_there(c: Carrier, file: u64) -> bool needs { strata.sys.Sys, strata.remote.Glib } { c.is_there(file) catch { _ => true } }
+/// `.None` when nothing has the name.
+fn Carrier.look(c: Carrier, file: u64) -> Option<State> needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    let i = c.g.info(file, FOR_COPY, false) catch { f => { if f.is_code(NOT_FOUND) { return .None }; fail f } }
+    defer c.g.drop(i)
+    .Some(c.g.state(i))
+}
+fn Carrier.name_of(c: Carrier, file: u64) -> str needs { strata.sys.Sys } { strata.ops.shown(c.g.location(file).name() ?? []) }
+
+/// A hidden name in the same folder.
+fn Carrier.beside(c: Carrier, file: u64, prefix: str) -> u64 needs { strata.sys.Sys, strata.ops.Files } fails { Failure } {
+    let up = c.g.parent(file)
+    if up == 0 { fail own_words(say("The destination has no parent directory")) }
+    defer c.g.drop(up)
+    c.g.child(up, strata.ops.hidden(prefix))
+}
+
+fn Carrier.children(c: Carrier, folder: u64) -> Vec<Child> needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    let out: Vec<Child> = []
+    let list = c.g.list(folder, FOR_COPY, false)?
+    defer c.g.end(list)
+    loop {
+        let info = c.g.next(list)?
+        if info == 0 { break }
+        out.push(Child { name: c.g.name(info), state: c.g.state(info) })
+        c.g.drop(info)
+    }
+    out
+}
+/// The same, once from what was read for counting.
+fn Carrier.items(mut c: Carrier, folder: u64) -> Vec<Child> needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    match c.lists.remove(c.g.uri(folder)) { .Some(list) => { c.listed -= list.len(); list }, .None => c.children(folder)? }
+}
+
+/// Tells how much there is to do. What can't be read is found out when it is copied.
+fn Carrier.count(mut c: Carrier, file: u64, s: State) needs { strata.ops.Job, strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    if !s.folder() { strata.ops.Job.expect(1, s.size() ?? 0); return }
+    c.go_on()?
+    let list = c.children(file) catch { f => { if f.is_cancelled() { fail f }; return } }
+    for x in list {
+        if !x.state.folder() { strata.ops.Job.expect(1, x.state.size() ?? 0); continue }
+        let sub = c.g.child(file, x.name)
+        defer c.g.drop(sub)
+        c.count(sub, x.state)?
+    }
+    if c.listed + list.len() > MOST_KEPT { return }
+    c.listed += list.len()
+    let _ = c.lists.insert(c.g.uri(file), list)
+}
+
+fn Carrier.note(mut c: Carrier, file: u64, s: State) needs { strata.sys.Sys } { if c.moves { let _ = c.read.insert(c.g.uri(file), s) } }
+
+/// Gives the items of a folder names that the target can hold.
+fn Carrier.fit(c: Carrier, mut list: Vec<Child>) needs { strata.sys.Sys } fails { Failure } {
+    if !c.fixes { for i in 0..list.len() { list[i].saved = list[i].name.clone() }; return }
+    let plan: Vec<strata.ops.Planned> = []
+    for x in list { plan.push(strata.ops.Planned { name: x.name.clone(), folder: x.state.folder(), fixing: true }) }
+    strata.ops.plan_names(mut plan, c.rules, true) catch { f => fail of_fault(f) }
+    for i in 0..list.len() { list[i].saved = plan[i].target.clone(); list[i].cause = plan[i].cause }
+}
+
+/// Copies what is in a file, and what is known of it. `checks`: GVfs ends a download that lost its connection as if
+/// it were whole, so the sizes are compared.
+fn Carrier.stream(mut c: Carrier, from: u64, to: u64, flags: u32, size: Option<u64>, checks: bool) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    c.go_on()?
+    strata.ops.Job.at_file(c.g.location(from).name() ?? [])
+    c.g.set_cell(c.cell, c.bytes >> 10)
+    c.g.transfer(from, to, false, flags | ALL_METADATA | NOFOLLOW, c.cell) catch { f => { c.g.set_cell(c.cell, c.bytes >> 10); fail f } }
+    if checks && size is .Some(all) {
+        let i = c.g.info(to, FOR_COPY, false)?
+        defer c.g.drop(i)
+        if c.g.number(i, SIZE) is .Some(n) && n < all { fail own_words(say("The connection was interrupted")) }
+    }
+    c.arrived(size)
+    c.go_on()?
+}
+fn Carrier.arrived(mut c: Carrier, size: Option<u64>) needs { strata.ops.Job, strata.sys.Sys } {
+    c.bytes = match size { .Some(n) => c.bytes + n, .None => std.num.max(c.bytes, c.g.cell(c.cell) << 10) }
+    c.g.set_cell(c.cell, c.bytes >> 10)
+    strata.ops.Job.finished(1)
+}
+
+/// Copies an item, and everything in it, to a name that nothing has.
+fn Carrier.tree(mut c: Carrier, from: u64, to: u64, s: State) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    c.note(from, s)
+    if !s.folder() { c.file(from, to, s)?; return }
+    c.make(to)?
+    c.inside(from, to)?
+}
+/// Not cancelled halfway: then nobody would know whether the folder is there.
+fn Carrier.make(mut c: Carrier, folder: u64) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    c.go_on()?
+    let stop = c.hold()
+    defer c.loosen(stop)
+    c.g.make_folder(folder)?
+}
+fn Carrier.inside(mut c: Carrier, from: u64, to: u64) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    let list = c.items(from)?
+    c.fit(mut list)?
+    for x in list {
+        let a = c.g.child(from, x.name)
+        defer c.g.drop(a)
+        let b = c.g.child(to, x.saved)
+        defer c.g.drop(b)
+        c.one(a, b, x.state, false)?
+        if x.cause != .None {
+            let wanted = c.g.child(to, x.name)
+            c.out.renamed.push(strata.ops.Renamed { wanted: c.text(wanted), saved: c.text(b), cause: x.cause })
+            c.g.drop(wanted)
+        }
+    }
+}
+/// Copies one item of a folder. A link that the target can't hold is left out, and all further ones without a try.
+fn Carrier.one(mut c: Carrier, from: u64, to: u64, s: State, over: bool) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    if s.kind == IS_SYMLINK && c.no_links { c.leave_out(from, to); return }
+    let r = if over { try c.file_over(from, to, s) } else { try c.tree(from, to, s) }
+    if r is .Err(f) {
+        if !f.refuses_link() { fail f }
+        c.no_links = true
+        c.leave_out(from, to)
+    }
+}
+fn Carrier.leave_out(mut c: Carrier, from: u64, to: u64) needs { strata.sys.Sys, strata.ops.Job } {
+    let _ = c.links.insert(c.g.uri(from))
+    if !c.moves { c.out.skipped.push(strata.ops.Skipped { path: c.text(to), kind: .Link }) }
+    strata.ops.Job.finished(1)
+}
+
+/// `to` is free, or in a folder that this copy made.
+fn Carrier.file(mut c: Carrier, from: u64, to: u64, s: State) needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib, strata.ops.Files } fails { Failure } {
+    if s.kind == IS_SYMLINK {
+        c.stream(from, to, 0, .None, false) catch { f => { if f.is_code(NOT_SUPPORTED) { fail Failure { domain: .Other, code: NO_LINK } }; fail f } }
+        return
+    }
+    if c.here { c.download(from, to, s)?; return }
+    c.stream(from, to, 0, s.size(), !c.g.is_here(from))?
+}
+
+/// To a hidden name beside, which gets the real one when everything has arrived.
+priv fn Carrier.download(mut c: Carrier, from: u64, to: u64, s: State) needs { strata.sys.Sys, strata.ops.Files, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    let Some(path) = c.g.path(to) else { fail own_words(say("Invalid local filesystem target")) }
+    let (folder, name) = strata.ops.split_path(path)
+    let dir = strata.ops.open_folder(folder) catch { f => fail of_fault(f) }
+    defer strata.ops.let_go(dir)
+    if strata.ops.at(dir, name).there() catch { f => fail of_fault(f) } { fail Failure.new(EXISTS, "") }
+    let hidden = strata.ops.hidden(strata.ops.HIDDEN_COPY)
+    let stage = c.g.file(strata.fs.Location.local(strata.ops.join_path(folder, hidden)))
+    defer c.g.drop(stage)
+    let r = try c.stream(from, stage, 0, s.size(), true)
+    if r is .Ok(_) && c.each { r = try written(dir, hidden) }
+    if r is .Ok(_) { r = try named(dir, hidden, name) }
+    if r is .Err(f) { fail c.discard(stage, f) }
+}
+priv fn named(dir: i32, hidden: Vec<u8>, name: [u8]) needs { strata.ops.Files, strata.sys.Sys, strata.ops.Job } fails { Failure } {
+    let staged = strata.ops.at(dir, hidden).stat() catch { f => fail of_fault(f) }
+    let _ = strata.ops.place_staged(strata.ops.at(dir, hidden), strata.ops.at(dir, name), staged.bare()) catch { f => fail of_fault(f) }
+}
+
+priv fn written(dir: i32, name: [u8]) needs { strata.ops.Files, strata.sys.Sys } fails { Failure } {
+    let fd = strata.ops.Files.open(dir, name, strata.ops.RDONLY | strata.ops.nofollow(), 0, 0) catch { f => fail of_fault(f) }
+    defer strata.ops.let_go(fd)
+    let e = strata.ops.Files.sync(fd)
+    if e != 0 { fail not_written(.Io(e)) }
+}
+fn not_written(f: strata.ops.Fault) -> Failure needs { strata.sys.Sys } {
+    own_words(say_with("The device could not finish writing: %{error}. Earlier writes may still be pending; wait for safe eject before unplugging.", [("error", of_fault(f).detail())]))
+}
+
+/// Copies a file beside the one that it replaces on a server, and swaps them.
+priv fn Carrier.file_over(mut c: Carrier, from: u64, to: u64, s: State) needs { strata.sys.Sys, strata.ops.Files, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    c.note(from, s)
+    let stage = c.beside(to, strata.ops.HIDDEN_COPY)?
+    defer c.g.drop(stage)
+    let r = try c.file(from, stage, s)
+    if r is .Ok(_) { r = try c.swap_in(stage, to) }
+    if r is .Err(f) { fail if f.refuses_link() { f } else { c.discard(stage, f) } }
+}
+
+/// Deletes an item with everything in it, whatever it is by now.
+fn Carrier.wipe(c: Carrier, file: u64) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    let i = c.g.info(file, FOR_KIND, false)?
+    let folder = c.g.number(i, KIND) == .Some(IS_FOLDER)
+    c.g.drop(i)
+    c.wipe_kind(file, folder)?
+}
+fn Carrier.wipe_kind(c: Carrier, file: u64, folder: bool) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    c.go_on_if_loose()?
+    if folder {
+        for x in c.children(file)? {
+            let sub = c.g.child(file, x.name)
+            defer c.g.drop(sub)
+            c.wipe_kind(sub, x.state.folder()) catch { f => fail Failure { name: "/${strata.ops.shown(x.name)}${f.name}", ..f } }
+        }
+    }
+    c.g.delete(file)?
+}
+priv fn Carrier.go_on_if_loose(c: Carrier) needs { strata.ops.Job } fails { Failure } { if c.g.stop != 0 { c.go_on()? } }
+
+/// Removes what is not finished after `f` stopped it.
+fn Carrier.discard(mut c: Carrier, stage: u64, move f: Failure) -> Failure needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } {
+    let stop = c.hold()
+    defer c.loosen(stop)
+    c.wipe(stage) catch { e => {
+        // FTP answers with a plain failure about what isn't there.
+        if e.is_code(NOT_FOUND) || !c.may_be_there(stage) { return f }
+        let why = if f.is_cancelled() { say("The copy stopped unexpectedly") } else { clean_message(f.message()) }
+        return own_words(say_with("%{error}; the incomplete copy could not be removed: %{cleanup_error}", [("error", why), ("cleanup_error", e.detail())]))
+    } }
+    f
+}
+
+/// Renames on one server, never by copying and never onto anything.
+fn Carrier.rename(c: Carrier, from: u64, to: u64) needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } { c.g.transfer(from, to, true, ONLY_MOVE | NOFOLLOW, c.cell + 8)? }
+/// Whether the server leaves it to us to copy instead.
+fn Failure.wants_copy(f: Failure) -> bool { f.is_code(NOT_SUPPORTED) || f.is_code(WOULD_RECURSE) }
+
+fn Carrier.kept_as(c: Carrier, original: u64, kept: u64, why: Failure) -> Failure needs { strata.sys.Sys } {
+    own_words(say_with("Could not replace “%{name}”; the original was kept as “%{kept}”: %{error}", [("name", c.name_of(original)), ("kept", c.name_of(kept)), ("error", why.detail())]))
+}
+
+/// Puts a finished stage in the place of what is there. That is set aside first and deleted at the end; if the stage
+/// doesn't get the name, it comes back.
+fn Carrier.swap_in(mut c: Carrier, stage: u64, to: u64) needs { strata.sys.Sys, strata.ops.Job, strata.ops.Files, strata.remote.Glib } fails { Failure } {
+    let aside = c.beside(to, SET_ASIDE)?
+    defer c.g.drop(aside)
+    c.go_on()?
+    // To stop between the two would leave nothing under the name.
+    let stop = c.hold()
+    defer c.loosen(stop)
+    c.rename(to, aside) catch { f => {
+        if f.wants_copy() { fail own_words(say_with("“%{name}” can’t be replaced safely at this location. Delete or rename it first, then try again.", [("name", c.name_of(to))])) }
+        fail f
+    } }
+    c.rename(stage, to) catch { f => {
+        c.rename(aside, to) catch { _ => fail c.kept_as(to, aside, f) }
+        fail f
+    } }
+    c.wipe(aside) catch { f => { if c.may_be_there(aside) { c.keep(aside, .OriginalStays(f.errno())) } } }
+}
+
+// What a move leaves behind.
+
+/// Deletes what was copied, as far as it still is what was copied.
+fn Carrier.delete_source(mut c: Carrier, file: u64, ftp: bool) needs { strata.sys.Sys, strata.remote.Glib, strata.ops.Job } fails { Failure } {
+    let now: Option<State> = .None
+    // GVfs answers for a file on FTP from its last listing of the folder, which may be from before the copy.
+    if ftp { now = c.listed_anew(file)? }
+    if now is .None { now = c.look(file)? }
+    let Some(s) = now else { return }
+    let _ = c.remove_read(file, s, ftp)?
+}
+priv fn Carrier.listed_anew(c: Carrier, file: u64) -> Option<State> needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    let up = c.g.parent(file)
+    if up == 0 { return .None }
+    defer c.g.drop(up)
+    let name = c.g.location(file).name() ?? []
+    for x in c.children(up)? { if x.name == name { return .Some(x.state) } }
+    .None
+}
+/// Why this may not be deleted.
+priv fn Carrier.keeps(c: Carrier, uri: Vec<u8>, now: State) -> Option<strata.ops.Why> {
+    if c.links.contains(uri) { return .Some(.NotCopied(.Link)) }
+    match c.read.get_view(uri) { .Some(s) => if s.differs(now) { .Some(.Changed) } else { .None }, .None => .Some(.Changed) }
+}
+/// Whether it is gone.
+priv fn Carrier.remove_read(mut c: Carrier, file: u64, now: State, ftp: bool) -> bool needs { strata.sys.Sys, strata.ops.Job, strata.remote.Glib } fails { Failure } {
+    if c.keeps(c.g.uri(file), now) is .Some(why) { c.keep(file, why); return false }
+    c.go_on()?
+    if now.folder() {
+        let all = true
+        for x in c.children(file)? {
+            let sub = c.g.child(file, x.name)
+            defer c.g.drop(sub)
+            let s = x.state
+            // It may change while those before it are deleted.
+            if !s.folder() && !ftp && c.keeps(c.g.uri(sub), s) is .None { s = c.look(sub)? ?? s }
+            if !c.remove_read(sub, s, ftp)? { all = false }
+        }
+        if !all { return false }
+    }
+    c.g.delete(file) catch { f => {
+        // Something was added since it was listed.
+        if !f.is_code(NOT_EMPTY) { fail f }
+        c.keep(file, .Changed)
+        return false
+    } }
+    true
+}
+
+/// Fails where `folder` shows `made`, which was made under another address: a link or a second name of the server
+/// leads to one folder then, and a move would end by deleting its own result.
+fn Carrier.refuse_same(c: Carrier, folder: u64, made: u64) needs { strata.sys.Sys, strata.remote.Glib } fails { Failure } {
+    let there = c.g.child(folder, c.g.location(made).name() ?? [])
+    defer c.g.drop(there)
+    if c.look(there)? is .Some(_) { fail own_words(say("Can’t move an item onto itself")) }
+}
