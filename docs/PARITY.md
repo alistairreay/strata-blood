@@ -275,7 +275,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The settings file: one with everything that the original writes is the same afterwards but for the setting that was changed. Unknown keys, and those of parts that are left out, stay. A comment is lost at the first change, as in the original. Differences: only what was changed is written, not all defaults; the name of a theme that isn't there stays instead of being replaced
 - [x] The dialog: its pages, the search with marks and the way to the setting, by keyboard and pointer, and the questions over it. Compared in one size of window; for narrow ones there are only tests
 - [x] General and Appearance: nearly every setting was changed in both, with the same names and values in the file. "Default view", "Remember view per folder", "Open folders and switch tabs while dragging", the custom date format, templates and "Privacy" are only in the newer source and were tried alone or by tests
-- [~] The default directory and folders that searches leave out are typed, with suggestions; the original opens its file chooser. "Browse" for templates is missing
+- [x] The default directory, folders that searches leave out, templates and the folder of an action are chosen in the file chooser. The first two compared, with the setting that both leave
 - [x] The theme library: search, light and dark, a new theme, changing and deleting it, the picker for a colour. Compared. The picker's button "Done" looks plainer
 - [x] The font of the interface: only fonts that have all letters and that this program can read. Compared. One that is written into the settings file by hand isn't checked for its letters
 - [x] The language, with "Restart now". Compared
@@ -307,7 +307,6 @@ Looked at beside the program 1.5.1 (`tools/pair`) unless a line says otherwise. 
 - [x] Open With: programs for the type and all others, searched, with their icons; "always" makes one the default
 - [~] Drives: properties, unlocking, formatting with its last question, programs that keep one busy. Only with a stand-in for UDisks2 and by tests, not beside the original
 - [~] Programs that are missing: what is offered and the command that installs them. Only by tests
-- [~] "Move to…" and "Copy to…" ask for the folder in a field that completes paths; the original opens its file chooser, which isn't in the first build
 - [x] By keyboard only: Tab, Return, Escape, Left and Right between the buttons, the outline that only keys bring; the same in 10xer mode
 - [~] The arrows that nothing else takes move to the nearest control in the original, from the colours down to the icons for instance; here only Tab goes there
 - [x] Short buttons are at least 72 wide, and the main button of an error is blue, as in the source; 1.5.1 has narrower ones
@@ -330,6 +329,21 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] The splash of the 10xer mode has fewer branches in its lightning, and needs the graphics processor
 - [~] Small things: when what a 10xer filter shows is renamed so that it doesn't match, the cursor goes to the next entry, in the original to the first; Escape after a long way down in results keeps the row that was on top; an empty folder keeps the keyboard, which the original gives to a button; the last line stands 1 px off in places
 - [x] Speed with 100,000 files in the folder, 900x420 and drawn by software: while typing in the filter, in `/` and in the search, a pass takes 2 ms at most, painting 4, 8 and 14 ms. The time from a key to the last result wasn't measured
+
+### The file chooser (src/view/choose)
+
+One window for other programs, "Move to…", "Copy to…", "Extract to folder…", "Send to" and Settings: the views of the main window with a bar below them. Compared with `strata --portal` 1.5.1, both asked over the bus with the same requests; the answers were the same to the letter.
+
+- [x] Opening one file, several, folders; saving one and several: the bar with name, filter, choices as lists and switches, "Open files read-only", the button's own text, errors. Compared by pictures
+- [x] What is typed: names, paths (relative, `~`, quoted, `file://`), folders to go into, and why something can't be used; suggestions with Tab, arrows, Return and Escape. The original's cases are tests
+- [x] Saving over something asks, with Cancel first. A folder of that name, a name that isn't UTF-8, and a link that leads nowhere are told apart. This program never writes the file itself
+- [x] A double click counts when the button is let go. Return and Ctrl+Return, Space, Escape one step at a time, F1, Ctrl+F and Ctrl+K, whose results go through the filter; there Return only shows a file. The 10xer keys with their hints. Compared
+- [x] New folders, renaming, properties, compressing and the trash, as the original's short menu has them; nothing is opened, dragged out or opened in a tab
+- [x] Files by their address: the circle, what has come, cancelling, and the question whether a picture that the filter doesn't take is made into a PNG. Compared with a server of its own. Escape stops the download first; the original closes the window
+- [x] The size: by the screen and the window that asks, and what it is resized to is kept for the next. Compared
+- [~] A second "Move to…" from the same window while one is open cancels the first; the original brings the first to the front
+- [~] Within one device ("Send to", "Choose folder…"): without a sidebar and without Ctrl+K, and nothing outside is taken. Only tests, and the window by itself, not with a real device
+- [~] An error goes away when another folder is opened; in the original it stays until the next try
 
 ## Packages
 
