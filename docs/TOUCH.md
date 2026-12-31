@@ -51,6 +51,10 @@ Pages of the settings always have their names, since no pointer rests on an icon
 size of icons and of what a preview shows. In a preview a swipe goes to the next file and the one before, where nothing in it moves
 sideways itself.
 
+**Playing.** A tap on a video plays and pauses it, or shows and hides the buttons where they lie over it. Two taps on the left or right
+of it jump 5 seconds, each further tap 5 more. The timeline takes a finger that is up to 10 beside it. Where it is low, the record, the
+space around and the spectrum of a sound give way, never the timeline and the buttons.
+
 **Writing.** A field that gets the focus asks for the keyboard on the screen (`text-input-v3`), and what is written stays in sight when
 that takes half of the window. What Enter and Escape do has buttons.
 

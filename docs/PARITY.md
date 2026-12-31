@@ -7,7 +7,7 @@ written of them is on the branch named:
 
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
 - `[>]` Previews of office documents, sheets, 3D models and routes (`later-documents`)
-- `[>]` Audio and video: playing, details, storyboard, waveform, thumbnails; camera RAW (`later-media`)
+- `[>]` Pictures of cameras in RAW (`later-media`)
 
 <!-- Each owner keeps the section of their folder. One line per feature, as a user would name it. -->
 
@@ -111,7 +111,7 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [x] Keys: every command with its keys in both maps, own keys from the settings file, matching a press, sequences, problems of a key, labels and the list of shortcuts
 - [x] Themes: files of one's own written, changed and deleted (choosing and following them is with the settings in src/view)
 - [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
-- [>] Players start where the preview was
+- [x] mpv, VLC, Celluloid and MPlayer begin where the preview of a video was, opened from the preview or from the files, and the preview is quiet then. Compared with a program that only writes down what it is told, never with a real player
 - [-] Open With through the portal: only for Flatpak
 - [x] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs
 - [x] Document templates: listed, added and removed
@@ -166,7 +166,14 @@ Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
 - [x] What is in a zip, 7z or tar (gz, bz2, xz, zst), one folder at a time, with the keys and clicks of the original in both sets of keys; the question for the password; damaged, unsupported and too large ones say so. It is listed in the helper, where nothing can be opened. Compared step by step in columns, icons, list and with the 10xer keys, but for an unsupported one, which only a test has seen
 - [~] Photos on cameras (`gphoto2`), and on phones without `gvfsd-fuse`, have icons in the lists; the original asks GVfs for the device's own small pictures
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
-- [>] Audio, video, camera RAW, album art, storyboards and waveforms
+- [x] The player, compared with 1.5.1 by `tools/pair` paused and playing: the picture with the light around it, controls that come and go over tall videos, badges, the wave of the whole file as the timeline with chapters, what is under the pointer as a small picture with its time, dragging and Escape, volume and mute (one setting for all windows), the place among the files of its kind, the one before and the next. There is neither a speed, a loop nor a full window, as in the original
+- [x] Sounds: cover, record, title, artist, album and track, the spectrum while it plays, compared as above. The title is bold and not extra bold
+- [x] Videos go on where they were left, as long as the program runs; "Autoplay" and "Video preview start"; the sound ends with the file, the tab, the preview and the window, looked up in a sound server that has no loudspeaker. Two windows play at once, as in the original
+- [x] The player's keys in both sets, compared. The keys with Ctrl and Alt, which both lists of shortcuts name, did nothing in 1.5.1 in this container (Ctrl+Alt+Space chose the file); here they work. The bubble of the pointer stays after a key, there it goes
+- [x] The player with fingers (more than the original): a tap shows and hides the controls or plays, two taps on a side go 5 seconds, a swipe goes to the next file, the timeline takes a finger that is beside it; low windows, the screen's keyboard and an upright tablet leave out the record and the spectrum first, never the timeline and the buttons. On a made-up tablet, not on an iPad
+- [~] What the player tells a screen reader (names of buttons, timeline, volume, pictures, what failed) was read in a test for the timeline only, and never heard with Orca
+- [~] What a playing video costs beside its decoding: 5 % of one x86-64 core for 720p at 30 pictures a second, painted by the software, as nothing but the picture's tiles is painted and nothing is laid out; nothing while paused. With a graphics processor the picture is handed over in its own colours; that was compared pixel by pixel in tests, but never timed on a real one or on 32-bit ARM
+- [>] Pictures of cameras in RAW
 - [x] PDF: all pages one below the other, the bar with the page's number, going to a page, zoom with the keys, Ctrl and the wheel, two fingers and a double tap (sharp after a moment, the old picture until then), selecting over pages, copying, searching the whole document with counts and marks. Drawn by poppler-glib in the helper when it is installed, else the preview names the package. Tried with 500 and 10,000 pages, pictures of 6000 by 6000, locked, cut and lying files, and on 32-bit ARM under qemu (without a window). Never compared with the original beside it, which shows no previews in the container
 - [~] PDF: a damaged one says that the preview couldn't be completed, not what is wrong with it, and has "Open", which the original leaves out there. More than the original: files on servers up to 64 MiB, zoom with two fingers and with plus and minus. As in the original there are no links, no turning and no table of contents
 - [x] Pictures of PDF files in the lists; Diagnostics tries one
@@ -210,7 +217,7 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [x] Lists, tables with headings that are sorted, moved and resized, grids that fill the width
 - [x] Text of many lines, coloured, with numbers, finding, wrapping and editing; files of megabytes
 - [x] A screen reader is told what is in the window, what changes and what has the keyboard, and can press (AT-SPI; tried with the registry and a program that lists the tree, not with Orca)
-- [>] Sheets, player and charts for previews
+- [>] Sheets and charts for previews
 - [~] X11: a touchpad's fine steps and touch are written but were never tried
 
 ## The file manager (src/view)
@@ -303,7 +310,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] The font of the interface: only fonts that have all letters and that this program can read. Compared. One that is written into the settings file by hand isn't checked for its letters
 - [x] The language, with "Restart now". Compared
 - [x] Keyboard: both maps, search, recording, a key that something else has, taking keys away, resetting. Compared but for "Reset all", which was only tried alone. Commands of left-out parts have no row
-- [~] The list of shortcuts (F1) still names keys for sound and video, which this build doesn't play; the settings hide those commands
+- [x] The keys for sound and video in the settings and in the list of shortcuts (F1)
 - [x] Actions: new, from the library, changed, copied, deleted, turned off, exported, imported. Compared but for importing, which was only tried alone. An icon that isn't known stays in the file; the original drops it. The folder isn't watched
 - [~] Integrations: installing, turning off, removing, commands to copy, with a catalog in a folder. Compared with made-up ones; the community's list is left for later
 - [~] Unlocking encrypted volumes with udiskie: tried with tests, never with a real udiskie. Its state is read when the dialog opens, not all the time
@@ -311,7 +318,7 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [~] Diagnostics: only what this program relies on is checked. Running and copying the report compared. The text can't be selected
 - [~] About: no row for the commit and no mark for previews; the links lead to this port
 - [~] Thumbnails of encrypted volumes are removed from the system disk; never tried with a real volume
-- [>] Rows for plugins, sound and video, units: hidden, their values stay
+- [>] Rows for plugins and units: hidden, their values stay
 
 ### Dialogs (src/view/ask)
 
