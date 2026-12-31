@@ -1,9 +1,107 @@
-/// What is asked of the search, and what it answers.
+/// What is asked of the search (`strata.fs.search`), and what it answers. The palette and each tab's
+/// filter have a search of their own, with a number, from their first letter until they are closed.
 namespace strata.view.find
 
-fn ask_palette(mut app: strata.view.App, now: i64) needs { strata.sys.Sys, std.sys.Threads } {
-    app.find.asked += 1
-    app.find.palette.ask(app.find.asked)
-    let _ = app.find.palette.hear(strata.fs.Listing.new(app.home.clone()), true, .None)
+priv fn limits(app: strata.view.App) -> strata.fs.search.Limits {
+    let s: view strata.desktop.Settings = app.saved.now
+    strata.fs.search.Limits {
+        entries: if s.search_entry_limit == 0 { std.u64.MAX } else { s.search_entry_limit.to_u64() },
+        budget: if s.search_time_limit == 0 { std.i64.MAX } else { s.search_time_limit.to_i64() * 1000 },
+    }
 }
-fn quiet_palette(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {}
+
+fn ask_palette(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    app.find.palette.ask()
+    if app.find.palette.what == What.Folders {
+        // Those that were visited are known at once.
+        let _ = app.find.palette.hear(strata.fs.Listing.new(app.home.clone()), true, .None)
+        return
+    }
+    if app.find.palette.question == 0 {
+        let roots: Vec<Vec<u8>> = []
+        for r in app.find.palette.roots { if !r.remote { roots.push(r.text.clone()) } }
+        let scope = strata.fs.search.Scope {
+            roots, hidden: app.win.tabs[app.win.at].b.options.show_hidden, limits: limits(app),
+            exclusions: strata.fs.search.Exclusions.new(app.saved.now.search_exclusions, app.home.text),
+        }
+        app.find.palette.question = app.find.search.open(scope, .Fuzzy)
+    }
+    let text = app.find.palette.text.clone()
+    app.find.search.ask(app.find.palette.question, text)
+}
+
+/// The filter in the tab at `n` waited long enough for more letters.
+priv fn ask_filter(mut app: strata.view.App, n: u64) needs { strata.sys.Sys, std.sys.Threads } {
+    app.win.tabs[n].filter.ask_at = std.i64.MAX
+    if !app.win.tabs[n].filter.open || app.win.tabs[n].filter.is_blank() { return }
+    let deep = app.saved.now.filter_include_subfolders
+    let hidden = app.win.tabs[n].b.options.show_hidden
+    if app.win.tabs[n].filter.question != 0 && (app.win.tabs[n].filter.deep != deep || app.win.tabs[n].filter.hidden != hidden) { drop_question(mut app, app.win.tabs[n].filter.question); app.win.tabs[n].filter.question = 0 }
+    if app.win.tabs[n].filter.question == 0 {
+        app.win.tabs[n].filter.deep = deep
+        app.win.tabs[n].filter.hidden = hidden
+        let scope = strata.fs.search.Scope { roots: [app.win.tabs[n].filter.folder.text.clone()], hidden, deep, limits: limits(app) }
+        app.win.tabs[n].filter.question = app.find.search.open(scope, .Filter)
+    }
+    let text = app.win.tabs[n].filter.text.clone()
+    app.find.search.ask(app.win.tabs[n].filter.question, text)
+}
+
+/// No answer is wanted any more.
+fn drop_question(mut app: strata.view.App, id: u64) needs { strata.sys.Sys } { if id != 0 { app.find.search.drop(id) } }
+
+/// Asks what is due and hands out the answers. True if something that is shown is another now.
+fn take_answers(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    for n in 0..app.win.tabs.len() {
+        // Hidden files are shown now, or not any more, or folders below count.
+        let anew = app.win.tabs[n].filter.question != 0 && app.win.tabs[n].filter.ask_at == std.i64.MAX
+            && (app.win.tabs[n].filter.hidden != app.win.tabs[n].b.options.show_hidden || app.win.tabs[n].filter.deep != app.saved.now.filter_include_subfolders)
+        if anew || app.win.tabs[n].filter.ask_at <= now { ask_filter(mut app, n) }
+    }
+    let changed = false
+    for f in move app.find.search.take() {
+        let strata.fs.search.Found { id, query, list, building, cover, .. } = move f
+        let partial: Option<str> = if cover.is_partial() { .Some(cover.message()) } else { .None }
+        if id == app.find.palette.question {
+            if app.find.palette.text.trim() != query { continue }
+            changed = true
+            match app.find.palette.hear(list, !building, partial) {
+                .Stay => {},
+                .Top => ui.scroll_to(palette_id().with("list"), 0.0, 0.0),
+                .Row => ui.reveal_row(palette_id().with("list"), app.find.palette.at, ui.look.row_palette),
+            }
+            continue
+        }
+        for n in 0..app.win.tabs.len() {
+            if app.win.tabs[n].filter.question != id { continue }
+            let f = std.mem.replace(mut app.win.tabs[n].filter, Filter {})
+            // Entries of the folder itself need no place of their own.
+            f.found(mut app.win.tabs[n].b, query, list, building, partial, app.files.types)
+            app.win.tabs[n].filter = f
+            changed = true
+            break
+        }
+    }
+    changed
+}
+
+/// Something came or went in this folder, or below it: what was read for a search is old.
+pub fn changed(mut app: strata.view.App, folder: strata.fs.Location) needs { strata.sys.Sys } { if !folder.remote { app.find.search.changed(folder.text) } }
+
+/// The same, for what a tab hears of the disk.
+pub fn heard(mut app: strata.view.App, e: strata.fs.Event) needs { strata.sys.Sys } {
+    let .Changed { id, .. } = e else { return }
+    for n in 0..app.win.tabs.len() {
+        let at: strata.fs.Location = if app.win.tabs[n].b.column_of(id) is .Some(c) { c.list.folder.clone() } else { continue }
+        changed(mut app, at)
+        return
+    }
+}
+
+/// What happened in the browser of the tab at `n`, before `act` hears of it.
+pub fn went(mut app: strata.view.App, n: u64, e: strata.fs.browser.Event) needs { strata.sys.Sys } {
+    if e is .Relocated { from, to } {
+        if !from.remote && !to.remote { app.find.search.moved(from.text, to.text) }
+        if app.win.tabs[n].filter.folder.rebase(from, to) is .Some(at) { app.win.tabs[n].filter.folder = at }
+    }
+}
