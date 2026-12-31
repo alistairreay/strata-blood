@@ -1,0 +1,180 @@
+/// What is in an archive. `strata.ops.list_archive` reads the names inside of the inner cage; here they become
+/// folders in folders, which the program gets ready to show, each folder's members in order and next to each
+/// other.
+namespace strata.preview
+
+/// In `Request.flags` of `.Members`: `extra` is a password, which may be empty.
+pub const WITH_PASSWORD: u32 = 1
+
+/// One member. A folder has `count` members from number `first` on, a file its size when unpacked.
+@derive(Copy)
+pub struct Member { pub from: u32 = 0, pub to: u32 = 0, pub folder: bool = false, pub first: u32 = 0, pub count: u32 = 0, pub size: u64 = 0 }
+
+/// Number 0 is the archive itself.
+pub struct Members { pub all: Vec<Member> = [], priv names: Vec<u8> = [] }
+
+pub fn Members.name(m: Members, i: u64) -> [u8] { let x = m.all[i]; m.names[x.from.to_u64()..x.to.to_u64()] }
+/// How many files and how many folders are in a folder.
+pub fn Members.counts(m: Members, folder: u64) -> (u64, u64) {
+    let f = m.all[folder]
+    let folders: u64 = 0
+    // They come first.
+    while folders < f.count.to_u64() && m.all[f.first.to_u64() + folders].folder { folders += 1 }
+    (f.count.to_u64() - folders, folders)
+}
+
+/// The kinds of archives whose names can be listed, as `Request.ext` tells them to the helper: by the end of the
+/// file's name. "" for all others.
+pub fn archive_kind(name: [u8]) -> str {
+    match strata.ops.Format.of(name) {
+        .Some(.Zip) => "zip",
+        .Some(.SevenZ) => "7z",
+        .Some(.Tar(p)) => match p { .Plain => "tar", .Gzip => "tgz", .Xz => "txz", .Zstd => "tzst", .Bzip2 => "tbz" },
+        _ => "",
+    }
+}
+
+/// `Kind.Members` in the inner cage.
+priv fn members(j: Job) -> Answer needs { strata.sys.Sys, Kernel, strata.ops.Calls } {
+    let q = j.request
+    let word: Option<Vec<u8>> = if q.flags & WITH_PASSWORD != 0 { .Some(q.extra.view_of().to_vec()) } else { .None }
+    // Nobody has to be asked whether to go on: who doesn't want the answer any more ends this process.
+    let l = provide { strata.ops.Files.Live } { strata.ops.list_archive(FILE, j.size(), "a.${q.ext}", word, { => false }) }
+    match l.access { .NeedsPassword => return .Failed(.Locked), .WrongPassword => return .Failed(.WrongPassword), .Unsupported => return .Failed(.Unsupported), .Open => {} }
+    if l.why == strata.words.t("Archive too large to preview.") { return .Failed(.TooLarge) }
+    if !l.why.is_empty() { return .Failed(.Damaged) }
+    .Members(grown(l.entries))
+}
+
+// ---- from names to folders
+
+priv struct Raw { over: u32, from: u32, to: u32, folder: bool, size: u64 }
+
+/// The entries' names are cut at the slashes; folders that have no entry of their own are made up. Two files with
+/// the same name stay two.
+priv fn grown(entries: Vec<strata.ops.Listed>) -> Members {
+    let names: Vec<u8> = []
+    let raw: Vec<Raw> = [Raw { over: 0, from: 0, to: 0, folder: true, size: 0 }]
+    // Folders by the number of the one they are in and their name.
+    let known: Map<Vec<u8>, u32> = Map.new()
+    for e in entries {
+        let over: u32 = 0
+        let at: u64 = 0
+        let n = e.name.len()
+        while true {
+            while at < n && e.name[at] == '/' { at += 1 }
+            if at == n { break }
+            let end = at
+            while end < n && e.name[end] != '/' { end += 1 }
+            let rest = end
+            while rest < n && e.name[rest] == '/' { rest += 1 }
+            let part = e.name[at..end]
+            at = end
+            let last = rest == n
+            let own = raw.len().to_u32()
+            if last && !e.folder {
+                let from = names.len().to_u32()
+                names.push_bytes(part)
+                raw.push(Raw { over, from, to: names.len().to_u32(), folder: false, size: e.size })
+                break
+            }
+            let key: Vec<u8> = [(over & 255).to_u8(), ((over >> 8) & 255).to_u8(), ((over >> 16) & 255).to_u8(), (over >> 24).to_u8()]
+            key.push_bytes(part)
+            if known.contains(key) { over = known.get(key) ?? 0; continue }
+            known.insert(key, own)
+            let from = names.len().to_u32()
+            names.push_bytes(part)
+            raw.push(Raw { over, from, to: names.len().to_u32(), folder: true, size: 0 })
+            over = own
+        }
+    }
+    // The members of each folder next to each other: folders first, then by name.
+    let order: Vec<u32> = []
+    for i in 1..raw.len() { order.push(i.to_u32()) }
+    order.sort_by { a, b =>
+        let (x, y) = (raw[a.to_u64()], raw[b.to_u64()])
+        x.over.cmp(y.over).then(y.folder.cmp(x.folder)).then(by_name(names[x.from.to_u64()..x.to.to_u64()], names[y.from.to_u64()..y.to.to_u64()])).then(a.cmp(b))
+    }
+    let first: Vec<u32> = Vec.filled(raw.len() + 1, 0)
+    for i in order { first[raw[i.to_u64()].over.to_u64() + 1] += 1 }
+    for i in 0..raw.len() { first[i + 1] += first[i] }
+    // Folder by folder from the top: whatever is in one has a higher number than it.
+    let out = Members {}
+    let from: Vec<u32> = [0]
+    out.all.push(Member { folder: true })
+    let at: u64 = 0
+    while at < from.len() {
+        let i = from[at].to_u64()
+        if raw[i].folder {
+            out.all[at].first = from.len().to_u32()
+            out.all[at].count = first[i + 1] - first[i]
+            for k in first[i]..first[i + 1] {
+                let r = raw[order[k.to_u64()].to_u64()]
+                from.push(order[k.to_u64()])
+                out.all.push(Member { from: r.from, to: r.to, folder: r.folder, size: r.size })
+            }
+        }
+        at += 1
+    }
+    out.names = names
+    out
+}
+
+/// Capital letters of ASCII count as small ones, unless nothing else tells the names apart.
+priv fn by_name(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let (x, y) = (lower_case(a[i]), lower_case(b[i]))
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len()).then(std.bytes.cmp(a, b))
+}
+priv fn lower_case(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+// ---- on the wire: how many there are, for each its name's length and its size or how many are in it, then the names
+
+priv const FOLDER: u32 = 0x8000_0000
+
+pub fn Members.pack(m: Members) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(4 + m.all.len() * 12 + m.names.len())
+    put32(mut b, m.all.len().to_u32())
+    for x in m.all {
+        put32(mut b, (x.to - x.from) | (if x.folder { FOLDER } else { 0 }))
+        put64(mut b, if x.folder { x.count.to_u64() } else { x.size })
+    }
+    for i in 0..m.all.len() { b.push_bytes(m.name(i)) }
+    b
+}
+
+/// The helper that wrote it had read someone's file. Where the members of a folder begin is counted here and not
+/// taken from there, so no folder is in itself and every one ends.
+pub fn unpack_members(d: [u8]) -> Option<Members> {
+    let r = Reader {}
+    let n = r.u32(d).to_u64()
+    if r.bad || n == 0 || n > (d.len() - 4) / 12 { return .None }
+    let m = Members {}
+    m.all.reserve(n)
+    let name = 4 + n * 12
+    let next: u64 = 1
+    m.names = d[name..d.len()].to_vec()
+    let from: u64 = 0
+    for i in 0..n {
+        let head = r.u32(d)
+        let size = r.u64(d)
+        let long = (head & ~FOLDER).to_u64()
+        if i > 0 && i >= next { return .None }
+        if long > m.names.len() - from || (long == 0) != (i == 0) { return .None }
+        for c in m.names[from..from + long] { if c == '/' { return .None } }
+        let x = Member { from: from.to_u32(), to: (from + long).to_u32(), folder: head & FOLDER != 0 }
+        from += long
+        if x.folder {
+            if size > n - next { return .None }
+            x.first = next.to_u32()
+            x.count = size.to_u32()
+            next += size
+        } else { if i == 0 { return .None }; x.size = size }
+        m.all.push(x)
+    }
+    if next != n || from != m.names.len() { return .None }
+    .Some(m)
+}
