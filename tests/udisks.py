@@ -235,6 +235,8 @@ def look():
         os.remove(HERE + "/plug")
         drive("stick", "Stick", True, "01hotplug/2", media=False)
         block("sda", "PHOTOS", "vfat", DRIVE % "stick")
+    if not system.get_is_connected():
+        stop()  # a test that failed took the bus with it
     return True  # and Python looks at signals
 
 
