@@ -43,7 +43,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [~] Order by duration: waits for the lengths of sound and films, which nobody reads in this build
 - [x] Hidden files, and showing them when one is looked for
 - [x] Reading again and changes from outside: the selection, the cursor and the first row in sight stay; renamed and removed folders on the path; bursts; changes that wait for an operation; answers that come too late
-- [~] Folders that nothing tells about (shares, no inotify watch left): looked at every 3 seconds at most, read when their time moved. Tested, but the program doesn't say yet which window and tab is looked at (`attend`), so it is every 15 seconds
+- [x] Folders that nothing tells about (shares, no inotify watch left): looked at every 3 seconds at most in the tab in front, read when their time moved
 - [x] Servers and devices that go away and come back, folders that don't answer, folders that only an administrator may read
 - [x] What an interrupted operation left behind: told once per folder, empty probes removed
 - [x] The rules for new names and which part of a name is selected for renaming; typed paths with completion
@@ -86,7 +86,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 ## Settings, keys and desktop integration (src/desktop)
 
 - [x] Settings: the file with its values, rules and unknown keys, changes from outside while it runs, tabs of the last time, folder views, icons and colours of items
-- [~] Folder settings kept on an encrypted volume: written and read; `src/fs` finds out which volumes are encrypted, but nothing passes it on yet
+- [x] Folder settings kept on an encrypted volume, by its UUID wherever it is mounted; a setting turns that off, also for thumbnails and visited folders; files on such a volume aren't named among the recent ones. Tested in parts, not with a real encrypted disk
 - [x] Keys: every command with its keys in both maps, own keys from the settings file, matching a press, sequences, problems of a key, labels and the list of shortcuts
 - [x] Themes: files of one's own written, changed and deleted (choosing and following them is with the settings in src/view)
 - [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
