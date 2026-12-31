@@ -208,7 +208,7 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [~] The user's own actions: rows, questions, how they run, what they answer. Tried with tests, not in the window
 - [x] A terminal in a folder, also on an SSH server
 - [ ] Archives
-- [ ] Items that an interrupted operation left behind: the sign is there, looking at them and putting them back isn't
+- [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
 - [ ] What the 10xer mode says for a moment when there is nothing to cut, paste or open
 
 ## Packages

@@ -14,10 +14,11 @@ enum About {
     Restore { tab: u64, items: Vec<Item>, to: Vec<strata.ops.Restoring> },
     Custom { tab: u64, what: strata.desktop.actions.Request },
     With { tab: u64 },
+    Review { tab: u64, items: Vec<Item>, all: strata.view.ask.Leftovers },
 }
 
 priv fn About.tab(a: About) -> u64 {
-    match a { .Run { tab, .. } | .Conflict { tab, .. } | .Remove { tab, .. } | .Failed { tab, .. } | .Empty { tab } | .Place { tab, .. } | .Restore { tab, .. } | .Custom { tab, .. } | .With { tab } => tab }
+    match a { .Run { tab, .. } | .Conflict { tab, .. } | .Remove { tab, .. } | .Failed { tab, .. } | .Empty { tab } | .Place { tab, .. } | .Restore { tab, .. } | .Custom { tab, .. } | .With { tab } | .Review { tab, .. } => tab }
 }
 /// Turns to the window of a tab. Answers whose dialogs tell what is to be said: the tab, or 0, for
 /// whoever is there, when it is gone.
@@ -67,6 +68,7 @@ pub struct State {
     checking: Vec<(u64, u64)> = [],
     /// Items that were moved away, until the clipboard is told.
     gone: Vec<strata.fs.Location> = [],
+    remains: Remains = Remains {},
 }
 
 pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new(), desk: Desk.new(strata.ops.Bins.here()), actions: strata.desktop.actions.Actions.here() } }
@@ -88,7 +90,7 @@ pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box
     show_menu(mut ui, mut app)
     hear_paste(mut ui, mut app)
     show_shelf(mut ui, mut app, mut b)
-    if app.win.act.dock.show(mut ui) is .Some(p) { press_dock(mut app, p) }
+    if app.win.act.dock.show(mut ui) is .Some(p) { press_dock(mut app, p, ui.now) }
 }
 
 /// Does a command if it is one of this part's and can be done now.
@@ -112,7 +114,7 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
             remove(mut app, s, c == .DeletePermanently, app.saved.now.tenxer_mode, ui.now)
             true
         },
-        .Restore => { let .Some(s) = scene_to_remove(app) else { return false }; restore(mut app, s, ui.now) },
+        .Restore => { let .Some(s) = scene_to_remove(app) else { return false }; act(mut ui, mut app, s, "restore") },
         .Undo | .Redo => !ui.is_typing() && step(mut app, c == .Redo, ui.now),
         .Duplicate => { let .Some(s) = scene_commanded(app) else { return false }; if s.away { return false }; duplicate(mut ui, mut app, s) },
         .Terminal => { let .Some(at) = terminal_place(app) else { return false }; open_terminal_at(mut app, app.win.tabs[app.win.at].number, at); true },
@@ -210,7 +212,7 @@ pub fn fds(app: strata.view.App) -> Vec<i32> {
 }
 /// Whether an operation runs that was started in a tab, or, with 0, in any.
 pub fn is_busy(app: strata.view.App, tab: u64) -> bool { app.act.desk.is_busy(tab) || tab == 0 && !app.act.formats.is_empty() }
-pub fn due(app: strata.view.App) -> i64 { std.num.min(if app.act.awaited is .Some(a) { a.until } else { std.i64.MAX }, std.num.min(std.num.min(app.act.servers.files.due(), app.act.actions.due()), app.act.desk.due())) }
+pub fn due(app: strata.view.App) -> i64 { std.num.min(if app.act.awaited is .Some(a) { a.until } else { std.i64.MAX }, std.num.min(std.num.min(app.act.servers.files.due(), app.act.actions.due()), std.num.min(app.act.desk.due(), app.act.remains.due()))) }
 pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.ops.Calls, std.sys.Threads } {
     let here = app.win.number
     let changed = hear_servers(mut ui, mut app, now)
@@ -242,6 +244,7 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
     if hear_desk(mut ui, mut app, now) { changed = true }
     if start_waiting(mut ui, mut app) { changed = true }
     if look_for_row(mut ui, mut app) { changed = true }
+    if look_for_leftovers(mut app, now) { changed = true }
     if !app.act.gone.is_empty() { let gone = std.mem.take(mut app.act.gone); forget_shelved(mut app, gone); have_moved(mut ui, mut app, gone) }
     for number in app.windows() { app.turn_to(mut ui, number); begin_looks(mut app, now); weigh_shelf(mut app) }
     // The other parts are told next, and expect the window that was shown last.
@@ -262,6 +265,7 @@ priv fn answered(mut ui: strata.ui.Ui, mut app: strata.view.App, move about: Abo
             .Send { items, device } => if to.path() is .Some(p) { let p = p.to_vec(); look_at_device(mut app, tab, items, device, p, "") },
         } },
         .Restore { tab, items, to } => if a is .Yes { begin_restoring(mut app, tab, items, to, ui.now) },
+        .Review { tab, items, all } => if a is .Leftover(i, deed) && i < items.len() { deal_with(mut ui, mut app, tab, items[i], all.items[i].kind, deed) },
         .With { tab } => if a is .Program(p) { open_files_with(mut app, tab, p.offer.clone(), p.app, p.always) },
     }
 }
@@ -281,6 +285,8 @@ pub fn went(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, move e: stra
         .Rejected { why, .. } => ui.toast(why.message, danger: true),
         .Open(at) => open_files(mut app, tab, [at]),
         .Vanished(at) => forget_shelved(mut app, [at]),
+        .Leftovers(d) => if d < app.win.tabs[n].b.columns.len() { let at: strata.fs.Location = app.win.tabs[n].b.columns[d].list.folder.clone(); mention_leftovers(mut app, at) },
+        .Sweep { at, names } => sweep(mut app, tab, at, names, ui.now),
         _ => {},
     }
 }

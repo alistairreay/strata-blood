@@ -23,11 +23,17 @@ enum Work {
     Group { items: Vec<Vec<u8>>, name: Vec<u8> },
     /// Undo, or do again.
     Back { undo: strata.ops.Undo, again: bool },
+    /// What is in these leftovers of a folder.
+    Review { folder: Vec<u8>, names: Vec<Vec<u8>> },
+    /// Removes those that are empty and old.
+    Sweep { folder: Vec<u8>, names: Vec<Vec<u8>> },
+    /// Puts the originals back that one of them holds.
+    Recover(Vec<u8>),
 }
 
 /// What an operation is, for the words around it.
 @derive(Copy, Eq)
-enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Look, Restore, Undo, Redo, Make, Name, Group }
+enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Look, Restore, Undo, Redo, Make, Name, Group, Review, Recover }
 
 /// An operation that is wanted.
 struct Order {
@@ -54,14 +60,16 @@ struct Order {
     named: bool = false,
     /// As what an item gets its name.
     naming: strata.fs.browser.Naming = .Path,
+    /// It gets a name that is only to be begun with: its user types the right one afterwards.
+    renames: bool = false,
 }
 
 /// While one of these runs, its tab has to wait with the next.
-fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo | .Make | .Name | .Group => true, _ => false } }
+fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo | .Make | .Name | .Group | .Recover => true, _ => false } }
 /// It only looks: nobody has to wait for it, and nobody sees it.
-fn Kind.only_looks(k: Kind) -> bool { k == .Find || k == .Look }
+fn Kind.only_looks(k: Kind) -> bool { k == .Find || k == .Look || k == .Review }
 /// It is done in no time.
-fn Kind.is_quiet(k: Kind) -> bool { match k { .Find | .Look | .Make | .Name => true, _ => false } }
+fn Kind.is_quiet(k: Kind) -> bool { match k { .Find | .Look | .Make | .Name | .Review | .Recover => true, _ => false } }
 /// It writes to a device.
 fn Kind.is_transfer(k: Kind) -> bool { match k { .Copy | .Move | .Link => true, _ => false } }
 
@@ -91,6 +99,7 @@ enum Outcome {
     /// For each a place, or why there is none.
     Places(Vec<Result<Vec<u8>, str>>),
     Looks(Vec<Seen>),
+    Reviewed(Vec<strata.ops.Reviewed>),
 }
 
 struct Outbox {
@@ -143,7 +152,7 @@ priv fn Job.only_asks(j: Job) -> bool { j.asks && !j.begun }
 fn Desk.in_front(d: Desk, tab: u64) -> bool { d.jobs.any(|j| j.order.tab == tab && j.order.kind.in_front()) }
 /// Whether something new is being made there that gets its name from the user afterwards.
 fn Desk.names_new(d: Desk, tab: u64) -> bool { d.jobs.any(|j| j.order.names_new(tab)) || d.waiting.any(|w| w.1.names_new(tab)) }
-priv fn Order.names_new(o: Order, tab: u64) -> bool { o.tab == tab && (o.kind == .Make || o.kind == .Group) && !o.named }
+priv fn Order.names_new(o: Order, tab: u64) -> bool { o.tab == tab && (o.kind == .Make || o.kind == .Group || o.renames) && !o.named }
 /// Whether one of this kind runs, in any tab.
 fn Desk.does(d: Desk, k: Kind) -> bool { d.jobs.any(|j| j.order.kind == k) }
 /// Whether the same is asked for twice, and the first is still being looked at.
@@ -197,6 +206,7 @@ enum News {
     Done(Job, strata.ops.Report),
     Found(Job, Vec<Result<Vec<u8>, str>>),
     Looked(u64, Vec<Seen>),
+    Reviewed(Job, Vec<strata.ops.Reviewed>),
 }
 
 fn Desk.take(mut d: Desk, now: i64) -> (Vec<News>, bool) needs { strata.sys.Sys } {
@@ -230,7 +240,7 @@ fn Desk.take(mut d: Desk, now: i64) -> (Vec<News>, bool) needs { strata.sys.Sys 
         let which = d.jobs.len()
         for k in 0..d.jobs.len() { if d.jobs[k].id == id { which = k } }
         let .Some(j) = d.jobs.try_remove(which) else { continue }
-        out.push(match move o { .Report(r) => .Done(j, r), .Places(p) => .Found(j, p), .Looks(l) => .Looked(j.id, l) })
+        out.push(match move o { .Report(r) => .Done(j, r), .Places(p) => .Found(j, p), .Looks(l) => .Looked(j.id, l), .Reviewed(r) => .Reviewed(j, r) })
     }
     (out, changed || !out.is_empty())
 }
@@ -320,6 +330,9 @@ priv fn work_on(move h: Hire) needs { strata.sys.Sys, strata.ops.Calls, strata.r
         .Name { from, to, folder, fresh } => .Report(strata.ops.rename(from, to, folder, fresh)),
         .Group { items, name } => .Report(strata.ops.group(items, name, bins)),
         .Back { undo, again } => .Report(strata.ops.revert(undo, bins, again)),
+        .Review { folder, names } => .Reviewed(strata.ops.review(folder, names)),
+        .Sweep { folder, names } => { let s = strata.ops.Swept.new(); s.sweep(folder, names); .Reviewed([]) },
+        .Recover(at) => .Report(strata.ops.recover(at)),
         .Nothing => .Report(strata.ops.Report {}),
     } } } }
     if fence != 0 { activity.lift(fence) }
@@ -343,6 +356,7 @@ priv fn Work.touches(w: Work) -> (Vec<Vec<u8>>, Vec<strata.fs.Location>) {
             (p.items.clone(), folders)
         },
         .Make { parent, .. } => ([], [place_of(parent)]),
+        .Recover(at) => { add_parents(mut folders, [at.clone()]); ([at.clone()], folders) },
         .Name { from, to, .. } => { add_parents(mut folders, [from.clone(), to.clone()]); ([from.clone()], folders) },
         .Throw(items) | .Erase(items) | .Group { items, .. } => { add_parents(mut folders, items); (items.clone(), folders) },
         .Restore(items) => {

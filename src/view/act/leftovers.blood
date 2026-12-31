@@ -1,0 +1,185 @@
+/// What interrupted operations left behind: saying so, showing what each of it is, and putting
+/// originals back.
+namespace strata.view.act
+
+/// How long the card stays that tells of them.
+priv const LEFT_STAYS: i64 = 15_000
+/// So long after an operation its hidden names may still be listed.
+priv const SETTLES: i64 = 1000
+/// Empty items are left alone for as long; they aren't looked at sooner again.
+priv const SWEPT_AGAIN: i64 = 3_600_000
+
+struct Remains {
+    /// Folders that were spoken of, in any tab.
+    mentioned: Vec<strata.fs.Location> = [],
+    /// Those that weren't, for something was still being done there.
+    unsaid: Vec<strata.fs.Location> = [],
+    /// Where an operation has just ended, and until when nothing is said of it.
+    settling: Vec<(strata.fs.Location, i64)> = [],
+    /// Empty items that were looked at, and until when that holds.
+    swept: Map<Vec<u8>, i64> = Map.new(),
+}
+
+/// Whether an operation changes what is in this folder now.
+fn is_changing(app: strata.view.App, at: strata.fs.Location) -> bool {
+    app.files.activity.is_active_at(at) || (at.path() is .Some(p) && app.files.activity.is_changing(p))
+}
+/// Whether nothing is said of leftovers there: what seems to be some may be what an operation uses.
+pub fn hides_leftovers(app: strata.view.App, at: strata.fs.Location) -> bool { app.act.remains.settling.any(|s| s.0 == at) || is_changing(app, at) }
+
+/// The originals can only be put back where the disk is at hand.
+fn can_give_back(kind: strata.ops.Leftover, folder: strata.fs.Location) -> bool {
+    match kind { .Originals | .MergeOriginals => folder.path().is_some(), .Original | .MaybeOriginal => true, .IncompleteCopy | .Probe => false }
+}
+/// Those of a column that are spoken of.
+priv fn leftovers_at(app: strata.view.App, t: u64, depth: u64) -> Vec<(u32, strata.ops.Leftover)> {
+    if hides_leftovers(app, app.win.tabs[t].b.columns[depth].list.folder) { return [] }
+    let out = app.win.tabs[t].b.leftovers(depth)
+    out.retain { l => l.1 != .Probe }
+    out
+}
+/// What the one item of a scene is, if it can be given back.
+fn leftover_in(app: strata.view.App, s: Scene) -> Option<strata.ops.Leftover> {
+    if s.items.len() != 1 { return .None }
+    let kind = strata.ops.leftover_of(name_in(s.items[0].at.text)) ?? return .None
+    let up = s.items[0].at.parent() ?? return .None
+    let t = tab_at(app, s.tab) ?? return .None
+    let d = app.win.tabs[t].b.depth_of(up) ?? return .None
+    if !can_give_back(kind, up) || !leftovers_at(app, t, d).any(|l| app.win.tabs[t].b.columns[d].list.location(l.0) == s.items[0].at) { return .None }
+    .Some(kind)
+}
+
+/// Says so when something is still being done there.
+priv fn refuse_changing(mut app: strata.view.App, tab: u64, at: strata.fs.Location) -> bool needs { strata.sys.Sys } {
+    if !is_changing(app, at) { return false }
+    trouble(mut app, tab, strata.words.t("Items left by an interrupted operation"), strata.words.t("Wait for the running operation to finish, then try again."))
+    true
+}
+
+/// A folder was listed that holds originals: a card tells of it, once.
+fn mention_leftovers(mut app: strata.view.App, at: strata.fs.Location) needs { strata.sys.Sys } {
+    if hides_leftovers(app, at) { if !app.act.remains.unsaid.contains(at) { app.act.remains.unsaid.push(at.clone()) }; return }
+    if app.act.remains.mentioned.contains(at) { return }
+    app.act.remains.mentioned.push(at.clone())
+    let id = std.num.max(app.act.cards, app.win.act.dock.last) + 1
+    app.act.cards = id
+    app.win.act.dock.start(Card {
+        id, icon: "triangle-alert", title: strata.words.t("Items left by an interrupted operation"), info: strata.words.t1("“%{folder}” holds originals that an interrupted operation set aside.", "folder", at.display_name()),
+        end: .Some(End { good: false, count: Countdown.new(LEFT_STAYS), action: strata.words.t("Review") }), leads: .Some(at.clone()),
+    })
+}
+/// An operation has ended that changed these folders.
+fn settle(mut app: strata.view.App, folders: [strata.fs.Location], now: i64) { for f in folders { app.act.remains.settling.push((f.clone(), now + SETTLES)) } }
+fn Remains.due(r: Remains) -> i64 { let out = std.i64.MAX; for s in r.settling { out = std.num.min(out, s.1) }; out }
+/// Looks again where operations have ended a while ago. True if there were such.
+fn look_for_leftovers(mut app: strata.view.App, now: i64) -> bool {
+    if app.act.remains.due() > now { return false }
+    app.act.remains.settling.retain { s => s.1 > now }
+    let unsaid = std.mem.take(mut app.act.remains.unsaid)
+    for t in 0..app.win.tabs.len() { app.win.tabs[t].b.mention_again(unsaid) }
+    for i in 0..app.others.len() { for t in 0..app.others[i].tabs.len() { app.others[i].tabs[t].b.mention_again(unsaid) } }
+    true
+}
+
+/// Has empty items removed that nobody uses any more.
+fn sweep(mut app: strata.view.App, tab: u64, at: strata.fs.Location, move names: Vec<Vec<u8>>, now: i64) needs { strata.sys.Sys } {
+    let .Some(folder) = at.path() else { return }
+    names.retain { n => (app.act.remains.swept.get(strata.ops.join_path(folder, n)) ?? 0) <= now }
+    if names.is_empty() { return }
+    for n in names { let _ = app.act.remains.swept.insert(strata.ops.join_path(folder, n), now + SWEPT_AGAIN) }
+    queue(mut app, Order { tab, kind: .Review, work: .Sweep { folder: folder.to_vec(), names }, items: [] }, now)
+}
+
+/// Shows what was left in a folder of a tab, and what can be done with it.
+fn review_leftovers(mut app: strata.view.App, t: u64, depth: u64, now: i64) needs { strata.sys.Sys } {
+    let tab = app.win.tabs[t].number
+    let folder: strata.fs.Location = app.win.tabs[t].b.columns[depth].list.folder.clone()
+    let left = leftovers_at(app, t, depth)
+    if left.is_empty() { let _ = refuse_changing(mut app, tab, folder); return }
+    if app.act.asked.any(|a| a.1 is .Review { tab: other, .. } && other == tab) { return }
+    let ids: Vec<u32> = []
+    for l in left { ids.push(l.0) }
+    let items = items_of(app.win.tabs[t].b.columns[depth], ids)
+    let names: Vec<Vec<u8>> = []
+    for i in items { names.push(name_in(i.at.text)) }
+    let q = strata.view.ask.Leftovers { folder: folder.display_name(), reading: !folder.remote }
+    for i in 0..items.len() { q.items.push(strata.view.ask.Left { name: items[i].name.clone(), icon: strata.view.ask.icon_of(items[i].entry.kind, items[i].name), kind: left[i].1, restorable: can_give_back(left[i].1, folder) }) }
+    let n = app.ask.ask(tab, .Leftovers(q.clone()))
+    let places = places_of(items)
+    app.act.asked.push((n, .Review { tab, items, all: q }))
+    // Nobody can say this of a server.
+    if folder.path() is .Some(p) { queue(mut app, Order { tab, kind: .Review, work: .Review { folder: p.to_vec(), names }, items: places, to: .Some(folder.clone()) }, now) }
+}
+/// What they hold is known: the dialog shows it, if it is still open.
+fn have_reviewed(mut app: strata.view.App, j: Job, move found: Vec<strata.ops.Reviewed>) needs { strata.sys.Sys } {
+    for k in 0..app.act.asked.len() {
+        let .Review { items, all, .. } = app.act.asked[k].1.clone() else { continue }
+        if j.order.to is .None || places_of(items) != j.order.items { continue }
+        for i in 0..items.len() { for r in found { if r.name == name_in(items[i].at.text) { all.items[i] = all.items[i].reviewed(r) } } }
+        all.reading = false
+        app.ask.change(app.act.asked[k].0, .Leftovers(all))
+        return
+    }
+}
+fn strata.view.ask.Left.reviewed(l: strata.view.ask.Left, r: strata.ops.Reviewed) -> strata.view.ask.Left {
+    let gone = r.inside is .StillOpen(_) | .Gone
+    strata.view.ask.Left { modified: if r.modified != 0 { .Some(r.modified) } else { .None }, inside: .Some(r.inside.clone()), restorable: l.restorable && !gone, ..l.clone() }
+}
+
+/// What was chosen in the dialog.
+fn deal_with(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, i: Item, kind: strata.ops.Leftover, deed: strata.view.ask.LeftoverDeed) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(t) = tab_at(app, tab) else { return }
+    let .Some(up) = i.at.parent() else { return }
+    let depth = app.win.tabs[t].b.depth_of(up)
+    match deed {
+        .Show => {
+            if t == app.win.at && depth is .Some(d) { strata.view.find.clear(mut ui, mut app, d) }
+            let _ = app.win.tabs[t].b.reveal(up, [i.at.clone()], app.files.types)
+        },
+        .Delete => if !refuse_changing(mut app, tab, up) { remove(mut app, Scene { tab, depth: depth ?? 0, at: up, items: [i.clone()] }, false, true, ui.now) },
+        .Restore => give_back(mut ui, mut app, tab, i.at, kind),
+    }
+}
+
+/// Puts back what a leftover holds; one that is an item itself gets a name that can be seen, and
+/// another from its user at once.
+fn give_back(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, at: strata.fs.Location, kind: strata.ops.Leftover) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(t) = tab_at(app, tab) else { return }
+    let .Some(up) = at.parent() else { return }
+    if !can_give_back(kind, up) || refuse_changing(mut app, tab, up) { return }
+    if app.act.desk.in_front(tab) { say_busy(mut app, tab); return }
+    app.act.awaited = .None
+    app.act.to_name = .None
+    if kind == .Originals || kind == .MergeOriginals {
+        queue(mut app, Order { tab, kind: .Recover, work: .Recover(at.text.clone()), items: [at.clone()], to: .Some(up) }, ui.now)
+        return
+    }
+    let taken: Vec<str> = []
+    if app.win.tabs[t].b.depth_of(up) is .Some(d) {
+        if t == app.win.at { strata.view.find.clear(mut ui, mut app, d) }
+        let l = app.win.tabs[t].b.columns[d].list
+        for i in 0..l.len() { taken.push(l.text(i.to_u32())) }
+    }
+    let to = up.child(std.bytes.of_str(recovered_name(taken))) ?? return
+    queue(mut app, Order { tab, kind: .Name, work: .Name { from: at.text.clone(), to: to.text, folder: false, fresh: false }, items: [at.clone()], to: .Some(up), renames: true }, ui.now)
+}
+/// A name for what has lost its own.
+fn recovered_name(taken: Vec<str>) -> str needs { strata.sys.Sys } {
+    let base = strata.words.t("Recovered item")
+    let (name, n) = (base.clone(), 0u64)
+    while taken.contains(name) { n += 1; name = "$base ($n)" }
+    name
+}
+/// Shows what came back: each, or the folder of `to` that it is in.
+fn show_recovered(mut app: strata.view.App, t: u64, to: strata.fs.Location, made: [strata.fs.Location]) {
+    let tops = tops_in(to, made)
+    if !tops.is_empty() { show_new(mut app, t, to, tops) }
+}
+fn tops_in(to: strata.fs.Location, made: [strata.fs.Location]) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    for m in made {
+        let one = m.clone()
+        while one.parent() is .Some(up) { if up == to { if !out.contains(one) { out.push(one) }; break }; one = up }
+    }
+    out
+}
