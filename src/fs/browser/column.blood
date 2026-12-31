@@ -92,8 +92,6 @@ pub struct Column {
     pub found: bool = false,
     /// Nothing of what was wished for is listed; the first of it.
     pub lost: Option<Vec<u8>> = .None,
-    /// Nobody hears of it then, and hidden files stay hidden.
-    priv quiet: bool = false,
     /// Every entry in order, when `rows` is something else.
     priv all: Vec<u32> = [],
     priv narrowed: bool = false,
@@ -106,6 +104,9 @@ pub struct Column {
     priv want: Want = .Nothing,
     /// `sel.revision` as the last wish left it.
     priv untouched: u64 = 0,
+    /// What is wished may come with a later change: nobody is told that it isn't there, and hidden
+    /// files stay hidden.
+    priv patient: bool = false,
     /// The folder as it is being read again.
     priv next: Option<strata.fs.Listing> = .None,
     /// Changes that came while the folder was read.
@@ -143,7 +144,7 @@ struct Left { known: bool = false, any: bool = false, edition: u64 = 0, len: u64
 
 /// Which row is at the top of the view, so that it can stay there.
 @derive(Copy)
-priv struct Anchor { id: u32 = NONE, dy: f64 = 0.0, revision: u64 = 0, view: u32 = 0 }
+priv struct Anchor { id: u32 = NONE, dy: f64 = 0.0, revision: u64 = 0, view: u32 = 0, chosen: bool = false }
 
 /// The order for a folder that has its own.
 pub fn order_in(at: strata.fs.Location, order: strata.fs.Order) -> strata.fs.Order {
@@ -509,14 +510,24 @@ pub fn Column.rename(mut c: Column, id: u32, name: [u8]) {
 }
 
 /// Another wish, for a folder that is open or being read.
-pub fn Column.wish(mut c: Column, move want: Want, quiet: bool = false) {
+pub fn Column.wish(mut c: Column, move want: Want) {
     c.want = want
-    c.quiet = quiet
+    c.patient = false
     c.untouched = c.sel.revision
     c.found = false
     c.lost = .None
     if c.want is .These(_) && c.state is .Loading { c.sel.set([], NONE, NONE, false); c.untouched = c.sel.revision }
     c.pursue(!c.busy(), true)
+}
+/// Selects entries that an operation put there: those that are listed now, and the others with the
+/// change that brings them, if nobody selected something else until then.
+pub fn Column.hope(mut c: Column, move keys: Vec<Vec<u8>>) {
+    c.want = .These(keys)
+    c.patient = true
+    c.untouched = c.sel.revision
+    c.found = false
+    c.lost = .None
+    c.pursue(false, true)
 }
 pub fn Column.wishes(c: Column) -> bool { !(c.want is .Nothing) && c.sel.revision == c.untouched }
 
@@ -529,7 +540,15 @@ priv fn Column.pursue(mut c: Column, all: bool, fresh: bool = false) {
     match move want {
         .Nothing => {},
         .First => {
-            if c.rows.is_empty() || (c.has_groups() && !all) { if !all { c.want = .First } } else { c.rest(c.rows[0]) }
+            if c.rows.is_empty() || (c.has_groups() && !all)  {
+                if !all { c.want = .First }
+            } else {
+                // The next batch may bring one that comes before it: until all are there, the first is
+                // whichever is the first then. Whoever scrolled in the meantime stays there.
+                if c.sel.cursor != c.rows[0] || !c.sel.automatic { c.sel.rest_on(c.rows[0]) }
+                if c.offset == 0.0 { c.look = c.rows[0] }
+                if !all { c.want = .First }
+            }
         },
         .Near(key, row) => {
             let id = find_key(c.list, key) ?? NONE
@@ -546,18 +565,18 @@ priv fn Column.pursue(mut c: Column, all: bool, fresh: bool = false) {
             let missing: u64 = 0
             for id in ids { if id == NONE { missing += 1 } }
             ids.retain { id => id != NONE }
-            if c.quiet { ids.retain { id => c.visible(id) } }
+            if c.patient { ids.retain { id => c.visible(id) } }
             if ids.is_empty() {
-                if !all { c.want = .These(keys) } else if !c.quiet { c.lost = .Some(keys[0].clone()) }
+                if all && !c.patient { c.lost = .Some(keys[0].clone()) } else { c.want = .These(keys) }
                 return
             }
-            if !c.quiet { for id in ids { if !c.visible(id) { c.found_hidden = true } } }
+            if !c.patient { for id in ids { if !c.visible(id) { c.found_hidden = true } } }
             if fresh || c.sel.count() != ids.len() || c.sel.cursor != ids[0] {
                 c.sel.set(ids, ids[0], ids[0], false)
                 c.look = ids[0]
                 c.found = true
             }
-            if missing > 0 && !all { c.want = .These(keys) }
+            if missing > 0 && (!all || c.patient) { c.want = .These(keys) }
         },
         .Again(visit) => { if all { c.revisit(visit) } else { c.want = .Again(visit) } },
     }
@@ -794,6 +813,7 @@ pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.
     if !c.show_hidden && !e.renamed.is_empty() { c.sel.prune_hidden(c.list) }
     if away { c.replace_cursor(next, !quiet) }
     if wished { c.untouched = c.sel.revision }
+    if c.patient { c.pursue(false) }
     true
 }
 
@@ -856,7 +876,7 @@ pub fn Column.scroll(mut c: Column, view: u32, l: Layout) -> f64 {
         if c.anchor.view != 0 && c.look == NONE { c.look = c.sel.cursor }
         if c.anchor.view != 0 { c.offset = 0.0 }
         c.anchor = Anchor { view, revision: c.revision }
-    } else if c.revision != c.anchor.revision && c.offset > 0.0 {
+    } else if c.revision != c.anchor.revision && (c.offset > 0.0 || c.anchor.chosen) {
         if c.row_of(c.anchor.id) is .Some(row) { c.offset = l.line_top(l.line_of(row)) + c.anchor.dy }
     }
     if c.look != NONE {
@@ -866,7 +886,13 @@ pub fn Column.scroll(mut c: Column, view: u32, l: Layout) -> f64 {
     c.offset = l.clamped(c.offset)
     c.anchor.revision = c.revision
     c.anchor.id = NONE
-    if c.offset > 0.0 {
+    c.anchor.chosen = false
+    // What was chosen while the folder is still being read stays under the pointer, also at the top.
+    if c.state is .Loading && !c.sel.automatic && c.sel.cursor != NONE && c.row_of(c.sel.cursor) is .Some(row) {
+        let top = l.line_top(l.line_of(row))
+        if top + l.line > c.offset && top < c.offset + l.page { c.anchor.id = c.sel.cursor; c.anchor.dy = c.offset - top; c.anchor.chosen = true }
+    }
+    if c.offset > 0.0 && !c.anchor.chosen {
         let (first, last) = l.seen(c.offset)
         for line in first..last {
             if l.line_at(line) is .Entries(from, _) {
