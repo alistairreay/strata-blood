@@ -1,0 +1,321 @@
+/// The palette: files and folders everywhere (Ctrl+K), or folders that were visited
+/// (Ctrl+Shift+K). Results come in the order they are shown in, the best first, and again while
+/// more is found.
+namespace strata.view.find
+
+@derive(Copy, Eq)
+pub enum What { Files, Folders }
+
+pub struct Palette {
+    pub open: bool = false,
+    what: What = .Files,
+    /// Where files are looked for: the home folder and what is mounted, or one place on a server.
+    roots: Vec<strata.fs.Location> = [],
+    text: str = "",
+    /// The number of the question that an answer must have.
+    pub question: u64 = 0,
+    answered: bool = false,
+    done: bool = false,
+    list: strata.fs.Listing = strata.fs.Listing.new(strata.fs.Location { remote: false, text: [] }),
+    /// The text that the list is for.
+    shown: Option<str> = .None,
+    /// The highlighted row.
+    at: u64 = 0,
+    /// The arrows were used since the text changed: the list follows the highlight.
+    moved: bool = false,
+    /// Something was typed since it was opened.
+    typed: bool = false,
+    partial: Option<str> = .None,
+}
+pub fn Palette.new() -> Palette { Palette {} }
+
+@derive(Copy, Eq)
+enum Follow { Stay, Top, Row }
+
+/// What stands there instead of results.
+enum Phase { Idle, Searching, Results, Nothing }
+
+/// Another text: whatever was asked before isn't waited for any more.
+fn Palette.ask(mut p: Palette, question: u64) {
+    p.question = question
+    p.answered = false
+    p.done = false
+    p.moved = false
+    if !p.text.trim().is_empty() { p.typed = true } else if p.what == What.Files { p.empty() }
+}
+priv fn Palette.empty(mut p: Palette) {
+    p.list = strata.fs.Listing.new(strata.fs.Location { remote: false, text: [] })
+    p.shown = .None
+    p.at = 0
+    p.partial = .None
+}
+
+/// Results for the question. The highlight stays on its result, or in its place if that is gone;
+/// for another text it is the first.
+fn Palette.hear(mut p: Palette, move list: strata.fs.Listing, done: bool, move partial: Option<str>) -> Follow {
+    p.answered = true
+    p.done = done
+    let text = "${p.text.trim()}"
+    if text.is_empty() && p.what == What.Files { return .Stay }
+    let had = p.list.len() > 0
+    let other = !(p.shown is .Some(s) && s == text)
+    let n = list.len()
+    let at: u64 = 0
+    if !other && n > 0 && p.at < p.list.len() {
+        at = std.num.min(p.at, n - 1)
+        let was = p.list.location(p.at.to_u32())
+        for i in 0..n { if list.location(i.to_u32()) == was { at = i; break } }
+    }
+    let same = at == p.at
+    p.list = list
+    p.shown = .Some(text)
+    p.at = at
+    p.partial = partial
+    if !had || n == 0 { return .Stay }
+    if other { return .Top }
+    if p.moved && !same { .Row } else { .Stay }
+}
+
+fn Palette.step(mut p: Palette, down: bool) -> bool {
+    let n = p.list.len()
+    if n == 0 { return false }
+    p.moved = true
+    if down { p.at = std.num.min(p.at + 1, n - 1) } else if p.at > 0 { p.at -= 1 }
+    true
+}
+
+fn Palette.phase(p: Palette) -> Phase {
+    let blank = p.text.trim().is_empty()
+    if blank && p.what == What.Files { return .Idle }
+    if p.list.len() > 0 { return .Results }
+    if !p.answered || !p.done { return .Searching }
+    .Nothing
+}
+
+fn Palette.says(p: Palette) -> str needs { strata.sys.Sys } {
+    let files = p.what == What.Files
+    match p.phase() {
+        .Results => "",
+        .Searching => strata.words.t("Searching…"),
+        .Nothing => strata.words.t(if files { "No matching files or folders" } else if p.text.trim().is_empty() { "No folder history yet" } else { "No matching folders" }),
+        .Idle => strata.words.t(if p.is_remote() { "Type to search this remote location" }
+            else if p.typed { "Type to search Home and mounted drives\nFuzzy matching · try a name or path fragment" }
+            else { "Type to search Home and mounted drives" }),
+    }
+}
+priv fn Palette.is_remote(p: Palette) -> bool { !p.roots.is_empty() && p.roots[0].remote }
+
+// ---- on the screen
+
+priv const WIDE: f64 = 760.0
+priv const BAR: f64 = 58.0
+priv const RESULTS: f64 = 360.0
+priv const FOOT: f64 = 34.0
+priv const PAD: f64 = 18.0
+priv const THUMB: f64 = 32.0
+
+fn palette_id() -> strata.ui.Id { strata.ui.id("palette") }
+
+/// Opens it, or closes it if it is open, whichever it shows.
+fn toggle_palette(mut ui: strata.ui.Ui, mut app: strata.view.App, what: What) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.find.palette.open { shut_palette(mut ui, mut app); return }
+    let p = Palette { open: true, what }
+    if what == What.Files { p.roots = roots_of(app) }
+    app.find.palette = p
+    ui.open(palette_id())
+    ui.focus(palette_id().with("field"))
+    ui.scroll_to(palette_id().with("list"), 0.0, 0.0)
+    ask_palette(mut app, ui.now)
+}
+fn shut_palette(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    quiet_palette(mut app)
+    app.find.palette = Palette {}
+    ui.close(palette_id())
+}
+
+/// The home folder and what else is mounted that files are kept on; on a server only that place.
+priv fn roots_of(app: strata.view.App) -> Vec<strata.fs.Location> needs { strata.sys.Sys } {
+    if app.win.tabs[app.win.at].b.here() is .Some(at) { if at.remote && at.is_share() { return [at.to_owned()] } }
+    let out = [app.home.clone()]
+    for m in searched_mounts(strata.fs.Mounts.read(), app.home.text) { out.push(strata.fs.Location.local(m)) }
+    out
+}
+
+fn show_palette(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if !app.find.palette.open { return }
+    let id = palette_id()
+    if !ui.is_open(id) { quiet_palette(mut app); app.find.palette = Palette {}; return }
+    let p = std.mem.replace(mut app.find.palette, Palette {})
+    let shown = ui.ease(id.with("shown"), 1.0, 200.0, .Out, .Some(0.0))
+    ui.layer(.Dialog, true)
+    let all = strata.ui.box(0.0, 0.0, ui.w, ui.h)
+    let outside = ui.area(id.with("outside"), all)
+    let had = ui.fade(shown)
+    ui.fill(all, strata.ui.color.fade(ui.look.bg_base, 0.55))
+    let room = 2.0 * ui.look.lg
+    let foot = std.num.max(FOOT, ui.look.small.line + 2.0 * ui.look.sm)
+    let (w, h) = (std.num.min(WIDE, ui.w - room), std.num.min(BAR + 1.0 + RESULTS + 1.0 + foot, ui.h - room))
+    let b = strata.ui.box(((ui.w - w) / 2.0).floor(), ((ui.h - h) / 2.0).floor(), w, h)
+    let radius = ui.look.round(9.0)
+    let _ = ui.area(id, b)
+    ui.surface(b, ui.look.layer_01, radius)
+    let files = p.what == What.Files
+    let title = strata.words.t(if files { "Search files and folders…" } else { "Jump to a folder…" })
+    ui.say(id, .Dialog, title, b)
+
+    let inner = b
+    let bar = inner.cut_top(BAR).trim(left: PAD, right: PAD)
+    ui.icon(bar.cut_left(ui.look.icon_lg, 10.0), "search", ui.look.icon_accent, ui.look.icon_lg)
+    if !p.done { ui.spinner(bar.cut_right(ui.look.icon_md, 10.0), ui.look.icon_md, ui.look.icon_accent) }
+    if p.text == "" { let _ = ui.label(bar, title, ui.look.ui.in_color(ui.look.text_muted)) }
+    let e = ui.field(id.with("field"), bar, mut p.text, title, bare: true, style: .Some(ui.look.ui), pad: 0.0)
+    if !e.focused { ui.focus(id.with("field")) }
+    ui.fill(inner.cut_top(1.0), ui.look.border_base)
+    let low = inner.cut_bottom(foot)
+    foot_of(mut ui, app, p, low, radius)
+    ui.fill(inner.cut_bottom(1.0), ui.look.border_base)
+
+    let act = Act.None
+    let list = id.with("list")
+    let high = ui.look.row_palette
+    if p.phase() is .Results {
+        let rows = ui.list(list, inner, p.list.len(), high)
+        for i in rows.first..rows.end {
+            let t = result(mut ui, p, id.with("row").at(i), rows.row(i), i, i == p.at)
+            if t.clicked { act = .Open(i) }
+            if t.right {
+                p.at = i
+                ui.open_menu(id.with("menu"), t.x, t.y, [strata.ui.item("reveal", strata.words.t("Open containing folder"), icon: "folder-open", keys: app.keys.hint(.OpenContainingFolder))])
+            }
+        }
+        ui.list_end(rows)
+        ui.say(list, .List, strata.words.t("Search results"), inner, 0, strata.words.count("items", p.list.len()))
+    } else {
+        let says = p.says()
+        let text = inner.trim(left: 24.0, right: 24.0)
+        let lines: u64 = 0
+        for _ in says.split("\n") { lines += 1 }
+        let line = ui.look.ui.line
+        let at = text.center(text.w, lines.to_f64() * (line + ui.look.xxs) - ui.look.xxs)
+        for one in says.split("\n") { let _ = ui.label(at.cut_top(line, ui.look.xxs), one, ui.look.ui.in_color(ui.look.text_muted), .Center) }
+        ui.say(list, .Label, says, inner)
+    }
+    if ui.menu(id.with("menu")) is .Some(_) { act = .Reveal(p.at) }
+
+    if e.changed { app.find.palette = p; ask_palette(mut app, ui.now); p = std.mem.replace(mut app.find.palette, Palette {}) }
+    else if ui.stroke() is .Some(k) {
+        let press = app.keys.read(strata.view.pressed(k), true)
+        let answers = p.answered && p.at < p.list.len()
+        if k.sym == strata.ui.ESCAPE { ui.take_key(); if !k.repeat { act = .Shut } }
+        else if app.keys.is(press, .Search) || app.keys.is(press, .JumpToFolder) { ui.take_key(); if !k.repeat { act = .Shut } }
+        else if app.keys.is(press, .OpenContainingFolder) || ui.key("Alt+Enter") { ui.take_key(); if answers { act = .Reveal(p.at) } }
+        else if ui.key("Enter|Shift+Enter|KP_Enter") { if !k.repeat && answers { act = .Open(p.at) } }
+        else if press.is(strata.desktop.keys.binding(strata.desktop.keys.UP)) || press.is(strata.desktop.keys.binding(strata.desktop.keys.DOWN)) {
+            ui.take_key()
+            if p.step(press.is(strata.desktop.keys.binding(strata.desktop.keys.DOWN))) { ui.reveal_row(list, p.at, high) }
+        }
+    }
+    if outside.pressed { act = .Shut }
+    ui.layer_end()
+    ui.unfade(had)
+    app.find.palette = p
+    match act {
+        .None => {},
+        .Shut => shut_palette(mut ui, mut app),
+        .Open(i) => go_to_result(mut ui, mut app, i, true),
+        .Reveal(i) => go_to_result(mut ui, mut app, i, false),
+    }
+}
+priv enum Act { None, Shut, Open(u64), Reveal(u64) }
+
+priv fn result(mut ui: strata.ui.Ui, p: Palette, id: strata.ui.Id, row: strata.ui.Box, i: u64, on: bool) -> strata.ui.Touch needs { strata.ui.Kit } {
+    let t = ui.area(id, row)
+    let e = p.list.entries[i]
+    let b = row.trim(bottom: 1.0)
+    if t.hovered { ui.fill(row, ui.look.hover) }
+    if on {
+        ui.fill(b, ui.look.selected())
+        ui.frame(b, ui.look.border_focus)
+    }
+    ui.fill(strata.ui.box(row.x, row.bottom() - 1.0, row.w, 1.0), ui.look.border_muted)
+    let cut = b.trim(left: PAD, right: PAD)
+    let picture = cut.cut_left(THUMB, 12.0)
+    ui.icon(picture, if e.is_folder() { "folder" } else { "file" }, ui.look.icon_accent, ui.look.icon_lg)
+    let (first, second) = (ui.look.ui_compact, ui.look.small)
+    first.font = ui.look.ui_medium.font
+    let text = cut.center(cut.w, first.line + 2.0 + second.line)
+    let _ = ui.label(text.cut_top(first.line, 2.0), p.list.text(i.to_u32()), first)
+    let place = p.list.location(i.to_u32()).display()
+    let _ = ui.label(text.cut_top(second.line), place, second.in_color(ui.look.text_muted), .Start, true)
+    ui.say(id, .Row, place, row, if on { strata.ui.SELECTED } else { 0 })
+    t
+}
+
+priv fn foot_of(mut ui: strata.ui.Ui, app: strata.view.App, p: Palette, b: strata.ui.Box, radius: f64) needs { strata.ui.Kit } {
+    // Its lower corners are the panel's.
+    let had = ui.clip(b)
+    ui.fill(strata.ui.box(b.x, b.y - radius, b.w, b.h + radius), ui.look.surface_weak, radius)
+    ui.unclip(had)
+    let row = b.trim(left: PAD, right: PAD)
+    let st = ui.look.small.in_color(ui.look.text_muted)
+    if p.partial is .Some(why) {
+        let words = strata.words.t("Partial results")
+        let accent = ui.look.small.in_color(ui.look.text_accent)
+        let slot = row.cut_right(ui.c.width(words, accent).ceil() + 5.0 + 14.0, 18.0)
+        ui.tip(palette_id().with("partial"), slot, why)
+        ui.icon(slot.cut_left(14.0, 5.0), "warning", ui.look.text_accent, 14.0)
+        let _ = ui.label(slot, words, accent)
+    }
+    let updown = app.keys.hint_of("up:0 down:0")
+    hint(mut ui, mut row, "", strata.words.t1("%{keys}  navigate", "keys", updown), st)
+    hint(mut ui, mut row, "enter", strata.words.t("open"), st)
+    hint(mut ui, mut row, "folder-open", strata.words.t1("%{keys}  open containing folder", "keys", app.keys.hint(.OpenContainingFolder)), st)
+}
+priv fn hint(mut ui: strata.ui.Ui, mut row: strata.ui.Box, icon: str, words: str, st: strata.ui.Style) needs { strata.ui.Kit } {
+    if row.w <= 0.0 { return }
+    if icon != "" { ui.icon(row.cut_left(13.0, 5.0), icon, ui.look.icon_accent, 13.0) }
+    let w = ui.label(row, words, st)
+    let _ = row.cut_left(w.ceil(), 18.0)
+}
+
+/// Opens a result, or its folder with it selected. A file is shown there too, with its preview
+/// unless the settings say that it is opened at once.
+priv fn go_to_result(mut ui: strata.ui.Ui, mut app: strata.view.App, i: u64, enter: bool) needs { strata.ui.Kit, std.sys.Threads } {
+    if i >= app.find.palette.list.len() { return }
+    let at = app.find.palette.list.location(i.to_u32())
+    let folder = app.find.palette.list.entries[i].is_folder()
+    shut_palette(mut ui, mut app)
+    strata.view.files.focus(mut ui, app)
+    let n = app.win.at
+    if enter && folder { app.win.tabs[n].b.go_to(at); return }
+    if enter {
+        if app.saved.now.search_open_files_directly { strata.view.act.went(mut ui, mut app, n, .Open(at.clone())) }
+        else { strata.view.act.went(mut ui, mut app, n, .Preview { at: at.clone(), automatic: false }) }
+    }
+    show_in_folder(mut ui, mut app, at)
+}
+
+/// Selects it in its folder, without a filter that could hide it.
+fn show_in_folder(mut ui: strata.ui.Ui, mut app: strata.view.App, move at: strata.fs.Location) needs { strata.ui.Kit, std.sys.Threads } {
+    let .Some(folder) = at.parent() else { return }
+    let n = app.win.at
+    if app.win.tabs[n].b.depth_of(folder) is .Some(d) { clear(mut ui, mut app, d) }
+    let _ = app.win.tabs[n].b.reveal(folder, [at], app.files.types)
+}
+
+/// The mounted folders that are searched beside the home folder, in order.
+fn searched_mounts(m: strata.fs.Mounts, home: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for x in m.all {
+        if x.point.view_of().eq(home) || x.is_gvfs() || !(x.is_share() || is_drive(x)) { continue }
+        if !out.contains(x.point) { out.push(x.point.clone()) }
+    }
+    out.sort()
+    out
+}
+/// Drives that a person would know of: not what the system is made of.
+priv fn is_drive(m: strata.fs.Mount) -> bool {
+    if strata.fs.is_virtual(m.kind) || !std.text.from_utf8_lossy(m.source).starts_with("/dev/") { return false }
+    for at in ["/media", "/run/media", "/mnt"] { if strata.fs.path_within(m.point, at) { return true } }
+    false
+}
