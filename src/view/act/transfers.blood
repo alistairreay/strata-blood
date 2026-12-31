@@ -70,8 +70,9 @@ fn place_text(app: strata.view.App, to: strata.fs.Location) -> str { "→ ${comp
 fn queue(mut app: strata.view.App, move o: Order, now: i64) needs { strata.sys.Sys } {
     let card: u64 = 0
     if !o.kind.is_quiet() {
-        card = app.act.dock.number()
-        app.act.dock.start(card_of(o, card, now))
+        card = std.num.max(app.act.cards, app.win.act.dock.last) + 1
+        app.act.cards = card
+        app.win.act.dock.start(card_of(o, card, now))
     }
     app.act.desk.waiting.push((card, o))
 }
@@ -103,15 +104,15 @@ priv fn paste_id() -> strata.ui.Id { strata.ui.id("act-paste") }
 
 fn begin_paste(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, to: strata.fs.Location, link: bool = false, keep_first: bool = false) needs { strata.sys.Sys } {
     if link && to.remote { trouble(mut app, tab, strata.words.t("Unable to transfer"), strata.words.t("Symlinks can only be created for local files and folders.")); return }
-    app.act.pasting = .Some(Pasting { tab, to: to.clone(), link, keep_first })
+    app.win.act.pasting = .Some(Pasting { tab, to: to.clone(), link, keep_first })
     ui.paste(paste_id(), strata.ui.file_kinds())
 }
 
 /// Takes what the clipboard had.
 fn hear_paste(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
-    if app.act.pasting is .None { return }
+    if app.win.act.pasting is .None { return }
     let .Some(clip) = ui.pasted(paste_id()) else { return }
-    let .Some(p) = std.mem.replace(mut app.act.pasting, .None) else { return }
+    let .Some(p) = std.mem.replace(mut app.win.act.pasting, .None) else { return }
     let items: Vec<strata.fs.Location> = []
     let cut = false
     if clip.files() is .Some((uris, c)) { cut = c; for u in uris { items.push(strata.fs.Location.from_text(u)) } }
@@ -127,18 +128,19 @@ fn hear_paste(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys
 // ---- running them
 
 /// Starts what waits, as far as its tab is free.
-fn start_waiting(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+fn start_waiting(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
     let changed = false
     let rest: Vec<(u64, Order)> = []
     for (card, o) in move std.mem.take(mut app.act.desk.waiting) {
         if app.act.desk.in_front(o.tab) || rest.any(|r| r.1.tab == o.tab) { rest.push((card, o)); continue }
         changed = true
-        let .Some(t) = tab_at(app, o.tab) else { app.act.give_up(card, o); continue }
+        if !app.turn_to_tab(mut ui, o.tab) { give_up(mut app, card, o); continue }
+        let t = tab_at(app, o.tab) ?? 0
         let (tab, front) = (o.tab, o.kind.in_front())
         let from = whereabouts(app.win.tabs[t].b)
-        if app.act.desk.start(o, card, from, app.files.activity, now) is .Err(work) {
+        if app.act.desk.start(o, card, from, app.files.activity, ui.now) is .Err(work) {
             if work is .Back { undo, again } { app.act.history.ended(again, .None, .Some(undo)) }
-            app.act.dock.drop(card)
+            drop_card(mut app, card)
             trouble(mut app, tab, strata.words.t("Unable to complete operation"), strata.words.error(strata.sys.EAGAIN))
             continue
         }
@@ -149,9 +151,14 @@ fn start_waiting(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.
 }
 
 /// It never began.
-priv fn State.give_up(mut s: State, card: u64, move o: Order) {
-    s.dock.drop(card)
-    if move o.work is .Back { undo, again } { s.history.ended(again, .None, .Some(undo)) }
+priv fn give_up(mut app: strata.view.App, card: u64, move o: Order) {
+    drop_card(mut app, card)
+    if move o.work is .Back { undo, again } { app.act.history.ended(again, .None, .Some(undo)) }
+}
+/// Takes a card away, whichever window has it.
+priv fn drop_card(mut app: strata.view.App, card: u64) {
+    app.win.act.dock.drop(card)
+    for i in 0..app.others.len() { app.others[i].act.dock.drop(card) }
 }
 
 /// The folders that are open and the one with the keyboard: the same as long as nobody goes elsewhere.
@@ -164,37 +171,50 @@ fn whereabouts(b: strata.fs.browser.Browser) -> Vec<strata.fs.Location> {
 
 fn press_dock(mut app: strata.view.App, p: Pressed) needs { strata.sys.Sys } {
     let .Cancel(card) = p else { return }
-    for i in 0..app.act.desk.waiting.len() { if app.act.desk.waiting[i].0 == card { if app.act.desk.waiting.try_remove(i) is .Some(w) { app.act.give_up(card, w.1) }; return } }
+    for i in 0..app.act.desk.waiting.len() { if app.act.desk.waiting[i].0 == card { if app.act.desk.waiting.try_remove(i) is .Some(w) { give_up(mut app, card, w.1) }; return } }
     for j in app.act.desk.jobs { if j.card == card { let id = j.id; let _ = app.act.desk.stop(id); return } }
 }
 
 /// Reads what operations say and shows it.
-fn hear_desk(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys } {
-    let (news, changed) = app.act.desk.take(mut app.act.dock, now)
+fn hear_desk(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool needs { strata.sys.Sys } {
+    let (news, changed) = app.act.desk.take(ui.now)
     for n in move news {
         match move n {
-            .Asks(id, q) => ask_about(mut app, id, q),
-            .Went(all) => for m in all {
-                if m is .Moved(from, to, _) { for t in 0..app.win.tabs.len() { app.win.tabs[t].b.relocate(local(from), local(to)) } }
+            .Far { card, phase, count, name } => {
+                if app.win.act.dock.tell(card, phase, count, name, ui.now) { continue }
+                for i in 0..app.others.len() { if app.others[i].act.dock.tell(card, phase, count, name, ui.now) { break } }
             },
-            .Done(j, r) => finish(mut app, j, r, now),
-            .Found(j, places) => found_places(mut app, j, places),
+            .Asks(id, q) => ask_about(mut ui, mut app, id, q),
+            .Went(all) => for m in all { if m is .Moved(from, to, _) { relocate(mut app, local(from), local(to)) } },
+            .Done(j, r) => { j.order.tab = tab_there(mut ui, mut app, j.order.tab); finish(mut app, j, r, ui.now) },
+            .Found(j, places) => { let _ = tab_there(mut ui, mut app, j.order.tab); found_places(mut app, j, places) },
         }
     }
     changed
 }
 
-priv fn ask_about(mut app: strata.view.App, id: u64, move q: strata.ops.Question) needs { strata.sys.Sys } {
+/// Something is somewhere else now: all windows that show it go along.
+priv fn relocate(mut app: strata.view.App, from: strata.fs.Location, to: strata.fs.Location) {
+    for t in 0..app.win.tabs.len() { app.win.tabs[t].b.relocate(from, to) }
+    for i in 0..app.others.len() { for t in 0..app.others[i].tabs.len() { app.others[i].tabs[t].b.relocate(from, to) } }
+}
+priv fn refresh(mut app: strata.view.App, folders: [strata.fs.Location]) {
+    for t in 0..app.win.tabs.len() { app.win.tabs[t].b.refresh_at(folders) }
+    for i in 0..app.others.len() { for t in 0..app.others[i].tabs.len() { app.others[i].tabs[t].b.refresh_at(folders) } }
+}
+
+priv fn ask_about(mut ui: strata.ui.Ui, mut app: strata.view.App, id: u64, move q: strata.ops.Question) needs { strata.sys.Sys } {
     for k in 0..app.act.desk.jobs.len() {
         if app.act.desk.jobs[k].id != id { continue }
         let j = app.act.desk.jobs[k]
         let (tab, card, link, keep_first) = (j.order.tab, j.card, j.order.kind == .Link, j.order.keep_first)
         let t = strata.view.ask.Taken { others: q.others, keep_both: !q.undoing, discard: q.discard, keep_first, trash: q.trash, moving: q.moving, renames_inside: q.renames_inside, short_name: q.short_name, fixed: q.fixed, of: q }
         if link { t.of.mergeable = false }
+        let tab = tab_there(mut ui, mut app, tab)
         let n = app.ask.ask(tab, .Taken(t), id)
         app.act.desk.jobs[k].question = n
-        app.act.asked.push((n, .Conflict { job: id }))
-        if app.act.dock.at(card) is .Some(c) { app.act.dock.cards[c].shows_at = std.i64.MAX }
+        app.act.asked.push((n, .Conflict { tab, job: id }))
+        if app.win.act.dock.at(card) is .Some(c) { app.win.act.dock.cards[c].shows_at = std.i64.MAX }
         return
     }
 }
@@ -208,7 +228,7 @@ fn answer_conflict(mut app: strata.view.App, id: u64, a: strata.view.ask.Answer,
         let (card, wait) = (j.card, shows_after(j.order.items.len()))
         if given.what == .Ask { app.act.desk.jobs[k].called_off = true } else {
             app.act.desk.jobs[k].shows_at = now + wait
-            if app.act.dock.at(card) is .Some(c) { app.act.dock.cards[c].shows_at = now + wait }
+            if app.win.act.dock.at(card) is .Some(c) { app.win.act.dock.cards[c].shows_at = now + wait }
         }
         break
     }
@@ -224,7 +244,7 @@ priv fn finish(mut app: strata.view.App, j: Job, move r: strata.ops.Report, now:
     if j.order.to is .Some(to) { folders.push(to.clone()) }
     for i in j.order.items { if i.parent() is .Some(up) && !folders.contains(up) { folders.push(up) } }
     if j.order.kind.in_front() && at is .Some(t) { app.win.tabs[t].b.hold(false, app.files.types) }
-    for t in 0..app.win.tabs.len() { app.win.tabs[t].b.refresh_at(folders) }
+    refresh(mut app, folders)
     let (kind, moved) = (j.order.kind, j.order.kind == .Move || j.order.kind == .Trash || j.order.kind == .Delete || j.order.kind == .Group)
     if moved { for p in r.done { app.act.gone.push(local(p)) } }
     let undo = std.mem.replace(mut r.undo, .None)
@@ -238,25 +258,25 @@ priv fn finish(mut app: strata.view.App, j: Job, move r: strata.ops.Report, now:
     if kind == .Name { let made: Vec<strata.fs.Location> = []; for p in r.made { made.push(local(p)) }; after_naming(mut app, at, j.order, r.good(), made, now) }
 
     if r.cancelled {
-        app.act.dock.drop(j.card)
+        drop_card(mut app, j.card)
         if (j.called_off && r.done.is_empty()) || kind == .Empty { return }
         trouble(mut app, tab, strata.words.t("Operation cancelled"), with_report(cancelled_text(r.done.len(), r.failed.len(), r.left.len()), r))
         return
     }
     if !r.good() {
-        app.act.dock.drop(j.card)
+        drop_card(mut app, j.card)
         say_failed(mut app, j.order, r)
         return
     }
     if !j.order.device.is_empty() {
         let text = sent_text(j.order.device, r.done.len())
-        if !app.act.dock.complete(j.card, text, now) { app.act.dock.note(Note { title: text, text: "" }, false, SENT_STAYS, now) }
+        if !app.win.act.dock.complete(j.card, text, now) { app.win.act.dock.note(Note { title: text, text: "" }, false, SENT_STAYS, now) }
     }
     let said = if j.order.device.is_empty() { kind.finished() } else { "" }
-    if !j.order.device.is_empty() {} else if said.is_empty() { app.act.dock.drop(j.card) } else { let _ = app.act.dock.complete(j.card, strata.words.t(said), now) }
+    if !j.order.device.is_empty() {} else if said.is_empty() { app.win.act.dock.drop(j.card) } else { let _ = app.win.act.dock.complete(j.card, strata.words.t(said), now) }
     match saying(r) {
         .Nothing => {},
-        .Note { title, text } => app.act.dock.note(Note { title, text }, true, RENAMED_STAYS, now),
+        .Note { title, text } => app.win.act.dock.note(Note { title, text }, true, RENAMED_STAYS, now),
         .Dialog(t) => app.ask.tell(tab, t),
     }
     let .Some(t) = at else { return }
