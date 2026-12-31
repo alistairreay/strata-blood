@@ -62,6 +62,12 @@ A document has two views, the page and its source. A file begins with the one th
 the button in the header changes it for this file only, until another one is shown. `Request.flags` has `AS_PAGE` for the page; when there
 can't be one the helper answers with the source and a warning that says why, and there is no button.
 
+`doc.Page` draws a page. It cuts the document into units (a block, 3 KB of a long one, a row of a table); only units near the window are
+laid out, the others have a guessed height. When a guess above the window was wrong, `Page.arrange` says by how much and
+`Ui.scroll_shift` moves on, so nothing jumps. A place in the text is a unit, a cell of it and a byte in that cell's text (`Place`), which also
+holds when a table is sorted. Pictures are asked for with `Previews.ask_beside`: the helper opens only what lies in the document's folder,
+wherever links lead.
+
 ## Speed
 
 A pass over a window with a folder of 100,000 files should take less than 1 ms here and 5 ms on the iPad 3. So: touch only rows
