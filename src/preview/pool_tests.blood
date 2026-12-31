@@ -1,0 +1,226 @@
+/// The whole way: threads, helper, sandbox, jobs and back. It takes a built program for the helper,
+/// so these tests do something only when STRATA_TEST_PROGRAM names one:
+///
+///     tools/build && STRATA_TEST_PROGRAM=$PWD/out/strata blood test src/preview/pool_tests.blood
+namespace strata.preview
+
+/// `.None` without a program to test with, or without bubblewrap.
+priv fn helped() -> Option<(Previews, str)> needs { strata.sys.Sys, Kernel } {
+    let program = strata.sys.env("STRATA_TEST_PROGRAM")
+    if program.is_empty() || trusted_program("bwrap", []).is_empty() { return .None }
+    let own = folder_of_own()
+    .Some((Previews.new(Options { program, cache: "$own/cache", idle_ms: 3000 }), own))
+}
+
+/// The answer to `id`; what else came is dropped.
+priv fn answered(mut p: Previews, id: u64, ms: i64 = 15000) -> Option<Answer> needs { strata.sys.Sys } {
+    let until = strata.sys.now_ms() + ms
+    while strata.sys.now_ms() < until {
+        let _ = strata.sys.wait(p.fd, (until - strata.sys.now_ms()).to_i32(), strata.sys.POLLIN)
+        let all = p.take(strata.sys.now_ms())
+        while all.try_remove(0) is .Some(e) { if e.id == id { return .Some(e.answer) } }
+    }
+    .None
+}
+priv fn show_of(path: str, flags: u32 = 0) -> Request { Request { kind: .Show, ext: extension(path), width: 64, height: 64, flags, extra: bytes_of(path) } }
+
+/// How an answer went, in a word.
+priv fn told(a: Option<Answer>) -> str {
+    match a {
+        .None => "nothing came",
+        .Some(.Picture(p)) => "picture ${p.w}x${p.h} of ${p.full_w}x${p.full_h}${if p.moves { ", moves" } else { "" }}",
+        .Some(.Text(t)) => "${t.language}: ${std.text.from_utf8_lossy(t.text)}",
+        .Some(.Shot(s)) => "shot ${s.width}x${s.height}",
+        .Some(.Film(f)) => "film ${f.w}x${f.h}",
+        .Some(.Failed(r)) => "$r",
+    }
+}
+
+priv fn grey(w: u32, h: u32) -> Vec<u8> { image.png_encode(image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 200) }) catch { _ => [] } }
+priv fn movie() -> Vec<u8> { let d = moving() catch { _ => return [] }; d.view_of().to_vec() }
+
+priv fn clear(folder: str) needs { strata.sys.Sys } { let _ = ended(launch(["/bin/rm", "-rf", "--", folder.clone()], [], [0, 1, 2])) }
+
+test "files become pictures, texts and nothing" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.sys.Threads.Live } {
+        let .Some((p, own)) = helped() else { return }
+        let png = grey(200, 100)
+        let files: [(str, Vec<u8>, str); 12] = [
+            ("a.png", png.clone(), "picture 64x32 of 200x100"),
+            // By what it is, not by its name.
+            ("b.txt", png.clone(), "picture 64x32 of 200x100"),
+            ("c.rs", bytes_of("fn main() {}\n").view_of().to_vec(), "rust: fn main() {}\n"),
+            ("d.png", bytes_of("just words\n").view_of().to_vec(), "auto: just words\n"),
+            ("e", bytes_of([0u8, 1, 2, 3, 0, 0, 9]).view_of().to_vec(), "Reason.Nothing"),
+            ("f.pdf", bytes_of("%PDF-1.4\n%x\n").view_of().to_vec(), "Reason.Nothing"),
+            ("g.png", png[0..60].to_vec(), "Reason.Damaged"),
+            ("h.svg", bytes_of("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10' fill='red'/></svg>").view_of().to_vec(), "picture 20x10 of 20x10"),
+            ("i.html", bytes_of("<p><svg/></p>\n").view_of().to_vec(), "html: <p><svg/></p>\n"),
+            ("j.webp", movie(), "picture 4x2 of 4x2, moves"),
+            ("k.nef", bytes_of("II*\0\u{8}\0\0\0\0\0\0\0\0\0").view_of().to_vec(), "Reason.Nothing"),
+            ("l", [], ": "),
+        ]
+        for f in files {
+            assert strata.sys.replace_file("$own/${f.0}", f.1)
+            let id = p.ask("$own/${f.0}", show_of("$own/${f.0}"))
+            let got = "${f.0} ${told(answered(mut p, id))}"
+            assert got == "${f.0} ${f.2}"
+        }
+        // What isn't a file is never opened: a pipe without a writer would wait forever.
+        assert ended(launch(["/usr/bin/mkfifo", "$own/pipe"], [], [0, 1, 2])) == 0
+        for (path, what) in [("$own/pipe", "Reason.Unsupported"), ("/dev/zero", "Reason.Unsupported"), (own.clone(), "Reason.Unsupported"), ("$own/no", "Reason.NoFile")] {
+            let id = p.ask(path, show_of(path))
+            let got = told(answered(mut p, id))
+            assert got == what
+        }
+        let id = p.ask("$own/a.png", Request { kind: .Shot, ext: "png" })
+        let got = told(answered(mut p, id))
+        assert got == "shot 200x100"
+        // Files that an operation works on, and all below its folders.
+        p.hold([bytes_of(own).view_of().to_vec()])
+        let id = p.ask("$own/a.png", show_of("a.png"))
+        let got = told(answered(mut p, id))
+        assert got == "Reason.Changing"
+        p.stop()
+        clear(own)
+    } }
+}
+
+test "thumbnails go through the shared cache, and the helper comes back when it dies" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.sys.Threads.Live } {
+        let .Some((p, own)) = helped() else { return }
+        let photo = "$own/a.png"
+        assert strata.sys.replace_file(photo, grey(600, 300))
+        let id = p.thumb(photo, .Image, 128)
+        let got = told(answered(mut p, id))
+        assert got == "picture 128x64 of 600x300"
+        // It is written after the answer.
+        let name = "$own/cache/large/${hex(std.crypto.md5("file://$photo"))}.png"
+        for _ in 0..100 { if strata.sys.exists(name) { break }; let _ = strata.sys.wait(p.fd, 20, strata.sys.POLLIN) }
+        // The next one comes from there: another picture in it shows that.
+        let fd = strata.sys.open_read(strata.sys.AT_FDCWD, photo, 0)
+        let .Some(st) = stat_of(fd) else { assert false; return }
+        shut(fd)
+        let .Some(d) = thumbnail_file(small(), "file://$photo", st.mtime) else { assert false; return }
+        assert strata.sys.replace_file(name, d.view_of())
+        let id = p.thumb(photo, .Image, 128)
+        let got = told(answered(mut p, id))
+        assert got == "picture 8x4 of 0x0"
+
+        let helper = std.sync.Shared.with_mutex(p.place, { mut w => if w.helper is .Some(h) { h.pid } else { 0 } })
+        assert helper > 0
+        let _ = strata.sys.Sys.kill(helper, 9) catch { std.os.Errno { .. } => 0i32 }
+        let id = p.ask(photo, show_of(photo))
+        let got = told(answered(mut p, id))
+        assert got == "picture 64x32 of 600x300"
+        // Without work for a while, threads and helper are gone.
+        for _ in 0..200 { let _ = strata.sys.wait(p.fd, 50, strata.sys.POLLIN); if std.sync.Shared.with_mutex(p.desk, { mut d => d.threads == 0 }) { break } }
+        for _ in 0..50 { if std.sync.Shared.with_mutex(p.place, { mut w => w.helper is .None }) { break }; let _ = strata.sys.wait(p.fd, 20, strata.sys.POLLIN) }
+        assert std.sync.Shared.with_mutex(p.place, { mut w => w.helper is .None })
+        let id = p.ask(photo, show_of(photo))
+        let got = told(answered(mut p, id))
+        assert got == "picture 64x32 of 600x300"
+        p.stop()
+        clear(own)
+    } }
+}
+
+test "what isn't wanted any more never comes, and what is wanted soon comes first" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.sys.Threads.Live } {
+        let .Some((p, own)) = helped() else { return }
+        p.set_workers(1)
+        let png = grey(2500, 2500)
+        let ids: Vec<u64> = []
+        for i in 0..8 {
+            assert strata.sys.replace_file("$own/$i.png", png)
+            ids.push(p.thumb("$own/$i.png", .Image, 128, RANK_LATER))
+        }
+        p.rank(ids[7], RANK_VISIBLE)
+        for i in [1u64, 2, 3, 0] { p.cancel(ids[i]) }
+        let order: Vec<u64> = []
+        let until = strata.sys.now_ms() + 20000
+        while order.len() < 4 && strata.sys.now_ms() < until {
+            let _ = strata.sys.wait(p.fd, 1000, strata.sys.POLLIN)
+            for e in p.take(strata.sys.now_ms()) { order.push(e.id) }
+        }
+        assert order == [ids[7], ids[4], ids[5], ids[6]]
+        // Stopping in the middle of something ends it at once.
+        let _ = p.ask("$own/0.png", show_of("$own/0.png"))
+        let before = strata.sys.now_ms()
+        p.stop()
+        assert strata.sys.now_ms() - before < 2000
+        clear(own)
+    } }
+}
+
+test "a log is followed" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.sys.Threads.Live } {
+        let .Some((p, own)) = helped() else { return }
+        let path = "$own/x.log"
+        assert strata.sys.replace_file(path, "one\n")
+        let id = p.ask(path, show_of(path, FROM_END))
+        let .Some(.Text(first)) = answered(mut p, id) else { assert false; return }
+        let d = first.clone()
+        assert std.text.from_utf8_lossy(d.text) == "one\n" && d.to == 4
+        let l = Log.new(path)
+        assert follow_once(mut p, mut l, mut d) is .None
+        let f = strata.sys.open_read(strata.sys.AT_FDCWD, path, strata.sys.O_WRONLY | 0o2000)
+        let _ = strata.sys.put(f, "two\nthr")
+        assert follow_once(mut p, mut l, mut d) == .Added(0)
+        let _ = strata.sys.put(f, "ee\n")
+        assert follow_once(mut p, mut l, mut d) == .Added(0)
+        shut(f)
+        assert std.text.from_utf8_lossy(d.text) == "one\ntwo\nthree\n" && d.lines.len() == 4
+        // Nothing happens, nothing is looked at.
+        assert l.due() == std.i64.MAX && !strata.sys.wait(l.fd, 0, strata.sys.POLLIN)
+        // Moved away, and a new one in its place.
+        assert ended(launch(["/bin/mv", path.clone(), "$path.1"], [], [0, 1, 2])) == 0
+        assert strata.sys.replace_file(path, "new\n")
+        while follow_once(mut p, mut l, mut d) != .Fresh {}
+        assert std.text.from_utf8_lossy(d.text) == "new\n"
+        l.end()
+        p.stop()
+        clear(own)
+    } }
+}
+/// The next thing that happens to the text; `.None` when an answer brought nothing.
+priv fn follow_once(mut p: Previews, mut l: Log, mut d: strata.preview.doc.Doc) -> Growth needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    let until = strata.sys.now_ms() + 5000
+    while strata.sys.now_ms() < until {
+        let now = strata.sys.now_ms()
+        if l.asked == 0 { let _ = strata.sys.wait(l.fd, std.num.clamp(l.due() - now, 0, 1000).to_i32(), strata.sys.POLLIN) }
+        l.take(strata.sys.now_ms(), mut p, d)
+        if l.asked == 0 { continue }
+        let id = l.asked
+        let .Some(a) = answered(mut p, id) else { break }
+        return l.grow(id, a, mut d)
+    }
+    assert false
+    .None
+}
+
+test "an animation plays from the helper, and ends with the one who watches" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel, std.sys.Threads.Live } {
+        let .Some((p, own)) = helped() else { return }
+        assert strata.sys.replace_file("$own/m.webp", movie())
+        let q = Request { kind: .Film, ext: "webp", width: 64, height: 64 }
+        let id = p.ask("$own/m.webp", q)
+        let .Some(.Film(first)) = answered(mut p, id) else { assert false; return }
+        let f = first.clone()
+        f.play(strata.sys.now_ms())
+        let shown: u64 = 0
+        let until = strata.sys.now_ms() + 5000
+        while shown < 4 && strata.sys.now_ms() < until {
+            let now = strata.sys.now_ms()
+            let _ = strata.sys.wait(f.fd(), std.num.clamp(f.due() - now, 0, 1000).to_i32(), strata.sys.POLLIN)
+            if f.take(strata.sys.now_ms()) is .Some(_) { shown += 1 }
+        }
+        assert shown == 4
+        p.close(mut f)
+        // Another one that nobody takes.
+        let _ = p.ask("$own/m.webp", q)
+        let _ = strata.sys.wait(p.fd, 5000, strata.sys.POLLIN)
+        p.stop()
+        clear(own)
+    } }
+}

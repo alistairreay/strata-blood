@@ -1,0 +1,94 @@
+namespace strata.preview
+
+/// An animated WebP of 3 x 2: all red, then a green dot over its middle for a moment, then the dot is wiped and
+/// a half blue one is laid at the left.
+priv fn moving() -> std.bytes.Bytes fails { image.Error } {
+    let d = bytes_of("RIFF\0\0\0\0WEBPVP8X")
+    d.push_u32_le(10)
+    d.push_bytes([0x12u8, 0, 0, 0, 3, 0, 0, 1, 0, 0])
+    d.push_bytes("ANIM")
+    d.push_u32_le(6)
+    d.push_bytes([0u8, 0, 0, 0, 0, 0])
+    frame(mut d, 0, 4, 2, [255, 0, 0, 255], 100, 0)?
+    frame(mut d, 1, 2, 2, [0, 255, 0, 255], 40, 1)?
+    frame(mut d, 0, 2, 2, [0, 0, 255, 128], 500, 0)?
+    let n = (d.len() - 8).to_u32()
+    for k in 0..4u32 { d.set(4 + k.to_u64(), ((n >> (k * 8)) & 255).to_u8()) }
+    d
+}
+priv fn frame(mut d: std.bytes.Bytes, x: u32, w: u32, h: u32, c: [u8; 4], stay: u32, flags: u8) fails { image.Error } {
+    let i = image.Image { w, h, pixels: [] }
+    for _ in 0..w * h { i.pixels.push_bytes(c) }
+    let own = image.webp_encode(i)?
+    d.push_bytes("ANMF")
+    d.push_u32_le((16 + own.len() - 12).to_u32())
+    for v in [x, 0, w - 1, h - 1, stay] { for k in 0..3u32 { d.push_byte(((v >> (k * 8)) & 255).to_u8()) } }
+    d.push_byte(flags)
+    d.push_bytes(own[12..own.len()])
+}
+
+/// Two frames of a GIF.
+priv fn blinking() -> Vec<u8> fails { image.Error } {
+    let one = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 255) }
+    let a = image.gif_encode(one)?
+    let from = 13 + gif_table(a[10])
+    let out = a[0..a.len() - 1].to_vec()
+    out.push_bytes(a[from..a.len()])
+    out
+}
+
+test "what moves" {
+    assert moves(moving()?.view_of()) && moves(blinking()?)
+    let still = image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] }
+    assert !moves(image.gif_encode(still)?) && !moves(image.webp_encode(still)?) && !moves(image.png_encode(still)?) && !moves([])
+}
+
+test "frames of a WebP are laid over each other" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        // The projector writes where a job's answer goes: these numbers are free in a process of its own.
+        let q = Request { kind: .Film, width: 100, height: 100 }
+        let memory = shared_memory(q.room())
+        let .Some(line) = pair() else { assert false; return }
+        let d = moving()?
+        let pid = sys(.Clone, 17)
+        if pid == 0 {
+            take_places([memory, memory, line.second])
+            let _ = film_of(q, d.view_of())
+            while true { let _ = sys(.Exit, 0) }
+        }
+        shut(line.second)
+        let a = Asked { line: line.first, memory, room: q.room() }
+        assert strata.sys.wait(a.line, 5000, strata.sys.POLLIN)
+        let .Some(.Film(first)) = a.answer(q) else { assert false; return }
+        let f = first.clone()
+        assert f.w == 4 && f.h == 2 && f.due() == std.i64.MAX && f.take(0) is .None
+        f.play(1000)
+        // The times are the animation's; the clock is ours.
+        let times: [i64; 5] = [1000, 1100, 1140, 1640, 1740]
+        let red: [u8; 4] = [0, 0, 255, 255]
+        let green: [u8; 4] = [0, 255, 0, 255]
+        for k in 0..5u64 {
+            while f.ready.is_empty() { assert strata.sys.wait(f.fd(), 5000, strata.sys.POLLIN); let _ = f.take(0) }
+            assert f.due() == times[k]
+            assert f.take(times[k] - 1) is .None
+            let .Some(p) = f.take(times[k]) else { assert false; return }
+            match k % 3 {
+                0 => { assert p.pixels[0..4] == red && p.pixels[8..12] == red },
+                1 => { assert p.pixels[0..4] == red && p.pixels[8..12] == green },
+                // Wiped, and the half blue lies over red.
+                _ => { assert p.pixels[8..12] == [0u8, 0, 0, 0] && p.pixels[0..4] == [128u8, 0, 127, 255] },
+            }
+        }
+        // Not decoded ahead without end, and over when nobody watches.
+        f.pause()
+        assert f.due() == std.i64.MAX
+        f.drop_it()
+        assert ended(pid.to_i32()) == 0
+    } }
+}
+
+test "damaged animations end"(seed: u64, m: [u8; 32]) {
+    let d = spoiled(if seed % 2 == 0 { moving()?.view_of().to_vec() } else { blinking()? }, m)
+    let _ = moves(d)
+    riff(d, 12, d.len()) { at, end => assert at < end && end <= d.len(); if name_at(d, at, "ANMF") && end - at > 24 { let _ = try still(d[at + 24..end], 2, 2) }; true }
+}

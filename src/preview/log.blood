@@ -1,0 +1,91 @@
+/// Follows a log that is shown: a background part. The system tells when somebody writes to it, so an idle
+/// log costs nothing; a busy one is looked at four times a second.
+namespace strata.preview
+
+/// The least time between two looks.
+priv const PAUSE: i64 = 250
+
+/// What happened to the text in the panel.
+@derive(Eq, Show)
+pub enum Growth {
+    /// The event isn't this log's, or brought nothing.
+    None,
+    /// Text came at the end, and this many lines went at the beginning.
+    Added(u64),
+    /// It is another text now: the log was cut, or a new one took its name.
+    Fresh,
+}
+
+pub struct Log {
+    /// Readable when something happened to the log. -1 when it can't be followed.
+    pub fd: i32,
+    /// The reader looks at something further up: what is new waits.
+    pub held: bool = false,
+    priv path: Vec<u8>,
+    priv watch: i32 = -1,
+    /// At first, too: something may have come between reading and watching.
+    priv changed: bool = true,
+    priv asked: u64 = 0,
+    priv next: i64 = 0,
+}
+
+/// Looks up two paths, so it is for files on this computer's own disks, where watching works. Close it with `end`.
+pub fn Log.new(path: [u8]) -> Log needs { strata.sys.Sys } {
+    let fd = strata.sys.Sys.inotify_init1(strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
+    let l = Log { fd, path: path.to_vec() }
+    let cut = path.len()
+    while cut > 1 && path[cut - 1] != '/' { cut -= 1 }
+    // Logs are moved away, and new ones made in their place.
+    let _ = watch(fd, path[0..cut], 0x100_0180) // created, moved to; folders only
+    l.look()
+    l
+}
+priv fn watch(fd: i32, path: [u8], mask: u32) -> i32 needs { strata.sys.Sys } {
+    let c = path.to_vec()
+    c.push(0)
+    strata.sys.Sys.inotify_add_watch(fd, c, mask) catch { std.os.Errno { .. } => -1i32 }
+}
+priv fn Log.look(mut l: Log) needs { strata.sys.Sys } {
+    if l.watch >= 0 { let _ = strata.sys.Sys.inotify_rm_watch(l.fd, l.watch) }
+    l.watch = watch(l.fd, l.path, 0x202) // written to, cut
+}
+
+pub fn Log.due(l: Log) -> i64 { if l.changed && !l.held && l.asked == 0 { l.next } else { std.i64.MAX } }
+
+/// Call it when `fd` is readable or the time of `due` has come. `d` is what the panel shows.
+pub fn Log.take(mut l: Log, now: i64, mut p: Previews, d: strata.preview.doc.Doc) needs { strata.sys.Sys, Kernel, std.sys.Threads } {
+    let b: [u8; 4096] = [0; 4096]
+    let n = strata.sys.get(l.fd, mut b)
+    let at: u64 = 0
+    let slash = l.path.len()
+    while slash > 0 && l.path[slash - 1] != '/' { slash -= 1 }
+    while n > 0 && at + 16 <= n.to_u64() {
+        let mask = std.bytes.load_u32_le(b, at + 4)
+        let len = std.bytes.load_u32_le(b, at + 12).to_u64()
+        let end = std.num.min(at + 16 + len, n.to_u64())
+        if mask & 0x180 != 0 {
+            if strata.sys.parse.same(b[at + 16..std.bytes.find_byte(b, at + 16, end, 0)], l.path[slash..l.path.len()]) { l.look(); l.changed = true }
+        } else if mask & 0x8000 == 0 { l.changed = true }
+        at = end
+    }
+    if now < l.due() { return }
+    l.changed = false
+    l.next = now + PAUSE
+    l.asked = p.ask(l.path, Request { kind: .Show, ext: extension(l.path), flags: GROWN, page: d.stamp, at: d.to.to_i64(), extra: bytes_of(std.text.from_utf8_lossy(l.path[slash..l.path.len()])) })
+}
+
+/// Puts the answer to number `id` into the text, if it is this log's.
+pub fn Log.grow(mut l: Log, id: u64, a: Answer, mut d: strata.preview.doc.Doc) -> Growth {
+    if id != l.asked || id == 0 { return .None }
+    l.asked = 0
+    // Gone for a moment: there will be another one, or not.
+    let .Text(more) = a else { return .None }
+    if !more.added {
+        d = more.clone()
+        return .Fresh
+    }
+    if more.from != d.to || more.text.is_empty() { return .None }
+    .Added(d.follow(more, strata.preview.doc.TEXT_WINDOW))
+}
+
+pub fn Log.end(mut l: Log) needs { strata.sys.Sys } { shut(l.fd); l.fd = -1 }

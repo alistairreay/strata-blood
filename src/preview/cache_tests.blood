@@ -1,0 +1,91 @@
+namespace strata.preview
+
+/// Eight by four, half see-through on the right.
+priv fn small() -> Picture {
+    let p = Picture { w: 8, h: 4, pixels: [] }
+    for _ in 0..4 { for x in 0..8u8 { p.pixels.push_bytes(if x < 4 { [x * 20, 0, 200, 255] } else { [10, 20, 30, 128] }) } }
+    p
+}
+priv fn folder_of_own() -> str needs { strata.sys.Sys } {
+    let f = "/tmp/strata-preview-tests-${std.perf.now_ns()}"
+    strata.sys.make_dirs(f)
+    f
+}
+
+test "a thumbnail is found again until the file changes" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        let own = folder_of_own()
+        let cache = "$own/thumbnails"
+        let photo = "$own/a b.png"
+        let .Some(s) = shelf(cache, [], photo, photo, 1, true) else { assert false; return }
+        // As the specification has it: the MD5 of the URI.
+        assert s.uri == "file://$own/a%20b.png" && s.folder == "$cache/large" && s.name == "${hex(std.crypto.md5(s.uri))}.png"
+        assert find_thumbnail(s, 77, 256) is .None
+        write_thumbnail(s, Keep { picture: small(), mtime: 77 })
+        let .Some(p) = find_thumbnail(s, 77, 256) else { assert false; return }
+        assert p.w == 8 && p.h == 4
+        for i in 0..p.pixels.len() { let d = p.pixels[i].to_i32() - small().pixels[i].to_i32(); assert d >= -1 && d <= 1 }
+        assert find_thumbnail(s, 78, 256) is .None
+        let .Some(half) = find_thumbnail(s, 77, 4) else { assert false; return }
+        assert half.w == 4 && half.h == 2
+        // Another file's, under this one's name: whoever moves files in the cache.
+        let other = Shelf { folder: s.folder.clone(), name: s.name.clone(), uri: "file:///else.png", volume: -1 }
+        assert find_thumbnail(other, 77, 256) is .None
+        // Nobody else reads what this user looks at.
+        let b = std.bytes.Bytes.new()
+        let fd = strata.sys.open_read(strata.sys.AT_FDCWD, "${s.folder}/${s.name}", 0)
+        let .Some(st) = stat_of(fd) else { assert false; return }
+        assert st.mode & 0o777 == 0o600
+        let _ = strata.sys.drain(fd, mut b)
+        shut(fd)
+        // Damaged: as if there were none.
+        for n in [0u64, 20, b.len() / 2, b.len() - 1] {
+            assert strata.sys.replace_file("${s.folder}/${s.name}", b.view_of()[0..n])
+            assert find_thumbnail(s, 77, 256) is .None
+        }
+        let _ = remove("${s.folder}/${s.name}")
+        // In the cache itself, and for a path that isn't whole, there are none.
+        assert shelf(cache, [], "$cache/large/x.png", "$cache/large/x.png", 1, true) is .None
+        assert shelf(cache, [], "a.png", "/a.png", 1, true) is .None && shelf("", [], photo, photo, 1, true) is .None
+        for f in ["$cache/large", cache, own] { let _ = remove(f) }
+    } }
+}
+
+test "thumbnails of files on an encrypted volume stay there" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        let own = folder_of_own()
+        let photo = "$own/secret/x.png"
+        strata.sys.make_dirs("$own/secret")
+        let fd = strata.sys.open_read(strata.sys.AT_FDCWD, own, 0)
+        let .Some(st) = stat_of(fd) else { assert false; return }
+        shut(fd)
+        let roots: Vec<Vec<u8>> = [bytes_of(own).view_of().to_vec()]
+        // Looking for one makes no folder.
+        assert shelf("$own/no", roots, photo, photo, st.dev, false) is .None
+        let .Some(s) = shelf("$own/no", roots, photo, photo, st.dev, true) else { assert false; return }
+        write_thumbnail(s, Keep { picture: small(), mtime: 5 })
+        assert find_thumbnail(s, 5, 256) is .Some(_)
+        shut(s.volume)
+        let there = "$own/.strata-${strata.sys.Sys.geteuid()}"
+        assert strata.sys.exists("$there/thumbnails/large/${s.name}") && !strata.sys.exists("$own/no")
+        // The volume's file system must be the file's.
+        assert shelf("$own/no", roots, photo, photo, st.dev + 1, true) is .None
+        // A folder that others may read, or that somebody put there as a link, isn't used.
+        let p = bytes_of("$there\0")
+        let n = p.len()
+        assert sys_second(.Chmod, (~0u64) - 99, mut p.slice_mut(0, n), 0o755) == 0
+        assert shelf("$own/no", roots, photo, photo, st.dev, true) is .None
+        for f in ["$there/thumbnails/large/${s.name}", "$there/thumbnails/large", "$there/thumbnails", there.clone(), "$own/secret"] { assert remove(f) }
+        assert ended(launch(["/bin/ln", "-s", "/tmp", there.clone()], [], [0, 1, 2])) == 0
+        assert shelf("$own/no", roots, photo, photo, st.dev, true) is .None
+        let _ = remove(there)
+        let _ = remove(own)
+    } }
+}
+
+test "PNG chunks end where the file does"(seed: u64, m: [u8; 32]) {
+    let .Some(f) = thumbnail_file(small(), "file:///x", 9) else { return }
+    let d = spoiled(f.view_of(), m)
+    let _ = png_chunks(d) { _, from, to => assert from <= to && to <= d.len() }
+    let _ = read_thumbnail(d, "file:///x", "9")
+}

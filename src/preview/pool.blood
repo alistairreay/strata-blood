@@ -346,11 +346,12 @@ priv fn Worker.answer(w: Worker, t: Task, mut keep: Option<Keep>) -> Answer need
     // What goes into the shared cache has always the same size.
     if t.shared { q.width = THUMB_EDGE; q.height = THUMB_EDGE }
     let answer = w.make(t.id, q, file)
-    // The same file, unchanged, or it isn't this file's picture.
+    // The same file, unchanged, or it isn't this file's picture. Texts may grow while they are read.
     let now = stat_of(file)
     shut(file)
-    if !(now is .Some(n) && n.same(s)) && !(answer is .Failed(_)) { return .Failed(.Changed) }
+    if !(now is .Some(n) && n.same(s)) && !(answer is .Failed(_)) { return if answer is .Text(_) { answer } else { .Failed(.Changed) } }
     if !t.shared {
+        if q.flags & GROWN != 0 { return answer }
         same.answer = answer.clone()
         std.sync.Shared.with_mutex(w.desk, { mut d => d.remember(move same) })
         return answer
@@ -380,12 +381,13 @@ priv fn Worker.store(w: Worker, path: [u8], k: Keep) needs { strata.sys.Sys, Ker
 priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs { strata.sys.Sys, Kernel } {
     let until = strata.sys.now_ms() + PATIENCE
     let first: Answer = .Failed(.Unsupported)
+    let own: Reason = .Unsupported
     for inner in [true, false] {
         if !inner && q.kind == .Film { break }
         let again = true
         while true {
             let once = !inner && std.sync.Shared.with_mutex(w.place, { mut p => p.once })
-            let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if first is .Failed(.Unsupported) { .Failed(r) } else { first } }
+            let h = match w.helper(once) { .Ok(h) => h, .Err(r) => return if own == .Unsupported { .Failed(r) } else { .Failed(own) } }
             let answer = w.wait_for(h, id, q, file, inner, until)
             if once { h.stop() }
             match answer {
@@ -403,12 +405,14 @@ priv fn Worker.make(w: Worker, id: u64, q: Request, file: i32) -> Answer needs {
             }
         }
         match first {
-            // Libraries and programs may do better with it.
-            .Failed(.Unsupported) | .Failed(.Damaged) | .Failed(.TooLarge) | .Failed(.Crashed) => {},
+            // Libraries and programs may do better with it. If not, what was wrong at first says more.
+            .Failed(.Unsupported) => {},
+            .Failed(r) if inner && (r == .Damaged || r == .TooLarge || r == .Crashed) => own = r,
+            .Failed(_) => return if own == .Unsupported { first } else { .Failed(own) },
             _ => return first,
         }
     }
-    first
+    .Failed(own)
 }
 
 /// One request, to its end. `.None` when the helper died.
@@ -436,12 +440,12 @@ priv fn Worker.wait_for(w: Worker, h: Helper, id: u64, q: Request, file: i32, in
 
 /// The helper that runs, or a new one.
 priv fn Worker.helper(w: Worker, once: bool) -> Result<Helper, Reason> needs { strata.sys.Sys, Kernel } {
-    if once { return match start_helper(w.o, true, []) { .Ok(h) => .Ok(h), .Err(t) => .Err(t.reason) } }
+    if once { return match start_helper(w.o, true) { .Ok(h) => .Ok(h), .Err(t) => .Err(t.reason) } }
     let trouble = ""
     let got = std.sync.Shared.with_mutex(w.place, { mut p =>
         if p.helper is .Some(h) { return .Ok(h) }
         if p.failed is .Some(r) { if strata.sys.now_ms() - p.failed_at < 10000 { return .Err(r) } }
-        match start_helper(w.o, false, []) {
+        match start_helper(w.o, false) {
             .Ok(h) => { p.helper = .Some(h); p.failed = .None; .Ok(h) },
             .Err(t) => { trouble = t.words.clone(); p.failed = .Some(t.reason); p.failed_at = strata.sys.now_ms(); .Err(t.reason) },
         }

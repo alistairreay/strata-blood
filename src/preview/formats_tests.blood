@@ -1,0 +1,192 @@
+namespace strata.preview
+
+/// Four by two: red, green, blue and white over half of them again.
+priv fn flag() -> image.Image {
+    let p: Vec<u8> = []
+    for a in [255u8, 128] { for c in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]] { p.push_bytes(c); p.push(a) } }
+    image.Image { w: 4, h: 2, pixels: p }
+}
+priv fn solid() -> image.Image { let i = flag(); let k: u64 = 3; while k < i.pixels.len() { i.pixels[k] = 255; k += 4 }; i }
+
+test "sizes are read from the head" {
+    let i = solid()
+    assert measured(image.png_encode(i)?) == (4, 2) && measured(image.gif_encode(i)?) == (4, 2) && measured(image.bmp_encode(i)?) == (4, 2)
+    assert measured(image.webp_encode(i)?) == (4, 2) && measured(image.qoi_encode(i)?) == (4, 2) && measured(image.tiff_encode(i)?) == (4, 2)
+    assert measured(image.jpeg_encode(i, 90)?) == (4, 2)
+    let .Some(s) = shot_of(image.tga_encode(i)?, "tga") else { assert false; return }
+    assert s.width == 4 && s.height == 2
+    assert measured([]) == (0, 0) && measured("no picture") == (0, 0)
+}
+
+test "sizes of JPEG XL, small, in a ratio, and turned" {
+    // 512 x 256 of the small kind: height 32 * 8, ratio 2:1.
+    assert measured(jxl_head([(1, 1), (31, 5), (7, 3), (1, 1)])) == (512, 256)
+    // 4000 x 3000, each with its own length, turned by 90 degrees.
+    assert measured(jxl_head([(0, 1), (1, 2), (2999, 13), (0, 3), (1, 2), (3999, 13), (0, 1), (1, 1), (5, 3)])) == (3000, 4000)
+}
+priv fn jxl_head(fields: [(u32, u32)]) -> Vec<u8> {
+    let out: Vec<u8> = [0xff, 0x0a]
+    let bit: u64 = 0
+    for f in fields {
+        for k in 0..f.1 {
+            if bit % 8 == 0 { out.push(0) }
+            out[2 + bit / 8] |= (((f.0 >> k) & 1) << (bit % 8).to_u32()).to_u8()
+            bit += 1
+        }
+    }
+    while out.len() < 16 { out.push(0) }
+    out
+}
+
+/// A 1 x 1 bitmap with 32 bits, then a PNG.
+priv fn icons() -> std.bytes.Bytes fails { image.Error } {
+    let png = image.png_encode(flag())?
+    let d = bytes_of([0u8, 0, 1, 0, 2, 0])
+    d.push_bytes([1u8, 1, 0, 0, 1, 0, 32, 0])
+    d.push_u32_le(48)
+    d.push_u32_le(38)
+    d.push_bytes([4u8, 2, 0, 0, 1, 0, 32, 0])
+    d.push_u32_le(png.len().to_u32())
+    d.push_u32_le(86)
+    let head: [u32; 3] = [40, 1, 2]
+    for v in head { d.push_u32_le(v) }
+    d.push_u32_le(1 | (32 << 16))
+    for _ in 0..6 { d.push_u32_le(0) }
+    d.push_bytes([10u8, 20, 30, 255, 0, 0, 0, 0])
+    d.push_bytes(png)
+    d
+}
+
+test "an icon gives its largest picture" {
+    let d = icons()?
+    let one = d.view_of()[0..86].to_vec()
+    assert is_icon(d.view_of()) && measured(d.view_of()) == (4, 2)
+    let i = icon(d.view_of())?
+    assert i.w == 4 && i.h == 2 && i.pixels == flag().pixels
+    // Alone, the bitmap: blue first in the file.
+    one[4] = 1
+    one[18] = 38
+    let i = icon(one)?
+    assert i.w == 1 && i.h == 1 && i.pixels == [30u8, 20, 10, 255]
+}
+
+/// A Photoshop file with three or four channels of `flag`.
+priv fn painted(large: bool, packed: bool, alpha: bool) -> std.bytes.Bytes {
+    let d = bytes_of("8BPS")
+    let channels: u64 = if alpha { 4 } else { 3 }
+    d.push_u16_be(if large { 2 } else { 1 })
+    d.push_bytes([0u8, 0, 0, 0, 0, 0])
+    d.push_u16_be(channels.to_u16())
+    d.push_u32_be(2)
+    d.push_u32_be(4)
+    d.push_u16_be(8)
+    d.push_u16_be(3)
+    d.push_u32_be(0)
+    d.push_u32_be(0)
+    // The layers: a negative number of them says that the picture has alpha.
+    if alpha {
+        if large { d.push_u64_be(10); d.push_u64_be(2) } else { d.push_u32_be(6); d.push_u32_be(2) }
+        d.push_bytes([0xffu8, 0xff])
+    } else if large { d.push_u64_be(0) } else { d.push_u32_be(0) }
+    d.push_u16_be(if packed { 1 } else { 0 })
+    if packed { for _ in 0..channels * 2 { if large { d.push_u32_be(5) } else { d.push_u16_be(5) } } }
+    let p = flag().pixels
+    for c in 0..channels {
+        for y in 0..2u64 {
+            if packed { d.push_byte(3) }
+            for x in 0..4u64 { d.push_byte(p[(y * 4 + x) * 4 + c]) }
+        }
+    }
+    d
+}
+
+test "Photoshop files, plain and packed, small and large, with and without alpha" {
+    for large in [false, true] { for packed in [false, true] {
+        let d = painted(large, packed, false)
+        assert is_psd(d.view_of()) && measured(d.view_of()) == (4, 2)
+        assert photoshop(d.view_of())?.pixels == solid().pixels
+        let i = photoshop(painted(large, packed, true).view_of())?
+        for k in 0..8u64 { assert i.pixels[k * 4 + 3] == flag().pixels[k * 4 + 3] }
+    } }
+    let whole = painted(false, true, true)
+    for n in 0..whole.len() { let _ = try photoshop(whole.view_of()[0..n]) }
+}
+
+test "eight ways to hold a camera" {
+    // What is seen upright, stored in each way, as the numbers of its pixels: 1 2 3 over 4 5 6.
+    let stored: [([u8; 6], u32, u32); 8] = [([1, 2, 3, 4, 5, 6], 3, 2), ([3, 2, 1, 6, 5, 4], 3, 2), ([6, 5, 4, 3, 2, 1], 3, 2), ([4, 5, 6, 1, 2, 3], 3, 2),
+        ([1, 4, 2, 5, 3, 6], 2, 3), ([3, 6, 2, 5, 1, 4], 2, 3), ([6, 3, 5, 2, 4, 1], 2, 3), ([4, 1, 5, 2, 6, 3], 2, 3)]
+    for turn in 1..=8u16 {
+        let s = stored[turn.to_u64() - 1]
+        let p: Vec<u8> = []
+        for v in s.0 { p.push_bytes([v, 0, 0, 255]) }
+        let out = finished(image.Image { w: s.1, h: s.2, pixels: p }, turn, (s.1, s.2))
+        assert out.w == 3 && out.h == 2
+        for k in 0..6u64 { assert out.pixels[k * 4 + 2].to_u64() == k + 1 }
+    }
+}
+
+test "colours are multiplied by alpha, and divided again for files" {
+    let p = finished(flag(), 1, (4, 2))
+    // Blue first; half of white is grey.
+    assert p.pixels[0..4] == [0u8, 0, 255, 255] && p.pixels[28..32] == [128u8, 128, 128, 128]
+    assert p.straight().pixels == flag().pixels
+}
+
+test "fitting keeps the shape and never makes larger" {
+    assert fit(6000, 4000, 800, 800) == (800, 533) && fit(100, 50, 800, 800) == (100, 50) && fit(10000, 3, 256, 256) == (256, 1) && fit(400, 800, 800, 400) == (200, 400)
+}
+
+test "drawings are told from pages that have some" {
+    for s in ["<svg/>", "<svg xmlns='x'>", "\u{feff}<?xml version='1.0'?>\n<!-- <html> -->\n<!DOCTYPE svg [<!ENTITY a \"<b>\">]>\n<svg\n>", "<ns:svg xmlns:ns='x'/>"] { assert is_drawing(bytes_of(s).view_of()) }
+    for s in ["", "<", "<html><svg/></html>", "<!DOCTYPE html><svg>", "text <svg>", "<svgx/>", "<?xml", "<!-- ", "<!DOCTYPE svg ["] { assert !is_drawing(bytes_of(s).view_of()) }
+}
+
+test "which files have thumbnails and which are pictures" {
+    assert has_thumbnail("a.JPG") && has_thumbnail("b.svgz") && has_thumbnail("c.heic") && !has_thumbnail("a.txt") && !has_thumbnail("jpg") && !has_thumbnail("x.xpm")
+    assert picture_name("x.xpm") && !picture_name("a.pdf")
+    for d in [image.png_encode(flag())?, image.gif_encode(solid())?, image.bmp_encode(solid())?, image.webp_encode(flag())?, image.jpeg_encode(solid(), 90)?, image.tiff_encode(flag())?] { assert picture_bytes(d) }
+    assert !picture_bytes("BMW is a car, and this is a text about it") && !picture_bytes("%PDF-1.7") && !picture_bytes("RIFF....WAVEfmt ")
+}
+
+test "whatever the bytes, the readers of formats end"(seed: u64, m: [u8; 32]) {
+    let files: Vec<Vec<u8>> = [painted(false, true, true).view_of().to_vec(), painted(true, true, false).view_of().to_vec(), painted(false, false, true).view_of().to_vec(),
+        image.png_encode(flag())?, image.gif_encode(solid())?, image.webp_encode(flag())?, jxl_head([(1, 1), (31, 5), (7, 3), (1, 1)]), quarter().view_of().to_vec(), icons()?.view_of().to_vec(),
+        bytes_of("P7\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n123456").view_of().to_vec(), bytes_of("<?xml?><!-- x --><!DOCTYPE svg [ ]><svg width='10' viewBox='0 0 10 10'/>").view_of().to_vec()]
+    let d = spoiled(files[seed % files.len()], m)
+    let _ = measured(d)
+    let _ = moves(d)
+    let _ = picture_bytes(d)
+    let _ = drawing_size(d)
+    if is_drawing(d) { let _ = easy(d) }
+    if is_psd(d) { let _ = try photoshop(d) }
+    if is_icon(d) { let _ = try icon(d) }
+    let _ = pam(d)
+}
+
+/// The boxes of an AVIF of 640 x 480, turned by a quarter.
+priv fn quarter() -> std.bytes.Bytes {
+    let d = std.bytes.Bytes.new()
+    d.push_u32_be(20)
+    d.push_bytes("ftypavif\0\0\0\0mif1")
+    d.push_u32_be(12 + 14 + 8 + 37 + 21)
+    d.push_bytes("meta\0\0\0\0")
+    d.push_u32_be(14)
+    d.push_bytes("pitm\0\0\0\0\0\u{1}")
+    d.push_u32_be(8 + 37 + 21)
+    d.push_bytes("iprp")
+    d.push_u32_be(8 + 20 + 9)
+    d.push_bytes("ipco")
+    d.push_u32_be(20)
+    d.push_bytes("ispe\0\0\0\0")
+    d.push_u32_be(640)
+    d.push_u32_be(480)
+    d.push_u32_be(9)
+    d.push_bytes("irot\u{1}")
+    // Picture 1 has properties 1 and 2.
+    d.push_u32_be(21)
+    d.push_bytes("ipma\0\0\0\0\0\0\0\u{1}\0\u{1}\u{2}\u{1}\u{2}")
+    d
+}
+
+test "the size of an AVIF" { assert measured(quarter().view_of()) == (480, 640) }

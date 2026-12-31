@@ -1,0 +1,123 @@
+namespace strata.preview
+
+/// Runs `inside` in a process of its own. How it ended: its answer (below 250), or 255 when it was killed.
+priv fn aside(inside: () -> bool) -> i32 needs { strata.sys.Sys, Kernel } {
+    let pid = sys(.Clone, 17)
+    if pid == 0 { while true { let _ = sys(.Exit, if inside() { 1 } else { 0 }) } }
+    assert pid > 0
+    ended(pid.to_i32())
+}
+
+priv fn opens(path: str, flags: i32) -> bool needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, flags)
+    if fd >= 0 { shut(fd) }
+    fd >= 0
+}
+priv fn spot(name: str) -> str { "/tmp/strata-preview-$name-${std.perf.now_ns()}" }
+
+test "the inner cage lets a decoder compute and nothing else" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        if landlock_version() < 3 { return }
+        assert opens("/dev/null", 0) && opens("/proc/self/stat", 0)
+        let memory = shared_memory(4096)
+        assert aside({ =>
+            if !inner_cage(false) { return false }
+            // Memory of all sizes, and the descriptors that are there.
+            let big: Vec<u8> = Vec.filled(50_000_000, 7)
+            let page: [u8; 64] = [3; 64]
+            big[49_999_999] == 7 && write_at(memory, page, 100)
+        }) == 1
+        let .Some(d) = read_from(memory, 0, 200) else { assert false; return }
+        assert d[99] == 0 && d[100] == 3 && d[163] == 3 && d[164] == 0
+        let attempts: [str; 13] = ["read", "list", "create", "socket", "connect", "kill", "program", "ptrace", "mode", "namespace", "mount", "child", "ioctl"]
+        for what in attempts {
+            assert aside({ => !inner_cage(false) || forbidden(what) }) == 0
+        }
+        shut(memory)
+    } }
+}
+
+/// True when the attempt succeeds.
+priv fn forbidden(what: str) -> bool needs { strata.sys.Sys, Kernel } {
+    let nothing: [u8; 16] = [0; 16]
+    match what {
+        "read" => opens("/dev/null", 0) || opens("/proc/self/stat", 0),
+        "list" => opens("/", strata.sys.o_directory()),
+        "create" => (strata.sys.Sys.openat(strata.sys.AT_FDCWD, "/tmp/strata-preview-x\0", 0o102, 0o600) catch { std.os.Errno { .. } => -1i32 }) >= 0,
+        "socket" => (strata.sys.Sys.socket(1, 1, 0) catch { std.os.Errno { .. } => -1i32 }) >= 0,
+        "connect" => (strata.sys.Sys.socket(2, 1, 0) catch { std.os.Errno { .. } => -1i32 }) >= 0,
+        "kill" => (strata.sys.Sys.kill(1, 0) catch { std.os.Errno { .. } => -1i32 }) == 0,
+        "program" => launch(["/bin/true"], [], [0, 1, 2]) >= 0,
+        "ptrace" => sys(.Prctl, 4, 1) >= 0,
+        "mode" => sys_second(.Chmod, (~0u64) - 99, mut nothing, 0o777) >= 0,
+        "namespace" => sys(.Unshare, 0x1000_0000) >= 0,
+        "mount" => mount("none", "/tmp", "tmpfs", 0) == 0,
+        "child" => sys(.Clone, 17) > 0,
+        "ioctl" => sys(.Dup3, 0, 77, 0) >= 0,
+        _ => true,
+    }
+}
+
+test "the outer cage reads and writes only where it may" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        if landlock_version() < 3 { return }
+        let own = spot("mine")
+        let home = "/var/tmp/strata-preview-${std.perf.now_ns()}"
+        assert strata.sys.replace_file(home, "kept")
+        let written = strata.sys.open_read(strata.sys.AT_FDCWD, home, strata.sys.O_WRONLY)
+        assert aside({ =>
+            if !guard_files() || !outer_cage(false, 0, 0, false) { return false }
+            // It works in its /tmp, and may read the system.
+            strata.sys.replace_file(own, "x") && opens(own, 0) && opens("/usr/bin", strata.sys.o_directory())
+                && launch(["/bin/true"], [], [0, 1, 2]) > 0
+        }) == 1
+        assert aside({ =>
+            if !guard_files() || !outer_cage(false, 0, 0, false) { return true }
+            let nothing: [u8; 1] = [0]
+            // Another file, through its name, a descriptor and /proc; new namespaces; other processes.
+            opens(home, strata.sys.O_WRONLY) || strata.sys.replace_file("$home.new", "x") || opens("/proc/self/fd/$written", strata.sys.O_WRONLY)
+                || sys_second(.Chmod, written.to_u64(), mut nothing, 0o777) >= 0 || sys(.Unshare, 0x1000_0000) >= 0 || sys(.Clone, 0x1000_0011) >= 0
+                || mount("none", "/tmp", "tmpfs", 0) == 0
+        }) == 0
+        shut(written)
+        let b = std.bytes.Bytes.new()
+        assert strata.sys.read_path(home, mut b) && strata.sys.parse.same(b.view_of(), "kept")
+        for p in [own, home] { let _ = remove(p) }
+    } }
+}
+
+test "a decoder that takes too much memory or time ends" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        assert aside({ =>
+            if !limits(false) { return false }
+            // More than there may be: mapping it fails.
+            strata.sys.map_pages(MEMORY_MOST) == 0
+        }) == 1
+        let pid = sys(.Clone, 17)
+        if pid == 0 {
+            let _ = limit(0, 1)
+            let n: u64 = 0
+            while true { n = (n * 7 + 1) % 1_000_003; if n == 1_000_003 { break } }
+        }
+        assert outcome(pid.to_i32()) == LATE
+        let pid = sys(.Clone, 17)
+        if pid == 0 { while true { let _ = sys(.Exit, 1) } }
+        assert outcome(pid.to_i32()) == DIED
+    } }
+}
+
+test "what may be started as the sandbox" {
+    provide { std.Unsafe } { provide { strata.sys.Sys, Kernel } {
+        assert !trusted_program("true", []).is_empty()
+        // A program in a folder that a user can write to.
+        let folder = spot("bin")
+        strata.sys.make_dirs(folder)
+        assert strata.sys.replace_file("$folder/strata-no-such-program", "#!/bin/sh\n")
+        assert trusted_program("strata-no-such-program", [folder.clone()]).is_empty()
+        let _ = remove("$folder/strata-no-such-program")
+        let _ = remove(folder)
+        let line = cage_line(Options { path: "/opt/bin" }, "/usr/bin/bwrap")
+        for must in ["--unshare-all", "--die-with-parent", "--new-session", "--clearenv"] { assert line.any({ a => a == must }) }
+        assert !line.any({ a => a == "--share-net" || a == "--bind" || a == "--dev-bind" })
+    } }
+}

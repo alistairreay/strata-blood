@@ -1,0 +1,146 @@
+namespace strata.preview
+
+/// Builds TIFF structures: entries first, their longer values after them.
+struct Maker { big: bool, d: std.bytes.Bytes }
+
+priv fn Maker.new(big: bool) -> Maker {
+    let m = Maker { big, d: bytes_of(if big { "MM" } else { "II" }) }
+    m.n16(42)
+    m.n32(8)
+    m
+}
+priv fn Maker.n16(mut m: Maker, v: u32) { if m.big { m.d.push_u16_be(v.to_u16()) } else { m.d.push_u16_le(v.to_u16()) } }
+priv fn Maker.n32(mut m: Maker, v: u32) { if m.big { m.d.push_u32_be(v) } else { m.d.push_u32_le(v) } }
+
+enum Held { Short(u32), Long(u32), Text(str), Ratio(Vec<(u32, u32)>) }
+
+/// A folder at the end of what there is. `next` is where another one follows, or 0.
+priv fn Maker.folder(mut m: Maker, entries: Vec<(u32, Held)>, next: u32) {
+    let after = m.d.len() + 2 + entries.len() * 12 + 4
+    m.n16(entries.len().to_u32())
+    let more = Maker { big: m.big, d: std.bytes.Bytes.new() }
+    for e in entries {
+        m.n16(e.0)
+        let at = (after + more.d.len()).to_u32()
+        match e.1 {
+            .Short(v) => { m.n16(3); m.n32(1); m.n16(v); m.n16(0) },
+            .Long(v) => { m.n16(4); m.n32(1); m.n32(v) },
+            .Text(t) => {
+                m.n16(2)
+                m.n32((t.len() + 1).to_u32())
+                let own = bytes_of(t)
+                while own.len() < 4 { own.push_byte(0) }
+                if t.len() < 4 { m.d.push_bytes(own.view_of()) } else { m.n32(at); more.d.push_bytes(own.view_of()); more.d.push_byte(0) }
+            },
+            .Ratio(r) => {
+                m.n16(5)
+                m.n32(r.len().to_u32())
+                m.n32(at)
+                for v in r { more.n32(v.0); more.n32(v.1) }
+            },
+        }
+    }
+    m.n32(next)
+    m.d.push_bytes(more.d.view_of())
+}
+
+/// What a camera writes. The second folder lies at 200, the third at 400.
+priv fn taken(big: bool) -> std.bytes.Bytes {
+    let m = Maker.new(big)
+    m.folder([(0x100, Held.Long(6000)), (0x101, Held.Long(4000)), (0x10f, Held.Text("NIKON CORPORATION")), (0x110, Held.Text("NIKON D850\u{202e}")),
+        (0x112, Held.Short(6)), (0x8769, Held.Long(200)), (0x8825, Held.Long(400))], 0)
+    assert m.d.len() <= 200
+    m.d.resize(200, 0)
+    m.folder([(0x829a, Held.Ratio([(1, 200)])), (0x8827, Held.Short(640)), (0x920a, Held.Ratio([(355, 10)])), (0xa434, Held.Text("AF-S 35mm f/1.8G"))], 0)
+    assert m.d.len() <= 400
+    m.d.resize(400, 0)
+    m.folder([(1, Held.Text("S")), (2, Held.Ratio([(33, 1), (51, 1), (3600, 100)])), (3, Held.Text("E")), (4, Held.Ratio([(151, 1), (12, 1), (0, 1)]))], 0)
+    m.d
+}
+
+test "camera, lens, exposure and place, in both byte orders" {
+    for big in [false, true] {
+        let x = Exif {}
+        x.read(taken(big).view_of(), 0)
+        assert x.turn == 6 && x.width == 6000 && x.height == 4000
+        let s = x.shot
+        assert s.camera() == "NIKON D850" && s.lens == "AF-S 35mm f/1.8G" && s.focal == 35.5 && s.iso == 640.0 && s.shutter == 1.0 / 200.0
+        let .Some(p) = s.place else { assert false; return }
+        assert (p.0 + 33.86).abs() < 1e-9 && (p.1 - 151.2).abs() < 1e-9
+        // The same after the way out of the sandbox.
+        let .Some(t) = unpack_shot(s.pack().view_of()) else { assert false; return }
+        assert t.camera() == s.camera() && t.lens == s.lens && t.shutter == s.shutter && t.place == s.place
+    }
+}
+
+test "the lines for Properties" {
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+    let x = Exif {}
+    x.read(taken(true).view_of(), 0)
+    x.shot.width = 4000
+    x.shot.height = 6000
+    let lines = ""
+    for r in x.shot.rows() { lines.push("${r.0}: ${r.1}\n") }
+    assert lines == "DIMENSIONS: 4000 × 6000 pixels\nCAMERA: NIKON D850\nLENS: AF-S 35mm f/1.8G\nFOCAL LENGTH: 35.5 mm\nSHUTTER SPEED: 1/200 s\nISO: 640\nGPS COORDINATES: -33.860000, 151.200000\n"
+    let slow = Shot { shutter: 2.5, make: "Canon", model: "EOS R5" }
+    let r = slow.rows()
+    assert r.len() == 2 && r[0].1 == "Canon EOS R5" && r[1].1 == "2.5 s"
+    assert (Shot { shutter: 0.3 }).rows()[0].1 == "0.3 s"
+    assert (Shot {}).rows().is_empty()
+    } }
+}
+
+test "nonsense from the helper isn't shown" {
+    let s = Shot { width: 10, height: 10, focal: -1.0, shutter: 1e9, iso: 1.0 / 0.0, place: .Some((91.0, 0.0)), make: "a\nb\u{7}" }
+    let .Some(t) = unpack_shot(s.pack().view_of()) else { assert false; return }
+    assert t.focal == 0.0 && t.shutter == 0.0 && t.iso == 0.0 && t.place is .None && t.make == "ab"
+    assert unpack_shot((Shot { width: 2_000_000 }).pack().view_of()) is .None
+    let whole = s.pack()
+    for n in 0..whole.len() { assert unpack_shot(whole.view_of()[0..n]) is .None }
+}
+
+test "a JPEG's size and its EXIF" {
+    let own = bytes_of([0xffu8, 0xd8, 0xff, 0xe1])
+    let x = taken(false)
+    own.push_u16_be((x.len() + 8).to_u16())
+    own.push_bytes("Exif\0\0")
+    own.push_bytes(x.view_of())
+    own.push_bytes([0xffu8, 0xc0, 0, 11, 8, 0x0f, 0xa0, 0x17, 0x70, 1, 1, 0x11, 0, 0xff, 0xda, 0, 2])
+    let d = own.view_of()
+    assert is_jpeg(d) && jpeg_size(d) == (6000, 4000) && measured(d) == (4000, 6000)
+    let .Some(s) = shot_of(d, "jpg") else { assert false; return }
+    assert s.width == 4000 && s.height == 6000 && s.iso == 640.0
+}
+
+test "folders that point at each other, and structures cut off anywhere, end" {
+    let m = Maker.new(false)
+    m.folder([(0x8769, Held.Long(8)), (0x8825, Held.Long(8))], 8)
+    let x = Exif {}
+    x.read(m.d.view_of(), 0)
+    let whole = taken(true)
+    for n in 0..whole.len() { let y = Exif {}; y.read(whole.view_of()[0..n], 0) }
+}
+
+/// `whole` with some bytes changed, and perhaps cut off: `m` says which and how.
+priv fn spoiled(whole: [u8], m: [u8; 32]) -> Vec<u8> {
+    let d = whole.to_vec()
+    for i in 0..10u64 {
+        let at = (m[i * 3].to_u64() << 8 | m[i * 3 + 1].to_u64()) % d.len()
+        d[at] = m[i * 3 + 2]
+    }
+    let n = m[30].to_u64() << 8 | m[31].to_u64()
+    if m[30] & 1 == 1 { d.truncate(n % d.len()) }
+    d
+}
+
+test "whatever the bytes, reading EXIF ends"(seed: u64, m: [u8; 32]) {
+    let d = spoiled(taken(seed % 2 == 0).view_of(), m)
+    let x = Exif {}
+    x.read(d, 0)
+    let own = bytes_of([0xffu8, 0xd8, 0xff, 0xe1, 0, 200])
+    own.push_bytes("Exif\0\0")
+    own.push_bytes(d)
+    let _ = Exif.of_jpeg(own.view_of())
+    let _ = jpeg_size(own.view_of())
+    let _ = unpack_shot(d)
+}
