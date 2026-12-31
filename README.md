@@ -127,7 +127,7 @@ what each cost, and what drew them.
 Left for a later build:
 
 - plugins in Luau
-- previews of PDF, office documents, sheets, 3D models, audio, video and camera
+- previews of office documents, sheets, 3D models, audio, video and camera
   RAW; Markdown and HTML are shown as text
 - being the file chooser of other programs
 - installing new versions from within the program, which only tells of them

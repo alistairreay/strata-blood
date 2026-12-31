@@ -151,7 +151,10 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 - [~] Photos on cameras (`gphoto2`), and on phones without `gvfsd-fuse`, have icons in the lists; the original asks GVfs for the device's own small pictures
 - [-] Previews in a Flatpak through its portal: there is no Flatpak of this program
 - [>] Audio, video, camera RAW, album art, storyboards and waveforms
-- [>] PDF, office documents, sheets, 3D models, routes; Markdown and HTML as a page (they are shown as text)
+- [x] PDF: all pages one below the other, the bar with the page's number, going to a page, zoom with the keys, Ctrl and the wheel, two fingers and a double tap (sharp after a moment, the old picture until then), selecting over pages, copying, searching the whole document with counts and marks. Drawn by poppler-glib in the helper when it is installed, else the preview names the package. Tried with 500 pages, pictures of 6000 by 6000, locked, cut and lying files, and on 32-bit ARM under qemu (without a window). Never compared with the original beside it, which shows no previews in the container
+- [~] PDF: a damaged one says that the preview couldn't be completed, not what is wrong with it, and has "Open", which the original leaves out there. More than the original: files on servers up to 64 MiB, zoom with two fingers and with plus and minus. As in the original there are no links, no turning and no table of contents
+- [x] Pictures of PDF files in the lists; Diagnostics tries one
+- [>] Office documents, sheets, 3D models, routes; Markdown and HTML as a page (they are shown as text)
 - [>] Pictures of videos, documents, folders and AppImages in the lists; pictures of camera files from GVfs
 
 ## Plugins
@@ -297,7 +300,7 @@ Looked at beside the program 1.5.1 (`tools/pair`) unless a line says otherwise. 
 - [x] Errors with what can be done about them; several failures in one; a dialog over another
 - [x] Properties: of files, folders, several items and the trash, on this machine and on WebDAV, FTP and SSH servers; sizes counted meanwhile; permissions, which are saved at once; the owner and group; what opens it; size and camera of pictures
 - [~] After a permission is saved the keyboard stays on it; in 1.5.1 it sometimes goes to the cross. "Pin" isn't offered for Network, which is in the sidebar already
-- [ ] Details of documents, PDF, sound and films in Properties
+- [ ] Details of documents, sound and films in Properties. For PDF files the original has none either
 - [~] Customizing: colours, icons, emoji, back to the default. The colours were compared, the picker for a colour of one's own and that for emoji weren't
 - [x] Compressing: name, format, password, a taken name; the password of an archive that is locked, right and wrong
 - [x] "Connect to server", from the menu of Network: the address, the warning about connections that aren't encrypted, name and password, a wrong one, the key of an SSH server. With real servers on this machine
