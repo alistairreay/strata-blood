@@ -125,8 +125,8 @@ Tested as root and as an ordinary user, with system calls that are made to fail 
 
 ## The file chooser of other programs (src/desktop/portal)
 
-Tried with xdg-desktop-portal 1.18.4 in a D-Bus session of its own under sway without a screen (`tools/portal`), asked by gdbus-like
-calls, a GTK 3 program and Chromium with its sandbox; and under Xvfb with Openbox. Never tried: a real Hyprland, KDE or GNOME, Firefox,
+Tried with xdg-desktop-portal 1.18.4 in a D-Bus session of its own under sway without a screen (`tools/portal`), asked by plain D-Bus
+calls, a GTK 3 program and Chromium with its sandbox; under Xvfb with Openbox; and the 32-bit program under qemu. Never tried: GTK 4, a real Hyprland, KDE or GNOME, Firefox,
 Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
 
 - [x] OpenFile, SaveFile and SaveFiles with every option of the specification, `Close`, several requests at once, names that aren't UTF-8; Chromium opened one file and several and saved a page. What programs send is limited in size, number and length, as in the original; a whole request may be 8 MiB
