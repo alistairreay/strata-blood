@@ -99,7 +99,7 @@ under emulation; nobody has run it on a device yet.
 
 Previews and small pictures of files are made in a sandbox, on every
 architecture: that needs a kernel with user namespaces, seccomp and Landlock
-(`CONFIG_SECURITY_LANDLOCK`, Linux 5.13). Without them the preview says so, and
+(`CONFIG_SECURITY_LANDLOCK`, Linux 6.2). Without them the preview says so, and
 everything else works.
 
 ## Drawing
