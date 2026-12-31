@@ -1,0 +1,245 @@
+/// Throwing away, deleting for good, emptying the trash, restoring from it, and undoing. What is lost
+/// for good is asked about first.
+namespace strata.view.act
+
+/// Items of a server or a share, which may keep what is deleted.
+priv fn all_away(app: strata.view.App, items: [strata.fs.Location]) -> bool {
+    if items.is_empty() { return false }
+    for i in items {
+        let away = if i.path() is .Some(p) { match app.files.mounts.of(p) { .Some(m) => m.is_share(), .None => false } } else { !i.is_administrator() && !i.is_trash() }
+        if !away { return false }
+    }
+    true
+}
+
+/// What is known of the folders that items are in: whether there is a trash, and whether they can be
+/// deleted.
+priv fn allows(app: strata.view.App, tab: u64, at: strata.fs.Location) -> (Option<bool>, Option<bool>) {
+    let .Some(t) = tab_at(app, tab) else { return (.None, .None) }
+    let .Some(up) = at.parent() else { return (.None, .None) }
+    let .Some(d) = app.win.tabs[t].b.depth_of(up) else { return (.None, .None) }
+    let c = app.win.tabs[t].b.columns[d]
+    if c.state is .Listed { (.Some(c.loaded.can_trash), .Some(c.loaded.can_delete)) } else { (.None, .None) }
+}
+/// None of them can be thrown away, only deleted.
+priv fn has_no_trash(app: strata.view.App, tab: u64, items: [Item]) -> bool {
+    items.all(|i| lacks_trash(i.at, allows(app, tab, i.at)))
+}
+fn lacks_trash(at: strata.fs.Location, known: (Option<bool>, Option<bool>)) -> bool {
+    if at.is_administrator() { return true }
+    // A server has to say that it has a trash.
+    if on_server(at) { known.0 != .Some(true) && known.1 != .Some(false) } else { known.0 == .Some(false) && known.1 == .Some(true) }
+}
+
+priv fn asked_items(items: [Item]) -> Vec<strata.view.ask.Item> {
+    let out: Vec<strata.view.ask.Item> = []
+    for i in items { out.push(strata.view.ask.Item { at: i.at.clone(), name: i.name.clone(), kind: i.entry.kind, size: if i.entry.is_file() && i.entry.has_size() is .Yes { .Some(i.entry.size) } else { .None } }) }
+    out
+}
+
+/// Throws items away, or deletes them for good, which is asked about first. `sure`: ask even before
+/// throwing away.
+fn remove(mut app: strata.view.App, s: Scene, for_good: bool, sure: bool, now: i64) needs { strata.sys.Sys } {
+    if s.away || s.items.is_empty() || !s.items.all(|i| can_remove(i.at)) { return }
+    if refuse_read_only(mut app, s) { return }
+    let way: strata.view.ask.Way = if for_good || s.at.is_trash() {
+        for i in s.items { if !i.at.is_trash() && allows(app, s.tab, i.at).1 == .Some(false) { return } }
+        .ForGood
+    } else if has_no_trash(app, s.tab, s.items) { .NoTrash } else { .Trash }
+    if way == .Trash && !sure { begin_removing(mut app, s.tab, s.items, false, now); return }
+    ask_removing(mut app, s.tab, s.items.clone(), way)
+}
+fn ask_removing(mut app: strata.view.App, tab: u64, move items: Vec<Item>, way: strata.view.ask.Way) {
+    let n = app.ask.ask(tab, .Delete(strata.view.ask.Delete { items: asked_items(items), way, remote: all_away(app, places_of(items)) }))
+    app.act.asked.push((n, .Remove { tab, items, for_good: way != .Trash }))
+}
+
+fn say_busy(mut app: strata.view.App, tab: u64) needs { strata.sys.Sys } {
+    trouble(mut app, tab, strata.words.t("Another operation is active"), strata.words.t("Wait for the running operation to finish, then try again."))
+}
+
+/// It was decided.
+fn begin_removing(mut app: strata.view.App, tab: u64, items: [Item], for_good: bool, now: i64) needs { strata.sys.Sys } {
+    let .Some(t) = tab_at(app, tab) else { return }
+    if app.act.desk.in_front(tab) { say_busy(mut app, tab); return }
+    let paths: Vec<Vec<u8>> = []
+    for i in items {
+        let .Some(p) = i.path() else {
+            // Operations work on paths; what a server's address stands for has none yet.
+            trouble(mut app, tab, strata.words.t("Unable to complete operation"), strata.words.t2("%{name}: %{error}", "name", i.name, "error", strata.words.error_detail(EOPNOTSUPP)))
+            return
+        }
+        paths.push(p)
+    }
+    // Nobody stays in a folder that goes away.
+    let here: Option<strata.fs.Location> = match app.win.tabs[t].b.here() { .Some(l) => .Some(l.to_owned()), .None => .None }
+    if here is .Some(h) && items.any(|i| i.at == h) { let _ = app.win.tabs[t].b.focus_parent() }
+    let places = places_of(items)
+    let place = if !for_good { "→ ${strata.words.t("Trash")}" } else if all_away(app, places) { strata.words.t("Deletion without Trash") } else { strata.words.t("Permanent deletion") }
+    queue(mut app, Order { tab, kind: if for_good { .Delete } else { .Trash }, work: if for_good { .Erase(paths) } else { .Throw(paths) }, items: places, place }, now)
+}
+
+/// Files were dropped on the trash.
+priv fn throw_dropped(mut app: strata.view.App, items: [strata.fs.Location], now: i64) needs { strata.sys.Sys } {
+    let tab = app.win.tabs[app.win.at].number
+    let all: Vec<Item> = []
+    for at in items { all.push(item_at(app, at)) }
+    if all.is_empty() { return }
+    let up = all[0].at.parent() ?? all[0].at.clone()
+    // What is in the trash stays there.
+    if all.any(|i| i.at.is_trash()) { return }
+    remove(mut app, Scene { tab, depth: 0, at: up, items: all }, false, false, now)
+}
+/// An item by its place: as an open folder lists it, or as far as its name tells.
+fn item_at(app: strata.view.App, at: strata.fs.Location) -> Item needs { strata.sys.Sys } {
+    if at.parent() is .Some(up) {
+        for t in app.win.tabs { if t.b.depth_of(up) is .Some(d) && t.b.columns[d].find(at) is .Some(row) { return items_of(t.b.columns[d], [row])[0].clone() } }
+    }
+    Item { at: at.clone(), name: at.display_name(), entry: strata.fs.Entry { at: 0, len: 0, kind: .File } }
+}
+
+/// What failed, and what can be done about it.
+fn say_failed(mut app: strata.view.App, o: Order, r: strata.ops.Report) needs { strata.sys.Sys } {
+    let text = with_report(r.why, r)
+    match o.kind {
+        .Copy | .Move | .Link => { trouble(mut app, o.tab, strata.words.t("Unable to complete operation"), text); return },
+        .Undo | .Redo => if o.work is .Back { undo, .. } && !undo.moved.is_empty() { trouble(mut app, o.tab, strata.words.t("Unable to complete operation"), text); return },
+        _ => {},
+    }
+    let again: Vec<Item> = []
+    for p in r.retry { again.push(item_at(app, local(p))) }
+    let offers: Vec<str> = []
+    let show: Option<strata.fs.Location> = .None
+    if !r.blockers.is_empty() {
+        let b = r.blockers[0]
+        let at = local(strata.ops.join_path(b.root, b.child))
+        let name = strata.ops.seen(strata.fs.base_name(at.text))
+        offers.push(if r.blockers.len() > 1 { strata.words.t1("Show “%{name}” in Folder", "name", shortened(name, BLOCKER)) } else { strata.words.t("Show in Folder") })
+        show = .Some(at)
+    }
+    // When all that failed only lacks a trash, there is one question left.
+    if !again.is_empty() && again.len() == r.failed.len() && offers.is_empty() && !app.act.desk.in_front(o.tab) { ask_removing(mut app, o.tab, again, .NoTrash); return }
+    let t = strata.view.ask.Trouble { title: strata.words.t("Completed with errors"), summary: strata.words.t("Some items could not be processed"), text }
+    if again.is_empty() && offers.is_empty() { app.ask.tell(o.tab, t); return }
+    t.offers = offers
+    if !again.is_empty() { t.main = strata.words.t(if all_away(app, places_of(again)) { "Delete without Trash" } else { "Delete Permanently" }); t.danger = true }
+    let n = app.ask.ask(o.tab, .Trouble(t))
+    app.act.asked.push((n, .Failed { tab: o.tab, again, show }))
+}
+priv const BLOCKER: u64 = 36
+/// The beginning and the end of a long name.
+priv fn shortened(name: str, most: u64) -> str {
+    let n = std.text.char_count(name)
+    if n <= most { return name.clone() }
+    let (first, last) = ((most - 1) / 2 + (most - 1) % 2, (most - 1) / 2)
+    let out = ""
+    let i: u64 = 0
+    for c in name.chars() { if i == first { out.push("…") }; if i < first || i >= n - last { out.push_char(c) }; i += 1 }
+    out
+}
+
+/// What was chosen for a failure.
+fn after_failure(mut app: strata.view.App, tab: u64, move again: Vec<Item>, show: Option<strata.fs.Location>, a: strata.view.ask.Answer) needs { strata.sys.Sys } {
+    match a {
+        .Yes => if app.act.desk.in_front(tab) { trouble(mut app, tab, strata.words.t("Another operation is active"), strata.words.t("Finish or minimize that operation before retrying deletion. The failed items have not been deleted.")) } else { ask_removing(mut app, tab, again, .NoTrash) },
+        .Offer(_) => if show is .Some(at) && at.parent() is .Some(up) && tab_at(app, tab) is .Some(t) { let _ = app.win.tabs[t].b.reveal(up, [at.clone()], app.files.types) },
+        _ => {},
+    }
+}
+
+// ---- the trash
+
+/// Something is taken out of the trash, or all of it is deleted.
+priv fn uses_trash(app: strata.view.App) -> bool { let d = app.act.desk; d.does(.Empty) || d.does(.Restore) || d.does(.Undo) || d.waiting.any(|w| w.1.kind == .Empty || w.1.kind == .Restore) }
+
+fn empty_trash(mut app: strata.view.App, tab: u64) needs { strata.sys.Sys } {
+    if app.act.asked.any(|a| a.1 is .Empty { .. } || a.1 is .Restore { .. }) { return }
+    // There is nothing in it, as everyone can see.
+    if tab_at(app, tab) is .Some(t) { for c in app.win.tabs[t].b.columns { if c.at().is_trash_root() && c.state is .Listed && c.list.entries.is_empty() { return } } }
+    if uses_trash(app) { say_busy(mut app, tab); return }
+    let n = app.ask.ask(tab, .Empty)
+    app.act.asked.push((n, .Empty { tab }))
+}
+fn begin_emptying(mut app: strata.view.App, tab: u64, now: i64) needs { strata.sys.Sys } {
+    if uses_trash(app) { say_busy(mut app, tab); return }
+    queue(mut app, Order { tab, kind: .Empty, work: .Empty(app.files.mounts.clone()), items: [] }, now)
+}
+
+/// Looks up where items were, and asks whether they should go back there.
+fn restore(mut app: strata.view.App, s: Scene, now: i64) -> bool needs { strata.sys.Sys } {
+    if s.items.is_empty() || !s.items.all(|i| is_trash_item(i.at)) { return false }
+    if app.act.asked.any(|a| a.1 is .Empty { .. } || a.1 is .Restore { .. } || a.1 is .Remove { .. }) { return true }
+    if app.act.desk.does(.Empty) || app.act.desk.in_front(s.tab) { say_busy(mut app, s.tab); return true }
+    let paths: Vec<Vec<u8>> = []
+    for i in s.items { paths.push(i.path() ?? return false) }
+    let n = app.ask.ask(s.tab, .Restore(strata.view.ask.Restore { finding: true }))
+    app.act.asked.push((n, .Restore { tab: s.tab, items: s.items.clone(), to: [] }))
+    queue(mut app, Order { tab: s.tab, kind: .Find, work: .Find(paths), items: places_of(s.items) }, now)
+    true
+}
+fn found_places(mut app: strata.view.App, j: Job, move places: Vec<Result<Vec<u8>, str>>) needs { strata.sys.Sys } {
+    for k in 0..app.act.asked.len() {
+        let n = app.act.asked[k].0
+        let .Restore { tab, items, to } = app.act.asked[k].1.clone() else { continue }
+        if !to.is_empty() || places_of(items) != j.order.items || items.len() != places.len() { continue }
+        let shown: Vec<(strata.view.ask.Item, str)> = []
+        let all: Vec<strata.ops.Restoring> = []
+        let skipped: Vec<str> = []
+        let what = asked_items(items)
+        for i in 0..items.len() {
+            match places[i] {
+                .Ok(p) => { shown.push((what[i].clone(), strata.ops.seen(p))); all.push(strata.ops.Restoring { item: items[i].path() ?? continue, to: p.clone() }) },
+                .Err(why) => skipped.push(strata.words.t2("%{name}: %{error}", "name", items[i].name, "error", strata.words.detail(why))),
+            }
+        }
+        if all.is_empty() {
+            app.ask.withdraw(n)
+            let _ = app.act.asked.try_remove(k)
+            trouble(mut app, tab, strata.words.t("Unable to restore"), skipped_text(skipped))
+            return
+        }
+        app.act.asked[k].1 = .Restore { tab, items, to: all }
+        app.ask.change(n, .Restore(strata.view.ask.Restore { items: shown, skipped }))
+        return
+    }
+}
+priv fn skipped_text(all: Vec<str>) -> str needs { strata.sys.Sys } {
+    if all.len() == 1 { return all[0].clone() }
+    let out = strata.words.t1("%{items} could not be restored.", "items", strata.words.count("items", all.len()))
+    for i in 0..std.num.min(all.len(), LISTED) { out.push("\n\n• ${all[i]}") }
+    if all.len() > LISTED { out.push("\n\n${strata.words.count("more_items", all.len() - LISTED)}") }
+    out
+}
+fn begin_restoring(mut app: strata.view.App, tab: u64, items: [Item], move to: Vec<strata.ops.Restoring>, now: i64) needs { strata.sys.Sys } {
+    if to.is_empty() { return }
+    if app.act.desk.does(.Empty) || app.act.desk.in_front(tab) { say_busy(mut app, tab); return }
+    let ends: Vec<Vec<u8>> = []
+    for t in to { ends.push(t.to.clone()) }
+    let place = return_place(app, ends)
+    queue(mut app, Order { tab, kind: .Restore, work: .Restore(to), items: places_of(items), place }, now)
+}
+/// The folder that items go back to, when it is one.
+priv fn return_place(app: strata.view.App, ends: [Vec<u8>]) -> str {
+    let folders: Vec<strata.fs.Location> = []
+    add_parents(mut folders, ends)
+    if folders.len() == 1 { place_text(app, folders[0]) } else { "" }
+}
+
+// ---- undo
+
+/// Undoes the last step, or does it again. False when there is none.
+fn step(mut app: strata.view.App, again: bool, now: i64) -> bool needs { strata.sys.Sys } {
+    if app.win.tabs.is_empty() { return false }
+    let tab = app.win.tabs[app.win.at].number
+    if app.act.desk.in_front(tab) { return false }
+    // The trash can't be emptied while something is taken out of it.
+    if app.act.desk.does(.Empty) { say_busy(mut app, tab); return true }
+    let .Some(u) = app.act.history.begin(again) else { return false }
+    let (items, ends): (Vec<strata.fs.Location>, Vec<Vec<u8>>) = ([], [])
+    for m in u.moved { items.push(local(m.now)); ends.push(m.before.clone()) }
+    if items.is_empty() { for t in u.thrown { items.push(local(t.origin)); ends.push(t.origin.clone()) }; for c in u.covered { items.push(local(c.path)); ends.push(c.path.clone()) } }
+    let place = return_place(app, ends)
+    if items.is_empty() { for m in u.made { items.push(local(m)) }; place = "→ ${strata.words.t("Trash")}" }
+    queue(mut app, Order { tab, kind: if again { .Redo } else { .Undo }, work: .Back { undo: u, again }, items, place }, now)
+    true
+}

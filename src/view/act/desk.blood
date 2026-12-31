@@ -4,12 +4,22 @@
 namespace strata.view.act
 
 enum Work {
+    Nothing,
     Put(strata.ops.Paste),
+    Throw(Vec<Vec<u8>>),
+    Erase(Vec<Vec<u8>>),
+    /// The trash of these disks.
+    Empty(strata.fs.Mounts),
+    /// Where items in the trash would go back to.
+    Find(Vec<Vec<u8>>),
+    Restore(Vec<strata.ops.Restoring>),
+    /// Undo, or do again.
+    Back { undo: strata.ops.Undo, again: bool },
 }
 
 /// What an operation is, for the words around it.
 @derive(Copy, Eq)
-enum Kind { Copy, Move, Link }
+enum Kind { Copy, Move, Link, Trash, Delete, Empty, Find, Restore, Undo, Redo }
 
 /// An operation that is wanted.
 struct Order {
@@ -31,9 +41,11 @@ struct Order {
 }
 
 /// While one of these runs, its tab has to wait with the next.
-fn Kind.in_front(k: Kind) -> bool { k == .Move }
+fn Kind.in_front(k: Kind) -> bool { match k { .Move | .Restore | .Undo | .Redo => true, _ => false } }
+/// It only looks: nobody has to wait for it, and nobody sees it.
+fn Kind.only_looks(k: Kind) -> bool { k == .Find }
 /// It writes to a device.
-fn Kind.is_transfer(k: Kind) -> bool { match k { .Copy | .Move | .Link => true } }
+fn Kind.is_transfer(k: Kind) -> bool { match k { .Copy | .Move | .Link => true, _ => false } }
 
 /// An operation that runs.
 struct Job {
@@ -53,8 +65,15 @@ struct Job {
     shows_at: i64,
 }
 
+/// What comes out of it.
+enum Outcome {
+    Report(strata.ops.Report),
+    /// For each a place, or why there is none.
+    Places(Vec<Result<Vec<u8>, str>>),
+}
+
 struct Outbox {
-    done: Vec<(u64, strata.ops.Report)> = [],
+    done: Vec<(u64, Outcome)> = [],
     /// Threads that a disk still held when the desk was closed.
     left: Vec<std.sys.Thread<()>>,
 }
@@ -93,48 +112,51 @@ fn Desk.new(move bins: strata.ops.Bins) -> Desk needs { strata.sys.Sys } {
 }
 
 /// Whether something runs or waits, in all tabs or in one.
-fn Desk.is_busy(d: Desk, tab: u64 = 0) -> bool { d.jobs.any(|j| tab == 0 || j.order.tab == tab) || d.waiting.any(|w| tab == 0 || w.1.tab == tab) }
+fn Desk.is_busy(d: Desk, tab: u64 = 0) -> bool { d.jobs.any(|j| !j.order.kind.only_looks() && (tab == 0 || j.order.tab == tab)) || d.waiting.any(|w| tab == 0 || w.1.tab == tab) }
 /// Whether the next operation of this tab has to wait.
 fn Desk.in_front(d: Desk, tab: u64) -> bool { d.jobs.any(|j| j.order.tab == tab && j.order.kind.in_front()) }
+/// Whether one of this kind runs, in any tab.
+fn Desk.does(d: Desk, k: Kind) -> bool { d.jobs.any(|j| j.order.kind == k) }
 /// Whether the same is asked for twice, and the first is still being looked at.
 fn Desk.prepares(d: Desk, o: Order) -> bool { d.waiting.any(|w| w.1.same(o)) || d.jobs.any(|j| !j.begun && j.order.same(o)) }
 priv fn Order.same(a: Order, b: Order) -> bool { a.tab == b.tab && a.kind == b.kind && a.to == b.to && a.items == b.items }
 /// Whether a device still may write what was cancelled.
 fn Desk.is_stopping(d: Desk, tab: u64) -> bool { d.jobs.any(|j| j.order.tab == tab && j.stopped && j.order.kind.is_transfer()) }
 
-/// Starts it. `from` is where its tab is. Answers its number, or 0 when there is no thread to be had.
-fn Desk.start(mut d: Desk, move order: Order, card: u64, move from: Vec<strata.fs.Location>, activity: strata.fs.Activity, now: i64) -> u64 needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+/// Starts it. `from` is where its tab is. Answers its number, or gives the work back when there is no
+/// thread to be had.
+fn Desk.start(mut d: Desk, move order: Order, card: u64, move from: Vec<strata.fs.Location>, activity: strata.fs.Activity, now: i64) -> Result<u64, Work> needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
     d.last += 1
     let id = d.last
     let wake = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC) catch { std.os.Errno { .. } => -1i32 }
     let board: std.sync.Shared<std.sync.Mutex<strata.ops.Board>> = std.sync.Shared.new_mutex(strata.ops.Board { to_window: d.ready, to_worker: wake })
-    let work = std.mem.replace(mut order.work, .Put(strata.ops.Paste { items: [], to: [], how: .Copy }))
+    let work = std.mem.replace(mut order.work, .Nothing)
     let h = Hire { id, work, board: board.share(), mounts: d.mounts.share(), out: d.out.share(), ready: d.ready, activity: activity.share(), bins: d.bins.clone() }
     match std.sys.Thread.spawn(move h, std.sys.Thread.Options { name: .Some("operation"), stack_bytes: .Some(1_048_576) }, { move h => work_on(move h) }) {
         .Ok(thread) => d.lines.push_linear(Post { id, thread, board, wake }),
         .Err(e) => {
             let std.sys.Thread.SpawnError { arg, .. } = move e
-            let Hire { board: theirs, mounts, out, activity, .. } = move arg
+            let Hire { work, board: theirs, mounts, out, activity, .. } = move arg
             std.sync.Shared.release_mutex(move theirs)
             std.sync.Shared.release_mutex(move board)
             std.sync.Shared.release_mutex(move mounts)
             std.sync.Shared.release_mutex_with(move out, { move o => shut_box(move o) })
             activity.release()
             if wake >= 0 { let _ = strata.sys.Sys.close(wake) }
-            return 0
+            return .Err(work)
         },
     }
     let shows_at = now + shows_after(order.items.len())
     d.jobs.push(Job { id, card, order, from, shows_at })
     d.next = now + POLL
-    id
+    .Ok(id)
 }
 
 /// How often the boards of operations are read whose cards are shown, in milliseconds.
 priv const POLL: i64 = 100
 
 /// When something is to be read that nobody rings for.
-fn Desk.due(d: Desk) -> i64 { if d.jobs.any(|j| j.question == 0) { d.next } else { std.i64.MAX } }
+fn Desk.due(d: Desk) -> i64 { if d.jobs.any(|j| j.question == 0 && !j.order.kind.only_looks()) { d.next } else { std.i64.MAX } }
 
 /// What an operation has to tell.
 enum News {
@@ -142,6 +164,7 @@ enum News {
     /// Items that are somewhere else now, or gone.
     Went(Vec<strata.ops.News>),
     Done(Job, strata.ops.Report),
+    Found(Job, Vec<Result<Vec<u8>, str>>),
 }
 
 fn Desk.take(mut d: Desk, mut dock: Dock, now: i64) -> (Vec<News>, bool) needs { strata.sys.Sys } {
@@ -151,7 +174,7 @@ fn Desk.take(mut d: Desk, mut dock: Dock, now: i64) -> (Vec<News>, bool) needs {
     d.next = std.i64.MAX
     for l in d.lines.view_linear() {
         for k in 0..d.jobs.len() {
-            if d.jobs[k].id != l.id { continue }
+            if d.jobs[k].id != l.id || d.jobs[k].order.kind.only_looks() { continue }
             let (question, news, phase, count, name) = std.sync.Shared.with_mutex(l.board, { mut b => (std.mem.replace(mut b.question, .None), std.mem.take(mut b.news), b.phase, b.count, b.name.clone()) })
             if !news.is_empty() { out.push(.Went(news)) }
             if phase != .Preparing { d.jobs[k].begun = true }
@@ -161,13 +184,16 @@ fn Desk.take(mut d: Desk, mut dock: Dock, now: i64) -> (Vec<News>, bool) needs {
             d.next = std.num.min(d.next, now + POLL)
             changed = true
             let Some(at) = dock.at(d.jobs[k].card) else { continue }
-            tell_card(mut dock.cards[at], d.jobs[k].order.kind, phase, count, name, now)
+            tell_card(mut dock.cards[at], phase, count, name, now)
         }
     }
-    let ended: Vec<(u64, strata.ops.Report)> = std.sync.Shared.with_mutex(d.out, { mut o => std.mem.take(mut o.done) })
-    for e in move ended {
-        d.forget(e.0)
-        for k in 0..d.jobs.len() { if d.jobs[k].id == e.0 { if d.jobs.try_remove(k) is .Some(j) { out.push(.Done(j, e.1)) }; break } }
+    let ended: Vec<(u64, Outcome)> = std.sync.Shared.with_mutex(d.out, { mut o => std.mem.take(mut o.done) })
+    for (id, o) in move ended {
+        d.forget(id)
+        let which = d.jobs.len()
+        for k in 0..d.jobs.len() { if d.jobs[k].id == id { which = k } }
+        let .Some(j) = d.jobs.try_remove(which) else { continue }
+        out.push(match move o { .Report(r) => .Done(j, r), .Places(p) => .Found(j, p) })
     }
     (out, changed || !out.is_empty())
 }
@@ -247,50 +273,91 @@ priv fn work_on(move h: Hire) needs { strata.sys.Sys, strata.ops.Calls, std.sys.
     let act = activity.begin(roots.clone(), folders)
     let fence: u64 = if roots.is_empty() { 0 } else { activity.fence(roots) }
     if fence != 0 { let _ = activity.wait(fence, LETTING_GO) }
-    let report = provide { strata.ops.Files.Live, std.tasks.PoolTasks } { provide { strata.ops.Job.Live(board.share(), mounts.share()) } { match move work {
-        .Put(p) => strata.ops.paste(p, bins),
+    let outcome: Outcome = provide { strata.ops.Files.Live, std.tasks.PoolTasks } { provide { strata.ops.Job.Live(board.share(), mounts.share()) } { match move work {
+        .Put(p) => .Report(strata.ops.paste(p, bins)),
+        .Throw(items) => .Report(strata.ops.throw_away(items, bins)),
+        .Erase(items) => .Report(strata.ops.erase(items)),
+        .Empty(m) => { let all: Vec<Vec<u8>> = []; for t in strata.fs.trash_dirs(m) { all.push(t.path.clone()) }; .Report(strata.ops.empty_trash(all)) },
+        .Find(items) => { let all: Vec<Result<Vec<u8>, str>> = []; for i in items { all.push(strata.ops.trash_destination(i)) }; .Places(all) },
+        .Restore(items) => .Report(strata.ops.restore(items)),
+        .Back { undo, again } => .Report(strata.ops.revert(undo, bins, again)),
+        .Nothing => .Report(strata.ops.Report {}),
     } } }
     if fence != 0 { activity.lift(fence) }
     activity.end(act)
     activity.release()
     std.sync.Shared.release_mutex(move board)
     std.sync.Shared.release_mutex(move mounts)
-    std.sync.Shared.with_mutex(out, { mut o => o.done.push((id, report)) })
+    std.sync.Shared.with_mutex(out, { mut o => o.done.push((id, outcome)) })
     strata.fs.ring(ready)
     std.sync.Shared.release_mutex_with(move out, { move o => shut_box(move o) })
 }
 
 /// What goes away or changes, and the folders that it happens in.
 priv fn Work.touches(w: Work) -> (Vec<Vec<u8>>, Vec<strata.fs.Location>) {
+    let folders: Vec<strata.fs.Location> = []
     match w {
         .Put(p) => {
-            let folders: Vec<strata.fs.Location> = [strata.fs.Location.local(p.to)]
+            folders.push(local(p.to))
             if p.how != .Move { return ([], folders) }
-            for i in p.items { if strata.fs.Location.local(i).parent() is .Some(up) && !folders.contains(up) { folders.push(up) } }
+            add_parents(mut folders, p.items)
             (p.items.clone(), folders)
         },
+        .Throw(items) | .Erase(items) => { add_parents(mut folders, items); (items.clone(), folders) },
+        .Restore(items) => {
+            let roots: Vec<Vec<u8>> = []
+            for i in items { roots.push(i.item.clone()); add_parents(mut folders, [i.to.clone()]) }
+            (roots, folders)
+        },
+        .Back { undo, .. } => {
+            let roots: Vec<Vec<u8>> = []
+            for m in undo.moved { roots.push(m.now.clone()); add_parents(mut folders, [m.now.clone(), m.before.clone()]) }
+            for m in undo.made { roots.push(m.clone()) }
+            for c in undo.covered { roots.push(c.path.clone()) }
+            add_parents(mut folders, undo.made)
+            for t in undo.thrown { add_parents(mut folders, [t.origin.clone()]) }
+            if !undo.folder.is_empty() { roots.push(undo.folder.clone()); add_parents(mut folders, [undo.folder.clone()]) }
+            (roots, folders)
+        },
+        _ => ([], folders),
     }
+}
+/// The folders that these are in, each once.
+fn add_parents(mut folders: Vec<strata.fs.Location>, items: [Vec<u8>]) {
+    for i in items { if local(i).parent() is .Some(up) && !folders.contains(up) { folders.push(up) } }
 }
 
 // ---- cards
 
 /// The card of an operation.
 fn card_of(o: Order, id: u64, now: i64) -> Card needs { strata.sys.Sys } {
-    let (icon, title): (str, str) = match o.kind { .Move => ("folder", "Moving items"), .Copy | .Link => ("copy", "Copying items") }
+    // An undo is what it does: it moves, brings back, or takes away.
+    let like: Kind = if o.work is .Back { undo, .. } { if !undo.moved.is_empty() { .Move } else if !undo.thrown.is_empty() || !undo.covered.is_empty() { .Restore } else { .Delete } } else { o.kind }
+    let (icon, title): (str, str) = match like {
+        .Move => ("folder", "Moving items"),
+        .Trash | .Delete => ("trash", "Deleting items"),
+        .Empty => ("trash", "Emptying Trash"),
+        .Restore => ("undo-2", "Restoring items"),
+        _ => ("copy", "Copying items"),
+    }
     Card {
-        id, icon: icon.clone(), title: strata.words.t(title), info: if o.items.is_empty() { "" } else { o.items[0].display_name() }, place: o.place.clone(),
-        transfer: o.kind.is_transfer(), shows_at: now + shows_after(o.items.len()), amount: .Transfer(Sent {}),
+        id, icon: icon.clone(), title: strata.words.t(title), info: if o.kind == .Empty { strata.words.t("Permanent deletion") } else if o.items.is_empty() { "" } else { o.items[0].display_name() }, place: o.place.clone(),
+        transfer: o.kind.is_transfer() || like == .Move, shows_at: now + shows_after(o.items.len()), amount: if like == .Move || o.kind.is_transfer() { .Transfer(Sent {}) } else { .Unknown }, status: if like == .Move || o.kind.is_transfer() { "" } else { strata.words.t("Preparing…") },
     }
 }
 /// What the card says when all went well; nothing if it just goes.
-fn Kind.finished(k: Kind) -> str { match k { .Copy | .Link => "Copy complete", .Move => "" } }
+fn Kind.finished(k: Kind) -> str { match k { .Copy | .Link => "Copy complete", .Trash | .Delete | .Empty => "Deletion complete", _ => "" } }
 
-priv fn tell_card(mut c: Card, kind: Kind, phase: strata.ops.Phase, n: strata.ops.Count, name: Vec<u8>, now: i64) needs { strata.sys.Sys } {
+priv fn tell_card(mut c: Card, phase: strata.ops.Phase, n: strata.ops.Count, name: Vec<u8>, now: i64) needs { strata.sys.Sys } {
     if c.end is .Some(_) { return }
+    if !c.transfer {
+        // Nobody counts what is in a folder before it is deleted.
+        if n.total_items != 0 { c.amount = .Items(n.items, n.total_items); c.status = "" }
+        else if n.items != 0 { c.amount = .Count(n.items); c.status = strata.words.t1("%{items} deleted", "items", strata.words.count("items", n.items)) }
+        return
+    }
     c.file = if name.is_empty() { "" } else { strata.ops.seen(name) }
     c.busy = if phase == .Flushing { strata.words.t("Writing to device…") } else { "" }
-    if kind.is_transfer() {
-        c.amount = .Transfer(if phase == .Preparing { Sent {} } else { Sent { files: n.items, all_files: .Some(n.total_items), bytes: n.bytes, all_bytes: .Some(n.total_bytes) } })
-        c.speed.add(n.bytes, now)
-    } else { c.amount = if n.total_items == 0 { .Unknown } else { .Items(n.items, n.total_items) } }
+    c.amount = .Transfer(if phase == .Preparing { Sent {} } else { Sent { files: n.items, all_files: .Some(n.total_items), bytes: n.bytes, all_bytes: .Some(n.total_bytes) } })
+    c.speed.add(n.bytes, now)
 }

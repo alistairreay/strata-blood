@@ -53,7 +53,7 @@ test "operations run beside, ask, and can be called off" {
         let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 })
         let dock = Dock {}
         assert !desk.is_busy()
-        assert desk.start(order(b, ["from/a"], .Copy), 1, [], activity, 0) == 1
+        assert desk.start(order(b, ["from/a"], .Copy), 1, [], activity, 0) is .Ok(1)
         assert desk.is_busy() && desk.is_busy(1) && !desk.is_busy(2) && !desk.in_front(1)
         let r = ends(mut desk, mut dock)
         assert r.good() && r.done.len() == 1
@@ -112,13 +112,99 @@ test "what is replaced is in the trash" {
     } }
 }
 
+test "thrown away, undone, done again, found and restored" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["home", "from"] { b.folder(f) }
+        b.write("from/a", "one"); b.write("from/b", "two")
+        let activity = strata.fs.Activity.new()
+        let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 })
+        let dock = Dock {}
+        let h = History {}
+        let plain = Order { tab: 1, kind: .Trash, work: .Throw([b.at("from/a")]), items: [local(b.at("from/a"))] }
+        let _ = desk.start(plain, 1, [], activity, 0)
+        // It doesn't keep the tab from other things.
+        assert desk.is_busy(1) && !desk.in_front(1)
+        let r = ends(mut desk, mut dock)
+        assert r.good()
+        assert b.tree("from") == "b=two"
+        assert b.tree("home/Trash/files") == "a=one"
+        if r.undo is .Some(u) { h.push(u) }
+
+        let .Some(u) = h.begin(false) else { assert false; desk.close(); activity.release(); return }
+        let _ = desk.start(Order { tab: 1, kind: .Undo, work: .Back { undo: u, again: false }, items: [] }, 2, [], activity, 0)
+        assert desk.in_front(1)
+        let r2 = ends(mut desk, mut dock)
+        assert r2.good() && r2.made == [b.at("from/a")]
+        h.ended(false, r2.undo.clone(), r2.rest.clone())
+        assert b.tree("from") == "a=one b=two"
+        assert h.past.is_empty() && h.future.len() == 1
+
+        let .Some(again) = h.begin(true) else { assert false; desk.close(); activity.release(); return }
+        let _ = desk.start(Order { tab: 1, kind: .Redo, work: .Back { undo: again, again: true }, items: [] }, 3, [], activity, 0)
+        let r3 = ends(mut desk, mut dock)
+        assert r3.good()
+        h.ended(true, r3.undo.clone(), r3.rest.clone())
+        assert b.tree("from") == "b=two"
+        assert h.past.len() == 1 && h.future.is_empty()
+
+        // Looking up where it was keeps nobody waiting.
+        let gone = b.at("home/Trash/files/a")
+        let _ = desk.start(Order { tab: 1, kind: .Find, work: .Find([gone.clone(), b.at("home/Trash/files/none")]), items: [] }, 0, [], activity, 0)
+        assert !desk.is_busy()
+        let places: Vec<Result<Vec<u8>, str>> = if next(mut desk, mut dock) is .Some(.Found(_, p)) { p } else { [] }
+        assert places.len() == 2
+        assert places[0] is .Ok(p) && p == b.at("from/a")
+        assert places[1] is .Err(_)
+        let _ = desk.start(Order { tab: 1, kind: .Restore, work: .Restore([strata.ops.Restoring { item: gone, to: b.at("from/a") }]), items: [] }, 4, [], activity, 0)
+        let r4 = ends(mut desk, mut dock)
+        assert r4.good() && r4.made == [b.at("from/a")]
+        assert b.tree("from") == "a=one b=two"
+        assert b.tree("home/Trash/files") == ""
+
+        // For good, only what was named.
+        let _ = desk.start(Order { tab: 1, kind: .Delete, work: .Erase([b.at("from/b")]), items: [] }, 5, [], activity, 0)
+        assert ends(mut desk, mut dock).good()
+        assert b.tree("from") == "a=one"
+        desk.close()
+        activity.release()
+    } }
+}
+
 test "the history has 32 steps, and something new ends what could be done again" {
     let h = History {}
     let one = strata.ops.Undo { deed: .Copy, made: [b"/a".to_vec()] }
-    h.push(strata.ops.Undo { deed: .Copy }, false)
+    h.push(strata.ops.Undo { deed: .Copy })
     assert h.past.is_empty()
-    h.future.push(Step { undo: one.clone() })
-    for _ in 0..40 { h.push(one.clone(), false) }
+    h.future.push(one.clone())
+    for _ in 0..40 { h.push(one.clone()) }
     assert h.past.len() == 32
     assert h.future.is_empty()
+
+    // One step at a time; what is left of it stays, and the opposite goes to the other side.
+    assert h.begin(false) is .Some(_)
+    assert h.begin(false) is .None && h.begin(true) is .None
+    h.ended(false, .Some(one.clone()), .Some(one.clone()))
+    assert h.past.len() == 32 && h.future.len() == 1
+    assert h.begin(true) is .Some(_)
+    h.ended(true, .Some(one.clone()), .None)
+    assert h.past.len() == 32 && h.future.is_empty()
+}
+
+test "only what has no trash is deleted in its place" {
+    let (yes, no): (Option<bool>, Option<bool>) = (.Some(true), .Some(false))
+    assert !lacks_trash(place("/a"), (.None, .None))
+    assert lacks_trash(place("/a"), (no, yes))
+    assert !lacks_trash(place("/a"), (no, no))
+    assert lacks_trash(place("sftp://h/a"), (.None, .None))
+    assert !lacks_trash(place("sftp://h/a"), (yes, yes))
+    assert !lacks_trash(place("sftp://h/a"), (no, no))
+    assert lacks_trash(place("admin:///a"), (yes, yes))
+}
+
+test "a long name keeps its beginning and end" {
+    assert shortened("abcdef", 6) == "abcdef"
+    assert shortened("abcdefg", 6) == "abc…fg"
+    assert shortened("äöüßäöü", 5) == "äö…öü"
 }
