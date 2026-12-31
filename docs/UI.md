@@ -74,6 +74,7 @@ The pointer moving within one area makes no pass. For a list with thousands of r
 ## Focus and keys
 
     ui.focusable(id, by_press = true) -> bool   // takes part in Tab; answers whether it has the focus
+                                                // (what Tab comes to is scrolled into sight)
     ui.focus(id, shown = false)  ui.unfocus()  ui.has_focus(id)  ui.focused()  ui.ring(id)
     ui.key("Ctrl+C") -> bool                    // takes the key if it was pressed and no one took it; "Enter|Space" for several
     ui.own_key(id, "Down") -> bool              // the same, only while id has the focus
