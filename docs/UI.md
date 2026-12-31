@@ -77,7 +77,8 @@ The pointer moving within one area makes no pass. For a list with thousands of r
     ui.focus(id, shown = false)  ui.unfocus()  ui.has_focus(id)  ui.focused()  ui.ring(id)
     ui.key("Ctrl+C") -> bool                    // takes the key if it was pressed and no one took it; "Enter|Space" for several
     ui.own_key(id, "Down") -> bool              // the same, only while id has the focus
-    ui.stroke()  ui.take_key()                  // the key itself, to look up in a keymap
+    ui.stroke()  ui.take_key()                  // the key itself, to look up in a keymap:
+                                                // press(sym: s.raw, held: s.held(), code: s.code, text: s.text, base: s.base)
     ui.typed() -> str                           // text that no one took, for finding by first letters
 
 While text is typed in a field, the keys that edit text are kept from `key` and `stroke`; Enter, Escape, Tab, Up, Down and
@@ -152,6 +153,24 @@ What is open is known by its id: `ui.open(id, at)`, `close(id)`, `toggle_open`, 
 `rows.row_at(y)`; `reveal_row(id, row, high, pad, smooth)`, `reveal(id, box, margin, smooth)`, `scroll_to(id, x, y, smooth)`, `scroll_offset(id)`,
 `is_scrolling(id)`, `scroll_keys(id)`. Only visible rows are declared, so the length of a list costs nothing. Fingers and touchpads throw it.
 
+A table has headings over its rows. The columns are your list of `Column { id, title, width, least, most, align, sorts, fills, set }`
+in the order shown; the kit changes `width` and `set` while the user drags an edge, everything else you do yourself:
+
+    let t = ui.table(id, b, mut columns, .Some((sorted_column, descending)), count, row_height)
+    match t.did { .Sort { column } => .., .Width { column, done } => .., .Fit { column } => .., .Move { from, to } => .., .Menu { x, y } => .., .None => {} }
+    for i in t.rows.first..t.rows.end { let row = t.rows.row(i); /* draw */ t.cell(row, column) }
+    ui.table_end(t)
+
+A grid shares the width among cells of at least `least`:
+
+    let c = ui.grid(id, b, count, least, high, pad, most_per_row)
+    for i in c.first..c.end { let cell = c.cell(i) }       // and c.cell_at(x, y), c.per for the arrow keys
+    ui.grid_end(c)
+
+`reveal_cell(id, i, per, high, smooth)` scrolls to one, and `per_row(room, least, pad, most)` counts without drawing. Names of files under
+icons: `ui.caption(b, name, style, lines)` breaks them where names are broken, leaves out the middle of those that are too long, and
+answers the lines and the width, for a fill behind them (`ui.c.caption(name, style, w, lines)` first, then `ui.draw_caption(b, caption, style)`).
+
 ## The clipboard and dragging
 
 `ui.copy_text(s)`, `ui.copy_as([Clip { kind, bytes }, ..])`, `ui.paste(id, kinds)`, then `ui.pasted(id) -> Option<Clip>` in a later pass.
@@ -170,5 +189,5 @@ costs nothing while no one listens.
 
 ## Coming
 
-In this order, with these names: `table`, `grid`, `code`, `editor`; several windows; clipboard and drag and drop with all kinds; touch on real
+In this order, with these names: `code`, `editor`; several windows; clipboard and drag and drop with all kinds; touch on real
 hardware; effects on the graphics processor; AT-SPI; X11.
