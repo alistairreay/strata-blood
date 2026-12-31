@@ -1,0 +1,205 @@
+namespace strata.fs.browser
+
+/// The names that the last request is about.
+priv fn asked_for(b: Browser, d: Disk) -> str {
+    if d.fills.is_empty() { return "" }
+    let ids: Vec<u32> = []
+    match d.fills[d.fills.len() - 1] { .Fill { ids: i, .. } | .Measure { ids: i, .. } => { ids = i.clone() }, _ => {} }
+    let out = ""
+    for id in ids {
+        if out != "" { out.push(" ") }
+        out.push(b.columns[0].list.text(id))
+    }
+    out
+}
+priv fn fill_id(d: Disk) -> u64 {
+    match d.fills[d.fills.len() - 1] { .Fill { id, .. } | .Measure { id, .. } => id, _ => 0 }
+}
+priv fn row(b: Browser, text: str, children: u64 = std.u64.MAX) -> strata.fs.Row {
+    let it = item(text)
+    strata.fs.Row { i: id_of(b.columns[0], std.text.from_utf8_lossy(it.name)), entry: it.entry, children }
+}
+priv fn size_of(b: Browser, name: str) -> u64 { b.columns[0].list.entries[id_of(b.columns[0], name).to_u64()].size }
+priv fn count_of(b: Browser, name: str) -> u64 {
+    if b.columns[0].list.extra(id_of(b.columns[0], name)) is .Some(x) { x.children } else { std.u64.MAX }
+}
+priv fn fill(mut b: Browser, mut d: Disk, id: u64, move rows: Vec<strata.fs.Row>, complete: bool) {
+    b.answer(.Filled { id, rows }, 0, types())
+    b.answer(.FillDone { id, complete }, 0, types())
+    d.serve(mut b)
+}
+priv const BY_SIZE: strata.fs.Order = strata.fs.Order { key: .Size }
+
+test "rows in sight are asked about once" {
+    let d = disk([("/fx", ["d/", "alpha", "beta", "gamma=3"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.in_sight(0, 0, 2, false, false)
+    b.in_sight(0, 0, 2, false, false)
+    d.serve(mut b)
+    assert d.fills.len() == 1 && asked_for(b, d) == "d alpha"
+    // Only one request at a time; the next is about what is in sight then.
+    b.in_sight(0, 1, 4, false, false)
+    d.serve(mut b)
+    assert d.fills.len() == 1
+    let id = fill_id(d)
+    b.answer(.Filled { id, rows: [row(b, "alpha=5")] }, 0, types())
+    assert size_of(b, "alpha") == 5
+    b.answer(.FillDone { id, complete: true }, 0, types())
+    d.serve(mut b)
+    assert d.fills.len() == 2 && asked_for(b, d) == "beta"
+    fill(mut b, mut d, fill_id(d), [row(b, "beta=1")], true)
+    assert d.fills.len() == 2 && shown(b.columns[0]) == "d alpha beta gamma"
+    // The number of items in a folder, when the view shows it.
+    b.in_sight(0, 0, 4, true, false)
+    d.serve(mut b)
+    assert asked_for(b, d) == "d"
+    fill(mut b, mut d, fill_id(d), [row(b, "d/=", 7)], true)
+    assert count_of(b, "d") == 7
+    b.in_sight(0, 0, 4, true, true)
+    d.serve(mut b)
+    assert asked_for(b, d) == "alpha beta gamma"
+    let id = fill_id(d)
+    b.answer(.Measured { id, rows: [Measure { i: id_of(b.columns[0], "beta"), width: 1920, height: 1080 }] }, 0, types())
+    b.answer(.FillDone { id, complete: true }, 0, types())
+    assert b.columns[0].list.extra(id_of(b.columns[0], "beta")) is .Some(x) && x.width == 1920
+    let n = d.fills.len()
+    b.in_sight(0, 0, 4, true, true)
+    d.serve(mut b)
+    assert d.fills.len() == n
+}
+
+test "sorting by size waits for the sizes" {
+    // Whether all of them came, and the order then.
+    for (complete, expected) in [(true, "beta alpha"), (false, "alpha beta")] {
+        let d = disk([("/fx", ["alpha", "beta"])])
+        let b = browser()
+        go(mut b, mut d, "/fx")
+        heard(mut b)
+        b.sort(0, BY_SIZE, types())
+        d.serve(mut b)
+        assert asked_for(b, d) == "alpha beta" && b.columns[0].is_sorting() && b.columns[0].order_wanted().key is .Size
+        assert shown(b.columns[0]) == "alpha beta" && heard(mut b) == ""
+        fill(mut b, mut d, fill_id(d), if complete { [row(b, "alpha=100"), row(b, "beta=1")] } else { [row(b, "alpha=100")] }, complete)
+        assert shown(b.columns[0]) == expected && !b.columns[0].is_sorting()
+        assert heard(mut b) == if complete { "sort" } else { "" }
+        assert size_of(b, "alpha") == 100
+    }
+}
+
+test "what comes for rows that are in sight doesn't disturb sorting" {
+    let d = disk([("/fx", ["alpha", "beta"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.in_sight(0, 0, 1, false, false)
+    d.serve(mut b)
+    let first = fill_id(d)
+    b.sort(0, BY_SIZE, types())
+    d.serve(mut b)
+    fill(mut b, mut d, first, [row(b, "alpha=30")], true)
+    assert b.columns[0].is_sorting() && shown(b.columns[0]) == "alpha beta"
+    fill(mut b, mut d, fill_id(d), [row(b, "beta=10")], true)
+    assert shown(b.columns[0]) == "beta alpha"
+}
+
+test "another order, another folder or a new list end the wait for sizes" {
+    for how in ["name", "folder", "again"] {
+        let d = disk([("/fx", ["alpha", "beta"]), ("/x", ["alpha", "beta"])])
+        let b = browser()
+        go(mut b, mut d, "/fx")
+        b.sort(0, BY_SIZE, types())
+        d.serve(mut b)
+        let old = fill_id(d)
+        let rows: Vec<strata.fs.Row> = [row(b, "alpha=100"), row(b, "beta=1")]
+        match how {
+            "name" => b.sort(0, strata.fs.Order { descending: true }, types()),
+            "folder" => go(mut b, mut d, "/x"),
+            _ => { b.refresh(0); d.serve(mut b) },
+        }
+        d.serve(mut b)
+        assert d.dropped.contains(old)
+        fill(mut b, mut d, old, rows, true)
+        assert shown(b.columns[0]) == if how == "name" { "beta alpha" } else { "alpha beta" }
+        // After it was read again it is still to be sorted.
+        assert b.columns[0].is_sorting() == (how == "again")
+        if how == "again" {
+            fill(mut b, mut d, fill_id(d), [row(b, "alpha=100"), row(b, "beta=1")], true)
+            assert shown(b.columns[0]) == "beta alpha"
+        }
+    }
+}
+
+test "a change of how names compare keeps what waits" {
+    let d = disk([("/fx", ["alpha", "beta"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.sort(0, BY_SIZE, types())
+    b.set_order(strata.fs.Order { folders_first: false }, types())
+    d.serve(mut b)
+    let o = b.columns[0].order_wanted()
+    assert o.key is .Size && !o.folders_first
+    fill(mut b, mut d, fill_id(d), [row(b, "alpha=100"), row(b, "beta=1")], true)
+    assert shown(b.columns[0]) == "beta alpha"
+}
+
+test "an entry that changes is asked again, and an old answer about it doesn't count" {
+    let d = disk([("/fx", ["d/", "a"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.in_sight(0, 0, 2, true, false)
+    d.serve(mut b)
+    let old = fill_id(d)
+    let news = item("d/=")
+    news.entry.set_modified(99)
+    d.tell(mut b, "/fx", [.Upsert(news)])
+    fill(mut b, mut d, old, [row(b, "d/=", 26), row(b, "a=1")], true)
+    assert count_of(b, "d") == std.u64.MAX && size_of(b, "a") == 1
+    assert d.fills.len() == 2 && asked_for(b, d) == "d"
+    fill(mut b, mut d, fill_id(d), [row(b, "d/=", 27)], true)
+    assert count_of(b, "d") == 27
+    // An operation says that it put something there.
+    b.forget_counts([loc("/fx/d"), loc("/elsewhere/d")])
+    d.serve(mut b)
+    assert count_of(b, "d") == std.u64.MAX && asked_for(b, d) == "d"
+}
+
+test "what was known stays in sight while a folder is read again" {
+    let d = disk([("/fx", ["d/", "a", "b"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.in_sight(0, 0, 3, true, false)
+    d.serve(mut b)
+    fill(mut b, mut d, fill_id(d), [row(b, "d/=", 4), row(b, "a=1"), row(b, "b=2")], true)
+    d.put("/fx", ["0", "a", "b", "d/"])
+    b.refresh(0)
+    d.serve(mut b)
+    assert count_of(b, "d") == 4 && size_of(b, "b") == 2
+    b.in_sight(0, 0, 4, true, false)
+    d.serve(mut b)
+    assert asked_for(b, d) == "d 0 a b"
+    fill(mut b, mut d, fill_id(d), [row(b, "d/=", 5), row(b, "b=3")], true)
+    assert count_of(b, "d") == 5 && size_of(b, "b") == 3
+}
+
+test "a row that turns out to be gone or something else" {
+    let d = disk([("/fx", ["a", "b", "c"])])
+    let b = browser()
+    go(mut b, mut d, "/fx")
+    b.in_sight(0, 0, 3, false, false)
+    d.serve(mut b)
+    let folder = row(b, "c=")
+    folder.entry.kind = .FolderLink
+    fill(mut b, mut d, fill_id(d), [strata.fs.Row { gone: true, ..row(b, "a=") }, row(b, "b=1"), folder], true)
+    assert shown(b.columns[0]) == "c b"
+}
+
+test "nothing is asked about files on servers" {
+    let d = disk([("admin:///etc", ["hosts", "d/"])])
+    let b = browser()
+    b.go(loc("admin:///etc"), .First)
+    d.serve(mut b)
+    b.in_sight(0, 0, 2, true, true)
+    b.sort(0, BY_SIZE, types())
+    d.serve(mut b)
+    assert d.fills.is_empty() && !b.columns[0].is_sorting()
+}

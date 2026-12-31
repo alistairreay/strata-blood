@@ -1,0 +1,185 @@
+namespace strata.fs.browser
+
+priv fn stamp(second: i64, shared: bool = true) -> strata.fs.Stamp {
+    let t = strata.sys.StatTime { sec: second, nsec: 5 }
+    strata.fs.Stamp { modified: t, changed: t, dev: 1, ino: 2, mount: 9, read_at: second * 1000 + 500, shared }
+}
+/// Answers a listing of this folder with a time, and what it is about.
+priv fn read_at(mut b: Browser, second: i64, names: Vec<str>, now: i64, digest: u64, shared: bool = true) {
+    let id: u64 = 0
+    let at = loc("/")
+    for a in b.take_asks() { if a is .Load { id: i, at: l, .. } { id = i; at = l.clone() } }
+    assert id != 0
+    b.answer(.Batch { id, listing: listing(say(at), names) }, now, types())
+    b.answer(.Done { id, loaded: strata.fs.Loaded { stamp: stamp(second, shared), digest } }, now, types())
+}
+/// The folders that are looked at or read now.
+priv fn work(mut b: Browser) -> str {
+    let out = ""
+    for a in b.take_asks() {
+        match a {
+            .Load { id, at, .. } => { out.push("read:${say(at)}#${id} ") },
+            .Check { id, at } => { out.push("look:${say(at)}#${id} ") },
+            _ => {},
+        }
+    }
+    out
+}
+priv fn number_in(text: str) -> u64 {
+    if text == "" { return 0 }
+    let at = std.text.find(text, "#") ?? 0
+    std.text.parse_u64(std.text.trim(text[at + 1..text.len])) ?? 0
+}
+/// Ticks, and answers the look with this time.
+priv fn look_at_it(mut b: Browser, now: i64, second: i64) -> str {
+    b.tick(now, types())
+    let id = number_in(work(mut b))
+    if id == 0 { return "nothing" }
+    b.answer(.Checked { id, why: .None, stamp: stamp(second) }, now, types())
+    work(mut b)
+}
+priv fn share() -> Browser {
+    let b = browser()
+    b.go(loc("/net/x"), .First)
+    b.attend(0, Attention { presence: .Focused })
+    read_at(mut b, 10, ["a"], 0, 1)
+    b
+}
+
+test "a share is looked at every three seconds, and read when its time moved" {
+    let b = share()
+    assert b.due() == 3000
+    assert look_at_it(mut b, 2999, 10) == "nothing" && look_at_it(mut b, 3000, 10) == "" && b.due() == 6000
+    assert look_at_it(mut b, 6000, 11).starts_with("read:/net/x")
+    // While it is read nothing is due.
+    assert b.due() == std.i64.MAX && shown(b.columns[0]) == "a"
+}
+
+test "how often depends on who looks" {
+    // The window, whether power is saved, and the time to the next look.
+    for (presence, saver, wait) in [(Presence.Focused, true, 12000i64), (.Visible, false, 15000), (.Visible, true, std.i64.MAX), (.Hidden, false, std.i64.MAX)] {
+        let b = browser()
+        b.go(loc("/net/x"), .First)
+        b.attend(0, Attention { presence, power_saver: saver })
+        read_at(mut b, 10, ["a"], 0, 1)
+        assert b.due() == wait
+    }
+    let b = share()
+    b.attend(0, Attention { presence: .Focused, shares: false })
+    assert b.due() == std.i64.MAX
+    // Without news it is done less and less often.
+    let b = share()
+    let now: i64 = 0
+    for i in 0..20 { now = b.due(); assert look_at_it(mut b, now, 10) == "" }
+    assert b.due() - now == 6000
+    for i in 0..100 { now = b.due(); assert look_at_it(mut b, now, 10) == "" }
+    assert b.due() - now == 12000
+}
+
+test "a disk that tells isn't looked at, one that can't is" {
+    for blind in [false, true] {
+        let b = browser()
+        b.go(loc("/disk/x"), .First)
+        b.attend(0, Attention { presence: .Focused })
+        let watch = b.columns[0].watch
+        read_at(mut b, 10, ["a"], 0, 1, false)
+        if blind { b.answer(.Blind(watch), 0, types()) }
+        assert b.due() == if blind { 3000 } else { std.i64.MAX }
+    }
+}
+
+test "back at the window" {
+    let b = share()
+    b.attend(1000, Attention { presence: .Visible })
+    b.attend(5000, Attention { presence: .Focused })
+    b.tick(5000, types())
+    assert work(mut b).starts_with("look:")
+    // After a long time it is read without asking first.
+    let b = share()
+    b.attend(1000, Attention { presence: .Hidden })
+    b.attend(40_000, Attention { presence: .Focused })
+    b.tick(40_000, types())
+    assert work(mut b).starts_with("read:")
+}
+
+test "a folder that takes long to read is read less often" {
+    let b = browser()
+    b.go(loc("/net/x"), .First)
+    b.attend(0, Attention { presence: .Focused })
+    read_at(mut b, 10, ["a"], 2000, 1)
+    assert b.due() == 22_000
+}
+
+test "a server that keeps the time of a folder that changed is read every time" {
+    let b = share()
+    b.refresh(0)
+    read_at(mut b, 10, ["a", "b"], 1000, 2)
+    b.tick(16_000, types())
+    assert work(mut b).starts_with("read:")
+}
+
+test "a time that is too coarse is looked at once more" {
+    let b = browser()
+    b.go(loc("/usb/x"), .First)
+    b.attend(0, Attention { presence: .Focused })
+    let id = b.columns[0].id
+    let t = strata.sys.StatTime { sec: 10 }
+    let s = strata.fs.Stamp { modified: t, changed: t, dev: 1, ino: 2, mount: 9, read_at: 10_500, coarse: 2000, shared: true }
+    let _ = b.take_asks()
+    b.answer(.Done { id, loaded: strata.fs.Loaded { stamp: s } }, 0, types())
+    assert b.due() == 1500
+    b.tick(1500, types())
+    let look = number_in(work(mut b))
+    b.answer(.Checked { id: look, why: .None, stamp: s }, 1500, types())
+    assert work(mut b).starts_with("read:")
+}
+
+test "nothing is read under the hands of someone" {
+    let b = share()
+    b.still = true
+    assert look_at_it(mut b, 3000, 11) == ""
+    b.still = false
+    assert look_at_it(mut b, 6000, 11).starts_with("read:")
+    let b = share()
+    b.hold(true, types())
+    assert look_at_it(mut b, 3000, 11) == "nothing"
+}
+
+test "a share that is gone, and one that doesn't answer" {
+    let b = share()
+    b.tick(3000, types())
+    b.answer(.Checked { id: number_in(work(mut b)), why: .Some(Failure { missing: true }), stamp: strata.fs.Stamp {} }, 3000, types())
+    // It is looked at once more, and then looked for.
+    assert work(mut b).starts_with("look:/net/x")
+    let b = share()
+    b.tick(3000, types())
+    b.answer(.Checked { id: number_in(work(mut b)), why: .Some(Failure { silent: true }), stamp: strata.fs.Stamp {} }, 3000, types())
+    assert work(mut b) == "" && b.due() == 33_000
+}
+
+test "connected again" {
+    let b = browser()
+    b.go(loc("smb://h/s/x"), .First)
+    read_at(mut b, 10, ["a"], 0, 1)
+    b.disconnected(loc("smb://h/s"), types())
+    assert b.columns[0].disconnected && shown(b.columns[0]) == "a" && b.due() == std.i64.MAX
+    b.connected(loc("smb://other/s"))
+    assert work(mut b) == ""
+    b.connected(loc("smb://h/s"))
+    assert !b.columns[0].disconnected && work(mut b).starts_with("read:smb://h/s/x")
+    // A folder that was never read is tried for some seconds.
+    let b = browser()
+    b.go(loc("smb://h/s/x"), .First)
+    b.disconnected(loc("smb://h/s"), types())
+    let _ = b.take_asks()
+    b.connected(loc("smb://h/s"))
+    let now: i64 = 0
+    for i in 0..5 {
+        b.answer(.Failed { id: number_in(work(mut b)), why: Failure { not_mounted: true } }, now, types())
+        assert b.due() == now + 1000
+        now += 1000
+        b.tick(now, types())
+    }
+    b.answer(.Failed { id: number_in(work(mut b)), why: Failure { not_mounted: true } }, now, types())
+    assert b.due() == std.i64.MAX && b.columns[0].state is .Failed(_)
+}

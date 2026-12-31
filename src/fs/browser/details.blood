@@ -1,0 +1,217 @@
+/// Finding out what a listing doesn't say: sizes and times, how many items are in a folder, how
+/// large a picture is. It is asked for the rows in sight, one request at a time for each column, so
+/// that scrolling through a large folder asks for little; and for all rows when they are sorted
+/// by it.
+namespace strata.fs.browser
+
+@derive(Copy, Eq)
+priv struct Near { first: u64 = 0, last: u64 = 0, items: bool = false, media: bool = false }
+
+/// A request on its way.
+priv struct Fill { id: u64, watch: u64, edition: u64, whole: bool }
+
+/// The view shows the rows from `first` up to `last`: whatever isn't known of them is asked. With
+/// `items` the number of items in folders is shown, with `media` the size of pictures and the
+/// length of films. To be called in each frame; it does nothing when nothing is missing.
+pub fn Browser.in_sight(mut b: Browser, depth: u64, first: u64, last: u64, items: bool, media: bool) {
+    if depth >= b.columns.len() { return }
+    b.columns[depth].near = Near { first, last, items, media }
+    b.ask_near(depth)
+}
+
+/// Listings of servers come complete, and asking an `admin://` folder later may bring up a
+/// question for the password that nobody expects.
+priv fn can_ask(at: strata.fs.Location) -> bool { !at.remote || at.is_trash() || at.is_recent() }
+
+pub fn Column.needs_stat(c: Column, id: u32) -> bool { (!c.list.entries[id.to_u64()].filled() || c.stale.has(id)) && !c.asked.has(id) }
+priv fn needs_count(c: Column, id: u32) -> bool {
+    let e = c.list.entries[id.to_u64()]
+    if !e.is_folder() || e.locked() || c.counted.has(id) { return false }
+    if c.stale.has(id) { return true }
+    if c.list.extra(id) is .Some(x) { return x.children == std.u64.MAX }
+    true
+}
+priv fn needs_measure(c: Column, id: u32) -> bool {
+    if !c.list.entries[id.to_u64()].is_file() || c.measured.has(id) { return false }
+    if c.list.extra(id) is .Some(x) { return x.width == 0 && x.seconds == std.u64.MAX }
+    true
+}
+
+pub fn Browser.ask_near(mut b: Browser, depth: u64) {
+    let n = b.columns[depth].near
+    if n.last <= n.first || b.columns[depth].state is .Failed(_) || b.columns[depth].disconnected || !can_ask(b.columns[depth].list.folder) { return }
+    for f in b.fills { if f.watch == b.columns[depth].watch && !f.whole { return } }
+    let stat: Vec<u32> = []
+    let media: Vec<u32> = []
+    for row in n.first..std.num.min(n.last, b.columns[depth].rows.len()) {
+        let id = b.columns[depth].rows[row]
+        if b.columns[depth].needs_stat(id) || (n.items && needs_count(b.columns[depth], id)) { stat.push(id) }
+        else if n.media && needs_measure(b.columns[depth], id) { media.push(id) }
+    }
+    if !stat.is_empty() { b.ask_details(depth, stat, false, n.items) } else if !media.is_empty() { b.ask_details(depth, media, true, false) }
+}
+
+pub fn Browser.ask_details(mut b: Browser, depth: u64, move ids: Vec<u32>, media: bool, items: bool, whole: bool = false) {
+    let id = b.number()
+    let watch = b.columns[depth].watch
+    for i in ids {
+        if media { b.columns[depth].measured.put(i, true); continue }
+        b.columns[depth].asked.put(i, true)
+        if items { b.columns[depth].counted.put(i, true) }
+    }
+    b.fills.push(Fill { id, watch, edition: b.columns[depth].edition, whole })
+    b.asks.push(if media { Ask.Measure { id, watch, ids } } else { Ask.Fill { id, watch, ids, items } })
+}
+
+/// The column a request was about, if its entries still have the same numbers.
+priv fn filled_column(b: Browser, id: u64) -> Option<u64> {
+    for f in b.fills {
+        if f.id != id { continue }
+        for d in 0..b.columns.len() { if b.columns[d].watch == f.watch && b.columns[d].edition == f.edition { return .Some(d) } }
+    }
+    .None
+}
+
+pub fn Browser.filled(mut b: Browser, id: u64, rows: [strata.fs.Row], types: strata.fs.Types) {
+    let .Some(d) = filled_column(b, id) else { return }
+    let known: Vec<u32> = []
+    let other: Vec<u32> = []
+    let gone: Vec<Change> = []
+    for r in rows {
+        // An entry that was changed meanwhile isn't marked any more: it is asked again.
+        if r.i.to_u64() >= b.columns[d].list.len() || b.columns[d].list.is_gone(r.i) || !b.columns[d].asked.has(r.i) { continue }
+        if r.gone { gone.push(.Remove(key_of(b.columns[d].list, r.i).to_vec())); continue }
+        if b.columns[d].list.entries[r.i.to_u64()].kind != r.entry.kind { other.push(r.i) }
+        b.columns[d].list.set(r.i, r.entry)
+        b.columns[d].stale.put(r.i, false)
+        if r.children != std.u64.MAX && b.columns[d].counted.has(r.i) {
+            let n = b.columns[d].list.extra_slot(r.i)
+            b.columns[d].list.extras[n].children = r.children
+        }
+        known.push(r.i)
+    }
+    if !other.is_empty() { b.columns[d].of_other_kind(other, types) }
+    if b.columns[d].later.is_none() { b.columns[d].learned(known, types) }
+    if !gone.is_empty() { b.change(d, gone, types) }
+}
+
+pub fn Browser.measured(mut b: Browser, id: u64, rows: [Measure], types: strata.fs.Types) {
+    let .Some(d) = filled_column(b, id) else { return }
+    let known: Vec<u32> = []
+    for r in rows {
+        if r.i.to_u64() >= b.columns[d].list.len() || b.columns[d].list.is_gone(r.i) || !b.columns[d].measured.has(r.i) { continue }
+        if r.width == 0 && r.seconds == std.u64.MAX { continue }
+        let n = b.columns[d].list.extra_slot(r.i)
+        b.columns[d].list.extras[n].width = r.width
+        b.columns[d].list.extras[n].height = r.height
+        b.columns[d].list.extras[n].seconds = r.seconds
+        known.push(r.i)
+    }
+    if b.columns[d].later.is_none() { b.columns[d].learned(known, types) }
+}
+
+pub fn Browser.fill_done(mut b: Browser, id: u64, complete: bool, types: strata.fs.Types) {
+    let d = filled_column(b, id)
+    let whole = false
+    for f in b.fills { if f.id == id { whole = f.whole } }
+    b.fills.retain { f => f.id != id }
+    let .Some(d) = d else { return }
+    if whole && std.mem.take(mut b.columns[d].later) is .Some(order) {
+        // Something may have changed while the last answers were on their way.
+        if complete && lacks(b.columns[d], order) { b.sort_when_known(d, order, b.columns[d].later_chosen); return }
+        if complete { b.sort_now(d, order, b.columns[d].later_chosen, types) }
+    }
+    b.ask_near(d)
+}
+
+/// Whether something that an order goes by is missing.
+priv fn lacks(c: Column, order: strata.fs.Order) -> bool {
+    if !order.key.needs_stat() && !order.key.needs_media() || !can_ask(c.list.folder) { return false }
+    for i in 0..c.list.len() {
+        let id = i.to_u32()
+        if c.list.is_gone(id) { continue }
+        if if order.key.needs_stat() { c.needs_stat(id) } else { needs_measure(c, id) } { return true }
+    }
+    false
+}
+
+/// Sorts a column, at once or as soon as sizes, times or whatever it goes by are known. Until then
+/// the rows stay as they are.
+pub fn Browser.sort_column(mut b: Browser, d: u64, order: strata.fs.Order, chosen: bool, types: strata.fs.Types) {
+    b.columns[d].later = .None
+    b.drop_whole(d)
+    if order != b.columns[d].order && b.columns[d].state is .Listed && !b.columns[d].busy() && lacks(b.columns[d], order) { b.sort_when_known(d, order, chosen); return }
+    b.sort_now(d, order, chosen, types)
+}
+
+priv fn Browser.sort_when_known(mut b: Browser, d: u64, order: strata.fs.Order, chosen: bool) {
+    b.columns[d].later = .Some(order)
+    b.columns[d].later_chosen = chosen
+    let media = order.key.needs_media()
+    let ids: Vec<u32> = []
+    for i in 0..b.columns[d].list.len() {
+        let id = i.to_u32()
+        if b.columns[d].list.is_gone(id) { continue }
+        if if media { needs_measure(b.columns[d], id) } else { b.columns[d].needs_stat(id) } { ids.push(id) }
+    }
+    b.ask_details(d, ids, media, false, true)
+}
+
+priv fn Browser.sort_now(mut b: Browser, d: u64, order: strata.fs.Order, chosen: bool, types: strata.fs.Types) {
+    b.columns[d].set_order(order, types)
+    if !chosen { return }
+    if b.options.own_orders {
+        let at = b.columns[d].list.folder.clone()
+        b.orders.insert(at.text.clone(), order)
+        b.events.push(.SortChosen { at, order })
+    } else {
+        b.options.order = order
+        b.events.push(.DefaultSort(order))
+    }
+}
+
+/// The listing is complete: whatever its order goes by and didn't come with it is asked.
+pub fn Browser.complete_order(mut b: Browser, d: u64, types: strata.fs.Types) {
+    let (order, chosen) = match b.columns[d].later { .Some(o) => (o, b.columns[d].later_chosen), .None => (b.columns[d].order, false) }
+    if lacks(b.columns[d], order) { b.drop_whole(d); b.sort_when_known(d, order, chosen) }
+    else if b.columns[d].later.is_some() { b.columns[d].later = .None; b.sort_now(d, order, chosen, types) }
+}
+
+/// The order that headings show: the one that was chosen, even if it isn't there yet.
+pub fn Column.order_wanted(c: Column) -> strata.fs.Order { c.later ?? c.order }
+pub fn Column.is_sorting(c: Column) -> bool { c.later.is_some() }
+
+priv fn Browser.drop_whole(mut b: Browser, d: u64) {
+    let watch = b.columns[d].watch
+    for f in b.fills {
+        if f.watch != watch || !f.whole { continue }
+        b.asks.push(.Drop(f.id))
+        // Nobody will answer these.
+        b.columns[d].asked.clear()
+        b.columns[d].measured.clear()
+    }
+    b.fills.retain { f => f.watch != watch || !f.whole }
+}
+
+/// Entries got other numbers, or the column is closed.
+pub fn Browser.drop_fills(mut b: Browser, watch: u64) {
+    for f in b.fills { if f.watch == watch { b.asks.push(.Drop(f.id)) } }
+    b.fills.retain { f => f.watch != watch }
+}
+
+/// An operation put something into these folders or took it out: how many items are in them is
+/// asked again.
+pub fn Browser.forget_counts(mut b: Browser, folders: [strata.fs.Location]) {
+    for d in 0..b.columns.len() {
+        for at in folders {
+            let .Some(up) = at.parent() else { continue }
+            if up != b.columns[d].list.folder { continue }
+            let .Some(id) = b.columns[d].find(at) else { continue }
+            b.columns[d].counted.put(id, false)
+            if b.columns[d].list.extra(id).is_none() { continue }
+            let n = b.columns[d].list.extra_slot(id)
+            b.columns[d].list.extras[n].children = std.u64.MAX
+        }
+        b.ask_near(d)
+    }
+}

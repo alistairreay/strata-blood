@@ -1,0 +1,265 @@
+/// Folders in which others change something without the kernel telling: shares, and disks that
+/// can't be watched. As long as someone looks at them, their times are looked up now and then, and
+/// they are read again when those moved.
+namespace strata.fs.browser
+
+/// How much of the window can be seen.
+@derive(Copy)
+pub enum Presence { Focused, Visible, Hidden }
+
+/// What the program knows that matters here.
+@derive(Copy)
+pub struct Attention {
+    pub presence: Presence = .Visible,
+    pub power_saver: bool = false,
+    /// The setting for shares.
+    pub shares: bool = true,
+    /// Only the column with the keyboard is shown.
+    pub only_active: bool = false,
+}
+
+priv const FOCUSED: i64 = 3000
+priv const VISIBLE: i64 = 15_000
+/// Reading a folder may take up a tenth of the time.
+priv const DUTY: i64 = 10
+/// After so many looks without news the time between them doubles, up to four times.
+priv const PATIENCE: u32 = 20
+priv const RETRY: i64 = 30_000
+priv const LONG_AWAY: i64 = 30_000
+/// A share that is connected again fails for some seconds, until the old connection is gone.
+priv const RECONNECT: i64 = 1000
+priv const RECONNECTS: u32 = 5
+
+@derive(Copy)
+priv struct Fresh {
+    /// `stamp` and `digest` are from a complete listing.
+    known: bool = false,
+    stamp: strata.fs.Stamp = strata.fs.Stamp {},
+    digest: u64 = 0,
+    /// When to look next.
+    next: i64 = std.i64.MAX,
+    /// When to read it once more because its times are too coarse to show the last change.
+    confirm: i64 = std.i64.MAX,
+    confirming: bool = false,
+    /// Not to be read again before.
+    quiet: i64 = 0,
+    began: i64 = 0,
+    unchanged: u32 = 0,
+    checking: bool = false,
+    /// It is to be read again as soon as possible.
+    relist: bool = false,
+    /// The last listing may have been older than its time.
+    lag: bool = false,
+    /// It couldn't be read because nothing answered.
+    owed: bool = false,
+    /// Tries left after it was connected again, and when the next is.
+    tries: u32 = 0,
+    retry: i64 = std.i64.MAX,
+}
+
+/// The window got or lost the keyboard, is covered, or a setting changed.
+pub fn Browser.attend(mut b: Browser, now: i64, a: Attention) {
+    let was = b.attention.presence is .Focused
+    let is_ = a.presence is .Focused
+    b.attention = a
+    if was && !is_ { b.left_at = now }
+    if was || !is_ { return }
+    for d in 0..b.columns.len() {
+        if !b.is_looked_after(d) { continue }
+        b.columns[d].fresh.unchanged = 0
+        if b.left_at != std.i64.MAX && now - b.left_at >= LONG_AWAY { b.columns[d].fresh.relist = true }
+        b.columns[d].fresh.next = now
+    }
+    b.left_at = std.i64.MAX
+}
+
+priv fn Browser.is_checking_at_all(b: Browser) -> bool {
+    match b.attention.presence { .Focused => true, .Visible => !b.attention.power_saver, .Hidden => false }
+}
+
+/// Whether looking is the only way to hear of changes there.
+priv fn Browser.is_looked_after(b: Browser, d: u64) -> bool {
+    let c: view Column = b.columns[d]
+    if c.disconnected || !(c.state is .Listed) || !c.fresh.known || c.busy() { return false }
+    if b.attention.only_active && d != b.active { return false }
+    if c.fresh.stamp.shared { b.attention.shares } else { c.blind }
+}
+
+priv fn Browser.is_mount_blind(b: Browser, mount: u64) -> bool { mount != 0 && b.blind_mounts.contains(mount) }
+
+priv fn Browser.pause(b: Browser, d: u64) -> i64 {
+    let wait = if b.attention.presence is .Focused { FOCUSED } else { VISIBLE }
+    if b.attention.power_saver { wait *= 4 }
+    let doubled = b.columns[d].fresh.unchanged / PATIENCE
+    wait *= if doubled == 0 { 1 } else if doubled == 1 { 2 } else { 4 }
+    if b.is_mount_blind(b.columns[d].fresh.stamp.mount) { std.num.max(wait, VISIBLE) } else { wait }
+}
+
+/// The column is as it will be for now: nothing is being read or sorted in it.
+priv fn Browser.is_settled(b: Browser, d: u64) -> bool { b.columns[d].state is .Listed && !b.columns[d].busy() && b.columns[d].later.is_none() && !b.is_held() }
+
+pub fn Browser.fresh_due(b: Browser) -> i64 {
+    let at = std.i64.MAX
+    for d in 0..b.columns.len() {
+        at = std.num.min(at, b.columns[d].fresh.retry)
+        if !b.is_checking_at_all() || b.is_held() || b.columns[d].fresh.checking || !b.is_looked_after(d) { continue }
+        let f = b.columns[d].fresh
+        at = std.num.min(at, std.num.min(f.next, f.confirm))
+        if f.relist && f.quiet > b.clock { at = std.num.min(at, f.quiet) }
+    }
+    at
+}
+
+pub fn Browser.fresh_tick(mut b: Browser, now: i64) {
+    for d in 0..b.columns.len() {
+        if b.columns[d].fresh.retry <= now {
+            b.columns[d].fresh.retry = std.i64.MAX
+            if b.columns[d].state is .Failed(_) { b.refresh(d) }
+        }
+    }
+    if !b.is_checking_at_all() || b.is_held() { return }
+    b.start_relists()
+    for d in 0..b.columns.len() {
+        let f = b.columns[d].fresh
+        if f.checking || !b.is_looked_after(d) || (f.next > now && f.confirm > now) { continue }
+        let wait = b.pause(d)
+        if b.is_mount_blind(f.stamp.mount) {
+            b.columns[d].fresh.relist = true
+            b.columns[d].fresh.confirm = std.i64.MAX
+            b.columns[d].fresh.next = now + wait
+            continue
+        }
+        if !b.is_settled(d) {
+            if f.next <= now { b.columns[d].fresh.next = now + wait }
+            if f.confirm <= now { b.columns[d].fresh.confirm = now + wait }
+            continue
+        }
+        if f.confirm <= now {
+            b.columns[d].fresh.confirm = std.i64.MAX
+            b.columns[d].fresh.confirming = true
+        }
+        b.columns[d].fresh.checking = true
+        b.check_fresh(d)
+    }
+    b.start_relists()
+}
+
+/// A folder begins to be read.
+pub fn Browser.reading(mut b: Browser, d: u64) {
+    b.columns[d].fresh.relist = false
+    b.columns[d].fresh.began = b.clock
+}
+
+/// It takes a while until it is read again if reading took long.
+priv fn Browser.rest_after(mut b: Browser, d: u64) {
+    let took = std.num.max(b.clock - b.columns[d].fresh.began, 0)
+    b.columns[d].fresh.quiet = b.clock + took * DUTY
+    b.columns[d].fresh.next = std.num.max(b.clock + b.pause(d), b.columns[d].fresh.quiet)
+}
+
+/// A folder was read completely.
+pub fn Browser.was_read(mut b: Browser, d: u64, loaded: strata.fs.Loaded) {
+    let f = b.columns[d].fresh
+    let stamp = loaded.stamp
+    if f.known && stamp.mount != 0 {
+        // Other names under the same time: this server doesn't tell the time of changes.
+        let moved = stamp.moved_since(f.stamp)
+        let same = loaded.digest == f.digest
+        let unchanged = !moved && !f.stamp.may_hide_changes()
+        if unchanged && !same && !f.lag && stamp.cached == 0 && f.stamp.cached == 0 && !b.is_mount_blind(stamp.mount) { b.blind_mounts.push(stamp.mount) }
+        b.columns[d].fresh.lag = same && (moved || f.lag)
+        if b.is_mount_blind(stamp.mount) { b.columns[d].fresh.unchanged = if unchanged && same { f.unchanged + 1 } else { 0 } }
+    }
+    b.rest_after(d)
+    b.columns[d].fresh.known = stamp.ino != 0 || stamp.modified.sec != 0
+    b.columns[d].fresh.stamp = stamp
+    b.columns[d].fresh.digest = loaded.digest
+    b.columns[d].fresh.confirm = std.i64.MAX
+    if !f.confirming { if stamp.confirm_after() is .Some(after) { b.columns[d].fresh.confirm = b.clock + after } }
+    b.columns[d].fresh.confirming = false
+    b.columns[d].fresh.owed = false
+    b.columns[d].fresh.tries = 0
+}
+
+/// It couldn't be read, and what it showed before stays.
+pub fn Browser.was_kept(mut b: Browser, d: u64, silent: bool) {
+    b.rest_after(d)
+    if silent { b.columns[d].fresh.owed = true; b.columns[d].fresh.next = b.clock + RETRY }
+    if std.mem.replace(mut b.columns[d].fresh.confirming, false) { b.columns[d].fresh.confirm = b.columns[d].fresh.next }
+}
+
+/// The first reading after it was connected again failed.
+pub fn Browser.was_refused(mut b: Browser, d: u64) {
+    if b.columns[d].fresh.tries == 0 { return }
+    b.columns[d].fresh.tries -= 1
+    b.columns[d].fresh.retry = b.clock + RECONNECT
+}
+
+/// How the folder is now.
+pub fn Browser.looked(mut b: Browser, d: u64, why: Option<Failure>, stamp: strata.fs.Stamp) {
+    b.columns[d].fresh.checking = false
+    let base = b.columns[d].fresh.stamp
+    let same = why.is_none() && !stamp.moved_since(base)
+    let departed = if why is .Some(f) { f.missing || f.not_folder } else { stamp.replaced(base) }
+    b.columns[d].fresh.unchanged = if same { b.columns[d].fresh.unchanged + 1 } else { 0 }
+    b.columns[d].fresh.next = std.num.max(b.clock + b.pause(d), b.columns[d].fresh.quiet)
+    let lost = false
+    if why is .Some(f) {
+        if f.not_mounted { lost = true; b.columns[d].fresh.next = std.i64.MAX }
+        else if !(departed || f.denied) { b.columns[d].fresh.next = b.clock + RETRY }
+    }
+    let confirming = std.mem.replace(mut b.columns[d].fresh.confirming, false)
+    let free = b.is_settled(d) && !b.still
+    let owed = why.is_none() && std.mem.replace(mut b.columns[d].fresh.owed, false)
+    if free && !departed && (why.is_none() && (!same || confirming || owed)) {
+        b.columns[d].fresh.relist = true
+        b.columns[d].fresh.confirming = confirming && same
+    } else if confirming { b.columns[d].fresh.confirm = b.columns[d].fresh.next }
+    if lost { b.columns[d].disconnected = true }
+    else if departed { if b.is_settled(d) { b.gone(d, true) } }
+    else if why is .Some(f) { if f.denied && free { b.refresh(d) } }
+    b.start_relists()
+}
+
+/// One folder of a mount at a time.
+pub fn Browser.start_relists(mut b: Browser) {
+    for d in 0..b.columns.len() {
+        let f = b.columns[d].fresh
+        if !f.relist || f.quiet > b.clock || b.still || !b.is_settled(d) { continue }
+        let taken = false
+        if f.stamp.mount != 0 {
+            for i in 0..b.columns.len() {
+                if i != d && b.columns[i].fresh.stamp.mount == f.stamp.mount && (b.columns[i].fresh.checking || b.columns[i].busy()) { taken = true }
+            }
+        }
+        if !taken { b.refresh(d) }
+    }
+}
+
+/// A server or a device was disconnected.
+pub fn Browser.disconnected(mut b: Browser, root: strata.fs.Location, types: strata.fs.Types) {
+    for d in 0..b.columns.len() {
+        if !b.columns[d].list.folder.within(root) { continue }
+        b.columns[d].fresh.tries = 0
+        b.columns[d].fresh.retry = std.i64.MAX
+        if b.columns[d].busy() {
+            b.asks.push(.Drop(b.columns[d].id))
+            b.columns[d].fail(Failure { not_mounted: true }, true, types)
+        }
+        b.columns[d].disconnected = true
+        b.columns[d].not_responding = false
+        b.drop_fills(b.columns[d].watch)
+    }
+}
+
+/// It is there again: what it had shown is read again.
+pub fn Browser.connected(mut b: Browser, root: strata.fs.Location) {
+    for d in 0..b.columns.len() { if b.columns[d].disconnected && b.columns[d].list.folder.within(root) { b.recover(d) } }
+}
+
+pub fn Browser.recover(mut b: Browser, d: u64) {
+    if d >= b.columns.len() || !b.columns[d].disconnected { return }
+    b.columns[d].disconnected = false
+    b.columns[d].fresh.tries = RECONNECTS
+    b.refresh(d)
+}

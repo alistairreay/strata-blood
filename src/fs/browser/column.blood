@@ -17,16 +17,8 @@ pub struct Failure {
     pub missing: bool = false,
     /// It is something else than a folder.
     pub not_folder: bool = false,
-}
-
-/// What is known of a folder when its listing is complete.
-@derive(Copy)
-pub struct Ending {
-    /// There is more than what was listed: too many entries, or it took too long.
-    pub truncated: bool = false,
-    pub can_write: strata.fs.Known = .No,
-    pub can_trash: strata.fs.Known = .No,
-    pub can_delete: strata.fs.Known = .No,
+    /// Nothing answers.
+    pub silent: bool = false,
 }
 
 pub enum State { Loading, Listed, Failed(Failure) }
@@ -71,8 +63,11 @@ pub struct Column {
     /// The number of its watch, and whether that has shown to work.
     pub watch: u64 = 0,
     pub watched: bool = false,
+    /// Nothing tells what changes there.
+    blind: bool = false,
     pub state: State = .Loading,
-    pub ending: Ending = Ending {},
+    /// What is known since the listing is complete.
+    pub loaded: strata.fs.Loaded = strata.fs.Loaded {},
     pub order: strata.fs.Order,
     pub show_hidden: bool = false,
     /// Headings by type are wanted. `groups` has them if there are any.
@@ -114,6 +109,21 @@ pub struct Column {
     /// The keys of entries whose removal takes the cursor away with it.
     priv leaving: Vec<Vec<u8>> = [],
     priv anchor: Anchor = Anchor {},
+    /// Goes up when the entries get other numbers.
+    pub edition: u64 = 0,
+    /// Which entries were asked about: their stat, the number of items, and what is in the file.
+    asked: Bits,
+    counted: Bits,
+    measured: Bits,
+    /// What is known of these is from before the folder was read again.
+    stale: Bits,
+    /// The rows in sight, and what the view shows of them.
+    near: Near = Near {},
+    /// An order that waits until everything it needs is known, and whether someone chose it for
+    /// this folder.
+    later: Option<strata.fs.Order> = .None,
+    later_chosen: bool = false,
+    fresh: Fresh = Fresh {},
     /// The entry whose folder is open in the next column, for that column and these rows.
     child: u32 = NONE,
     child_watch: u64 = 0,
@@ -132,7 +142,7 @@ pub fn order_in(at: strata.fs.Location, order: strata.fs.Order) -> strata.fs.Ord
 }
 
 pub fn Column.new(move at: strata.fs.Location, id: u64, order: strata.fs.Order, show_hidden: bool, grouping: bool, move want: Want) -> Column {
-    Column { list: strata.fs.Listing.new(at), id, order, show_hidden, grouping, sel: Selection.new(), keys: Keys.new(), hits: Bits.new(), want }
+    Column { list: strata.fs.Listing.new(at), id, order, show_hidden, grouping, sel: Selection.new(), keys: Keys.new(), hits: Bits.new(), want, asked: Bits.new(), counted: Bits.new(), measured: Bits.new(), stale: Bits.new() }
 }
 
 pub fn Column.at(c: Column) -> view strata.fs.Location from { c } { c.list.folder }
@@ -355,10 +365,10 @@ pub fn Column.add(mut c: Column, move batch: strata.fs.Listing, types: strata.fs
 }
 
 /// All entries are there. `child` is the key of the folder that is open in the next column.
-pub fn Column.finish(mut c: Column, ending: Ending, child: Option<Vec<u8>>, types: strata.fs.Types) {
+pub fn Column.finish(mut c: Column, loaded: strata.fs.Loaded, child: Option<Vec<u8>>, types: strata.fs.Types) {
     let again = std.mem.take(mut c.next)
     c.state = .Listed
-    c.ending = ending
+    c.loaded = loaded.clone()
     c.not_responding = false
     match move again {
         .Some(list) => { c.swap(list, child, types) },
@@ -379,9 +389,7 @@ pub fn Column.fail(mut c: Column, move why: Failure, keep: bool, types: strata.f
     c.late.clear()
     c.state = .Failed(why)
     c.list = strata.fs.Listing.new(c.list.folder.clone())
-    c.kinds.clear()
-    c.hits.clear()
-    c.tried = 0
+    c.renumbered()
     c.lay_out([], types)
     c.sel.set([], NONE, NONE, false)
 }
@@ -389,7 +397,7 @@ pub fn Column.fail(mut c: Column, move why: Failure, keep: bool, types: strata.f
 /// Whether the list that was read again is shorter than the whole one that is shown.
 pub fn Column.is_shorter(c: Column) -> bool {
     let .Some(next) = c.next else { return false }
-    !c.ending.truncated && next.count() < c.list.count()
+    !c.loaded.truncated && next.count() < c.list.count()
 }
 
 /// The folder will be read again as request `id`. What is shown stays until all of it is there.
@@ -404,9 +412,19 @@ pub fn Column.reload(mut c: Column, id: u64) {
     c.all.clear()
     c.narrowed = false
     c.groups.clear()
+    c.renumbered()
+}
+
+/// Entries have other numbers: what was noted by number doesn't count any more.
+priv fn Column.renumbered(mut c: Column) {
+    c.edition += 1
     c.kinds.clear()
     c.hits.clear()
     c.tried = 0
+    c.asked.clear()
+    c.counted.clear()
+    c.measured.clear()
+    c.stale.clear()
 }
 
 /// What was read again takes the place of what is shown.
@@ -424,17 +442,21 @@ priv fn Column.swap(mut c: Column, move list: strata.fs.Listing, child: Option<V
     let moved: Vec<u32> = [c.sel.cursor, c.sel.anchor, c.anchor.id, c.look]
     let picked = c.sel.count()
     for i in 0..was.len() { if picked > 0 && c.sel.has(i.to_u32()) { moved.push(i.to_u32()) } }
+    let known: Vec<u32> = []
+    for i in 0..was.len() { if !was.is_gone(i.to_u32()) && (was.entries[i].filled() || was.entries[i].extra != 0) { known.push(i.to_u32()) } }
+    c.renumbered()
     {
-        let table = Lookup.for_keys(c.list, moved.len())
+        let table = Lookup.for_keys(c.list, moved.len() + known.len())
         for id in mut moved {
             if id == NONE || was.is_gone(id) { id = NONE; continue }
             let key = key_of(was, id)
             id = table.find(c.list, key) ?? NONE
         }
+        for id in known {
+            let now = table.find(c.list, key_of(was, id)) ?? NONE
+            if now != NONE { if carry(mut c.list, now, was, id) { c.stale.put(now, true) } }
+        }
     }
-    c.kinds.clear()
-    c.hits.clear()
-    c.tried = 0
     let all = c.list.ids()
     strata.fs.sort(c.list, c.order, types, mut all)
     c.lay_out(move all, types)
@@ -562,6 +584,8 @@ priv struct Edit {
     replaced: Vec<(u32, u32)> = [],
     /// Entries that were removed and came back at once.
     back: Vec<u32> = [],
+    /// Entries that something new is known of.
+    renewed: Vec<u32> = [],
 }
 
 priv fn edit(mut l: strata.fs.Listing, move changes: Vec<Change>, by_arrival: bool) -> Edit {
@@ -624,6 +648,7 @@ priv fn Edit.renew(mut e: Edit, mut l: strata.fs.Listing, id: u32, move item: It
     let now = item.entry
     if same_entry(old, now) && item.extra.is_none() { return }
     e.changed = true
+    e.renewed.push(id)
     l.set(id, now)
     if old.kind != now.kind || old.size != now.size || old.modified != now.modified { forget_details(mut l, id) }
     match move item.extra {
@@ -650,6 +675,30 @@ priv fn Edit.fresh(mut e: Edit) -> Vec<u32> {
     while e.order.try_pop() is .Some(id) { if e.loose.put(id, false) && !e.gone.has(id) { out.push(id) } }
     out.reverse()
     out
+}
+
+/// What was known of an entry is shown until it is asked again. True if that is needed.
+priv fn carry(mut l: strata.fs.Listing, id: u32, was: strata.fs.Listing, old: u32) -> bool {
+    let a = was.entries[old.to_u64()]
+    let b = l.entries[id.to_u64()]
+    if a.kind != b.kind { return false }
+    let stale = a.filled() && !b.filled()
+    if stale {
+        let e = a
+        e.set_hidden(b.hidden())
+        l.set(id, e)
+    } else if !b.filled() || a.size != b.size || a.modified != b.modified { return false }
+    if was.extra(old) is .Some(x) {
+        if x.width != 0 || x.seconds != std.u64.MAX || x.children != std.u64.MAX {
+            let (width, height, seconds, children) = (x.width, x.height, x.seconds, x.children)
+            let n = l.extra_slot(id)
+            l.extras[n].width = width
+            l.extras[n].height = height
+            l.extras[n].seconds = seconds
+            l.extras[n].children = children
+        }
+    }
+    stale
 }
 
 priv fn forget_details(mut l: strata.fs.Listing, id: u32) {
@@ -682,6 +731,12 @@ pub fn Column.change(mut c: Column, move changes: Vec<Change>, types: strata.fs.
     for id in e.renamed {
         if id.to_u64() < c.kinds.len() { c.kinds[id.to_u64()] = c.kind_of(id, types) }
         c.retry(id)
+    }
+    for id in e.renewed {
+        c.asked.put(id, false)
+        c.counted.put(id, false)
+        c.measured.put(id, false)
+        c.stale.put(id, false)
     }
     let cursor = c.sel.cursor
     let had = c.cursor_row().is_some()
@@ -743,6 +798,16 @@ priv fn Column.retry(mut c: Column, id: u32) {
 pub fn Column.learned(mut c: Column, ids: [u32], types: strata.fs.Types) {
     if ids.len() == 0 { return }
     if !(c.order.key.needs_media() || c.order.key.needs_stat()) { return }
+    c.place_again(ids, types)
+}
+
+/// These entries turned out to be of another kind than their names said.
+pub fn Column.of_other_kind(mut c: Column, ids: [u32], types: strata.fs.Types) {
+    for id in ids { if id.to_u64() < c.kinds.len() { c.kinds[id.to_u64()] = c.kind_of(id, types) } }
+    c.place_again(ids, types)
+}
+
+priv fn Column.place_again(mut c: Column, ids: [u32], types: strata.fs.Types) {
     let loose = Bits.new()
     for id in ids { if !c.list.is_gone(id) { loose.put(id, true) } }
     let all = c.everything()
