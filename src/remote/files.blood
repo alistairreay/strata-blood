@@ -24,10 +24,12 @@ pub enum FileEvent {
     /// The file that was fetched, which `let_go` removes, or why there is none.
     Fetched { id: u64, file: Result<Vec<u8>, str> }
     Told { id: u64, about: About }
+    /// The permissions were changed, and are this now if the server says so; or why they were not.
+    Moded { id: u64, mode: Result<Option<u32>, str> }
 }
 pub fn FileEvent.id(e: FileEvent) -> u64 {
     match e {
-        .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Checked { id, .. } | .Changed { id, .. } | .Rescan { id } | .Gone { id } | .Blind { id } | .Summed { id, .. } | .Fetched { id, .. } | .Told { id, .. } => id,
+        .Batch { id, .. } | .Done { id, .. } | .Failed { id, .. } | .Slow { id } | .Checked { id, .. } | .Changed { id, .. } | .Rescan { id } | .Gone { id } | .Blind { id } | .Summed { id, .. } | .Fetched { id, .. } | .Told { id, .. } | .Moded { id, .. } => id,
     }
 }
 
@@ -41,6 +43,7 @@ enum Post {
     Summed { id: u64, sum: strata.fs.Summary, done: bool }
     Fetched { id: u64, file: Result<Vec<u8>, str> }
     Told { id: u64, about: About }
+    Moded { id: u64, mode: Result<Option<u32>, Failure> }
     /// The last thing it says.
     End { id: u64 }
 }
@@ -83,11 +86,12 @@ enum Task {
     Sum
     Fetch { folder: Vec<u8>, way: Preview }
     Learn
+    SetMode(u32)
 }
 /// What is waited for.
 @derive(Copy, Eq)
-priv enum Wait { Load, Check, Look, Sum, Fetch(Preview), Learn }
-priv fn Task.wait(t: Task) -> Wait { match t { .Load { .. } => .Load, .Check => .Check, .Look { .. } => .Look, .Sum => .Sum, .Fetch { way, .. } => .Fetch(way), .Learn => .Learn } }
+priv enum Wait { Load, Check, Look, Sum, Fetch(Preview), Learn, SetMode }
+priv fn Task.wait(t: Task) -> Wait { match t { .Load { .. } => .Load, .Check => .Check, .Look { .. } => .Look, .Sum => .Sum, .Fetch { way, .. } => .Fetch(way), .Learn => .Learn, .SetMode(_) => .SetMode } }
 
 priv linear struct Order_ { id: u64, at: strata.fs.Location, pipe: Pipe, task: Task }
 
@@ -99,6 +103,7 @@ priv fn run(move o: Order_) needs { strata.sys.Sys, Glib } {
             let why = Failure.new(NOT_SUPPORTED, "")
             match task { .Load { .. } => pipe.post(.Wrong { id, why }), .Check => pipe.post(.Checked { id, why: .Some(why), stamp: strata.fs.Stamp {} }), .Look { .. } => {},
                 .Sum => pipe.post(.Summed { id, sum: strata.fs.Summary { unreadable: true, partial: true }, done: true }), .Learn => pipe.post(.Told { id, about: About {} }),
+                .SetMode(_) => pipe.post(.Moded { id, mode: .Err(why) }),
                 .Fetch { .. } => pipe.post(.Fetched { id, file: .Err(why.message()) }) }
         },
         .Some(g) => {
@@ -114,6 +119,7 @@ priv fn run(move o: Order_) needs { strata.sys.Sys, Glib } {
                     .Sum => add_up(pipe, g, id, at),
                     .Fetch { folder, way } => fetch(pipe, g, id, at, folder, way),
                     .Learn => learn(pipe, g, id, at),
+                    .SetMode(mode) => change_mode(pipe, g, id, at, mode),
                 }
             }
             g.close()
@@ -237,6 +243,9 @@ pub fn Files.check(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.s
 pub fn Files.sum(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Sum, SILENT) }
 /// What the server says of a thing beyond its row in the list, and what is free there. Answered with `Told`.
 pub fn Files.learn(mut f: Files, at: strata.fs.Location) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .Learn, SILENT) }
+/// Changes the permissions: the last twelve bits of `mode`. Only of this one, not of what is in a folder, and not of a link.
+/// Answered with `Moded`; what it says of an error is for people. `cancel` may come too late.
+pub fn Files.set_mode(mut f: Files, at: strata.fs.Location, mode: u32) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } { f.start(at, .SetMode(mode), SILENT) }
 /// Fetches a file into `folder`, which must exist and be this user's alone. `size` is what the list says. Answered with
 /// `Fetched`; the file stays until `let_go`, or `close`.
 pub fn Files.fetch(mut f: Files, at: strata.fs.Location, folder: [u8], size: Option<u64>, way: Preview = Preview.Any) -> u64 needs { strata.sys.Sys, std.sys.Threads, Glib } {
@@ -303,6 +312,7 @@ priv fn gave_up(id: u64, what: Wait, came: Option<strata.fs.Loaded>, sum: strata
         .Sum => { let s = sum; s.unreadable = true; s.partial = s.partial || s.items == 0; return .Summed { id, sum: s, done: true } },
         .Fetch(_) => return .Fetched { id, file: .Err(say("Remote preview download timed out")) },
         .Learn => return .Told { id, about: About {} },
+        .SetMode => return .Moded { id, mode: .Err(say("The operation timed out")) },
         _ => {},
     }
     if came is .Some(l) {
@@ -376,6 +386,12 @@ pub fn Files.take(mut f: Files, now: i64) -> Vec<FileEvent> needs { strata.sys.S
                 if i == f.work.len_linear() { continue }
                 f.work[i].waits = false
                 out.push(.Told { id, about })
+            },
+            .Moded { id, mode } => {
+                let i = f.find(id)
+                if i == f.work.len_linear() { continue }
+                f.work[i].waits = false
+                out.push(.Moded { id, mode: match move mode { .Ok(now) => .Ok(now), .Err(why) => .Err(why.mode_message()) } })
             },
             .Looked { id, changes } => { if f.watch.looked(id) && !changes.is_empty() { out.push(.Changed { id, changes }) } },
             .End { id } => {

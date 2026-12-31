@@ -76,10 +76,11 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Connecting to servers: names, passwords, domains, anonymous, a password typed with the address, signing in again after a mistake, the warning about connections that aren't encrypted, disconnecting; keys of SSH servers, passphrases, certificates. With real SFTP, SMB, WebDAV and FTP servers, the last two also over TLS
 - [~] The same for AFP and NFS: the addresses and messages are tested, but no such server was tried
 - [x] Folders on servers: listed in parts, refreshed, watched where the server tells of changes, slow and silent servers. With real WebDAV and FTP servers
-- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out, an item moved onto itself under another address. More than 32 moves on a WebDAV server, where GVfs alone hangs. Tested with real SFTP, SMB, WebDAV and FTP servers, but the windows still refuse it: src/view/act has to call it
-- [~] Renaming, new files and folders, deleting and the trash on servers, undo and redo. The same: tested, not called yet
-- [~] The size of folders, the owner, type and free space of things on servers. Tested; Properties doesn't ask yet
-- [~] Files fetched for previews: at most 64 MB (films 256 MB), four at a time, readable for their user only, removed afterwards. Tested; the preview panel doesn't ask yet
+- [~] Copying and moving from, to and between servers: taken names, replacing, merging, cancelling, a connection that is cut off, a source that changes meanwhile, links kept or left out, an item moved onto itself under another address. More than 32 moves on a WebDAV server, where GVfs alone hangs. Tested with real SFTP, SMB, WebDAV and FTP servers, and called by src/view/act; not tried as a whole, from a window to a real server
+- [~] Renaming, new files and folders, deleting and the trash on servers, undo and redo. The same
+- [x] The size of folders, the owner, type and free space of things on servers, for Properties
+- [~] Changing permissions on servers, of one item, not of a link. With real SFTP (GVfs sends only the nine bits for reading, writing and executing) and as administrator; SMB, WebDAV and FTP have none and say so. Properties doesn't ask yet
+- [x] Files fetched for previews: at most 64 MB (films 256 MB), four at a time, readable for their user only, removed afterwards
 - [x] Administrator access through `admin://`: refused and given. With the real backend of GVfs and a stand-in for polkit
 - [~] Network: the folder, and why it is empty. No other device answered here
 
