@@ -128,6 +128,33 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 
 ## Window, drawing and controls (src/ui)
 
+Tested where nothing else is said: under sway without a screen (Wayland) and under Xvfb with Openbox (X11), on x86-64. Nobody has
+run it on an iPad, under Hyprland, KDE or GNOME yet.
+
+- [x] Windows on Wayland: moved, resized, enlarged, minimized, full screen, with a frame of the program's own or the desktop's; sizes of 1, 1.25, 1.5 and 2 without blur; several windows of one program; coming to the front with an activation token
+- [x] The same on X11, without a library: with and without a window manager, compositor, shared memory, the extensions Present and XInput; size of text from `Xft.dpi`
+- [x] A window that rests draws nothing and takes no time of the processor; a pointer that moves over a list paints two rows; of a list of 100,000 rows only those in sight are there
+- [x] Scrolling with wheel and touchpad, by dragging the bar, and with a finger that throws; pictures are moved, not painted anew. Wheel and touchpad were tried with sway's virtual pointer, fingers with a made-up Wayland server
+- [x] Touch: a tap, a long press for the menu, dragging handles, two fingers to enlarge (made-up server)
+- [~] Drawing by the graphics processor (OpenGL ES 2), chosen when the software would be too slow: its pictures are the same as the software's on Mesa's llvmpipe without a window; handing its buffers to a compositor has never run, since no machine here has such a processor. Not on X11
+- [~] Effects drawn by a shader, for the 10xer mode: the same holds; without a graphics processor they are left out
+- [x] Windows that can be seen through, and blur behind them (`ext_background_effect_v1` and KDE's); on X11 with picom, where KDE's blur is asked for but wasn't seen
+- [x] Text: the bundled JetBrains Mono and the interface font of one's choice, ligatures, other alphabets and emoji from the system's fonts, names cut in the middle, letters also when the program's own files are gone
+- [x] Themes: all bundled ones, files of one's own, Omarchy's; density, roundness, size of text, transparency, single measures and colours; text is made readable on every ground. Compared with the original's numbers in tests
+- [x] The interface icons and those of types in their own colours, as compact paths
+- [x] Pictures, scaled well, also as frames of an animation
+- [x] Buttons, switches, ticks, choices, dropdowns, sliders, dividers, links, badges, banners, progress, tooltips, toasts, popovers, dialogs; menus with menus beside them, by pointer, keys and first letters
+- [~] Dialogs fade in, but don't grow a little meanwhile, and are gone at once when they close; the original fades them out too
+- [x] Fields: selecting, words and lines, undo and redo, clipboard, a menu, secrets that leave no trace; dead keys and Compose
+- [~] Input methods: with `text-input-v3` on Wayland (made-up server, not with fcitx or IBus). Not on X11
+- [x] The clipboard: text, files that are copied or cut as Nautilus, Dolphin and others write them, anything else by its type, megabytes at once; what is selected, by the middle button. With wl-clipboard and xclip
+- [x] Dragging files out of and into the window, copied, moved or linked, with a picture of what is dragged and how many. With a GTK 3 program, both ways, on Wayland and X11
+- [x] Lists, tables with headings that are sorted, moved and resized, grids that fill the width
+- [x] Text of many lines, coloured, with numbers, finding, wrapping and editing; files of megabytes
+- [x] A screen reader is told what is in the window, what changes and what has the keyboard, and can press (AT-SPI; tried with the registry and a program that lists the tree, not with Orca)
+- [>] Blocks of formatted text, sheets, player and charts for previews
+- [~] X11: a touchpad's fine steps and touch are written but were never tried
+
 ## The file manager (src/view)
 
 ### The window's frame (src/view/shell)
