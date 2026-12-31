@@ -364,6 +364,7 @@ One window for other programs, "Move to…", "Copy to…", "Extract to folder…
 - [x] New folders, renaming, properties, compressing and the trash, as the original's short menu has them; nothing is opened, dragged out or opened in a tab
 - [x] Files by their address: the circle, what has come, cancelling, and the question whether a picture that the filter doesn't take is made into a PNG. Compared with a server of its own. Escape stops the download first; the original closes the window
 - [x] The size: by the screen and the window that asks, and what it is resized to is kept for the next. Compared
+- [x] With fingers, which the original doesn't have: the name and the buttons are at the top, where no keyboard on the screen covers them; a tap selects, several files have ticks, several folders "Select"; the window takes nearly all of the screen. Tried at 1024x768 and 768x1024 with made-up fingers and keyboard, also turned while typing; never on a real tablet
 - [~] A second "Move to…" from the same window while one is open cancels the first; the original brings the first to the front
 - [~] Within one device ("Send to", "Choose folder…"): without a sidebar and without Ctrl+K, and nothing outside is taken. A link in it that leads elsewhere is refused. Tried by itself with a folder that stood in for a device, never with a real one
 - [~] An error goes away when another folder is opened; in the original it stays until the next try
