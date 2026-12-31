@@ -1,0 +1,342 @@
+/// What the preview shows, and how it follows the files: the entry under the cursor, a moment after the
+/// cursor has come to rest, or whatever was asked for.
+namespace strata.view.peek
+
+/// How long the cursor rests on a file before another one's preview gives way to it.
+priv const RESTS: i64 = 75
+/// How often a file that an operation is writing to is asked for again, at first and at the most.
+priv const AGAIN: i64 = 500
+priv const AGAIN_MOST: i64 = 8_000
+
+/// An entry of a listing, on its own.
+struct Shown {
+    at: strata.fs.Location,
+    /// Where the helper finds it: empty when it is on no disk.
+    path: Vec<u8> = [],
+    name: Vec<u8> = [],
+    e: strata.fs.Entry,
+    /// How many are in a folder.
+    children: u64 = std.u64.MAX,
+}
+
+/// The same file, and nothing was written to it.
+fn Shown.same(a: Shown, b: Shown) -> bool {
+    a.at == b.at && a.e.kind == b.e.kind && !(a.e.has_size() is .Yes && b.e.has_size() is .Yes && a.e.size != b.e.size)
+        && !(a.e.has_modified() is .Yes && b.e.has_modified() is .Yes && a.e.modified != b.e.modified)
+}
+
+fn shown_of(l: strata.fs.Listing, id: u32) -> Shown {
+    let at = l.location(id)
+    let e = l.entries[id.to_u64()]
+    let path = if at.path() is .Some(p) { p.to_vec() } else { [] }
+    let children = std.u64.MAX
+    if l.extra(id) is .Some(x) { children = x.children; if path.is_empty() { path = x.source.clone() } }
+    Shown { at, path, name: l.name(id).to_vec(), e, children }
+}
+
+/// What the panel shows below its header.
+@derive(Copy, Eq, Show)
+enum Body {
+    /// Nothing that can be shown has the cursor.
+    Nothing,
+    Loading,
+    Picture,
+    Text,
+    /// What is known about it, for whatever has no preview, and for folders.
+    Card,
+    Failed(strata.preview.Reason),
+}
+
+/// The files' side of things in the last pass: when it is the same, there is nothing to follow.
+@derive(Copy, Eq)
+priv struct Mark {
+    tab: u64 = 0, mode: strata.view.Mode = .Columns, watch: u64 = 0, revision: u64 = 0, cursor: u32 = strata.fs.browser.NONE,
+    size: u64 = 0, modified: i64 = 0, children: u64 = 0, picked: bool = false, band: bool = false,
+}
+
+struct Panel {
+    /// It follows the files.
+    on: bool = false,
+    /// Columns keep its place free while it shows nothing.
+    reserve: bool = true,
+    /// It was closed on purpose: it doesn't open by itself.
+    dismissed: bool = false,
+    /// A folder's column lies in its place.
+    lent: bool = false,
+    /// How wide it was dragged.
+    own: Option<f64> = .None,
+    /// How wide it was when that began.
+    had: Option<f64> = .None,
+    shown: Option<Shown> = .None,
+    /// Waits until the cursor rests.
+    next: Option<Shown> = .None,
+    next_at: i64 = std.i64.MAX,
+    body: Body = .Nothing,
+    /// Goes up with every other file: places of scrolling belong to one.
+    serial: u64 = 0,
+    seen: Mark = Mark {},
+
+    /// The file has to be asked for once it is known how large the panel is.
+    wanted: bool = false,
+    /// The numbers of what was asked: the file, a sharper picture, the animation. 0 for nothing.
+    job: u64 = 0,
+    sharp: u64 = 0,
+    film: u64 = 0,
+    /// Since when the file is waited for.
+    since: i64 = 0,
+    again: i64 = std.i64.MAX,
+    pause: i64 = AGAIN,
+    // Each has one or none.
+    eyes: Vec<Eye> = [],
+    sheets: Vec<Sheet> = [],
+    films: Vec<strata.preview.Film> = [],
+    logs: Vec<strata.preview.Log> = [],
+    /// Whether the frame that came last was drawn: a film that nobody sees stands still.
+    drawn: bool = false,
+    moves: bool = false,
+    /// The user has started the animation.
+    play: bool = false,
+
+    /// From the last pass: whether there was room for it, where its body was, and how large pictures can be.
+    open: bool = false,
+    room: Room = Room { width: 0.0, empty: 0.0, fits: false, least: 0.0, most: 0.0 },
+    place_w: f64 = 0.0,
+    place_h: f64 = 0.0,
+    /// What stands in the header below the name, and since when: dates say how long ago something was.
+    facts: Vec<str> = [],
+    facts_at: i64 = 0,
+    seek: Seek = Seek {},
+}
+
+/// The bar for searching.
+struct Seek { on: bool = false, words: str = "", last: str = "" }
+
+/// Takes away what is shown, and gives back its memory.
+fn State.clear_body(mut s: State, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel } {
+    s.cancel()
+    while s.panel.eyes.try_pop() is .Some(e) { let eye = e; eye.close(mut all) }
+    s.panel.sheets.clear()
+    s.panel.moves = false
+    s.panel.play = false
+    s.panel.body = .Nothing
+}
+/// Nothing that was asked for is wanted any more.
+fn State.cancel(mut s: State) needs { strata.sys.Sys, strata.preview.Kernel } {
+    for id in [s.panel.job, s.panel.sharp, s.panel.film] { if id != 0 { s.helper.cancel(id) } }
+    s.panel.job = 0
+    s.panel.sharp = 0
+    s.panel.film = 0
+    s.panel.wanted = false
+    s.panel.again = std.i64.MAX
+    while s.panel.films.try_pop() is .Some(f) { let film = f; s.helper.close(mut film) }
+    while s.panel.logs.try_pop() is .Some(l) { let log = l; log.end() }
+}
+
+/// Shows this one, now.
+fn State.show(mut s: State, mut all: strata.ui.canvas.Pictures, now: i64, move it: Shown) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let (other, same) = if s.panel.shown is .Some(x) { (x.at != it.at, x.same(it) && s.panel.body != .Nothing) } else { (true, false) }
+    if other {
+        s.clear_body(mut all)
+        s.panel.serial += 1
+        s.panel.seek = Seek { last: s.panel.seek.last.clone() }
+    }
+    s.panel.next = .None
+    s.panel.next_at = std.i64.MAX
+    s.panel.on = true
+    s.panel.reserve = true
+    s.panel.dismissed = false
+    s.panel.lent = false
+    let file = it.e.is_file() && !it.path.is_empty()
+    s.panel.shown = .Some(it)
+    s.panel.facts_at = 0
+    if same { return }
+    // A log that grows tells it itself.
+    if !other && !s.panel.logs.is_empty() { return }
+    s.panel.pause = AGAIN
+    if file { s.load(now) } else { s.clear_body(mut all); s.panel.body = .Card }
+}
+priv fn State.load(mut s: State, now: i64) needs { strata.sys.Sys, strata.preview.Kernel } {
+    s.cancel()
+    s.panel.wanted = true
+    s.panel.since = now
+    // Until the new one has come, the old one stays.
+    if s.panel.eyes.is_empty() && s.panel.sheets.is_empty() { s.panel.body = .Loading }
+}
+
+/// Shows nothing, and still follows.
+fn State.clear(mut s: State, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel } {
+    s.clear_body(mut all)
+    s.panel.next = .None
+    s.panel.next_at = std.i64.MAX
+    s.panel.shown = .None
+    s.panel.facts.clear()
+    s.panel.seek = Seek { last: s.panel.seek.last.clone() }
+}
+
+/// The user closes it. What it showed goes with the next `take`.
+fn Panel.close(mut p: Panel) {
+    if p.on { p.dismissed = true }
+    p.on = false
+    p.lent = false
+    p.next = .None
+    p.next_at = std.i64.MAX
+}
+
+/// It follows the files from now on, beginning with the entry that has the cursor.
+fn Panel.turn_on(mut p: Panel) {
+    p.on = true
+    p.reserve = true
+    p.dismissed = false
+    p.lent = false
+    p.seen = Mark {}
+}
+
+/// Whether there is something in the panel's place, if there is room.
+fn Panel.is_open(p: Panel, mode: strata.view.Mode) -> bool { p.on && !p.lent && (p.shown.is_some() || mode != .List) }
+
+/// What the browser of a tab says about previews. `.Preview` is a request; `automatic` when the cursor only came by.
+pub fn hear(mut ui: strata.ui.Ui, mut app: strata.view.App, n: u64, e: strata.fs.browser.Event) needs { strata.sys.Sys, strata.preview.Kernel } {
+    let .Preview { at, automatic } = e else { return }
+    if n != app.win.at || (automatic && (app.peek.panel.dismissed || ui.any_open())) { return }
+    let it: Option<Shown> = .None
+    for c in app.win.tabs[n].b.columns { if it is .None { if c.find(at) is .Some(id) { it = .Some(shown_of(c.list, id)) } } }
+    let .Some(it) = move it else { return }
+    app.peek.show(mut ui.c.pictures, ui.now, it)
+}
+
+/// After each pass: has the cursor moved, or has what it is on changed? Answers whether the panel is another one.
+fn follow(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel } {
+    let was = app.peek.panel.seen
+    let at = app.win.at
+    if at >= app.win.tabs.len() || app.win.tabs[at].b.active >= app.win.tabs[at].b.columns.len() { return false }
+    let mode = app.win.tabs[at].mode
+    let mark = mark_of(app.win.tabs[at])
+    if mark == was { return false }
+    app.peek.panel.seen = mark
+    // What a menu is for is no choice of what to look at, and neither is a frame that is still being drawn.
+    if !app.peek.panel.on || mark.band || ui.any_open() { return false }
+    if mark.cursor == was.cursor && mark.watch == was.watch && was.picked && !mark.picked && app.peek.panel.shown.is_some() {
+        // A click on blank space lets go of the file.
+        app.peek.panel.close()
+        return true
+    }
+    let depth = app.win.tabs[at].b.active
+    let c = app.win.tabs[at].b.columns[depth]
+    let it: Option<Shown> = .None
+    let folder = false
+    if !c.disconnected { if c.cursor() is .Some(id) {
+        folder = c.list.entries[id.to_u64()].is_folder() && mode == .Columns
+        if !folder { it = .Some(shown_of(c.list, id)) }
+    } }
+    let .Some(it) = move it else {
+        app.peek.panel.lent = folder
+        app.peek.clear(mut ui.c.pictures)
+        return true
+    }
+    let p: view Panel = app.peek.panel
+    if !p.is_open(mode) || p.shown is .None { app.peek.show(mut ui.c.pictures, now, it); return true }
+    if p.shown is .Some(x) { if x.at == it.at { app.peek.show(mut ui.c.pictures, now, it); return true } }
+    app.peek.panel.next = .Some(it)
+    app.peek.panel.next_at = now + RESTS
+    false
+}
+
+priv fn mark_of(t: strata.view.Tab) -> Mark {
+    let c = t.b.columns[t.b.active]
+    let m = Mark { tab: t.number, mode: t.mode, watch: c.watch, revision: c.sel.revision, band: c.sel.in_band(), picked: c.sel.count() > 0 }
+    if c.cursor() is .Some(id) {
+        let e = c.list.entries[id.to_u64()]
+        m.cursor = id
+        m.size = e.size
+        m.modified = e.modified
+        if e.extra != 0 { if c.list.extra(id) is .Some(x) { m.children = x.children } }
+    }
+    m
+}
+
+/// What came from the helper for the panel.
+fn State.land(mut s: State, mut all: strata.ui.canvas.Pictures, now: i64, move e: strata.preview.Event, wrap: bool) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let strata.preview.Event { id, answer } = move e
+    if id == s.panel.film && id != 0 {
+        match move answer {
+            .Film(f) => { let film = f; film.play(now); s.panel.films.push(film) },
+            _ => { s.panel.film = 0; while s.panel.films.try_pop() is .Some(f) { let film = f; s.helper.close(mut film) } },
+        }
+        return
+    }
+    if id == s.panel.sharp && id != 0 {
+        s.panel.sharp = 0
+        if move answer is .Picture(p) { if !s.panel.eyes.is_empty() { s.panel.eyes[0].put(mut all, p, false) } }
+        return
+    }
+    if s.panel.logs.len() > 0 && !s.panel.sheets.is_empty() {
+        match s.panel.logs[0].grow(id, answer, mut s.panel.sheets[0].doc) {
+            .None => {},
+            .Added(dropped) => { s.panel.sheets[0].grown(dropped); return },
+            .Fresh => { s.panel.sheets[0].renew(); s.panel.sheets[0].to_end = true; return },
+        }
+    }
+    if id != s.panel.job || id == 0 { return }
+    s.panel.job = 0
+    match move answer {
+        .Picture(p) => {
+            s.panel.sheets.clear()
+            s.panel.moves = p.moves
+            let fresh = s.panel.eyes.is_empty()
+            if fresh { s.panel.eyes.push(Eye {}) }
+            s.panel.eyes[0].full_w = 0.0
+            s.panel.eyes[0].put(mut all, p)
+            s.panel.body = .Picture
+        },
+        .Text(d) => {
+            while s.panel.eyes.try_pop() is .Some(x) { let eye = x; eye.close(mut all) }
+            let log = false
+            let path: Vec<u8> = []
+            if s.panel.shown is .Some(x) { log = strata.preview.doc.is_log(x.name); path = x.path.clone() }
+            s.panel.sheets.clear()
+            s.panel.sheets.push(Sheet.new(d, wrap))
+            s.panel.body = .Text
+            if log { s.panel.logs.push(strata.preview.Log.new(path)); s.panel.sheets[0].to_end = true }
+        },
+        .Failed(why) => match why {
+            .Cancelled => {},
+            // An operation has it. It is looked for again, less and less often.
+            .Changing => { s.panel.again = now + s.panel.pause; s.panel.pause = std.num.min(s.panel.pause * 2, AGAIN_MOST); if s.panel.body == .Loading { s.panel.body = .Card } },
+            .Nothing | .Unsupported => { s.clear_body(mut all); s.panel.body = .Card },
+            _ => { s.clear_body(mut all); s.panel.body = .Failed(why) },
+        },
+        _ => { s.panel.body = .Card },
+    }
+}
+
+/// Asks for what the last pass has shown to be needed.
+fn State.ask(mut s: State, now: i64, scale: f64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if s.panel.again <= now { s.panel.again = std.i64.MAX; s.panel.wanted = true }
+    let (w, h) = (s.panel.place_w, s.panel.place_h)
+    // A panel without room asks for nothing.
+    if !s.panel.open || w < 1.0 || h < 1.0 { return }
+    let .Some(it) = s.panel.shown else { return }
+    let width = std.num.clamp(w * scale, 16.0, 4096.0).to_u32()
+    let height = std.num.clamp(h * scale, 16.0, 4096.0).to_u32()
+    let ext = strata.preview.extension(it.name)
+    if s.panel.wanted {
+        s.panel.wanted = false
+        s.panel.job = s.helper.ask(it.path, strata.preview.Request {
+            kind: .Show, ext, width, height, extra: strata.preview.bytes_of(it.name), flags: if strata.preview.doc.is_log(it.name) { strata.preview.FROM_END } else { 0 },
+        })
+        return
+    }
+    if s.panel.eyes.is_empty() { return }
+    if s.panel.eyes[0].ask_at <= now {
+        s.panel.eyes[0].ask_at = std.i64.MAX
+        let side = s.panel.eyes[0].needs()
+        if side > 0 {
+            if s.panel.sharp != 0 { s.helper.cancel(s.panel.sharp) }
+            s.panel.eyes[0].asked = side
+            s.panel.sharp = s.helper.ask(it.path, strata.preview.Request { kind: .Image, ext: ext.clone(), width: side, height: side })
+        }
+    }
+    if s.panel.moves && s.panel.film == 0 && s.panel.play {
+        s.panel.film = s.helper.ask(it.path, strata.preview.Request { kind: .Film, ext, width, height })
+    }
+}

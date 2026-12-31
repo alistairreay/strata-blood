@@ -8,6 +8,9 @@ pub struct State {
     measures: Vec<Measuring> = [],
     /// The setting, as the helper knows it.
     workers: u32 = 0,
+    panel: Panel = Panel {},
+    /// What the columns need of the window's width. `files` says it in each pass that shows columns, with `State.set_columns`.
+    columns: Option<Needs> = .None,
 }
 
 pub fn State.new(move activity: strata.fs.Activity) -> State needs { strata.sys.Sys } {
@@ -20,15 +23,102 @@ pub fn State.close(move s: State) needs { strata.sys.Sys, strata.preview.Kernel 
 }
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
-pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {}
+pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } { show_panel(mut ui, mut app, mut b) }
+
+/// A key for the panel while the files have the keyboard, before they read it. True when it was one.
+pub fn key(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.desktop.keys.Press) -> bool needs { strata.ui.Kit } {
+    if !app.peek.panel.on { return false }
+    if app.keys.is(p, .Escape) { app.peek.panel.close(); ui.again(); return true }
+    // Into the preview, where there is nothing more to the right.
+    let tab = app.win.tabs[app.win.at]
+    if tab.mode == .Icons || !app.peek.panel.open || app.peek.panel.body == .Nothing || p.modifiers() != 0 { return false }
+    let right = p.key == strata.ui.RIGHT || (app.saved.now.tenxer_mode && p.key == 'l')
+    if !right { return false }
+    ui.focus(app.peek.panel.id(), true)
+    ui.again()
+    true
+}
 
 /// Does a command if it is one of this part's and can be done now.
-pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } { false }
+pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let id = app.peek.panel.id()
+    let inside = ui.has_focus(id) || ui.has_focus(grip_id())
+    let text = app.peek.panel.open && app.peek.panel.body == .Text && !app.peek.panel.sheets.is_empty()
+    match c {
+        .Preview => {
+            if inside { app.peek.panel.close(); strata.view.files.focus(mut ui, app); ui.again(); return true }
+            preview(mut ui, mut app)
+        },
+        .Escape => {
+            if !app.peek.panel.on || !(inside || strata.view.files.has_keys(ui, app)) { return false }
+            app.peek.panel.close()
+            strata.view.files.focus(mut ui, app)
+            ui.again()
+            true
+        },
+        .FocusPrevious => { if !inside || !app.saved.now.tenxer_mode { return false }; strata.view.files.focus(mut ui, app); true },
+        .ScrollPreviewDown | .ScrollPreviewUp => {
+            if !text { return false }
+            let (x, y) = ui.scroll_offset(id)
+            ui.scroll_to(id, x, y + (if c is .ScrollPreviewDown { 1.0 } else { -1.0 }) * 40.0, true)
+            true
+        },
+        .FindInPreview => { if !text { return false }; begin_seek(mut ui, mut app); true },
+        .PreviousMatch => { if !text || !app.peek.panel.seek.on { return false }; app.peek.panel.sheets[0].find_step(false); ui.again(); true },
+        .PdfZoomReset => { if !inside || app.peek.panel.eyes.is_empty() { return false }; if !app.peek.panel.eyes[0].reset() { return false }; ui.again(); true },
+        .MediaPlayPause => play(mut ui, mut app),
+        _ => false,
+    }
+}
+
+/// Space on a file shows its preview or closes it, and on a folder opens the folder.
+priv fn preview(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool {
+    let at = app.win.at
+    let depth = app.win.tabs[at].b.active
+    let columns = app.win.tabs[at].mode == .Columns
+    if depth >= app.win.tabs[at].b.columns.len() { return false }
+    let it = app.win.tabs[at].b.columns[depth].cursor()
+    ui.again()
+    if it is .Some(id) { if app.win.tabs[at].b.columns[depth].list.entries[id.to_u64()].is_folder() {
+        if ui.mods() & (strata.ui.SHIFT | strata.ui.SUPER) != 0 { app.peek.panel.close(); return true }
+        if columns { app.win.tabs[at].b.activate(depth, id, true) } else { app.win.tabs[at].b.activate_in_place(depth, id, true) }
+        return true
+    } }
+    if app.peek.panel.on { app.peek.panel.close() } else if it.is_some() { app.peek.panel.turn_on() }
+    true
+}
+
+/// Whether the panel or its place beside the columns is there, for the switch "Preview panel".
+pub fn is_on(app: strata.view.App) -> bool { app.peek.panel.on || (app.peek.panel.reserve && app.win.tabs[app.win.at].mode == .Columns) }
+/// That switch.
+pub fn toggle(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if is_on(app) { app.peek.panel.reserve = false; app.peek.panel.close(); app.peek.panel.dismissed = true } else { app.peek.panel.turn_on() }
+    ui.again()
+}
+
+/// What the columns need, in points; call it in each pass that shows columns.
+pub fn State.set_columns(mut s: State, mut ui: strata.ui.Ui, n: Needs) {
+    if s.columns is .Some(c) { if c == n { return } }
+    s.columns = .Some(n)
+    ui.again()
+}
 
 /// What its background work is waited for with, when it wants to be called at the latest, and that
 /// call: it answers whether anything shown has changed.
-pub fn fds(app: strata.view.App) -> Vec<i32> { [app.peek.helper.fd] }
-pub fn due(app: strata.view.App) -> i64 { app.peek.thumbs.due() }
+pub fn fds(app: strata.view.App) -> Vec<i32> {
+    let out = [app.peek.helper.fd]
+    // A frame that hasn't been drawn yet is enough.
+    if app.peek.panel.drawn { for f in app.peek.panel.films { if f.playing() && f.fd() >= 0 { out.push(f.fd()) } } }
+    for l in app.peek.panel.logs { if l.fd >= 0 { out.push(l.fd) } }
+    out
+}
+pub fn due(app: strata.view.App) -> i64 {
+    let at = std.num.min(app.peek.thumbs.due(), std.num.min(app.peek.panel.next_at, app.peek.panel.again))
+    if app.peek.panel.open { for e in app.peek.panel.eyes { at = std.num.min(at, e.ask_at) } }
+    if app.peek.panel.drawn { for f in app.peek.panel.films { at = std.num.min(at, f.due()) } }
+    for l in app.peek.panel.logs { at = std.num.min(at, l.due()) }
+    at
+}
 pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.preview.Kernel, std.sys.Threads } {
     let changed = false
     if app.peek.workers != app.saved.now.thumbnail_workers { app.peek.workers = app.saved.now.thumbnail_workers; app.peek.helper.set_workers(app.peek.workers) }
@@ -37,13 +127,34 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
         if !app.peek.thumbs.on { app.peek.thumbs.forget(mut ui.c.pictures, "/") }
         changed = true
     }
+    if follow(mut ui, mut app, now) { changed = true }
+    if app.peek.panel.next_at <= now {
+        app.peek.panel.next_at = std.i64.MAX
+        if std.mem.replace(mut app.peek.panel.next, .None) is .Some(it) { app.peek.show(mut ui.c.pictures, now, it); changed = true }
+    }
+    if !app.peek.panel.on && app.peek.panel.shown.is_some() { app.peek.clear(mut ui.c.pictures); changed = true }
+    let wrap = app.saved.now.preview_text_wrap
     for e in move app.peek.helper.take(now) {
         let .Some(e) = app.peek.thumbs.land(mut ui.c.pictures, now, e) else { changed = true; continue }
-        let .Some(_) = measured(mut app, now, e) else { continue }
+        let .Some(e) = measured(mut app, now, e) else { continue }
+        app.peek.land(mut ui.c.pictures, now, e, wrap)
+        changed = true
     }
+    if app.peek.play_on(mut ui.c.pictures, now) { changed = true }
+    if app.peek.panel.logs.len() > 0 && !app.peek.panel.sheets.is_empty() { app.peek.panel.logs[0].take(now, mut app.peek.helper, app.peek.panel.sheets[0].doc) }
+    app.peek.ask(now, ui.c.scale)
     app.peek.thumbs.settle(now, mut app.peek.helper)
     advance(mut app, now)
     changed
+}
+
+/// The next frame of an animation, once the last one was drawn.
+priv fn State.play_on(mut s: State, mut all: strata.ui.canvas.Pictures, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel } {
+    if !s.panel.drawn || !s.panel.open || s.panel.films.is_empty() || s.panel.eyes.is_empty() { return false }
+    let .Some(p) = s.panel.films[0].take(now) else { return false }
+    s.panel.eyes[0].put(mut all, p, false)
+    s.panel.drawn = false
+    true
 }
 
 /// The picture of the entry `e` for a place `side` wide and high, or nothing while there is none: then

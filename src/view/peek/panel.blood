@@ -1,0 +1,393 @@
+/// The panel itself: its edge that can be dragged, the header, the bar for searching, and below them the picture,
+/// the text, or what is known about the file.
+namespace strata.view.peek
+
+/// Pictures don't get wider than this.
+priv const WIDEST_PICTURE: f64 = 1280.0
+/// How long the panel slides in and out, where it takes room from the files.
+priv const SLIDE: f64 = 260.0
+/// Before this nobody is told that something is waited for.
+priv const PATIENCE: i64 = 120
+/// How often dates are written anew.
+priv const DATES: i64 = 30_000
+
+fn grip_id() -> strata.ui.Id { strata.ui.id("peek").with("grip") }
+/// What takes the keyboard in the panel.
+fn Panel.id(p: Panel) -> strata.ui.Id { strata.ui.id("peek").at(p.serial) }
+
+/// What columns need. `files` says it in each pass; before the first one it is guessed.
+priv fn needs_of(app: strata.view.App) -> Option<Needs> {
+    let t = app.win.tabs[app.win.at]
+    if t.mode != .Columns { return .None }
+    if app.peek.columns is .Some(c) { return .Some(c) }
+    .Some(Needs { navigated: 300.0 * (t.b.active + 1).to_f64(), trailing: 300.0 * t.b.columns.len().saturating_sub(t.b.active + 1).to_f64() })
+}
+
+fn show_panel(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let mode = app.win.tabs[app.win.at].mode
+    let columns = mode == .Columns
+    let room = share(b.w, needs_of(app), app.peek.panel.own)
+    let open = app.peek.panel.is_open(mode)
+    app.peek.panel.room = room
+    app.peek.panel.open = open && room.fits
+    if !(open && room.fits) {
+        app.peek.panel.place_w = 0.0
+        if columns && (app.peek.panel.reserve || open) && room.empty > 0.0 { reserved(mut ui, mut app, b.cut_right(std.num.min(room.empty, b.w)), open && app.peek.panel.shown.is_some()); return }
+        // It slides out with what it showed last, if that is still there.
+        let w = ui.ease(strata.ui.id("peek").with("slide"), 0.0, SLIDE, .Out, .Some(0.0))
+        if !columns && w >= 1.0 { ui.fill(b.cut_right(w.round()), ui.look.bg_base) }
+        return
+    }
+    let full = room.width + LINE
+    let w = if columns { full } else { ui.ease(strata.ui.id("peek").with("slide"), full, SLIDE, .Out, .Some(full)) }
+    // While its edge is dragged it is there at once.
+    let slot = b.cut_right(if app.peek.panel.had.is_some() { full } else { std.num.min(w.round(), full) })
+    let was = ui.clip(slot)
+    let p = strata.ui.box(slot.x, slot.y, full, slot.h)
+    ui.fill(p, ui.look.bg_base)
+    let inside = p.trim(left: LINE)
+    header(mut ui, mut app, inside.cut_top(ui.look.bar + 2.0 * ui.look.inset))
+    if app.peek.panel.seek.on && !app.peek.panel.sheets.is_empty() { seek_bar(mut ui, mut app, mut inside) }
+    let caption = ui.look.small.line + 2.0 * ui.look.md
+    app.peek.panel.place_w = std.num.min(inside.w, WIDEST_PICTURE) - 2.0 * ui.look.lg
+    app.peek.panel.place_h = inside.h - 2.0 * ui.look.lg - caption
+    body(mut ui, mut app, inside)
+    divider(mut ui, mut app, p)
+    if ui.key("F8") { ui.focus(grip_id(), true); ui.again() }
+    ui.unclip(was)
+}
+
+/// The place beside columns while nothing is shown.
+priv fn reserved(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box, narrow: bool) needs { strata.ui.Kit } {
+    let b = b
+    ui.fill(b.cut_left(LINE), ui.look.border_base)
+    if narrow && b.w > 60.0 {
+        let s = strata.words.t("Widen the window to see the preview.")
+        let st = ui.look.ui.in_color(ui.look.text_muted)
+        let w = b.w - 2.0 * ui.look.lg
+        let h = ui.paragraph_height(w, s, st)
+        let _ = ui.paragraph(strata.ui.box(b.x + ui.look.lg, (b.y + (b.h - h) / 2.0).round(), w, h), s, st, align: .Center)
+    }
+    // It is blank space of the files, too.
+    if ui.area(strata.ui.id("peek").with("blank"), b).clicked {
+        let at = app.win.at
+        let d = app.win.tabs[at].b.active
+        if d < app.win.tabs[at].b.columns.len() { app.win.tabs[at].b.columns[d].sel.clear() }
+        strata.view.files.focus(mut ui, app)
+    }
+}
+
+/// The line at the left, the strip that can be dragged, and while it is, how wide the panel will be at least.
+priv fn divider(mut ui: strata.ui.Ui, mut app: strata.view.App, p: strata.ui.Box) needs { strata.ui.Kit } {
+    let id = grip_id()
+    let strip = strata.ui.box(p.x, p.y, LINE + GRIP, p.h)
+    let t = ui.area(id, strip, strata.ui.DRAGS)
+    let _ = ui.focusable(id, false)
+    let l: view strata.ui.Look = ui.look
+    let lit = t.hovered || t.down || ui.has_focus(id)
+    let (line, tint) = (if lit { l.border_focus } else { l.border_base }, l.hover)
+    if lit { ui.fill(strip.trim(left: LINE), tint); ui.cursor(.Columns) }
+    ui.fill(strata.ui.box(p.x, p.y, LINE, p.h), line)
+    let name = strata.words.t("Preview panel minimum width")
+    ui.say(id, .Slider, name, strip)
+    let room = app.peek.panel.room
+    let now = app.peek.panel.own ?? room.width
+    let to = now
+    if t.pressed { app.peek.panel.had = .Some(app.peek.panel.own ?? 0.0) }
+    if app.peek.panel.had is .Some(had) {
+        if t.dragging { to = now - t.dx; if ui.key("Escape") { app.peek.panel.own = if had > 0.0 { .Some(had) } else { .None }; app.peek.panel.had = .None; ui.again(); return } }
+        if !t.down { app.peek.panel.had = .None }
+    } else { ui.tip(id, strip, name, 400) }
+    if ui.own_key(id, "Left") { to = now + 8.0 }
+    if ui.own_key(id, "Right") { to = now - 8.0 }
+    if ui.own_key(id, "Page_Up") { to = now + 80.0 }
+    if ui.own_key(id, "Page_Down") { to = now - 80.0 }
+    if ui.own_key(id, "Home") { to = room.least }
+    if ui.own_key(id, "End") { to = room.most }
+    if to != now { app.peek.panel.own = .Some(std.num.clamp(to, room.least, room.most)); ui.again() }
+    if t.dragging {
+        // Beside columns the panel can be wider than that: so it is shown over everything.
+        let w = std.num.clamp(to, room.least, room.most)
+        ui.layer(.Popover)
+        let mark = strata.ui.box(p.right() - w, p.y, w, p.h)
+        ui.frame(mark, ui.look.border_focus, 0.0, 1.0)
+        let st = ui.look.small.in_color(ui.look.text_base)
+        let wide = ui.text_width(name, st) + 2.0 * ui.look.sm
+        let tag = strata.ui.box(mark.x + ui.look.md, p.y + p.h - st.line - 3.0 * ui.look.sm, wide, st.line + ui.look.sm)
+        ui.fill(tag, ui.look.surface_raised, ui.look.radius_md)
+        let _ = ui.label(tag, name, st, .Center)
+        ui.layer_end()
+    }
+}
+
+/// What is known, for the line below the name.
+priv fn facts_of(mut app: strata.view.App, now: i64) needs { strata.sys.Sys } {
+    if app.peek.panel.facts_at != 0 && now - app.peek.panel.facts_at < DATES { return }
+    app.peek.panel.facts_at = now
+    app.peek.panel.facts.clear()
+    let .Some(it) = app.peek.panel.shown else { return }
+    if it.e.has_size() is .Yes && !it.e.is_folder() { app.peek.panel.facts.push(strata.words.size(it.e.size)) }
+    if it.e.is_folder() && it.children != std.u64.MAX { app.peek.panel.facts.push(strata.view.files.items_text(it.children)) }
+    if it.e.has_modified() is .Yes { app.peek.panel.facts.push(app.saved.now.dates(strata.sys.epoch()).short(it.e.modified)) }
+    app.peek.panel.facts.push(app.files.types.label(it.e.kind, it.name))
+}
+
+priv fn header(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = strata.ui.id("peek").with("header")
+    let focus = app.peek.panel.id()
+    if ui.has_focus(focus) {
+        let l: view strata.ui.Look = ui.look
+        let (fill, line, high) = (if l.columns.header_fill != 0 { l.columns.header_fill } else { l.surface_raised }, l.bg_accent, if l.columns.header_indicator > 0.0 { l.columns.header_indicator } else { 3.0 })
+        ui.fill(b, fill)
+        ui.fill(strata.ui.box(b.x, b.y, b.w, high), line)
+    }
+    ui.fill(strata.ui.box(b.x, b.bottom() - 1.0, b.w, 1.0), ui.look.border_base)
+    facts_of(mut app, ui.now)
+    let row = b.trim(left: ui.look.md, top: ui.look.inset, right: ui.look.sm, bottom: ui.look.inset + 1.0)
+    let gap = ui.look.xs
+    let side = ui.look.control
+    let accent = ui.look.icon_accent
+    // From the right.
+    if ui.icon_button(id.with("close"), square(row.cut_right(side, gap), side), "panel-right-close", strata.view.peek.with_keys(app, "Close preview (%{keys})", "Close preview", .Preview), color: accent) {
+        app.peek.panel.close()
+        strata.view.files.focus(mut ui, app)
+        ui.again()
+    }
+    let text = app.peek.panel.body == .Text && !app.peek.panel.sheets.is_empty()
+    if text {
+        let on = app.saved.now.preview_text_wrap
+        if ui.icon_button(id.with("wrap"), square(row.cut_right(side, gap), side), "wrap-text", strata.words.t("Toggle word wrap"), on: on, color: accent) {
+            app.saved.now.preview_text_wrap = !on
+            app.peek.panel.sheets[0].set_wrap(!on)
+            app.save(mut ui)
+        }
+    }
+    let file = if app.peek.panel.shown is .Some(it) { !it.e.is_folder() } else { false }
+    if ui.icon_button(id.with("open"), square(row.cut_right(side, gap), side), "external-link", strata.words.t("Open in default application"), enabled: file, color: accent) { open_shown(mut app) }
+    if app.peek.panel.body == .Picture && !app.peek.panel.eyes.is_empty() {
+        if ui.icon_button(id.with("turn"), square(row.cut_right(side, gap), side), "rotate-cw", strata.words.t("Rotate right"), color: accent) { app.peek.panel.eyes[0].turn(); ui.again() }
+    }
+    let waits = app.peek.panel.job != 0 || app.peek.panel.wanted || app.peek.panel.sharp != 0
+    if waits {
+        let late = app.peek.panel.since + PATIENCE - ui.now
+        if app.peek.panel.job == 0 && app.peek.panel.sharp != 0 { late = 0 }
+        if late > 0 { ui.again_in(late.to_f64()) } else { ui.spinner(square(row.cut_right(ui.look.icon_md, gap), ui.look.icon_md), ui.look.icon_md) }
+    }
+    if text {
+        let on = app.peek.panel.seek.on
+        if ui.icon_button(id.with("seek"), square(row.cut_right(side, gap), side), "search", with_keys(app, "Find in preview (%{shortcut})", "Find in preview", .FindInPreview), on: on, color: accent) {
+            if on { end_seek(mut ui, mut app) } else { begin_seek(mut ui, mut app) }
+        }
+    }
+
+    let .Some(it) = app.peek.panel.shown else {
+        let _ = ui.label(row, strata.words.t("Preview"), ui.look.text_xsmall_medium.in_color(ui.look.text_base))
+        return
+    }
+    let handle = ui.area(id.with("handle"), row, strata.ui.DRAGS)
+    if handle.dragging && !it.at.remote { ui.drag(strata.ui.Drag { clips: strata.ui.file_clips([it.at.to_uri()], false, std.text.from_utf8_lossy(it.path)), actions: [.Copy, .Move, .Link], label: std.text.from_utf8_lossy(it.name), icon: strata.view.files.glyph(it.e, it.name) }) }
+    if row.w >= ui.look.icon_md + ui.look.sm + 30.0 {
+        strata.view.files.entry_icon(mut ui, square(row.cut_left(ui.look.icon_md, ui.look.sm), ui.look.icon_md), ui.look.icon_md, strata.view.files.glyph(it.e, it.name), true)
+    }
+    let title = ui.look.text_xsmall_medium.in_color(ui.look.text_base)
+    let small = ui.look.small.in_color(ui.look.text_muted)
+    let (high, low) = (ui.look.ui_compact.line, small.line)
+    let y = (row.y + (row.h - high - low) / 2.0).round()
+    let name = std.text.from_utf8_lossy(it.name)
+    let _ = ui.label(strata.ui.box(row.x, y, row.w, high), name, title)
+    let x = row.x
+    let dot = ui.text_width("·", small)
+    for i in 0..app.peek.panel.facts.len() {
+        let w = ui.text_width(app.peek.panel.facts[i], small)
+        let left = row.right() - x
+        if i > 0 {
+            if left - 2.0 * ui.look.xxs - dot < std.num.min(w, 24.0) { break }
+            let _ = ui.label(strata.ui.box(x + ui.look.xxs, y + high, dot + 1.0, low), "·", small)
+            x += 2.0 * ui.look.xxs + dot
+        }
+        let _ = ui.label(strata.ui.box(x, y + high, row.right() - x, low), app.peek.panel.facts[i], small)
+        x += w
+    }
+    ui.say(id.with("handle"), .Heading, name, row)
+}
+
+priv fn square(b: strata.ui.Box, side: f64) -> strata.ui.Box { strata.ui.box(b.x, (b.y + (b.h - side) / 2.0).round(), side, side) }
+
+/// A label with the keys of its command, or without them.
+fn with_keys(app: strata.view.App, with: str, without: str, c: strata.desktop.keys.Command) -> str needs { strata.sys.Sys } {
+    let keys = app.keys.hint(c)
+    if keys.is_empty() { return strata.words.t(without) }
+    strata.words.tf(with, [("keys", keys.clone()), ("shortcut", keys)])
+}
+
+/// Hands the file to its program.
+fn open_shown(mut app: strata.view.App) needs { strata.sys.Sys, std.sys.Threads } {
+    let .Some(it) = app.peek.panel.shown else { return }
+    let at = app.win.at
+    strata.view.act.open_files(mut app, app.win.tabs[at].number, [it.at.clone()])
+}
+
+// ---- searching
+
+fn begin_seek(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if app.peek.panel.sheets.is_empty() { return }
+    if !app.peek.panel.seek.on {
+        app.peek.panel.seek.on = true
+        if app.peek.panel.seek.words.is_empty() { app.peek.panel.seek.words = app.peek.panel.seek.last.clone() }
+        search(mut ui, mut app)
+    }
+    ui.focus(strata.ui.id("peek").with("words"))
+    ui.again()
+}
+fn end_seek(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    app.peek.panel.seek.on = false
+    app.peek.panel.seek.last = app.peek.panel.seek.words.clone()
+    if !app.peek.panel.sheets.is_empty() { app.peek.panel.sheets[0].find_end() }
+    ui.focus(app.peek.panel.id())
+    ui.again()
+}
+priv fn search(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    let from = app.peek.panel.sheets[0].top(ui, app.peek.panel.id())
+    app.peek.panel.sheets[0].find(app.peek.panel.seek.words, from)
+}
+
+/// "3 of 12", or that there is none.
+priv fn count_of(s: Sheet) -> str needs { strata.sys.Sys } {
+    if s.letters.is_empty() { return "" }
+    let .Some(i) = s.at_match else { return strata.words.t("No matches") }
+    strata.words.tf("Match %{current} of %{total}", [("current", strata.words.integer(i + 1)), ("total", strata.words.integer(s.found.len()))])
+}
+
+priv fn seek_bar(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit } {
+    let l: view strata.ui.Look = ui.look
+    let (md, xs, side, small) = (l.md, l.xs, l.control, l.small.in_color(l.text_muted))
+    let id = strata.ui.id("peek").with("seek")
+    let field = strata.ui.id("peek").with("words")
+    let count = count_of(app.peek.panel.sheets[0])
+    let partial = app.peek.panel.sheets[0].doc.clipped
+    let more = strata.words.t("Partial results")
+    let status = if count.is_empty() { 0.0 } else { ui.text_width(count, small) + xs }
+    if partial { status += ui.look.icon_sm + ui.text_width(more, small) + 2.0 * xs }
+    let two = b.w < 2.0 * md + 180.0 + status + 3.0 * (side + xs)
+    let whole = b.cut_top((if two { 2.0 * side + xs } else { side }) + 2.0 * xs + 1.0)
+    ui.fill(strata.ui.box(whole.x, whole.bottom() - 1.0, whole.w, 1.0), ui.look.border_base)
+    let row = whole.trim(left: md, top: xs, right: md, bottom: xs + 1.0)
+    let first = row.cut_top(side, xs)
+    // Shift and Enter goes back.
+    if ui.own_key(field, "Shift+Return|Shift+KP_Enter") { app.peek.panel.sheets[0].find_step(false); ui.again() }
+    let low = if two { row } else { first }
+    let done = ui.icon_button(id.with("close"), (if two { first.cut_right(side, xs) } else { low.cut_right(side, xs) }), "x", strata.words.t("Close find"))
+    let any = !app.peek.panel.sheets[0].found.is_empty()
+    if ui.icon_button(id.with("next"), low.cut_right(side, xs), "arrow-down", strata.words.t("Next match"), enabled: any) { app.peek.panel.sheets[0].find_step(true); ui.again() }
+    if ui.icon_button(id.with("back"), low.cut_right(side, xs), "arrow-up", strata.words.t("Previous match"), enabled: any) { app.peek.panel.sheets[0].find_step(false); ui.again() }
+    if status > 0.0 {
+        let s = if two { low.cut_left(status) } else { low.cut_right(status, xs) }
+        let _ = ui.label(s.cut_left(ui.text_width(count, small) + xs), count, small)
+        if partial {
+            let sign = ui.look.warning.icon
+            ui.icon(s.cut_left(ui.look.icon_sm, xs), "triangle-alert", sign, ui.look.icon_sm)
+            let _ = ui.label(s, more, small.in_color(ui.look.text_accent))
+        }
+    }
+    let name = strata.words.t("Find in preview")
+    let e = ui.field(field, first, mut app.peek.panel.seek.words, name, hint: name.clone(), most: FIND_MOST)
+    if e.changed { search(mut ui, mut app); ui.again() }
+    if e.submitted { ui.take_key(); app.peek.panel.sheets[0].find_step(true); ui.again() }
+    if e.cancelled { ui.take_key() }
+    if e.cancelled || done { end_seek(mut ui, mut app) }
+}
+
+// ---- below the header
+
+priv fn body(mut ui: strata.ui.Ui, mut app: strata.view.App, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let id = app.peek.panel.id()
+    match app.peek.panel.body {
+        .Nothing => {
+            let st = ui.look.ui.in_color(ui.look.text_muted)
+            let _ = ui.label(b, strata.words.t("No preview for this selection"), st, .Center)
+        },
+        .Loading => {
+            let _ = ui.focusable(id)
+            if ui.now - app.peek.panel.since >= PATIENCE { ui.spinner(b, ui.look.icon_lg) }
+        },
+        .Picture => picture(mut ui, mut app, id, b),
+        .Text => text(mut ui, mut app, id, b),
+        .Card => card(mut ui, mut app, id, b),
+        .Failed(why) => {
+            let file = if app.peek.panel.shown is .Some(it) { !it.e.is_folder() } else { false }
+            if message(mut ui, id, b, strata.words.t("Preview unavailable"), reason(why, app.peek.helper.trouble()), file) { open_shown(mut app) }
+        },
+    }
+    if ui.has_focus(id) && ui.own_key(id, "Left") { strata.view.files.focus(mut ui, app) }
+}
+
+priv fn picture(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit } {
+    if app.peek.panel.eyes.is_empty() { return }
+    let pad = ui.look.lg
+    let small = ui.look.small.in_color(ui.look.text_muted)
+    let (w, h) = (app.peek.panel.eyes[0].full_w.to_u64(), app.peek.panel.eyes[0].full_h.to_u64())
+    let all = b
+    let foot = all.cut_bottom(ui.look.small.line + 2.0 * ui.look.md)
+    // It is said when it isn't as large as fits.
+    let level = if app.peek.panel.eyes[0].free is .Some(k) { "  ·  ${strata.words.tf("%{zoom}%", [("zoom", "${(k * 100.0).round().to_u64()}")])}" } else { "" }
+    let _ = ui.label(foot, "$w × $h$level", small, .Center)
+    let wide = std.num.min(all.w, WIDEST_PICTURE)
+    let place = strata.ui.box((all.x + (all.w - wide) / 2.0).round(), all.y, wide, all.h).inset(pad)
+    if place.empty() { return }
+    app.peek.panel.drawn = true
+    let plays = app.peek.panel.films.len() > 0
+    app.peek.panel.eyes[0].show(mut ui, id, place, plays)
+    ui.say(id, .Image, strata.words.t("Preview"), place)
+    if !app.peek.panel.moves { return }
+    // An animation that stands still has the sign to start it.
+    let still = !plays || !app.peek.panel.films[0].playing()
+    let round = 44.0
+    let sign = place.center(round, round)
+    let t = ui.press(id.with("play"), if still { sign } else { strata.ui.box(place.x, place.y, 0.0, 0.0) })
+    if still {
+        ui.fill(sign, strata.ui.color.fade(ui.look.surface_raised, 0.86), round / 2.0)
+        ui.frame(sign, ui.look.border_base, round / 2.0)
+        ui.icon(sign, "play", if t.hovered { ui.look.icon_accent } else { ui.look.icon_base }, ui.look.icon_lg)
+    }
+    if t.clicked { let _ = play(mut ui, mut app) }
+}
+
+/// Starts or stops an animation. False when there is none.
+fn play(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool {
+    if !app.peek.panel.moves || app.peek.panel.body != .Picture { return false }
+    if app.peek.panel.films.is_empty() { app.peek.panel.play = true }
+    else if app.peek.panel.films[0].playing() { app.peek.panel.films[0].pause() }
+    else { app.peek.panel.films[0].play(ui.now) }
+    ui.again()
+    true
+}
+
+priv fn text(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.peek.panel.sheets.is_empty() { return }
+    let all = b
+    if app.peek.panel.sheets[0].doc.clipped {
+        let s = strata.words.t(if app.peek.panel.logs.len() > 0 { "Preview limited to the last 1 MB" } else { "Preview limited to the first 1 MB" })
+        let row = all.cut_top(ui.look.small.line + 2.0 * ui.look.xs + 1.0)
+        let _ = ui.label(row.trim(left: ui.look.md, right: ui.look.md), s, ui.look.small.in_color(ui.look.text_muted))
+        ui.fill(strata.ui.box(row.x, row.bottom() - 1.0, row.w, 1.0), ui.look.border_muted)
+    }
+    app.peek.panel.sheets[0].set_wrap(app.saved.now.preview_text_wrap)
+    let did = app.peek.panel.sheets[0].show(mut ui, id, all)
+    ui.say(id, .Field, strata.words.t("Source code"), all)
+    let menu = id.with("menu")
+    match did {
+        .Nothing => {},
+        .Leave => strata.view.files.focus(mut ui, app),
+        .Menu { x, y } => {
+            let (from, to) = app.peek.panel.sheets[0].selection()
+            ui.open_menu(menu, x, y, [
+                strata.ui.item("copy", strata.words.t("Copy"), icon: "copy", keys: "Ctrl+C", enabled: to > from),
+                strata.ui.item("all", strata.words.t("Select all"), keys: "Ctrl+A"),
+            ])
+        },
+    }
+    if ui.menu(menu) is .Some(what) {
+        if what == "copy" { ui.copy_text(app.peek.panel.sheets[0].selected()) } else { app.peek.panel.sheets[0].select_all() }
+        ui.again()
+    }
+}
