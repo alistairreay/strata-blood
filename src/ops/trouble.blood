@@ -48,6 +48,9 @@ pub struct Trouble {
     pub refused: str = "",
     /// Files seem to be nothing but holes, as some releases of ZFS have it before data is on the disk.
     pub hides_data: bool = false,
+    /// A file that is open by its name alone can't be looked at once it lost that name, as on FUSE.
+    pub forgets: bool = false,
+    pub pins: Vec<Pin> = Vec.new(),
     /// Bytes until the disk is full, or -1.
     pub room: i64 = -1,
     pub largest: u64 = std.u64.MAX,
@@ -55,6 +58,9 @@ pub struct Trouble {
     pub log: Vec<str> = Vec.new(),
     pub logs: bool = false,
 }
+
+@derive(Copy)
+pub struct Pin { pub fd: i32, pub inode: u64, pub lost: bool = false }
 
 priv fn Trouble.hit(mut t: Trouble, op: str, name: [u8]) -> Hit {
     if t.logs { t.log.push("$op ${shown(name)}") }
@@ -134,9 +140,14 @@ pub layer Files.Troubled(move t: std.sync.Shared<std.sync.Mutex<Trouble>>): File
             let n = std.sync.Shared.with_mutex(t, { mut t => t.named(name) })
             if n != 0 { fail Fault.Io(n) }
         }
-        Files.open(dir, spelled(folding(t), dir, name), flags, mode, within)?
+        let fd = Files.open(dir, spelled(folding(t), dir, name), flags, mode, within)?
+        if flags & PATHONLY != 0 && std.sync.Shared.with_mutex(t, { mut t => t.forgets }) {
+            if (try Files.stat_fd(fd)) is .Ok(s) { std.sync.Shared.with_mutex(t, { mut t => t.pins.push(Pin { fd, inode: s.inode }) }) }
+        }
+        fd
     }
     fn close(fd: i32) -> i32 {
+        std.sync.Shared.with_mutex(t, { mut t => t.pins.retain({ p => p.fd != fd }) })
         let (e, _) = failing(t, "close", b"")
         let r = Files.close(fd)
         if e != 0 { e } else { r }
@@ -150,6 +161,7 @@ pub layer Files.Troubled(move t: std.sync.Shared<std.sync.Mutex<Trouble>>): File
     fn stat_fd(fd: i32) -> Stat fails { Fault } {
         let (e, _) = failing(t, "stat_fd", b"")
         if e != 0 { fail Fault.Io(e) }
+        if std.sync.Shared.with_mutex(t, { mut t => t.pins.any({ p => p.fd == fd && p.lost }) }) { fail Fault.Io(NOENT) }
         let s = Files.stat_fd(fd)?
         std.sync.Shared.with_mutex(t, { mut t => t.changed(s) })
     }
@@ -193,10 +205,18 @@ pub layer Files.Troubled(move t: std.sync.Shared<std.sync.Mutex<Trouble>>): File
         if e != 0 { e } else { r }
     }
     fn unlink(dir: i32, name: [u8]) -> i32 {
-        let (e, acted) = failing(t, "unlink", name)
-        if e != 0 && !acted { return e }
-        let r = Files.unlink(dir, spelled(folding(t), dir, name))
-        if e != 0 { e } else { r }
+        let h = std.sync.Shared.with_mutex(t, { mut t => t.hit("unlink", name) })
+        act(h.before)
+        if h.code != 0 && !h.acted { return h.code }
+        let name = spelled(folding(t), dir, name)
+        if std.sync.Shared.with_mutex(t, { mut t => t.forgets }) {
+            if (try Files.stat(dir, name, false)) is .Ok(s) {
+                std.sync.Shared.with_mutex(t, { mut t => for p in mut t.pins { if p.inode == s.inode { p.lost = true } } })
+            }
+        }
+        let r = Files.unlink(dir, name)
+        act(h.after)
+        if h.code != 0 { h.code } else { r }
     }
     fn rmdir(dir: i32, name: [u8]) -> i32 {
         let (e, acted) = failing(t, "rmdir", name)

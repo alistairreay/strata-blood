@@ -110,8 +110,36 @@ pub fn Record.copies_hold(r: Record) -> bool needs { Files, Job } fails { Fault 
     true
 }
 
-/// Files with several names, of which this program removed some.
-priv struct Unlinked { gone: Map<(u64, u64), (u32, u64)> = Map.new() }
+/// Files with several names, of which this program removed some: how many, and when that changed the file.
+/// `names` are the items that are names of such files.
+priv struct Unlinked { gone: Map<(u64, u64), (u32, u64)> = Map.new(), names: Map<(u64, u64), Vec<u32>> = Map.new(), known: bool = false }
+/// When a file was changed by the removal of item `i`. Another name of it tells that: a descriptor would make
+/// NFS keep the file under a name of its own, and FUSE knows no file without a name.
+priv fn Unlinked.stamp(mut l: Unlinked, r: Record, i: u32, m: Mark, t: Traits, mut s: Shelf) -> Option<u64> needs { Files, Job } {
+    let key = (m.device, m.inode)
+    if !l.known {
+        l.known = true
+        for k in 0..r.items.len() {
+            let x = r.items[k]
+            if x.kind == .Folder || !(x.made is .Yes | .Merged) { continue }
+            let other = r.source(k.to_u32())
+            if other.links < 2 { continue }
+            let of = (other.device, other.inode)
+            let names = l.names.get(of) ?? Vec<u32>.new()
+            names.push(k.to_u32())
+            l.names.insert(of, names)
+        }
+    }
+    let names = l.names.get(key) ?? { return .None }
+    // Those behind it were done already.
+    for k in names {
+        if k >= i { break }
+        let dir = s.of(r, k, false) catch { _ => continue }
+        let now = at(dir, r.name(k)).fresh() catch { _ => continue }
+        if (Mark { facts: .Kept, ..m }).holds(t, now) { return .Some(now.ctime.stamp()) }
+    }
+    .None
+}
 
 /// Deletes what was copied from where it came. What changed since, or was not copied, stays with the
 /// folders around it.
@@ -137,7 +165,7 @@ pub fn Record.remove_sources(r: Record) -> Vec<Kept> needs { Files, Job } fails 
             .Skipped | .No | .Claimed => Option<Why>.Some(.NotCopied(x.kind))
             _ => if stays[i.to_u64()] { Option<Why>.None } else if s.fault(i) is .Some(y) { Option<Why>.Some(y) } else {
                 match try s.of(r, i, false) {
-                    .Ok(dir) => r.remove_source(i, at(dir, r.name(i)), mut links, mut w)?
+                    .Ok(dir) => r.remove_source(i, at(dir, r.name(i)), mut links, mut s, mut w)?
                     // The folder itself is told about.
                     .Err(_) => Option<Why>.None
                 }
@@ -156,7 +184,7 @@ priv fn Record.holder_of(r: Record, i: u32, mut s: Shelf) -> str needs { Files, 
     let dir = s.of(r, i, false) catch { _ => return "" }
     holder_below(at(dir, r.name(i))).name()
 }
-priv fn Record.remove_source(r: Record, i: u32, a: At, mut links: Unlinked, mut w: Worker) -> Option<Why> needs { Files, Job } fails { Fault } {
+priv fn Record.remove_source(r: Record, i: u32, a: At, mut links: Unlinked, mut s: Shelf, mut w: Worker) -> Option<Why> needs { Files, Job } fails { Fault } {
     let m = r.source(i)
     if r.item(i).kind == .Folder { return folder_kept(a, m) }
     let now = a.fresh() catch {
@@ -172,14 +200,10 @@ priv fn Record.remove_source(r: Record, i: u32, a: At, mut links: Unlinked, mut 
     let untouched = if counted { now.links + gone == m.links && now.ctime.stamp() == stamp } else { now.ctime.stamp() == m.ctime || m.links > 1 }
     if !untouched || !(Mark { facts: .Kept, ..m }).holds(t, now) { return .Some(.Changed) }
     if r.contents_of(i, false) is .Some(c) { if !same_contents(mut w, a, m, c)? { return .Some(.Changed) } }
-    let fd = if m.links > 1 { Files.open(a.dir, a.name, PATHONLY | nofollow(), 0, 0) catch { _ => -1 } } else { -1 }
-    defer let_go(fd)
     let e = Files.unlink(a.dir, a.name)
     if e != 0 && e != NOENT { return .Some(.Refused(e)) }
-    if fd >= 0 {
-        // Removing one name is a change to the file, which must not count as someone else's.
-        if (try Files.stat_fd(fd)) is .Ok(left) { links.gone.insert(key, (gone + 1, left.ctime.stamp())) }
-    }
+    // Removing one name is a change to the file, which must not count as someone else's.
+    if m.links > 1 && counted { if links.stamp(r, i, m, t, mut s) is .Some(at_time) { links.gone.insert(key, (gone + 1, at_time)) } }
     .None
 }
 /// Removes an empty folder, or says why it stays.
