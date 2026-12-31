@@ -1,0 +1,286 @@
+/// Being the file chooser of other programs: `org.freedesktop.impl.portal.FileChooser`, which
+/// xdg-desktop-portal calls. This file has what is asked for and what is answered. Any program can ask,
+/// so everything it sends is counted and measured before anything is done with it.
+namespace strata.desktop.portal
+
+pub const BACKEND: str = "org.freedesktop.impl.portal.desktop.strata"
+/// The windows' application id: rules of compositors go by it.
+pub const APP_ID: str = "io.github.lgse.Strata.FileChooser"
+pub const VERSION: u32 = 4
+const REQUESTS: str = "/org/freedesktop/portal/desktop/request/"
+
+const MOST_CHOICES: u64 = 16
+const MOST_OPTIONS: u64 = 32
+const MOST_OPTIONS_IN_ALL: u64 = 128
+const MOST_FILES: u64 = 256
+const MOST_TEXT: u64 = 4096
+const MOST_NAME: u64 = 255
+const MOST_GLOB: u64 = 256
+/// Groups of stars in a glob: with more of them, matching a name takes ages.
+const MOST_STARS: u64 = 2
+/// Of all that one request brings.
+const MOST_BYTES: u64 = 8_388_608
+
+/// A line of the list "Files of type".
+@derive(Eq)
+pub struct Filter {
+    pub name: str,
+    /// 0 and a glob, or 1 and a MIME type.
+    pub rules: Vec<(u32, str)>,
+}
+/// Something that the program wants to know besides: a list to choose from, or a box to tick when
+/// there are no options; its values are "true" and "false".
+@derive(Eq)
+pub struct Choice { pub id: str, pub label: str, pub options: Vec<(str, str)>, pub value: str }
+
+@derive(Eq)
+pub enum Kind {
+    Open { folders: bool, several: bool },
+    /// The name that is suggested.
+    Save { name: Option<Vec<u8>> },
+    /// These files into a folder.
+    SaveAll { names: Vec<Vec<u8>> },
+}
+
+pub struct Request {
+    pub id: u64 = 0,
+    pub app: str = "",
+    /// The window that asks: "wayland:HANDLE", "x11:NUMBER" or nothing.
+    pub parent: str = "",
+    pub modal: bool = true,
+    pub title: str = "",
+    /// What the button says.
+    pub accept: str = "",
+    pub kind: Kind,
+    pub filters: Vec<Filter> = [],
+    pub filter: Option<Filter> = .None,
+    pub choices: Vec<Choice> = [],
+    /// Where to start.
+    pub folder: Vec<u8> = [],
+    /// How large the window is to be.
+    pub w: i32 = 0,
+    pub h: i32 = 0,
+    /// The object of the request, on which it can be taken back.
+    handle: str = "",
+    /// What the program suggests; `folder` comes of it.
+    hint: Vec<u8> = [],
+    file: Vec<u8> = [],
+}
+
+/// What the user chose.
+pub struct Chosen {
+    pub paths: Vec<Vec<u8>>,
+    pub choices: Vec<(str, str)> = [],
+    pub filter: Option<Filter> = .None,
+    /// Whether the program may write to them; only asked when files are opened.
+    pub writable: Option<bool> = .None,
+}
+
+/// Why a request isn't served: the program sent something that can't be.
+struct Wrong { why: str }
+
+// ---- reading
+
+/// Arguments of a call as the bus brought them, from `at` on.
+priv struct Reader { d: Vec<u8>, at: u64 = 0 }
+
+priv fn Reader.text(mut r: Reader, field: str, most: u64 = MOST_TEXT) -> str fails { Wrong } {
+    let ahead = r.at
+    if strata.bus.number(r.d, mut ahead).to_u64() > most { fail too_long(field) }
+    let s = strata.bus.text(r.d, mut r.at)
+    if has_nul(s) { fail too_long(field) }
+    s
+}
+/// A path: it ends with a NUL, or not.
+priv fn Reader.path(mut r: Reader, field: str) -> Vec<u8> fails { Wrong } {
+    let ahead = r.at
+    if strata.bus.number(r.d, mut ahead).to_u64() > MOST_TEXT + 1 { fail too_long(field) }
+    let p = strata.bus.path_bytes(r.d, mut r.at)
+    if p.len() > MOST_TEXT || has_nul(p) { fail too_long(field) }
+    p
+}
+priv fn has_nul(d: [u8]) -> bool { std.bytes.find_byte(d, 0, d.len(), 0) < d.len() }
+priv fn too_long(field: str) -> Wrong { Wrong { why: "$field is too long or contains a NUL byte" } }
+
+priv fn Reader.filter(mut r: Reader) -> Filter fails { Wrong } {
+    strata.bus.pad(r.d, mut r.at, 8)
+    let name = r.text("file filter label")?
+    let rules: Vec<(u32, str)> = []
+    let end = strata.bus.items(r.d, mut r.at, '(')
+    while r.at < end {
+        strata.bus.pad(r.d, mut r.at, 8)
+        let kind = strata.bus.number(r.d, mut r.at)
+        if kind > 1 { fail Wrong { why: "unknown file filter rule kind" } }
+        let rule = r.text(if kind == 0 { "glob filter rule" } else { "MIME filter rule" }, if kind == 0 { MOST_GLOB } else { MOST_TEXT })?
+        if kind == 0 && stars(rule) > MOST_STARS { fail Wrong { why: "glob filter rule has too many wildcard groups" } }
+        rules.push((kind, rule))
+    }
+    Filter { name, rules }
+}
+priv fn stars(glob: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..glob.len() { if glob[i] == '*' && (i == 0 || glob[i - 1] != '*') { n += 1 } }
+    n
+}
+priv fn Reader.choices(mut r: Reader) -> Vec<Choice> fails { Wrong } {
+    let out: Vec<Choice> = []
+    let all: u64 = 0
+    let end = strata.bus.items(r.d, mut r.at, '(')
+    while r.at < end {
+        if out.len() == MOST_CHOICES { fail Wrong { why: "too many file chooser choices" } }
+        strata.bus.pad(r.d, mut r.at, 8)
+        let id = r.text("choice identifier")?
+        let label = r.text("choice label")?
+        let options: Vec<(str, str)> = []
+        let last = strata.bus.items(r.d, mut r.at, '(')
+        while r.at < last {
+            if options.len() == MOST_OPTIONS { fail Wrong { why: "a file chooser choice has too many options" } }
+            all += 1
+            if all > MOST_OPTIONS_IN_ALL { fail Wrong { why: "file chooser choices have too many options" } }
+            strata.bus.pad(r.d, mut r.at, 8)
+            options.push((r.text("choice option identifier")?, r.text("choice option label")?))
+        }
+        out.push(Choice { id, label, options, value: r.text("initial choice value")? })
+    }
+    out
+}
+
+/// The options of a call, "a{sv}". What a method has no use for is passed over.
+priv struct Options {
+    accept: str = "",
+    modal: bool = true,
+    several: bool = false,
+    folders: bool = false,
+    filters: Vec<Filter> = [],
+    filter: Option<Filter> = .None,
+    choices: Vec<Choice> = [],
+    folder: Vec<u8> = [],
+    file: Vec<u8> = [],
+    name: str = "",
+    files: Vec<Vec<u8>> = [],
+}
+priv const OPEN: str = " accept_label modal choices current_folder filters current_filter multiple directory "
+priv const SAVE: str = " accept_label modal choices current_folder filters current_filter current_name current_file "
+priv const SAVE_ALL: str = " accept_label modal choices current_folder files "
+
+priv fn Reader.options(mut r: Reader, known: str) -> Options fails { Wrong } {
+    let o = Options {}
+    let end = strata.bus.items(r.d, mut r.at, '{')
+    while r.at < end {
+        strata.bus.pad(r.d, mut r.at, 8)
+        let key = strata.bus.text(r.d, mut r.at)
+        let sig = strata.bus.signature(r.d, mut r.at)
+        let want = if known.contains(" $key ") { type_of(key) } else { "" }
+        if want.is_empty() { strata.bus.skip(sig, r.d, mut r.at); continue }
+        if sig != want { fail Wrong { why: "invalid $key type" } }
+        match key {
+            "accept_label" => o.accept = r.text("accept label")?,
+            "modal" => o.modal = strata.bus.flag(r.d, mut r.at),
+            "multiple" => o.several = strata.bus.flag(r.d, mut r.at),
+            "directory" => o.folders = strata.bus.flag(r.d, mut r.at),
+            "current_filter" => o.filter = .Some(r.filter()?),
+            "choices" => o.choices = r.choices()?,
+            "current_name" => o.name = r.text("current filename", MOST_NAME)?,
+            "current_folder" => o.folder = r.path("current folder")?,
+            "current_file" => o.file = r.path("current file")?,
+            "filters" => {
+                let last = strata.bus.items(r.d, mut r.at, '(')
+                while r.at < last { o.filters.push(r.filter()?) }
+            },
+            _ => {
+                let last = strata.bus.items(r.d, mut r.at, 'a')
+                while r.at < last {
+                    if o.files.len() == MOST_FILES { fail Wrong { why: NO_FILES } }
+                    o.files.push(r.path("filename")?)
+                }
+            },
+        }
+    }
+    o
+}
+priv fn type_of(key: str) -> str {
+    match key {
+        "accept_label" | "current_name" => "s",
+        "modal" | "multiple" | "directory" => "b",
+        "filters" => "a(sa(us))",
+        "current_filter" => "(sa(us))",
+        "choices" => "a(ssa(ss)s)",
+        "current_folder" | "current_file" => "ay",
+        "files" => "aay",
+        _ => "",
+    }
+}
+priv const NO_FILES: str = "SaveFiles requires a bounded, non-empty filename list"
+
+/// A name for a file in a folder, and not a way out of it.
+pub fn is_safe_name(name: [u8]) -> bool {
+    if name.is_empty() || name.eq(b".") || name.eq(b"..") { return false }
+    for c in name { if c == '/' || c == 0 { return false } }
+    true
+}
+
+/// What a call of `OpenFile`, `SaveFile` or `SaveFiles` asks for: "handle o, app_id s, parent_window s,
+/// title s, options a{sv}".
+fn read(method: str, body: [u8]) -> Request needs { strata.sys.Sys } fails { Wrong } {
+    if body.len() > MOST_BYTES { fail Wrong { why: "the file chooser request is too large" } }
+    let r = Reader { d: body.to_vec() }
+    let handle = r.text("file chooser request token")?
+    if !handle.starts_with(REQUESTS) { fail Wrong { why: "invalid file chooser request path" } }
+    let app = r.text("application identifier")?
+    let parent = r.text("parent window handle")?
+    let title = r.text("title")?
+    let o = r.options(match method { "OpenFile" => OPEN, "SaveFile" => SAVE, _ => SAVE_ALL })?
+    let usual = "Open Files"
+    let kind = Kind.Open { folders: o.folders, several: o.several }
+    if method == "SaveFile" {
+        usual = "Save File"
+        let name = std.bytes.of_str(o.name)
+        kind = .Save { name: if o.file.is_empty() && is_safe_name(name) { .Some(name) } else { .None } }
+    } else if method == "SaveFiles" {
+        usual = "Save Files"
+        if o.files.is_empty() { fail Wrong { why: NO_FILES } }
+        for n in o.files { if !is_safe_name(n) || n.len() > MOST_NAME { fail Wrong { why: "SaveFiles filenames must be bounded safe basenames" } } }
+        kind = .SaveAll { names: std.mem.take(mut o.files) }
+    }
+    if title.trim().is_empty() { title = strata.words.t(usual) }
+    if o.accept.is_empty() { o.accept = strata.words.t(if method == "OpenFile" { "Open" } else { "Save" }) }
+    let Options { accept, modal, filters, filter, choices, folder, file, .. } = move o
+    Request { app, parent, modal, title, accept, kind, filters, filter, choices, handle, hint: folder, file }
+}
+
+// ---- answering
+
+/// "a{sv}" for what was chosen, after the 0 that says that something was.
+fn write(c: Chosen) -> strata.bus.Body {
+    let o = strata.bus.Body.new()
+    o.number(0)
+    let all = o.open(8)
+    let uris: Vec<str> = []
+    for p in c.paths { uris.push(strata.fs.file_uri(p)) }
+    o.entry("uris", "as")
+    o.texts(uris)
+    if !c.choices.is_empty() {
+        o.entry("choices", "a(ss)")
+        let list = o.open(8)
+        for (id, value) in c.choices { o.align(8); o.text(id); o.text(value) }
+        o.close(list)
+    }
+    if c.filter is .Some(f) {
+        o.entry("current_filter", "(sa(us))")
+        o.align(8)
+        o.text(f.name)
+        let list = o.open(8)
+        for (kind, rule) in f.rules { o.align(8); o.number(kind); o.text(rule) }
+        o.close(list)
+    }
+    if c.writable is .Some(b) { o.entry("writable", "b"); o.flag(b) }
+    o.close(all)
+    o
+}
+/// Nothing was chosen: 1 when the user took it back, 2 when it ended some other way.
+fn write_none(response: u32) -> strata.bus.Body {
+    let o = strata.bus.Body.new()
+    o.number(response)
+    o.close(o.open(8))
+    o
+}
