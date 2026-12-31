@@ -1,0 +1,235 @@
+/// Reads XML as office documents, books, models and routes are written in, one piece at a time.
+/// Names are told apart by their namespace, whatever its prefix, and tags must match.
+namespace strata.preview.doc
+
+const DTD: str = "Document XML declarations with DTDs are unsupported"
+
+@derive(Copy, Eq)
+pub enum Token { Start, End, Text, Done }
+
+@derive(Copy)
+struct Attr { at: u64, name: u64, end: u64, value: u64, value_end: u64 }
+@derive(Copy)
+struct Element { at: u64, name: u64, end: u64, space: u8, bound: u64 }
+@derive(Copy)
+struct Bound { at: u64, end: u64, space: u8 }
+
+pub struct Xml {
+    at: u64 = 0
+    /// The namespaces that matter here; a tag's `space` is the place in this list plus 1, and 0
+    /// for no namespace or another.
+    known: Vec<str> = []
+    pub space: u8 = 0
+    /// Where the tag's own name is, without its prefix.
+    name: u64 = 0
+    name_end: u64 = 0
+    attrs: Vec<Attr> = []
+    open: Vec<Element> = []
+    bound: Vec<Bound> = []
+    /// The tag that was just read ends itself.
+    empty: bool = false
+    /// Of a `Text`, with its references resolved.
+    pub text: Vec<u8> = []
+    began: bool = false
+}
+
+pub fn Xml.new(known: [str]) -> Xml {
+    let x = Xml {}
+    for k in known { x.known.push(k.clone()) }
+    x
+}
+
+pub fn Xml.local(x: Xml, d: [u8]) -> [u8] from { d } { d[x.name..x.name_end] }
+pub fn Xml.is(x: Xml, d: [u8], n: [u8]) -> bool { d[x.name..x.name_end] == n }
+/// How many elements are open, with the one that just began.
+pub fn Xml.depth(x: Xml) -> u64 { x.open.len() }
+
+/// The next tag, end or text.
+pub fn Xml.next(mut x: Xml, d: [u8]) -> Token fails { Refused } {
+    let bad = Refused { why: DAMAGED }
+    if x.empty { x.empty = false; x.leave(d); return .End }
+    loop {
+        if x.at >= d.len() {
+            if x.open.len() > 0 || !x.began { fail bad }
+            return .Done
+        }
+        if d[x.at] != '<' {
+            let end = std.bytes.find_byte(d, x.at, d.len(), '<')
+            let from = x.at
+            x.at = end
+            if x.open.len() == 0 { continue }
+            x.text.clear()
+            text_of(d[from..end], mut x.text)
+            return .Text
+        }
+        if x.at + 1 >= d.len() { fail bad }
+        match d[x.at + 1] {
+            '!' => {
+                if at_word(d, x.at, "<!--") { x.at = std.bytes.find(d, x.at + 4, d.len(), "-->") + 3 } else if at_word(d, x.at, "<![CDATA[") {
+                    let from = x.at + 9
+                    let end = std.bytes.find(d, from, d.len(), "]]>")
+                    if end >= d.len() || x.open.len() == 0 { fail bad }
+                    x.at = end + 3
+                    x.text.clear()
+                    clean(d[from..end], mut x.text)
+                    return .Text
+                } else { fail Refused { why: DTD } }
+            }
+            '?' => x.at = std.bytes.find(d, x.at + 2, d.len(), "?>") + 2,
+            '/' => {
+                let from = x.at + 2
+                let end = std.bytes.find_byte(d, from, d.len(), '>')
+                if end >= d.len() || x.open.len() == 0 { fail bad }
+                let e = x.open[x.open.len() - 1]
+                let z = end
+                while z > from && space(d[z - 1]) { z -= 1 }
+                if d[from..z] != d[e.at..e.end] { fail bad }
+                x.at = end + 1
+                x.leave(d)
+                return .End
+            }
+            _ => { x.start(d)?; return .Start }
+        }
+        if x.at > d.len() { fail bad }
+    }
+}
+
+priv fn at_word(d: [u8], at: u64, w: [u8]) -> bool { at + w.len() <= d.len() && d[at..at + w.len()] == w }
+
+priv fn Xml.start(mut x: Xml, d: [u8]) fails { Refused } {
+    let bad = Refused { why: DAMAGED }
+    if x.open.len() >= 512 { fail Refused { why: TOO_DEEP } }
+    let at = x.at + 1
+    let i = at
+    let colon = at
+    while i < d.len() && !space(d[i]) && d[i] != '>' && d[i] != '/' && d[i] != '=' && d[i] != '<' { if d[i] == ':' { colon = i + 1 }; i += 1 }
+    if i == at || i >= d.len() || i == colon { fail bad }
+    let e = Element { at, name: colon, end: i, space: 0, bound: x.bound.len() }
+    x.attrs.clear()
+    loop {
+        while i < d.len() && space(d[i]) { i += 1 }
+        if i >= d.len() { fail bad }
+        if d[i] == '>' { i += 1; break }
+        if d[i] == '/' {
+            if i + 1 >= d.len() || d[i + 1] != '>' { fail bad }
+            x.empty = true
+            i += 2
+            break
+        }
+        let a = Attr { at: i, name: i, end: i, value: 0, value_end: 0 }
+        while i < d.len() && !space(d[i]) && d[i] != '=' && d[i] != '>' && d[i] != '<' { if d[i] == ':' { a.name = i + 1 }; i += 1 }
+        a.end = i
+        while i < d.len() && space(d[i]) { i += 1 }
+        if i >= d.len() || d[i] != '=' { fail bad }
+        i += 1
+        while i < d.len() && space(d[i]) { i += 1 }
+        if i >= d.len() || !(d[i] == '"' || d[i] == '\'') { fail bad }
+        a.value = i + 1
+        a.value_end = std.bytes.find_byte(d, i + 1, d.len(), d[i])
+        if a.value_end >= d.len() { fail bad }
+        i = a.value_end + 1
+        if same(d[a.at..a.end], "xmlns") { x.bind(d, a.end, a.end, a) } else if at_word(d, a.at, "xmlns:") { x.bind(d, a.name, a.end, a) } else { x.attrs.push(a) }
+    }
+    x.at = i
+    x.began = true
+    e.space = x.resolve(d, at, if colon > at { colon - 1 } else { at }) ?? fail bad
+    x.space = e.space
+    x.name = colon
+    x.name_end = e.end
+    x.open.push(e)
+}
+priv fn Xml.bind(mut x: Xml, d: [u8], at: u64, end: u64, a: Attr) {
+    let uri = d[a.value..a.value_end]
+    let space: u8 = 0
+    for k in 0..x.known.len() { if same(x.known[k], uri) { space = (k + 1).to_u8() } }
+    x.bound.push(Bound { at, end, space })
+}
+/// The namespace of a prefix; none when nothing gave it a meaning.
+priv fn Xml.resolve(x: Xml, d: [u8], at: u64, end: u64) -> Option<u8> {
+    let i = x.bound.len()
+    while i > 0 {
+        i -= 1
+        let b = x.bound[i]
+        if d[b.at..b.end] == d[at..end] { return .Some(b.space) }
+    }
+    if end == at || same(d[at..end], "xml") { .Some(0) } else { .None }
+}
+priv fn Xml.leave(mut x: Xml, _d: [u8]) {
+    let e = x.open[x.open.len() - 1]
+    let _ = x.open.try_pop()
+    x.bound.truncate(e.bound)
+    x.space = e.space
+    x.name = e.name
+    x.name_end = e.end
+}
+
+/// Skips what is in the element that just began, and its end.
+pub fn Xml.skip(mut x: Xml, d: [u8]) fails { Refused } {
+    let depth = x.open.len()
+    while x.open.len() >= depth { if x.next(d)? is .Done { break } }
+}
+
+/// An attribute as it stands in the file; `space` 0 is one without a prefix.
+pub fn Xml.raw(x: Xml, d: [u8], space: u8, name: [u8]) -> Option<[u8]> from { d } {
+    for a in x.attrs {
+        if d[a.name..a.end] != name { continue }
+        let s: u8 = if a.name == a.at { 0 } else { x.resolve(d, a.at, a.name - 1) ?? 255 }
+        if s == space && (space != 0 || a.name == a.at) { return .Some(d[a.value..a.value_end]) }
+    }
+    .None
+}
+/// An attribute with this name in any namespace.
+pub fn Xml.any(x: Xml, d: [u8], name: [u8]) -> Option<[u8]> from { d } {
+    for a in x.attrs { if d[a.name..a.end] == name { return .Some(d[a.value..a.value_end]) } }
+    .None
+}
+pub fn Xml.value(x: Xml, d: [u8], space: u8, name: [u8]) -> Option<str> {
+    let .Some(v) = x.raw(d, space, name) else { return .None }
+    .Some(attr_text(v))
+}
+pub fn attr_text(v: [u8]) -> str {
+    let out: Vec<u8> = []
+    text_of(v, mut out)
+    for i in 0..out.len() { if out[i] == '\n' || out[i] == '\t' || out[i] == '\r' { out[i] = ' ' } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Text without NUL, and correct UTF-8 whatever the file says.
+priv fn clean(t: [u8], mut out: Vec<u8>) {
+    if std.bytes.is_valid_utf8(t) { if std.bytes.find_byte(t, 0, t.len(), 0) == t.len() { out.push_bytes(t) } } else { out.push_bytes(std.text.from_utf8_lossy(t)) }
+}
+/// Text with its references resolved: the five of XML itself, and numbers. Others can only come
+/// from a DTD, which isn't read, and are left out.
+pub fn text_of(t: [u8], mut out: Vec<u8>) {
+    let at: u64 = 0
+    while at < t.len() {
+        let amp = std.bytes.find_byte(t, at, t.len(), '&')
+        clean(t[at..amp], mut out)
+        if amp >= t.len() { return }
+        let end = std.bytes.find_byte(t, amp, std.num.min(t.len(), amp + 64), ';')
+        if end >= std.num.min(t.len(), amp + 64) { out.push('&'); at = amp + 1; continue }
+        let r = t[amp + 1..end]
+        at = end + 1
+        if r.len() > 1 && r[0] == '#' {
+            let v = if r[1] == 'x' { strata.sys.parse.hex_u64(r[2..r.len()]) } else { strata.sys.parse.to_u64(r[1..r.len()]) }
+            if v == 9 || v == 10 || v == 13 || v >= 32 && v < 0xd800 || v >= 0xe000 && v < 0x11_0000 { push_char(mut out, v.to_u32()) }
+        } else if same(r, "amp") { out.push('&') } else if same(r, "lt") { out.push('<') } else if same(r, "gt") { out.push('>') } else if same(r, "quot") { out.push('"') } else if same(r, "apos") { out.push('\'') }
+    }
+}
+
+/// A number in an attribute, or in a text; none when it is anything else.
+pub fn int_of(t: [u8]) -> Option<i64> {
+    let s = strata.sys.parse.trim(t)
+    let minus = s.len() > 0 && s[0] == '-'
+    let digits = s[if minus || s.len() > 0 && s[0] == '+' { 1u64 } else { 0 }..s.len()]
+    if digits.len() == 0 || digits.len() > 18 { return .None }
+    let v: i64 = 0
+    for b in digits { if b < '0' || b > '9' { return .None }; v = v * 10 + (b - '0').to_i64() }
+    .Some(if minus { -v } else { v })
+}
+pub fn real_of(t: [u8]) -> Option<f64> {
+    let s = strata.sys.parse.trim(t)
+    if s.len() == 0 || s.len() > 64 { return .None }
+    let v = std.num.parse_f64_bytes(s) catch { std.Malformed => return .None }
+    if v.is_finite() { .Some(v) } else { .None }
+}

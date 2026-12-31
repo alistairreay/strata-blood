@@ -1,0 +1,245 @@
+/// Word documents since 2007 (Office Open XML): paragraphs by the names of their styles, lists,
+/// tables, and the plain styles of text. Pictures, notes, headers and footers are left out.
+namespace strata.preview.doc
+
+const DOCX_LIMIT: u64 = 20 * 1024 * 1024
+const WORD_SPACES: [str; 4] = [
+    "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+    "http://purl.oclc.org/ooxml/wordprocessingml/main",
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "http://purl.oclc.org/ooxml/officeDocument/relationships",
+]
+
+/// A style of paragraphs: its name and the one that it builds on.
+struct Style { id: str, name: str = "", base: str = "" }
+struct Numbered { id: str, level: u8, ordered: bool }
+
+struct Word {
+    styles: Vec<Style> = []
+    /// For each number of a list its kind, and the levels of each kind.
+    lists: Vec<(str, str)> = []
+    levels: Vec<Numbered> = []
+    links: Vec<(str, str)> = []
+    p: Prose = Prose {}
+    clipped: bool = false
+}
+
+/// Word's own names, in the original namespace or in the one of the strict form.
+priv fn Xml.word(x: Xml) -> bool { x.space == 1 || x.space == 2 }
+priv fn Xml.val(x: Xml, d: [u8], name: [u8]) -> str {
+    let v = if x.raw(d, 1, name) is .Some(v) { attr_text(v) } else if x.raw(d, 2, name) is .Some(v) { attr_text(v) } else { "" }
+    v
+}
+
+pub fn docx(d: [u8]) -> Doc fails { Refused } {
+    if d.len() > DOCX_LIMIT { fail Refused { why: TOO_LARGE } }
+    let parts = parts_of(d, 16_384)?
+    let room = XML_LIMIT
+    let main = part_text(parts, d, "word/document.xml", mut room)?
+    if main.len() == 0 { fail Refused { why: DAMAGED } }
+    let w = Word {}
+    w.read_styles(part_text(parts, d, "word/styles.xml", mut room)?)?
+    w.read_numbering(part_text(parts, d, "word/numbering.xml", mut room)?)?
+    w.links = links_of(part_text(parts, d, "word/_rels/document.xml.rels", mut room)?)?
+    w.body(main)?
+    let clipped = w.clipped
+    w.p.done(clipped)?
+}
+
+/// A part that may be missing, unpacked, out of what is left of the budget for all.
+priv fn part_text(p: Parts, d: [u8], name: str, mut room: u64) -> Vec<u8> fails { Refused } {
+    let .Some(i) = p.find_like(d, name) else { return [] }
+    if p.list[i].size > room { fail Refused { why: "Document XML exceeds the 64 MiB preview limit" } }
+    room -= p.list[i].size
+    p.read(d, i, XML_LIMIT)?
+}
+
+/// Where the links of a document lead: those to the web.
+priv fn links_of(d: [u8]) -> Vec<(str, str)> fails { Refused } {
+    let out: Vec<(str, str)> = []
+    if d.len() == 0 { return out }
+    let x = Xml.new([])
+    loop {
+        match x.next(d)? {
+            .Start => if x.is(d, "Relationship") {
+                let to = x.value(d, 0, "Target") ?? ""
+                if web(to) { out.push((x.value(d, 0, "Id") ?? "", to)) }
+            },
+            .Done => return out,
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn Word.read_styles(mut w: Word, d: [u8]) fails { Refused } {
+    if d.len() == 0 { return }
+    let x = Xml.new(WORD_SPACES)
+    loop {
+        match x.next(d)? {
+            .Start => {
+                if !x.word() { continue }
+                if x.is(d, "style") { w.styles.push(Style { id: x.val(d, "styleId") }) } else if w.styles.len() > 0 && x.depth() == 3 {
+                    let last = w.styles.len() - 1
+                    if x.is(d, "name") { w.styles[last].name = x.val(d, "val") } else if x.is(d, "basedOn") { w.styles[last].base = x.val(d, "val") }
+                }
+            }
+            .Done => return,
+            _ => {}
+        }
+    }
+}
+
+priv fn Word.read_numbering(mut w: Word, d: [u8]) fails { Refused } {
+    if d.len() == 0 { return }
+    let x = Xml.new(WORD_SPACES)
+    let kind: str = ""
+    let number: str = ""
+    let level: u8 = 0
+    loop {
+        match x.next(d)? {
+            .Start => {
+                if !x.word() { continue }
+                if x.is(d, "abstractNum") { kind = x.val(d, "abstractNumId") } else if x.is(d, "lvl") { level = std.num.min(strata.sys.parse.to_u64(x.val(d, "ilvl")), 8).to_u8() } else if x.is(d, "numFmt") && x.depth() == 4 { let f = x.val(d, "val"); w.levels.push(Numbered { id: kind.clone(), level, ordered: !(f == "bullet" || f == "none") }) } else if x.is(d, "num") { number = x.val(d, "numId") } else if x.is(d, "abstractNumId") { w.lists.push((number.clone(), x.val(d, "val"))) }
+            }
+            .Done => return,
+            _ => {}
+        }
+    }
+}
+
+priv fn Word.ordered(w: Word, id: str, level: u8) -> bool {
+    for (number, kind) in w.lists {
+        if number != id { continue }
+        for l in w.levels { if l.level == level && l.id == kind { return l.ordered } }
+    }
+    false
+}
+
+/// What the style of a paragraph means. The id tells it in an English Word; otherwise the name
+/// does, which stays English, or a style further up.
+priv fn Word.meaning(w: Word, style: str) -> u8 {
+    let id = style.clone()
+    for _ in 0..16 {
+        let m = style_meaning(id)
+        if m > 0 { return m }
+        let next: str = ""
+        for s in w.styles { if s.id == id { let m = style_meaning(s.name); if m > 0 { return m }; next = s.base.clone(); break } }
+        if next.is_empty() { return 0 }
+        id = next
+    }
+    0
+}
+
+/// The paragraph that is being read.
+struct Reading {
+    style: str = ""
+    list: str = ""
+    level: u8 = 0
+    /// Its block is open.
+    open: bool = false
+    look: u16 = 0
+    link: u32 = 0xffff_ffff
+    /// Open tables; rows and cells count only in the outer one.
+    tables: u32 = 0
+    rows: u32 = 0
+    in_cell: bool = false
+    spans: u64 = 0
+}
+
+priv fn Word.body(mut w: Word, d: [u8]) fails { Refused } {
+    let x = Xml.new(WORD_SPACES)
+    let r = Reading {}
+    // The element whose text is wanted.
+    let text = false
+    loop {
+        match x.next(d)? {
+            .Done => break,
+            .Text => if text { w.begin(mut r); w.p.write_as(x.text, r.look, r.link) },
+            .End => {
+                text = false
+                if !x.word() { continue }
+                let n = x.local(d)
+                if same(n, "p") { w.end_paragraph(mut r) } else if same(n, "r") { r.look = 0 } else if same(n, "hyperlink") { r.link = NONE } else if same(n, "tbl") { r.tables -= 1 } else if r.tables == 1 && same(n, "tc") && r.in_cell {
+                    w.p.end_cell()
+                    r.in_cell = false
+                    for _ in 1..std.num.min(r.spans, 64) { if w.p.f.row_len() < COLUMN_LIMIT { w.p.cell(r.rows == 1); w.p.end_cell() } }
+                } else if r.tables == 1 && same(n, "tr") { w.p.f.end_row() }
+                if w.p.full() { w.clipped = true; break }
+            }
+            .Start => {
+                text = false
+                if !x.word() {
+                    // Drawings, and what newer programs put next to an older form of the same.
+                    if x.is(d, "Choice") || x.is(d, "Fallback") || x.is(d, "pict") { x.skip(d)? }
+                    continue
+                }
+                match std.text.from_utf8_lossy(x.local(d)) {
+                    "del" | "moveFrom" | "drawing" | "pict" | "object" | "sectPr" | "instrText" | "delText" | "rPrChange" | "pPrChange" | "tblPr" | "tblGrid" | "trPr" => x.skip(d)?,
+                    "p" => { r.style = ""; r.list = ""; r.level = 0; r.open = false; r.look = 0; if r.in_cell { w.p.next_paragraph() } }
+                    "pStyle" => r.style = x.val(d, "val"),
+                    "numId" => r.list = x.val(d, "val"),
+                    "ilvl" => r.level = std.num.min(strata.sys.parse.to_u64(x.val(d, "val")), 8).to_u8(),
+                    "b" => w.look(mut r, x, d, BOLD),
+                    "i" => w.look(mut r, x, d, ITALIC),
+                    "strike" | "dstrike" => w.look(mut r, x, d, STRIKE),
+                    "u" => { let v = x.val(d, "val"); if v != "none" && !v.is_empty() { r.look |= UNDERLINE } }
+                    "t" => text = true,
+                    "tab" | "ptab" => if r.open || x.depth() > 4 && !in_tabs(x, d) { w.p.space() },
+                    "br" | "cr" => { w.begin(mut r); w.p.line() }
+                    "noBreakHyphen" => { w.begin(mut r); w.p.write_as("-", r.look, r.link) }
+                    "hyperlink" => {
+                        r.link = NONE
+                        let id = if x.raw(d, 3, "id") is .Some(v) { attr_text(v) } else if x.raw(d, 4, "id") is .Some(v) { attr_text(v) } else { "" }
+                        for i in 0..w.links.len() { if w.links[i].0 == id { r.link = w.p.f.link(w.links[i].1); break } }
+                    }
+                    "tbl" => {
+                        r.tables += 1
+                        if r.tables == 1 { w.p.lists(0, false); w.p.f.table(); r.rows = 0 }
+                    }
+                    "tr" => if r.tables == 1 { r.rows += 1; w.p.f.start_row() },
+                    "tc" => if r.tables == 1 {
+                        if w.p.f.row_len() >= COLUMN_LIMIT { w.clipped = true; x.skip(d)?; continue }
+                        r.spans = 1
+                        r.in_cell = true
+                        w.p.cell(r.rows == 1)
+                    },
+                    "gridSpan" => if r.tables == 1 { r.spans = strata.sys.parse.to_u64(x.val(d, "val")) },
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+/// The stops that a paragraph sets, not a tab in its text.
+priv fn in_tabs(x: Xml, d: [u8]) -> bool {
+    let n = x.open.len()
+    n >= 2 && same(d[x.open[n - 2].name..x.open[n - 2].end], "tabs")
+}
+
+priv fn Word.look(_w: Word, mut r: Reading, x: Xml, d: [u8], style: u16) {
+    // Of a run, not of the mark that ends the paragraph.
+    let n = x.open.len()
+    if n >= 3 && !same(d[x.open[n - 3].name..x.open[n - 3].end], "r") { return }
+    let v = x.val(d, "val")
+    if !(v == "0" || v == "false" || v == "off") { r.look |= style }
+}
+
+/// Opens the block of a paragraph when its first text comes.
+priv fn Word.begin(mut w: Word, mut r: Reading) {
+    if r.open { return }
+    r.open = true
+    if r.in_cell { return }
+    if !r.list.is_empty() && r.list != "0" {
+        w.p.lists(r.level.to_u64() + 1, w.ordered(r.list, r.level))
+        w.p.item()
+        return
+    }
+    w.p.lists(0, false)
+    let m = w.meaning(r.style)
+    if m == 0 { w.p.open(.Paragraph, 0) } else if m == 7 { w.p.open(.Quote, 0) } else { w.p.open(.Heading, m) }
+}
+priv fn Word.end_paragraph(mut w: Word, mut r: Reading) {
+    if r.open && !r.in_cell { if r.list.is_empty() || r.list == "0" { w.p.close() } else { w.p.end_item() } }
+    r.open = false
+}

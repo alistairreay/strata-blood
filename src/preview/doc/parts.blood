@@ -1,0 +1,102 @@
+/// The files in a ZIP archive, as office documents, books and models use it. Nothing is copied
+/// before a part is asked for.
+namespace strata.preview.doc
+
+const DAMAGED: str = "The document is invalid or damaged"
+const TOO_LARGE: str = "Document is too large to preview safely"
+/// Of all XML in a document, unpacked.
+const XML_LIMIT: u64 = 64 * 1024 * 1024
+
+@derive(Copy)
+pub struct Part { name_at: u64, name_len: u64, header: u64, packed: u64, pub size: u64, method: u16, crc: u32, locked: bool }
+
+pub struct Parts { pub list: Vec<Part> = [] }
+
+@inline
+pub fn le16(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 }
+@inline
+pub fn le32(d: [u8], at: u64) -> u32 { d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16 | d[at + 3].to_u32() << 24 }
+pub fn le64(d: [u8], at: u64) -> u64 { le32(d, at).to_u64() | le32(d, at + 4).to_u64() << 32 }
+
+pub fn parts_of(d: [u8], most: u64) -> Parts fails { Refused } {
+    let bad = Refused { why: DAMAGED }
+    if d.len() < 22 { fail bad }
+    // The end record is behind everything but a comment of at most 64 KiB.
+    let end = d.len() - 22
+    let low = end.saturating_sub(0xffff)
+    while !(d[end] == 'P' && d[end + 1] == 'K' && d[end + 2] == 5 && d[end + 3] == 6) {
+        if end == low { fail bad }
+        end -= 1
+    }
+    let count = le16(d, end + 10).to_u64()
+    let at = le32(d, end + 16).to_u64()
+    let size = le32(d, end + 12).to_u64()
+    if end >= 20 && d[end - 20..end - 16] == ['P', 'K', 6, 7] {
+        let far = le64(d, end - 12)
+        if far.saturating_add(56) <= d.len() && d[far..far + 4] == ['P', 'K', 6, 6] {
+            count = le64(d, far + 32)
+            size = le64(d, far + 40)
+            at = le64(d, far + 48)
+        }
+    }
+    // Something may stand before the archive, and then all places are too small.
+    let shift: u64 = 0
+    if at.saturating_add(size) < end && !(at + 4 <= d.len() && d[at..at + 4] == ['P', 'K', 1, 2]) { shift = end - at - size }
+    at = at.saturating_add(shift)
+    if count > most { fail Refused { why: "The archive has too many entries" } }
+    let out = Parts {}
+    for _ in 0..count {
+        if at > d.len() || d.len() - at < 46 || d[at..at + 4] != ['P', 'K', 1, 2] { fail bad }
+        let name = le16(d, at + 28).to_u64()
+        let extra = le16(d, at + 30).to_u64()
+        let next = at + 46 + name + extra + le16(d, at + 32).to_u64()
+        if next > d.len() { fail bad }
+        let p = Part { name_at: at + 46, name_len: name, header: le32(d, at + 42).to_u64(), packed: le32(d, at + 20).to_u64(), size: le32(d, at + 24).to_u64(), method: le16(d, at + 10).to_u16(), crc: le32(d, at + 16), locked: le16(d, at + 8) & 1 != 0 }
+        // Sizes of 4 GiB and more are in an extra field, and some programs always put them there.
+        let e = at + 46 + name
+        while e + 4 <= at + 46 + name + extra {
+            let id = le16(d, e)
+            let len = le16(d, e + 2).to_u64()
+            let f = e + 4
+            e = f + len
+            if id != 1 || e > at + 46 + name + extra { continue }
+            if p.size == 0xffff_ffff && f + 8 <= e { p.size = le64(d, f); f += 8 }
+            if p.packed == 0xffff_ffff && f + 8 <= e { p.packed = le64(d, f); f += 8 }
+            if p.header == 0xffff_ffff && f + 8 <= e { p.header = le64(d, f) }
+        }
+        p.header = p.header.saturating_add(shift)
+        out.list.push(p)
+        at = next
+    }
+    out
+}
+
+pub fn Parts.name(p: Parts, d: [u8], i: u64) -> [u8] from { d } { d[p.list[i].name_at..p.list[i].name_at + p.list[i].name_len] }
+
+pub fn Parts.find(p: Parts, d: [u8], name: [u8]) -> Option<u64> {
+    for i in 0..p.list.len() { if p.name(d, i) == name { return .Some(i) } }
+    .None
+}
+/// The same, whatever the case of the letters, with a "/" before the name or not.
+pub fn Parts.find_like(p: Parts, d: [u8], name: [u8]) -> Option<u64> {
+    let n = lower_all(if name.len() > 0 && name[0] == '/' { name[1..name.len()] } else { name })
+    for i in 0..p.list.len() { if p.list[i].name_len == n.len() && starts_like(p.name(d, i), n) { return .Some(i) } }
+    .None
+}
+
+/// A part unpacked, when it isn't longer than `limit`.
+pub fn Parts.read(p: Parts, d: [u8], i: u64, limit: u64) -> Vec<u8> fails { Refused } {
+    let e = p.list[i]
+    let bad = Refused { why: DAMAGED }
+    if e.size > limit { fail Refused { why: TOO_LARGE } }
+    if e.locked || e.header.saturating_add(30) > d.len() || d[e.header..e.header + 4] != ['P', 'K', 3, 4] { fail bad }
+    let at = e.header + 30 + le16(d, e.header + 26).to_u64() + le16(d, e.header + 28).to_u64()
+    if at > d.len() || e.packed > d.len() - at { fail bad }
+    let raw = d[at..at + e.packed]
+    let out: Vec<u8> = []
+    if e.method == 0 { out = raw.to_vec() } else if e.method == 8 {
+        out = std.compress.deflate.inflate_into_exact(raw, e.size, 1 << 24) catch { std.compress.deflate.Error => fail bad }
+    } else { fail bad }
+    if out.len() != e.size || std.hash.crc32(out) != e.crc { fail bad }
+    out
+}
