@@ -1,6 +1,6 @@
 namespace strata.ops
 
-priv fn bins_in(b: Bench) -> Bins { Bins { path: b.at("home/.local/share/Trash"), home: b.at("home"), uid: 0 } }
+priv fn bins_in(b: Bench) -> Bins needs { strata.sys.Sys } { Bins { path: b.at("home/.local/share/Trash"), home: b.at("home"), uid: strata.sys.Sys.getuid() } }
 priv fn plant_home(b: Bench) needs { Files } {
     b.folder("home")
     b.write("home/a b%.txt", "alpha")
@@ -171,19 +171,102 @@ test "a disk without a trash is left as it was" {
             provide { Job.Live(w.board.share(), w.mounts.share()) } { assert threw(b, mut t, "disk/a")? == "!unsupported" }
             assert b.tree("disk") == "a=1"
         }
-        // It refuses the move: nothing of the trash that was made for it stays.
+        // It refuses the move: nothing of the trash that was made for it stays. A program behind a mount
+        // means that it has none; on a disk something is wrong with the item.
         if !mounted("tmpfs", "none", b.at("disk"), "size=1m,x-gvfs-trash") { return }
         defer unmounted(b.at("disk"))
         b.write("disk/a", "1")
-        w.fails(Rule { op: "rename_noreplace", name: "a", code: PERM, times: 100 })
-        w.fails(Rule { op: "rename", name: "a", code: PERM, times: 100 })
-        provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
-            let t = Trash.new(bins_in(b))
-            assert threw(b, mut t, "disk/a")? == "!unsupported"
-            t.close()
+        for (kind, word) in [("fuse.x", "!unsupported"), ("ext4", "!error 1")] {
+            let w = World.new(Trouble { kind: kind.clone(), options: "rw,x-gvfs-trash" })
+            defer World.drop(move w)
+            w.fails(Rule { op: "rename_noreplace", name: "a", code: PERM, times: 100 })
+            w.fails(Rule { op: "rename", name: "a", code: PERM, times: 100 })
+            provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                let t = Trash.new(bins_in(b))
+                assert threw(b, mut t, "disk/a")? == word
+                t.close()
+            }
+            assert b.tree("disk") == "a=1"
         }
-        assert b.tree("disk") == "a=1"
     }
+}
+
+test "a trash that belongs to someone else, or can't be written to" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        plant_home(b)
+        // In the home folder it only has to work, as when root cleans up.
+        let bins = bins_in(b)
+        bins.uid += 1
+        let t = Trash.new(bins)
+        assert threw(b, mut t, "home/dir")? == "dir"
+        t.close()
+        // If it doesn't, the item stays, and nothing that it should hold is deleted instead.
+        for op in ["create", "rename_noreplace"] {
+            b.write("home/a b%.txt", "mine")
+            b.folder("new")
+            b.write("new/a b%.txt", "new")
+            w.fails(Rule { op: op.clone(), name: if op == "create" { "a b%.txt.trashinfo" } else { "a b%.txt" }, code: ACCES, times: 100 })
+            assert threw(b, mut t, "home/a b%.txt")? == "!error 13"
+            t.close()
+            let r = paste(Paste { items: [b.at("new/a b%.txt")], to: b.at("home"), how: .Copy, choice: .Replace }, bins_in(b))
+            assert r.done.len() == 0 && r.why.contains("Permission denied")
+            assert b.read("home/a b%.txt") == "mine" && b.read("home/link") == "-> dir"
+            std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules.clear() })
+            wipe(b.fd, b"new")
+        }
+        // At the top of another disk it has to be the user's own.
+        b.folder("disk")
+        if !mounted("tmpfs", "none", b.at("disk"), "size=1m,x-gvfs-trash") { return }
+        defer unmounted(b.at("disk"))
+        b.write("disk/a", "1")
+        let own = strata.sys.Sys.getuid()
+        b.folder("disk/.Trash-$own")
+        let fd = open_child(b.fd, "disk/.Trash-$own")?
+        assert Files.chown(fd, own + 1, own + 1) == 0
+        let_go(fd)
+        let t = Trash.new(bins_in(b))
+        assert threw(b, mut t, "disk/a")? == "!unsupported"
+        t.close()
+        assert b.tree("disk") == ".Trash-$own/() a=1"
+    } } }
+}
+
+test "a trash that turns out to be none is not replaced by deleting" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.Unsafe, strata.sys.Sys, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        defer b.drop()
+        laid(b)
+        b.write("to/a.txt", "old a")
+        b.folder("to/dir")
+        b.write("to/dir/x", "old x")
+        b.folder("home/Trash")
+        b.folder("home/Trash/files")
+        for how in [How.Copy, How.Move] {
+            for choice in [Choice.Replace, Choice.Merge] {
+                for name in ["a.txt", "dir"] {
+                    if choice == .Merge && name == "a.txt" { continue }
+                    std.sync.Shared.with_mutex(w.mounts, { mut m => m.list.clear() })
+                    // As where the trash is on the same disk, but reached by another mount.
+                    w.fails(Rule { op: "rename_noreplace", name: name.clone(), code: XDEV, times: 1 })
+                    w.fails(Rule { op: "rename_noreplace", name: "x", code: XDEV, times: 1 })
+                    let r = paste(Paste { items: [b.at("from/$name")], to: b.at("to"), how, choice }, bin_of(b))
+                    assert r.done.len() == 0 && r.why.contains("This location doesn't support Trash.")
+                    assert b.tree("to") == "a.txt=old a dir/(x=old x)" && b.tree("home/Trash/files") == ""
+                    std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules.clear() })
+                }
+            }
+        }
+        // The next time they are told before: `trash` is false in the question.
+        std.sync.Shared.with_mutex(w.board, { mut x => x.script = [Answer { what: .Skip }]; x.asked = 0; x.heard = Vec.new() })
+        let _ = paste(Paste { items: [b.at("from/a.txt")], to: b.at("to"), how: .Copy, choice: .Ask }, bin_of(b))
+        assert std.sync.Shared.with_mutex(w.board, { mut x => x.heard.len() == 1 && !x.heard[0].trash })
+    } } }
 }
 
 test "whatever call fails, an item is where it was or in the trash with its note" {

@@ -42,9 +42,22 @@ pub fn Trash.new(move b: Bins) -> Trash needs { Files } {
     let device = (Files.stat(CWD, b.home, true) catch { _ => Files.stat(CWD, b.home, false) catch { _ => Stat { } } }).device
     Trash { bins: b, home_device: device }
 }
-/// Whether there is, or could be, a trash for what is in this folder.
-pub fn Trash.serves(t: Trash, path: [u8], device: u64) -> bool needs { Files, strata.sys.Sys } {
-    device == t.home_device || strata.fs.has_trash(path, device, strata.fs.Mounts.parse(Files.text(b"/proc/self/mountinfo")))
+/// Whether there is, or could be, a trash for what is in this folder. If so, what is replaced must not
+/// be deleted for good, whatever happens to the trash: the person was told that it goes there.
+pub fn Trash.serves(t: Trash, dir: i32, path: [u8]) -> bool needs { Files, Job, strata.sys.Sys } {
+    if mount_of(dir).trash == .No { return false }
+    let s = Files.stat_fd(dir) catch { _ => return true }
+    if s.device == t.home_device {
+        // A disk that is mounted twice is two for `rename`.
+        let up = t.bins.path.clone()
+        loop {
+            match try Files.stat(CWD, up, true) {
+                .Ok(b) => { if b.mount == s.mount { return true }; break }
+                .Err(_) => { if up.len() <= 1 { return true }; up = split_path(up).0.to_vec() }
+            }
+        }
+    }
+    strata.fs.has_own_trash(path, strata.fs.Mounts.parse(Files.text(b"/proc/self/mountinfo")))
 }
 pub fn Trash.close(mut t: Trash) needs { Files, Job } {
     for b in t.open {
@@ -60,8 +73,9 @@ pub fn Trash.close(mut t: Trash) needs { Files, Job } {
     t.open.clear()
 }
 
-/// Opens the folder `name` of the user's own in `dir`, made if it isn't there.
-priv fn own_folder(dir: i32, name: [u8], uid: u32, mut made: Vec<JustMade>) -> i32 needs { Files, Job } fails { Fault } {
+/// Opens the folder `name` in `dir`, made if it isn't there. With `uid` only a real one of that user,
+/// as others may write to the top of a disk; what is in the home folder is taken as it is.
+priv fn own_folder(dir: i32, name: [u8], uid: Option<u32>, mut made: Vec<JustMade>) -> i32 needs { Files, Job } fails { Fault } {
     let a = at(dir, name)
     let e = Files.mkdir(dir, name, 0o700)
     if e != 0 && e != EXIST {
@@ -69,16 +83,18 @@ priv fn own_folder(dir: i32, name: [u8], uid: u32, mut made: Vec<JustMade>) -> i
     }
     let s = a.stat()?
     if e == 0 { made.push(JustMade { dir: Files.open(dir, b".", PATHONLY | folder_flag(), 0, 0)?, name: name.to_vec(), mark: s.bare() }) }
-    if !s.folder() || s.uid != uid { fail Fault.Unsupported }
+    let .Some(id) = uid else { return Files.open(dir, name, PATHONLY | folder_flag(), 0, 0)? }
+    if !s.folder() || s.uid != id { fail Fault.Unsupported }
     let fd = Files.open(dir, name, PATHONLY | folder_flag() | nofollow(), 0, 0)?
     if !(match try Files.stat_fd(fd) { .Ok(now) => s.bare().is(now), .Err(_) => false }) { let_go(fd); fail Fault.Changed }
     fd
 }
 priv fn Trash.opened(mut t: Trash, path: [u8], top: [u8], mount: u64, dir: i32, move made: Vec<JustMade>) -> u64 needs { Files, Job } fails { Fault } {
     let b = Bin { path: path.to_vec(), top: top.to_vec(), mount, files: -1, info: -1, made }
+    let uid = if mount == 0 { Option<u32>.None } else { Option.Some(t.bins.uid) }
     let r = try {
-        b.info = own_folder(dir, b"info", t.bins.uid, mut b.made)?
-        b.files = own_folder(dir, b"files", t.bins.uid, mut b.made)?
+        b.info = own_folder(dir, b"info", uid, mut b.made)?
+        b.files = own_folder(dir, b"files", uid, mut b.made)?
     }
     t.open.push(b)
     if r is .Err(f) {
@@ -138,7 +154,7 @@ priv fn Trash.top_bin(mut t: Trash, dir: i32) -> u64 needs { Files, Job } fails 
 }
 priv fn Trash.usable(mut t: Trash, up: i32, name: [u8], path: [u8], top: [u8], id: u64) -> u64 needs { Files, Job } fails { Fault } {
     let made: Vec<JustMade> = []
-    let r = try own_folder(up, name, t.bins.uid, mut made)
+    let r = try own_folder(up, name, .Some(t.bins.uid), mut made)
     let fd = match r {
         .Ok(fd) => fd
         .Err(f) => {
@@ -210,17 +226,18 @@ pub fn Trash.take(mut t: Trash, a: At, path: [u8], m: Option<Mark>) -> Thrown ne
     let s = a.stat()?
     if m is .Some(m) { if !m.checked(s).unchanged(traits_of(a.dir), s) { fail Fault.Changed } }
     if s.device == t.home_device {
-        let i = t.home_bin() catch { f => fail t.refused(a, f) }
+        // There is one, so whatever is wrong with it is no reason to delete anything instead.
+        let i = t.home_bin()?
         let r = try t.put(i, a, path, s)
         match r {
             .Ok(_) => return (move r)?
             // The same disk, but mounted twice.
             .Err(.CrossDevice) => ()
-            .Err(f) => fail t.refused(a, f)
+            .Err(f) => fail f
         }
     }
     let i = t.top_bin(a.dir) catch { f => fail t.refused(a, f) }
-    t.put(i, a, path, s) catch { f => fail t.refused(a, f) }
+    t.put(i, a, path, s) catch { f => fail (if mount_of(a.dir).family == .Fuse { t.refused(a, f) } else if f == Fault.CrossDevice { Fault.Unsupported } else { f }) }
 }
 /// Whether an error says that there can't be a trash here, and nothing else is wrong.
 priv fn Trash.refused(t: Trash, a: At, f: Fault) -> Fault needs { Files, Job } {
