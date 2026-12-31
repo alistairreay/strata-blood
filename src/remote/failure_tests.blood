@@ -1,0 +1,101 @@
+namespace strata.remote
+
+priv fn at(text: str) -> strata.fs.Location { strata.fs.Location.from_text(text) }
+
+test "failures of a mount: who is asked again, what is quiet, and what is said" {
+    let smb = at("smb://server/share")
+    let sftp = at("sftp://server/home")
+    let admin = at("admin:///root")
+    let denied = Failure.new(PERMISSION_DENIED, "Permission denied")
+    assert denied.wants_sign_in(smb)
+    assert Failure.new(FAILED, "Authentication failed").wants_sign_in(sftp)
+    assert !denied.wants_sign_in(at("/tmp"))
+    assert !denied.wants_sign_in(admin)
+    assert denied.mount_message(admin, true) is .None
+    assert Failure.new(CANCELLED, "Cancelled").mount_message(smb, true) is .None
+    assert Failure.new(FAILED_HANDLED, "Cancelled").mount_message(smb, true) is .None
+
+    let key = Failure.new(PERMISSION_DENIED, "Host key verification failed.")
+    assert !key.wants_sign_in(sftp)
+    assert (key.mount_message(sftp, true) ?? "").contains("host key")
+
+    for c in [
+        (NOT_SUPPORTED, "Operation not supported", "gvfs-smb"),
+        (HOST_NOT_FOUND, "Name or service not known", "couldn’t be found"),
+        (CONNECTION_REFUSED, "Connection refused", "refused the connection"),
+        (TIMED_OUT, "Timed out", "timed out"),
+        (HOST_UNREACHABLE, "No route to host", "unreachable"),
+        (FAILED, "Connection failed", "server is running"),
+        (FAILED, "Failed to mount Windows share: Connection refused", "refused the connection"),
+        (FAILED, "Failed to retrieve share list from server: No route to host", "unreachable"),
+    ] {
+        let said = Failure.new(c.0, c.1).mount_message(smb, false) ?? ""
+        assert said.contains(c.2)
+    }
+}
+
+test "failures of TLS are told, whatever the address is called" {
+    let davs = at("davs://alice@dav.example/share")
+    for f in [
+        Failure { domain: .Tls, code: 2, text: "Unacceptable TLS certificate" },
+        Failure.new(FAILED, "HTTP Error: Unacceptable TLS certificate"),
+        Failure.new(PERMISSION_DENIED, "Certificate verification failed"),
+        Failure { domain: .Tls, code: 3, text: "Not TLS" },
+        Failure.new(FAILED, "TLS handshake failed"),
+        Failure { domain: .Tls, code: 5, text: "Certificate required" },
+    ] {
+        assert !f.wants_sign_in(davs)
+        let said = f.mount_message(davs, true) ?? ""
+        assert said.contains("certificate") || said.contains("secure connection")
+        assert !said.contains("dav.example")
+    }
+    let named = Failure.new(PERMISSION_DENIED, "Failed to mount certificates: Permission denied")
+    assert named.wants_sign_in(at("smb://nas/certificates"))
+    assert Failure.new(PERMISSION_DENIED, "certificates.example: Permission denied").wants_sign_in(at("davs://certificates.example/share"))
+    let lost = Failure.new(HOST_NOT_FOUND, "Error resolving “tls.example”: Name or service not known")
+    assert !lost.wants_sign_in(at("ftps://tls.example/pub"))
+    assert (lost.mount_message(at("ftps://tls.example/pub"), true) ?? "").contains("couldn’t be found")
+    let refused = Failure.new(FAILED, "Could not connect to tls.example: Connection refused")
+    assert (refused.mount_message(at("ftps://tls.example/pub"), true) ?? "").contains("refused the connection")
+    assert (Failure { domain: .Resolver, code: 0, text: "Name or service not known" }.mount_message(davs, true) ?? "").contains("couldn’t be found")
+    let no = Failure.new(NOT_SUPPORTED, "")
+    assert (no.mount_message(at("ftps://host/pub"), true) ?? "").contains("secure connection")
+    assert (no.mount_message(at("ftps://host/pub"), false) ?? "").contains("isn't installed")
+}
+
+test "a failed disconnect never quotes the backend" {
+    for c in [
+        (BUSY, "File system is busy", "in use"),
+        (FAILED, "umount: target is busy", "in use"),
+        (TIMED_OUT, "timeout", "timed out"),
+        (PERMISSION_DENIED, "no", "Permission denied"),
+        (FAILED, "sftp://alice@nas.test/ went wrong", UNEXPECTED),
+    ] {
+        let said = Failure.new(c.0, c.1).disconnect_message()
+        assert said.contains(c.2)
+        assert !said.contains("nas.test")
+    }
+}
+
+test "messages lose what a URI may give away" {
+    assert clean_message("Unable to open sftp://alice:pw@nas.test/a?token=1#x now") == "Unable to open sftp://nas.test/a now"
+    assert clean_message("no  address\there") == "no  address\there"
+    assert clean_target("smb://DOM;bob@nas/My Files/a b?x") == "smb://nas/My Files/a b"
+    assert clean_target("mailto:someone@example.org?subject=x") == "mailto:someone@example.org"
+    assert clean_target("/home/a:b?c") == "/home/a:b?c"
+}
+
+test "errors of GIO keep their number over the bus" {
+    let m = strata.bus.Message { kind: strata.bus.ERROR, error: "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code30" }
+    assert Failure.of(m).is_code(FAILED_HANDLED)
+    m.error = "org.freedesktop.UDisks2.Error.DeviceBusy"
+    let f = Failure.of(m)
+    assert !f.is_code(FAILED) && f.name == m.error
+}
+
+test "why the Network folder is empty" {
+    assert Discovery.of(["smb", "sftp"], .None) is .BackendMissing
+    assert Discovery.of(["dns-sd"], .Some(false)) is .ServiceStopped
+    assert Discovery.of(["dns-sd"], .None) is .Searched
+    assert Discovery.of(["wsdd"], .Some(false)) is .Searched
+}

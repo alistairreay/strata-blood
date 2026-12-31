@@ -1,0 +1,222 @@
+/// The kernel's list of mounts, read without touching the filesystems themselves: a share that
+/// doesn't answer would hold up anything that does.
+namespace strata.remote
+
+pub struct MountEntry {
+    pub id: u64,
+    pub major: u32,
+    pub minor: u32,
+    /// The folder of the filesystem that is mounted, "/" for all of it.
+    pub root: Vec<u8>,
+    pub point: Vec<u8>,
+    pub kind: str,
+    /// Usually a device. Empty when there is none.
+    pub source: Vec<u8>,
+    /// The options of the filesystem, separated by commas.
+    pub options: str,
+}
+
+/// In the order of mounting: of two at one point, the last one is seen.
+pub struct MountTable { pub entries: Vec<MountEntry> = [] }
+
+/// Fields have octal escapes for spaces, tabs, line ends and backslashes.
+priv fn plain(d: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == '\\' && i + 3 < d.len() && d[i + 1] >= '0' && d[i + 1] <= '3' && d[i + 2] >= '0' && d[i + 2] <= '7' && d[i + 3] >= '0' && d[i + 3] <= '7' {
+            out.push((d[i + 1] - '0') * 64 + (d[i + 2] - '0') * 8 + (d[i + 3] - '0'))
+            i += 4
+        } else {
+            out.push(d[i])
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn MountTable.parse(d: [u8]) -> MountTable {
+    let t = MountTable {}
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), '\n')
+        let line = d[at..end]
+        at = end + 1
+        let split = std.bytes.find(line, 0, line.len(), " - ")
+        if split >= line.len() { continue }
+        let front = line[0..split]
+        let back = line[split + 3..line.len()]
+        let f = strata.sys.parse.Fields.of(front)
+        let id = strata.sys.parse.to_u64(f.next(front))
+        f.skip(front, 1)
+        let device = f.next(front)
+        let colon = std.bytes.find_byte(device, 0, device.len(), ':')
+        if colon >= device.len() { continue }
+        let root = plain(f.next(front))
+        let point = plain(f.next(front))
+        if point.is_empty() { continue }
+        let b = strata.sys.parse.Fields.of(back)
+        let kind = std.text.from_utf8_lossy(b.next(back))
+        let source = plain(b.next(back))
+        t.entries.push(MountEntry {
+            id,
+            major: strata.sys.parse.to_u64(device[0..colon]).to_u32(),
+            minor: strata.sys.parse.to_u64(device[colon + 1..device.len()]).to_u32(),
+            root, point, kind, source,
+            options: std.text.from_utf8_lossy(b.next(back)),
+        })
+    }
+    t
+}
+
+pub fn MountTable.read() -> MountTable needs { strata.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/proc/self/mountinfo", mut data)
+    MountTable.parse(data.view_of())
+}
+
+/// The place of the mount seen at `point` itself, or the number of entries.
+priv fn MountTable.at(t: MountTable, point: [u8]) -> u64 {
+    let i = t.entries.len()
+    while i > 0 {
+        i -= 1
+        if strata.sys.parse.same(t.entries[i].point, point) { return i }
+    }
+    t.entries.len()
+}
+
+/// The place of the mount that `path` is on.
+priv fn MountTable.innermost(t: MountTable, path: [u8]) -> u64 {
+    let best = t.entries.len()
+    let size: u64 = 0
+    for i in 0..t.entries.len() {
+        let p = t.entries[i].point.view_of()
+        if p.len() >= size && strata.fs.path_within(path, p) { best = i; size = p.len() }
+    }
+    best
+}
+
+pub fn MountTable.is_mount_point(t: MountTable, path: [u8]) -> bool { t.at(path) < t.entries.len() }
+
+/// The device or share that is mounted where `path` is.
+pub fn MountTable.source_of(t: MountTable, path: [u8]) -> Option<Vec<u8>> {
+    let i = t.innermost(path)
+    if i >= t.entries.len() || t.entries[i].source.is_empty() { return .None }
+    .Some(t.entries[i].source.clone())
+}
+pub fn MountTable.kind_of(t: MountTable, path: [u8]) -> str {
+    let i = t.innermost(path)
+    if i < t.entries.len() { t.entries[i].kind.clone() } else { "" }
+}
+
+/// Filesystems the kernel makes up, and those in memory.
+fn is_virtual(kind: str) -> bool {
+    for k in ["proc", "sysfs", "devtmpfs", "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "hugetlbfs", "mqueue", "bpf", "pstore", "configfs", "fusectl", "rpc_pipefs", "nsfs", "binfmt_misc", "devpts", "efivarfs", "selinuxfs", "tmpfs", "ramfs", "overlay", "autofs"] {
+        if kind == k { return true }
+    }
+    false
+}
+
+/// Filesystems another computer or a program answers for.
+fn is_remote_kind(kind: str) -> bool {
+    if kind == "fuse" || kind == "fuseblk" || kind.starts_with("fuse.") { return true }
+    for k in ["nfs", "nfs4", "cifs", "smb", "smb2", "smb3", "smbfs", "ncpfs", "afs", "afp", "9p", "ceph", "coda", "davfs", "glusterfs", "gfs", "gfs2", "lustre", "ocfs2", "webdav", "vboxsf", "virtiofs"] {
+        if kind == k { return true }
+    }
+    false
+}
+
+fn is_block_kind(kind: str) -> bool { !is_virtual(kind) && (kind == "fuseblk" || !is_remote_kind(kind)) && kind != "squashfs" }
+
+/// True when asking how full it is can neither wake an automounter nor wait for a server.
+pub fn MountTable.is_local(t: MountTable, path: [u8]) -> bool {
+    let i = t.innermost(path)
+    i < t.entries.len() && is_block_kind(t.entries[i].kind)
+}
+
+/// True at the mount point itself of a network share or a FUSE filesystem without a device.
+pub fn MountTable.is_deviceless(t: MountTable, path: [u8]) -> bool {
+    let i = t.at(path)
+    if i >= t.entries.len() { return false }
+    let e: view MountEntry = t.entries[i]
+    let kind = e.kind
+    let share = kind == "nfs" || kind == "nfs4" || kind == "cifs" || kind == "smb3" || kind == "fuse" || kind.starts_with("fuse.")
+    // libfuse gives /dev/fuse as the source of a mount that names none.
+    share && !(strata.sys.parse.starts(e.source, "/dev/") && !strata.sys.parse.same(e.source, "/dev/fuse"))
+}
+
+/// The first is `/`, then come those with fewer folders in their path, then shorter ones.
+priv fn point_before(a: [u8], b: [u8]) -> bool {
+    let da = depth(a)
+    let db = depth(b)
+    if da != db { return da < db }
+    if a.len() != b.len() { return a.len() < b.len() }
+    std.bytes.cmp(a, b) is .Less
+}
+priv fn depth(p: [u8]) -> u64 {
+    if p.len() <= 1 { return 0 }
+    let n: u64 = 0
+    for c in p { if c == '/' { n += 1 } }
+    n
+}
+
+/// The places of the mounted filesystems on disks, one for each device: the subvolumes of a Btrfs and
+/// bind mounts are the mount that is nearest to "/".
+pub fn MountTable.disks(t: MountTable) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..t.entries.len() {
+        let e: view MountEntry = t.entries[i]
+        if !strata.sys.parse.starts(e.source, "/dev/") || !is_block_kind(e.kind) || t.at(e.point) != i { continue }
+        let name = strata.fs.base_name(e.source)
+        if strata.sys.parse.starts(name, "loop") || strata.sys.parse.starts(name, "zram") { continue }
+        let hidden = false
+        for p in ["/snap", "/var/snap", "/run/credentials", "/var/lib/docker", "/var/lib/containers"] { if strata.fs.path_within(e.point, p) { hidden = true } }
+        if hidden { continue }
+        let known = out.len()
+        for k in 0..out.len() {
+            let o: view MountEntry = t.entries[out[k]]
+            let same = if e.major != 0 || o.major != 0 { e.major == o.major && e.minor == o.minor } else { strata.sys.parse.same(e.source, o.source) }
+            if same { known = k }
+        }
+        if known == out.len() { out.push(i) } else if point_before(e.point, t.entries[out[known]].point) { out[known] = i }
+    }
+    // Few enough for the plainest way of sorting.
+    for i in 1..out.len() {
+        let k = i
+        while k > 0 && point_before(t.entries[out[k]].point, t.entries[out[k - 1]].point) {
+            let v = out[k]
+            out[k] = out[k - 1]
+            out[k - 1] = v
+            k -= 1
+        }
+    }
+    out
+}
+
+/// An `/etc/fstab` as far as needed: where it mounts something for the system, which UDisks unmounts
+/// only for an administrator.
+pub fn system_points(fstab: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < fstab.len() {
+        let end = std.bytes.find_byte(fstab, at, fstab.len(), '\n')
+        let line = strata.sys.parse.trim(fstab[at..end])
+        at = end + 1
+        if line.len() == 0 || line[0] == '#' { continue }
+        let f = strata.sys.parse.Fields.of(line)
+        f.skip(line, 1)
+        let point = plain(f.next(line))
+        f.skip(line, 1)
+        let options = f.next(line)
+        let anyone = false
+        let from: u64 = 0
+        while from < options.len() {
+            let stop = std.bytes.find_byte(options, from, options.len(), ',')
+            let o = strata.sys.parse.trim(options[from..stop])
+            anyone = anyone || strata.sys.parse.same(o, "user") || strata.sys.parse.same(o, "users")
+            from = stop + 1
+        }
+        if !anyone && point.len() > 0 && point[0] == '/' { out.push(point) }
+    }
+    out
+}

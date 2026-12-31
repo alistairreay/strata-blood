@@ -1,0 +1,164 @@
+namespace strata.remote
+
+priv const LUKS: str = "01234567-89ab-cdef-0123-456789abcdef"
+
+test "which way a device is let go of" {
+    assert release_for(true, true, true, true) is .PowerOff
+    assert release_for(false, true, true, true) is .EjectVolume
+    assert release_for(false, false, true, true) is .EjectMount
+    assert release_for(false, false, false, true) is .Unmount
+    assert release_for(false, false, false, false) is .None
+}
+
+test "encryption: what tells it, whether it is locked, and the UUID of its password" {
+    let none = Crypto {}
+    assert !is_encrypted(". GThemedIcon drive-harddisk drive", 0, none)
+    assert is_encrypted(". GEmblemedIcon . changes-prevent-symbolic", 0, none)
+    assert is_encrypted("drive", STOPS_PASSWORD, none)
+    assert is_encrypted("drive", 0, Crypto { usage: "crypto" })
+    assert is_encrypted("drive", 0, Crypto { kind: "crypto_LUKS" })
+    let dm = Crypto { dm_uuid: "CRYPT-LUKS2-0123456789abcdef0123456789abcdef-v" }
+    assert is_encrypted("drive", 0, dm)
+    assert is_locked("x changes-prevent y", true, true)
+    assert !is_locked("x changes-allow y", false, false)
+    assert is_locked("drive", false, false)
+    assert !is_locked("drive", false, true)
+    assert !is_locked("drive", true, false)
+    assert luks_of_dm(dm.dm_uuid) == LUKS
+    assert luks_of_dm("LVM-abc") == ""
+    assert luks_of_device("/dev/mapper/luks-$LUKS") == LUKS
+    let fs = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert password_uuid(fs, "", none, false) == ""
+    assert password_uuid(fs, "", none, true) == fs
+    assert password_uuid(fs, "", dm, false) == LUKS
+    assert luks_uuid("0123-4567") == ""
+    assert luks_uuid("x$LUKS") == ""
+}
+
+test "ids of volumes and labels" {
+    assert volume_id("/dev/sdb1", "U", "/dev/sdb", "file:///m", "N") == "/dev/sdb1"
+    assert volume_id("", "U", "/dev/sdb", "file:///m/1", "N") == "U@file:///m/1"
+    assert volume_id("", "", "D", "", "N") == "D"
+    assert volume_id("", "", "", "", "N") == "volume:N"
+    assert label_key("U", "file:///m") == "volume:U"
+    assert label_key(" ", "file:///m") == "root:file:///m"
+    assert label_key("", "") == ""
+}
+
+priv fn names(rows: Vec<Row>) -> str {
+    let out = ""
+    for r in rows { out = "$out${if r.first { "| " } else { "" }}${r.id} " }
+    std.text.trim(out)
+}
+
+priv fn usb() -> Monitors {
+    let m = Monitors {}
+    m.drives.push(Drive { monitor: 0, id: "ssd", name: "Fast", sort_key: "00coldplug/00fixed/nvme0", device: "/dev/nvme0n1" })
+    m.drives.push(Drive { monitor: 0, id: "stick", name: "Stick", sort_key: "00coldplug/12removable/sd____a", device: "/dev/sda", removable: true, can_eject: true, can_stop: true, stops: STOPS_POWER })
+    m.volumes.push(Volume { monitor: 0, id: "a1", name: "PHOTOS", drive: "stick", device: "/dev/sda1", uuid: "1", can_mount: true, mount: "m1" })
+    m.volumes.push(Volume { monitor: 0, id: "p10", name: "Data", drive: "ssd", device: "/dev/nvme0n1p10", uuid: "10", can_mount: true })
+    m.volumes.push(Volume { monitor: 0, id: "p2", name: "Data", drive: "ssd", device: "/dev/nvme0n1p2", uuid: "2", can_mount: true })
+    m.mounts.push(Mount { monitor: 0, id: "m1", name: "PHOTOS", root: "file:///run/media/me/PHOTOS", can_unmount: true, volume: "a1" })
+    m
+}
+
+priv fn share(root: str, name: str) -> Share { Share { service: ":1.5", object: "/$name", name: name.clone(), root: root.clone(), start: root.clone() } }
+
+test "rows are grouped by drive, in GVfs's order, and shares come last" {
+    let m = usb()
+    m.shares.push(share("smb://nas/pub/", "pub on nas"))
+    let (list, disks) = rows(m, MountTable {}, Facts {}, Shown {})
+    assert names(list) == "/dev/nvme0n1p2 /dev/nvme0n1p10 | /dev/sda1 | smb://nas/pub/"
+    assert disks.is_empty()
+    assert list[2].release is .PowerOff
+    assert list[2].can_format && !list[2].can_mount && list[2].place == "/run/media/me/PHOTOS"
+    assert list[0].release is .None
+    assert !list[0].can_mount && list[0].place == "/dev/nvme0n1p2"
+    assert list[3].network && list[3].can_disconnect && list[3].release is .None && !list[3].has_properties
+    let (local, _) = rows(m, MountTable {}, Facts {}, Shown { local_only: true })
+    assert names(local) == "/dev/nvme0n1p2 /dev/nvme0n1p10 | /dev/sda1"
+}
+
+test "what is hidden: loops of the system, devices held by something else" {
+    let m = usb()
+    m.volumes.push(Volume { monitor: 0, id: "l", name: "Snap", class: "loop", device: "/dev/loop3" })
+    m.volumes.push(Volume { monitor: 0, id: "i", name: "Image", class: "loop", device: "/dev/loop4", automounts: true })
+    let f = Facts {}
+    f.devices.push(DeviceFact { device: "/dev/nvme0n1p2", crypto: Crypto {}, held: true })
+    f.devices.push(DeviceFact { device: "/dev/sda1", crypto: Crypto {}, held: true })
+    assert names(rows(m, MountTable {}, f, Shown {}).0) == "/dev/nvme0n1p10 | /dev/sda1 | /dev/loop4"
+}
+
+test "a phone is one row, wherever it is mounted" {
+    let m = Monitors {}
+    m.volumes.push(Volume { monitor: 1, id: "phone", name: "Pixel", activation: "mtp://Google_Pixel/", can_mount: true })
+    assert names(rows(m, MountTable {}, Facts {}, Shown {}).0) == "volume:Pixel@mtp://Google_Pixel/"
+    m.shares.push(share("mtp://Google_Pixel/", "mtp"))
+    let (list, _) = rows(m, MountTable {}, Facts {}, Shown {})
+    assert names(list) == "volume:Pixel@mtp://Google_Pixel/"
+    assert list[0].release is .Unmount && !list[0].network
+    assert rows(m, MountTable {}, Facts {}, Shown { local_only: true }).0.is_empty()
+}
+
+test "mounts without a volume are listed once for each place" {
+    let m = Monitors {}
+    for root in ["smb://D;alice@c/s/", "smb://D;bob@c/s/", "smb://D;bob@c/s/"] { m.shares.push(share(root, "s${m.shares.len()}")) }
+    m.shares.push(Share { service: ":1.6", object: "/x", name: "x", root: "admin:///", start: "admin:///", visible: false })
+    m.mounts.push(Mount { monitor: 0, id: "x", name: "ISO", root: "file:///media/iso", can_unmount: true })
+    let (list, _) = rows(m, MountTable {}, Facts {}, Shown {})
+    assert names(list) == "file:///media/iso | smb://D;alice@c/s/ smb://D;bob@c/s/"
+    assert list[0].release is .Unmount
+}
+
+test "a drive that wants a password shows itself until its volume does" {
+    let m = Monitors {}
+    m.drives.push(Drive { monitor: 0, id: "d", name: "Vault", device: "/dev/sdc", stops: STOPS_PASSWORD, can_start: true, can_eject: true })
+    let (list, _) = rows(m, MountTable {}, Facts {}, Shown {})
+    assert names(list) == "/dev/sdc" && list[0].lock is .Locked && list[0].source is .PasswordDrive(_, _) && list[0].release is .EjectVolume
+    m.volumes.push(Volume { monitor: 0, id: "v", name: "Vault", device: "/dev/sdc", drive: "d" })
+    assert rows(m, MountTable {}, Facts {}, Shown {}).0[0].source is .Volume(_, _)
+}
+
+test "equal ids are told apart" {
+    let m = Monitors {}
+    for i in 0..3 { m.volumes.push(Volume { monitor: 0, id: "v$i", name: "Clone", uuid: "U" }) }
+    assert names(rows(m, MountTable {}, Facts {}, Shown {}).0) == "U U#2 U#3"
+}
+
+test "disks of the system come first and never twice" {
+    let t = MountTable.parse("10 1 8:1 / / rw - ext4 /dev/sda1 rw
+11 10 8:2 / /home rw - ext4 /dev/sda2 rw
+12 10 8:3 / /mnt/by-link rw - ext4 /dev/sda3 rw
+13 10 8:4 / /boot rw - vfat /dev/sda4 rw
+")
+    let m = Monitors {}
+    m.volumes.push(Volume { monitor: 0, id: "v", name: "Linked", device: "/dev/disk/by-id/x", mount: "m" })
+    m.mounts.push(Mount { monitor: 0, id: "m", name: "Linked", root: "file:///mnt/by-link", can_unmount: true, volume: "v" })
+    let f = Facts { system: [std.bytes.of_str("/mnt/by-link")] }
+    f.fullness.push(Fullness { path: std.bytes.of_str("/home"), used: 60, total: 100 })
+    let (list, disks) = rows(m, t, f, Shown { system_disks: true, hidden: ["/boot"] })
+    assert names(list) == "system:file:/// system:file:///home | /dev/disk/by-id/x"
+    assert list[0].name == "Root" && list[0].release is .None && list[1].name == "home" && list[1].total == 100
+    assert list[2].system && list[2].release is .Unmount
+    assert disks.len() == 3 && disks[1].key == "/boot"
+    assert place_text("/home", 60, 100, { n => "$n B" }) == "/home — 40 B free of 100 B"
+}
+
+test "labels" {
+    assert label_from("  My disk ") is .Ok(_)
+    let long = ""
+    for _ in 0..256 { long = "${long}é" }
+    assert label_from(long) is .Err(_)
+    assert label_from("a\tb") is .Err(_)
+    assert !shows("Bad\u{7}") && !shows("\u{85}") && shows("Größe")
+}
+
+test "GVfs's mount specs as URIs" {
+    let s = Spec { kind: "smb-share", words: [("server", "nas"), ("share", "My Files"), ("user", "bob"), ("domain", "WORK")] }
+    assert s.uri("/") == "smb://WORK;bob@nas/My%20Files/"
+    assert Spec { kind: "sftp", words: [("host", "h"), ("user", "a b"), ("port", "2222")] }.uri("/home") == "sftp://a%20b@h:2222/home"
+    assert Spec { kind: "dav", words: [("host", "::1"), ("ssl", "true")] }.uri("/x") == "davs://[::1]/x"
+    assert Spec { kind: "mtp", words: [("host", "OnePlus_一加")] }.uri("/") == "mtp://OnePlus_%E4%B8%80%E5%8A%A0/"
+    assert Spec { kind: "gphoto2", words: [("host", "[usb:001,004]")] }.uri("/") == "gphoto2://[usb:001,004]/"
+    assert base64("ab\0") == "YWIA" && base64("a") == "YQ==" && base64("") == ""
+}

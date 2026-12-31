@@ -1,0 +1,500 @@
+/// The volume monitors of GVfs, which know the drives, volumes and mounts of this computer: the ones
+/// GIO asks as well, here over the bus, without GIO. Each is a program of its own that the bus starts.
+/// Beside them is GVfs's list of mounted network shares, which is only read, so that it doesn't
+/// start GVfs.
+namespace strata.remote
+
+pub const MONITORS: [str; 5] = ["org.gtk.vfs.UDisks2VolumeMonitor", "org.gtk.vfs.MTPVolumeMonitor", "org.gtk.vfs.GPhoto2VolumeMonitor", "org.gtk.vfs.AfcVolumeMonitor", "org.gtk.vfs.GoaVolumeMonitor"]
+priv const PATH: str = "/org/gtk/Private/RemoteVolumeMonitor"
+const MONITOR: str = "org.gtk.Private.RemoteVolumeMonitor"
+const GVFS: str = "org.gtk.vfs.Daemon"
+const TRACKER_PATH: str = "/org/gtk/vfs/mounttracker"
+const TRACKER: str = "org.gtk.vfs.MountTracker"
+
+/// What stopping a drive means.
+const STOPS_POWER: u32 = 1
+const STOPS_PASSWORD: u32 = 4
+
+/// Everything is named by its monitor (a place in `MONITORS`) and the id it has there.
+pub struct Drive {
+    pub monitor: u32,
+    pub id: str,
+    pub name: str = "",
+    pub icons: str = "",
+    pub can_eject: bool = false,
+    pub can_start: bool = false,
+    pub can_stop: bool = false,
+    pub stops: u32 = 0,
+    pub media_removable: bool = false,
+    pub removable: bool = false,
+    pub device: str = "",
+    pub uuid: str = "",
+    pub sort_key: str = "",
+}
+
+pub struct Volume {
+    pub monitor: u32,
+    pub id: str,
+    pub name: str = "",
+    pub icons: str = "",
+    pub uuid: str = "",
+    /// Where a phone or a camera is once it is mounted; empty for disks.
+    pub activation: str = "",
+    pub can_mount: bool = false,
+    pub automounts: bool = false,
+    pub drive: str = "",
+    pub mount: str = "",
+    pub class: str = "",
+    pub device: str = "",
+}
+
+pub struct Mount {
+    pub monitor: u32,
+    pub id: str,
+    pub name: str = "",
+    pub icons: str = "",
+    pub uuid: str = "",
+    /// A URI.
+    pub root: str = "",
+    pub can_unmount: bool = false,
+    pub volume: str = "",
+}
+
+/// A location GVfs has mounted: a share, a phone, `admin://`.
+pub struct Share {
+    /// The program that serves it, and its object there.
+    pub service: str,
+    pub object: str,
+    pub name: str,
+    /// Its root as GVfs writes it.
+    pub root: str,
+    /// Where to open it, if the server says so: a home folder.
+    pub start: str,
+    /// Its folder in this computer's file system, if GVfs has one for programs that need it.
+    pub folder: Vec<u8> = [],
+    pub visible: bool = true,
+}
+
+struct Monitor { ready: bool = false, asked: u32 = 0, gone: bool = false }
+
+pub struct Monitors {
+    pub drives: Vec<Drive> = [],
+    pub volumes: Vec<Volume> = [],
+    pub mounts: Vec<Mount> = [],
+    pub shares: Vec<Share> = [],
+    priv known: Vec<Monitor> = [],
+    priv shares_asked: u32 = 0,
+    /// Every monitor has answered, or can't.
+    pub complete: bool = false,
+}
+
+/// What a message meant.
+enum Heard {
+    Nothing,
+    Changed,
+    Password(str, Asked),
+    Question(str, str, Vec<str>),
+    Processes(str, str, Vec<i32>, Vec<str>),
+    Progress(str, str),
+    Aborted(str),
+}
+
+fn Monitors.start(mut m: Monitors, mut b: strata.bus.Bus) {
+    b.listen("interface='$MONITOR'")
+    b.listen("interface='$TRACKER'")
+    b.watch(GVFS)
+    for name in MONITORS {
+        b.watch(name)
+        m.known.push(Monitor { asked: b.call(name, PATH, MONITOR, "IsSupported", "", strata.bus.Body.new(), 0, strata.bus.USUAL_WAIT) })
+    }
+    m.ask_shares(mut b)
+}
+
+priv fn Monitors.ask_shares(mut m: Monitors, mut b: strata.bus.Bus) {
+    let o = strata.bus.Body.new()
+    o.flag(false)
+    m.shares_asked = b.call(GVFS, TRACKER_PATH, TRACKER, "ListMounts2", "b", o, strata.bus.NO_START, strata.bus.USUAL_WAIT)
+}
+
+/// Icons are only looked at for their names, however they are put together.
+priv fn icon_names(a: str, b: str) -> str { "$a $b".replace("%2520", " ").replace("%20", " ") }
+
+priv fn read_drive(monitor: u32, d: [u8], mut at: u64) -> Drive {
+    strata.bus.pad(d, mut at, 8)
+    let id = strata.bus.text(d, mut at)
+    let name = strata.bus.text(d, mut at)
+    let icon = strata.bus.text(d, mut at)
+    let symbolic = strata.bus.text(d, mut at)
+    let can_eject = strata.bus.flag(d, mut at)
+    strata.bus.skip("bb", d, mut at) // it can be polled, has media
+    let media_removable = strata.bus.flag(d, mut at)
+    strata.bus.skip("b", d, mut at) // looks for media itself
+    let can_start = strata.bus.flag(d, mut at)
+    strata.bus.skip("b", d, mut at) // starts in a degraded state
+    let can_stop = strata.bus.flag(d, mut at)
+    let stops = strata.bus.number(d, mut at)
+    strata.bus.skip("as", d, mut at)
+    let v = Drive { monitor, id, name, icons: icon_names(icon, symbolic), can_eject, can_start, can_stop, stops, media_removable }
+    let end = strata.bus.items(d, mut at, '{')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let value = strata.bus.text(d, mut at)
+        if key == "unix-device" { v.device = value } else if key == "uuid" { v.uuid = value }
+    }
+    v.sort_key = strata.bus.text(d, mut at)
+    end = strata.bus.items(d, mut at, '{')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let value = strata.bus.value(d, mut at)
+        if key == "is-removable" { v.removable = value.is_true() }
+    }
+    v
+}
+
+priv fn read_volume(monitor: u32, d: [u8], mut at: u64) -> Volume {
+    strata.bus.pad(d, mut at, 8)
+    let id = strata.bus.text(d, mut at)
+    let name = strata.bus.text(d, mut at)
+    let icon = strata.bus.text(d, mut at)
+    let symbolic = strata.bus.text(d, mut at)
+    let uuid = strata.bus.text(d, mut at)
+    let activation = strata.bus.text(d, mut at)
+    let can_mount = strata.bus.flag(d, mut at)
+    let automounts = strata.bus.flag(d, mut at)
+    let drive = strata.bus.text(d, mut at)
+    let mount = strata.bus.text(d, mut at)
+    let v = Volume { monitor, id, name, icons: icon_names(icon, symbolic), uuid, activation, can_mount, automounts, drive, mount }
+    let end = strata.bus.items(d, mut at, '{')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let value = strata.bus.text(d, mut at)
+        if key == "class" { v.class = value } else if key == "unix-device" { v.device = value }
+    }
+    strata.bus.skip("sa{sv}", d, mut at)
+    v
+}
+
+priv fn read_mount(monitor: u32, d: [u8], mut at: u64) -> Mount {
+    strata.bus.pad(d, mut at, 8)
+    let id = strata.bus.text(d, mut at)
+    let name = strata.bus.text(d, mut at)
+    let icon = strata.bus.text(d, mut at)
+    let symbolic = strata.bus.text(d, mut at)
+    let uuid = strata.bus.text(d, mut at)
+    let root = strata.bus.text(d, mut at)
+    let can_unmount = strata.bus.flag(d, mut at)
+    let volume = strata.bus.text(d, mut at)
+    strata.bus.skip("assa{sv}", d, mut at)
+    Mount { monitor, id, name, icons: icon_names(icon, symbolic), uuid, root, can_unmount, volume }
+}
+
+/// `scheme://user@host:port/path` for what GVfs calls a mount spec: some key words and a path.
+struct Spec { kind: str = "", prefix: Vec<u8> = [], words: Vec<(str, str)> = [] }
+
+priv fn read_spec(d: [u8], mut at: u64) -> Spec {
+    let s = Spec {}
+    strata.bus.pad(d, mut at, 8)
+    s.prefix = strata.bus.path_bytes(d, mut at)
+    let end = strata.bus.items(d, mut at, '(')
+    while at < end {
+        strata.bus.pad(d, mut at, 8)
+        let key = strata.bus.text(d, mut at)
+        let raw = strata.bus.value(d, mut at).bytes()
+        if raw.len() > 0 && raw[raw.len() - 1] == 0 { raw.truncate(raw.len() - 1) }
+        let word = std.text.from_utf8_lossy(raw)
+        if key == "type" { s.kind = word } else { s.words.push((key, word)) }
+    }
+    s
+}
+
+fn Spec.word(s: Spec, key: str) -> str {
+    for w in s.words { if w.0 == key { return w.1.clone() } }
+    ""
+}
+
+priv fn put_escaped(mut out: std.bytes.Bytes, s: str, also: str) {
+    let plain: [u8] = also
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || std.bytes.find_byte("-._~!$$&'()*+,;=", 0, 15, b) < 15 || std.bytes.find_byte(plain, 0, plain.len(), b) < plain.len() { out.push_byte(b) } else {
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// As GVfs writes it, so that it is the same text wherever a location of the mount comes from.
+fn Spec.uri(s: Spec, path: [u8]) -> str {
+    let scheme = s.kind.clone()
+    let host = s.word("host")
+    let user = s.word("user")
+    let before = "" // what stands before the path of the mount
+    if s.kind.starts_with("smb-") {
+        scheme = "smb"
+        host = s.word("server")
+        let domain = s.word("domain")
+        if !user.is_empty() && !domain.is_empty() { user = "$domain;$user" }
+        if s.kind == "smb-share" { before = "/${s.word("share")}" } else if s.kind == "smb-server" { user = "" }
+    } else if s.kind.starts_with("afp-") {
+        scheme = "afp"
+        if s.kind == "afp-volume" { before = "/${s.word("volume")}" }
+    } else if s.kind == "dav" && s.word("ssl") == "true" { scheme = "davs" } else if s.kind == "http" { return s.word("uri") }
+    let out = std.bytes.Bytes.new()
+    out.push_str(scheme)
+    out.push_str("://")
+    if !host.is_empty() {
+        if !user.is_empty() {
+            put_escaped(mut out, user, ":")
+            out.push_byte('@')
+        }
+        if host.contains(":") && !host.starts_with("[") { out.push_str("[$host]") } else { put_escaped(mut out, host, if host.starts_with("[") { "[]:" } else { "" }) }
+        let port = s.word("port")
+        if !port.is_empty() && port != "0" { out.push_str(":$port") }
+    }
+    strata.fs.escape_path(mut out, before, false)
+    if path.len() == 0 || path[0] != '/' { out.push_byte('/') }
+    strata.fs.escape_path(mut out, path, false)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn read_share(d: [u8], mut at: u64) -> Share {
+    strata.bus.pad(d, mut at, 8)
+    let service = strata.bus.text(d, mut at)
+    let object = strata.bus.text(d, mut at)
+    let name = strata.bus.text(d, mut at)
+    strata.bus.skip("sssss", d, mut at) // stable name, content types, icons, encoding of names
+    let visible = strata.bus.flag(d, mut at)
+    let folder = strata.bus.path_bytes(d, mut at)
+    let spec = read_spec(d, mut at)
+    let start = strata.bus.path_bytes(d, mut at)
+    Share { service, object, name, root: spec.uri(spec.prefix), start: spec.uri(if start.is_empty() { spec.prefix } else { start }), folder, visible }
+}
+
+fn Monitors.drive_at(m: Monitors, monitor: u32, id: str) -> u64 {
+    for i in 0..m.drives.len() { if m.drives[i].monitor == monitor && m.drives[i].id == id { return i } }
+    m.drives.len()
+}
+fn Monitors.volume_at(m: Monitors, monitor: u32, id: str) -> u64 {
+    for i in 0..m.volumes.len() { if m.volumes[i].monitor == monitor && m.volumes[i].id == id { return i } }
+    m.volumes.len()
+}
+fn Monitors.mount_at(m: Monitors, monitor: u32, id: str) -> u64 {
+    for i in 0..m.mounts.len() { if m.mounts[i].monitor == monitor && m.mounts[i].id == id { return i } }
+    m.mounts.len()
+}
+fn Monitors.share_at(m: Monitors, service: str, object: str) -> u64 {
+    for i in 0..m.shares.len() { if m.shares[i].service == service && m.shares[i].object == object { return i } }
+    m.shares.len()
+}
+
+priv fn Monitors.put_drive(mut m: Monitors, move v: Drive) {
+    let i = m.drive_at(v.monitor, v.id)
+    if i < m.drives.len() { m.drives[i] = v } else { m.drives.push(v) }
+}
+priv fn Monitors.put_volume(mut m: Monitors, move v: Volume) {
+    let i = m.volume_at(v.monitor, v.id)
+    if i < m.volumes.len() { m.volumes[i] = v } else { m.volumes.push(v) }
+}
+priv fn Monitors.put_mount(mut m: Monitors, move v: Mount) {
+    let i = m.mount_at(v.monitor, v.id)
+    if i < m.mounts.len() { m.mounts[i] = v } else { m.mounts.push(v) }
+}
+priv fn Monitors.put_share(mut m: Monitors, move v: Share) {
+    let i = m.share_at(v.service, v.object)
+    if i < m.shares.len() { m.shares[i] = v } else { m.shares.push(v) }
+}
+
+priv fn Monitors.forget(mut m: Monitors, monitor: u32) {
+    m.drives.retain { v => v.monitor != monitor }
+    m.volumes.retain { v => v.monitor != monitor }
+    m.mounts.retain { v => v.monitor != monitor }
+}
+
+priv fn monitor_of(name: str) -> u64 {
+    for i in 0..MONITORS.len() { if name == MONITORS[i] { return i } }
+    MONITORS.len()
+}
+
+/// True when the disks have a monitor. Without UDisks or GVfs there is none, and the caller goes by the
+/// list of mounts.
+pub fn Monitors.has_disks(m: Monitors) -> bool { m.known.len() > 0 && !m.known[0].gone }
+
+priv fn Monitors.settle(mut m: Monitors) {
+    let open = false
+    for k in m.known { open = open || k.asked != 0 }
+    m.complete = !open
+}
+
+fn Monitors.take(mut m: Monitors, mut b: strata.bus.Bus, msg: strata.bus.Message) -> Heard {
+    let d = msg.body.view_of()
+    let at: u64 = 0
+    if msg.kind == strata.bus.ANSWER || msg.kind == strata.bus.ERROR {
+        let good = msg.kind == strata.bus.ANSWER
+        if msg.reply_to != 0 && msg.reply_to == m.shares_asked {
+            m.shares_asked = 0
+            if !good { return .Nothing }
+            m.shares = []
+            let end = strata.bus.items(d, mut at, '(')
+            while at < end { let s = read_share(d, mut at); m.put_share(s) }
+            return .Changed
+        }
+        for i in 0..m.known.len() {
+            if msg.reply_to == 0 || m.known[i].asked != msg.reply_to { continue }
+            m.known[i].asked = 0
+            if !m.known[i].ready {
+                if good && strata.bus.flag(d, mut at) {
+                    m.known[i].ready = true
+                    m.known[i].asked = b.call(MONITORS[i], PATH, MONITOR, "List", "", strata.bus.Body.new(), 0, strata.bus.USUAL_WAIT)
+                } else { m.known[i].gone = true }
+                m.settle()
+                return .Changed
+            }
+            m.settle()
+            m.known[i].gone = !good
+            if !good { return .Changed }
+            let n = i.to_u32()
+            m.forget(n)
+            let end = strata.bus.items(d, mut at, '(')
+            while at < end { let v = read_drive(n, d, mut at); m.put_drive(v) }
+            end = strata.bus.items(d, mut at, '(')
+            while at < end { let v = read_volume(n, d, mut at); m.put_volume(v) }
+            end = strata.bus.items(d, mut at, '(')
+            while at < end { let v = read_mount(n, d, mut at); m.put_mount(v) }
+            return .Changed
+        }
+        return .Nothing
+    }
+    if msg.kind != strata.bus.SIGNAL { return .Nothing }
+    if strata.bus.owner_changed(msg) is .Some(c) { return m.moved(mut b, c) }
+    if msg.interface == TRACKER {
+        if msg.member == "Mounted" { let s = read_share(d, mut at); m.put_share(s); return .Changed }
+        if msg.member == "Unmounted" {
+            let s = read_share(d, mut at)
+            m.shares.retain { v => v.service != s.service || v.object != s.object }
+            return .Changed
+        }
+        return .Nothing
+    }
+    if msg.interface != MONITOR { return .Nothing }
+    let monitor = monitor_of(strata.bus.text(d, mut at))
+    let id = strata.bus.text(d, mut at)
+    if monitor == MONITORS.len() { return .Nothing }
+    let n = monitor.to_u32()
+    match msg.member {
+        "DriveChanged" | "DriveConnected" => { let v = read_drive(n, d, mut at); m.put_drive(v) },
+        "DriveDisconnected" => m.drives.retain { v => v.monitor != n || v.id != id },
+        "VolumeChanged" | "VolumeAdded" => { let v = read_volume(n, d, mut at); m.put_volume(v) },
+        "VolumeRemoved" => m.volumes.retain { v => v.monitor != n || v.id != id },
+        "MountChanged" | "MountAdded" => { let v = read_mount(n, d, mut at); m.put_mount(v) },
+        "MountRemoved" => m.mounts.retain { v => v.monitor != n || v.id != id },
+        "MountOpAskPassword" => {
+            let message = strata.bus.text(d, mut at)
+            let user = strata.bus.text(d, mut at)
+            let domain = strata.bus.text(d, mut at)
+            return .Password(id, Asked { message, user, domain, flags: strata.bus.number(d, mut at) })
+        },
+        "MountOpAskQuestion" => {
+            let message = strata.bus.text(d, mut at)
+            return .Question(id, message, strata.bus.texts(d, mut at))
+        },
+        "MountOpShowProcesses" => {
+            let message = strata.bus.text(d, mut at)
+            let pids: Vec<i32> = []
+            let end = strata.bus.items(d, mut at, 'i')
+            while at < end { pids.push(strata.bus.int(d, mut at)) }
+            return .Processes(id, message, pids, strata.bus.texts(d, mut at))
+        },
+        "MountOpShowUnmountProgress" => return .Progress(id, strata.bus.text(d, mut at)),
+        "MountOpAborted" => return .Aborted(id),
+        _ => return .Nothing,
+    }
+    .Changed
+}
+
+priv fn Monitors.moved(mut m: Monitors, mut b: strata.bus.Bus, c: strata.bus.OwnerChange) -> Heard {
+    if c.name == GVFS {
+        if c.new.is_empty() { let had = m.shares.len() > 0; m.shares = []; return if had { .Changed } else { .Nothing } }
+        m.ask_shares(mut b)
+        return .Nothing
+    }
+    let i = monitor_of(c.name)
+    if i == MONITORS.len() || i >= m.known.len() { return .Nothing }
+    if c.new.is_empty() {
+        m.forget(i.to_u32())
+        m.known[i].ready = false
+        m.known[i].gone = true
+        m.known[i].asked = 0
+        m.settle()
+        return .Changed
+    }
+    if m.known[i].asked == 0 {
+        m.known[i].gone = false
+        m.known[i].asked = b.call(c.name, PATH, MONITOR, "IsSupported", "", strata.bus.Body.new(), 0, strata.bus.USUAL_WAIT)
+    }
+    .Nothing
+}
+
+/// The operations take as long as people and disks need.
+const OPERATION_WAIT: i64 = 1_800_000
+
+/// `member` is MountUnmount, VolumeMount, DriveEject, DriveStart or DriveStop. `op` names the
+/// operation in questions and when it is cancelled.
+fn operate(mut b: strata.bus.Bus, monitor: u32, member: str, id: str, op: str) -> u32 {
+    let o = strata.bus.Body.new()
+    o.text(id)
+    o.text(op)
+    o.number(0)
+    o.text(op)
+    b.call(MONITORS[monitor.to_u64()], PATH, MONITOR, member, "ssus", o, 0, OPERATION_WAIT)
+}
+
+fn cancel(mut b: strata.bus.Bus, monitor: u32, op: str) {
+    let o = strata.bus.Body.new()
+    o.text(op)
+    let _ = b.call(MONITORS[monitor.to_u64()], PATH, MONITOR, "CancelOperation", "s", o, strata.bus.NO_ANSWER)
+}
+
+priv const LETTERS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn base64(d: [u8]) -> str {
+    let set: [u8] = LETTERS
+    let out = std.bytes.Bytes.with_capacity((d.len() + 2) / 3 * 4)
+    let i: u64 = 0
+    while i < d.len() {
+        let left = d.len() - i
+        let v = d[i].to_u32() << 16 | (if left > 1 { d[i + 1].to_u32() << 8 } else { 0 }) | (if left > 2 { d[i + 2].to_u32() } else { 0 })
+        out.push_byte(set[(v >> 18).to_u64()])
+        out.push_byte(set[(v >> 12 & 63).to_u64()])
+        out.push_byte(if left > 1 { set[(v >> 6 & 63).to_u64()] } else { '=' })
+        out.push_byte(if left > 2 { set[(v & 63).to_u64()] } else { '=' })
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Answers a question. The password goes as base64 with a NUL, in case it isn't UTF-8.
+fn answer(mut b: strata.bus.Bus, monitor: u32, op: str, move a: Answer) {
+    let o = strata.bus.Body.new()
+    o.text(op)
+    o.int(a.result)
+    o.text(a.with.user)
+    o.text(a.with.domain)
+    a.with.password.push(0)
+    o.text(base64(a.with.password))
+    wipe(mut a.with.password)
+    o.int(remember_number(a.with.remember))
+    o.int(a.choice)
+    o.flag(a.with.anonymous)
+    let _ = b.call(MONITORS[monitor.to_u64()], PATH, MONITOR, "MountOpReply", "sisssiib", o, strata.bus.NO_ANSWER)
+}
+
+/// Asks a share to end. It asks back through an object of ours at `path` when it is busy.
+fn unmount_share(mut b: strata.bus.Bus, s: Share, path: str) -> u32 {
+    let o = strata.bus.Body.new()
+    o.text(b.name)
+    o.text(path)
+    o.number(0)
+    b.call(s.service, s.object, "org.gtk.vfs.Mount", "Unmount", "sou", o, 0, OPERATION_WAIT)
+}

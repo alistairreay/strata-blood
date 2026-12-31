@@ -1,0 +1,571 @@
+/// The rows of the sidebar's Devices: which there are, what can be done with each, and their order.
+namespace strata.remote
+
+pub enum Lock { None, Locked, Unlocked }
+
+/// How a device is let go of.
+pub enum Release {
+    None,
+    /// Eject.
+    EjectVolume, EjectMount,
+    /// Safely Remove: unmounts everything on the drive and switches it off.
+    PowerOff,
+    /// Unmount.
+    Unmount,
+}
+
+/// What a row stands for; the operations find it again by this.
+pub enum Source {
+    /// A volume, or a mount without one, of the monitor with this number.
+    Volume(u32, str),
+    Mount(u32, str),
+    /// A drive that needs a password to start.
+    PasswordDrive(u32, str),
+    /// A network share, by the program that serves it and its object.
+    Share(str, str),
+    /// A disk of the system that no monitor lists.
+    System,
+    /// A release whose device went away already.
+    Leaving,
+}
+
+pub struct Row {
+    /// Stays the same while the device is there.
+    pub id: str,
+    /// The device's own name, before any label the user gave it.
+    pub name: str,
+    /// What the user's label is saved under in the settings; empty when it can have none.
+    pub label_key: str = "",
+    /// Where it is mounted.
+    pub root: Option<strata.fs.Location> = .None,
+    /// The path, or the device when it isn't mounted.
+    pub place: str = "",
+    pub release: Release = .None,
+    pub lock: Lock = .None,
+    pub can_mount: bool = false,
+    pub can_format: bool = false,
+    pub has_properties: bool = false,
+    pub network: bool = false,
+    pub can_disconnect: bool = false,
+    /// Mounted by /etc/fstab for the system: its release is in the menu and in Properties, but not
+    /// on the row.
+    pub system: bool = false,
+    /// A plugin's row may stand in for it: a share, or a mount without a disk.
+    pub claimable: bool = false,
+    pub source: Source,
+    pub device: str = "",
+    pub uuid: str = "",
+    /// Of `Source.System`: what hides it in the settings.
+    pub hide_key: str = "",
+    /// It is being released.
+    pub pending: bool = false,
+    /// A divider goes before it.
+    pub first: bool = false,
+    /// Bytes used and in all; 0 in all when unknown.
+    pub used: u64 = 0,
+    pub total: u64 = 0,
+}
+
+/// The bytes of the path it is mounted at, or nothing.
+pub fn Row.mount_point(r: Row) -> Option<Vec<u8>> {
+    match r.root { .Some(l) => match l.path() { .Some(p) => .Some(p.to_vec()), .None => .None }, .None => .None }
+}
+
+/// A disk of the system, for the settings that show and hide them.
+pub struct SystemDisk { pub key: str, pub label: str, pub path: str }
+
+pub struct Shown {
+    /// The chooser of an application that only takes local files.
+    pub local_only: bool = false,
+    pub system_disks: bool = false,
+    /// `hide_key`s.
+    pub hidden: Vec<str> = [],
+}
+
+/// What sysfs and udev know about a block device and its encryption.
+pub struct Crypto {
+    pub dm_uuid: str = "",
+    pub usage: str = "",
+    pub kind: str = "",
+    /// The UUID of the LUKS container, for the saved password.
+    pub luks: str = "",
+    /// It is, or is held by, an open mapping.
+    pub open: bool = false,
+}
+
+struct DeviceFact { device: str, crypto: Crypto, held: bool, asked: bool = false, stale: bool = false }
+struct Fullness { path: Vec<u8>, used: u64 = 0, total: u64 = 0, asked: bool = false }
+
+/// What has been found out so far. Unknown things count as absent; the rows are read again when
+/// they turn up.
+struct Facts {
+    devices: Vec<DeviceFact> = [],
+    fullness: Vec<Fullness> = [],
+    /// Where fstab mounts for the system.
+    system: Vec<Vec<u8>> = [],
+}
+
+fn Facts.crypto(f: Facts, device: str) -> Crypto {
+    for d in f.devices { if d.device == device { return d.crypto.clone() } }
+    Crypto {}
+}
+priv fn Facts.held(f: Facts, device: str) -> bool {
+    for d in f.devices { if d.device == device { return d.held } }
+    false
+}
+priv fn Facts.is_system(f: Facts, l: Option<strata.fs.Location>) -> bool {
+    let .Some(at) = l else { return false }
+    let .Some(p) = at.path() else { return false }
+    for s in f.system { if strata.sys.parse.same(s, p) { return true } }
+    false
+}
+
+// Encryption.
+
+/// The names of icons without "-symbolic". GVfs marks encrypted volumes with an emblem of a padlock.
+priv fn icon_says(icons: str, what: str, part: bool) -> bool {
+    for word in std.text.split(lower(icons), " ") {
+        let stem = if word.ends_with("-symbolic") { word[0..word.len() - 9].clone() } else { word.clone() }
+        if stem == what || (part && stem.contains(what)) { return true }
+    }
+    false
+}
+
+priv fn is_crypt(dm: str) -> bool { lower(dm).starts_with("crypt-") }
+
+fn is_encrypted(icons: str, stops: u32, c: Crypto) -> bool {
+    icon_says(icons, "encrypted", true) || icon_says(icons, "changes-prevent", false) || icon_says(icons, "changes-allow", false)
+        || stops == STOPS_PASSWORD || is_crypt(c.dm_uuid) || lower(c.usage) == "crypto" || lower(c.kind).starts_with("crypto")
+}
+
+fn is_locked(icons: str, mounted: bool, open: bool) -> bool {
+    if icon_says(icons, "changes-prevent", false) { return true }
+    if icon_says(icons, "changes-allow", false) { return false }
+    !mounted && !open
+}
+
+/// The first 32 hexadecimal digits of `s` as a UUID in small letters; empty if there are fewer
+/// before something else.
+priv fn uuid_in(s: str) -> str {
+    let hex = std.bytes.Bytes.new()
+    let digits: u64 = 0
+    for b in std.bytes.of_str(lower(s)) {
+        if b == '-' { continue }
+        if digits == 32 || !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { break }
+        if digits == 8 || digits == 12 || digits == 16 || digits == 20 { hex.push_byte('-') }
+        hex.push_byte(b)
+        digits += 1
+    }
+    if digits == 32 { std.text.from_utf8_lossy(hex.view_of()) } else { "" }
+}
+
+fn luks_uuid(s: str) -> str {
+    let digits: u64 = 0
+    let t = std.text.trim(s)
+    for b in std.bytes.of_str(t) {
+        if b == '-' { continue }
+        if !std.text.is_ascii_hexdigit(b) { return "" }
+        digits += 1
+    }
+    if digits == 32 { uuid_in(t) } else { "" }
+}
+
+/// Of a mapping's `CRYPT-LUKS2-<uuid>-<name>`.
+fn luks_of_dm(dm: str) -> str {
+    let t = std.text.trim(dm)
+    let l = lower(t)
+    if l.starts_with("crypt-luks1-") || l.starts_with("crypt-luks2-") { uuid_in(t[12..t.len()]) } else { "" }
+}
+
+fn luks_of_device(device: str) -> str {
+    let name = std.text.from_utf8_lossy(strata.fs.base_name(std.bytes.of_str(device)))
+    if lower(name).starts_with("luks-") { luks_uuid(name[5..name.len()]) } else { "" }
+}
+
+/// What the saved password of a volume goes by. An open volume shows the UUID of its filesystem,
+/// not that of the container.
+fn password_uuid(uuid: str, device: str, c: Crypto, locked: bool) -> str {
+    for u in [luks_uuid(c.luks), luks_of_dm(c.dm_uuid), luks_of_device(device)] { if !u.is_empty() { return u.clone() } }
+    if locked { luks_uuid(uuid) } else { "" }
+}
+
+// What a mount or a volume is on.
+
+/// Where a volume is mounted.
+enum Seat { None, Mount(u64), Share(u64) }
+
+fn root_of(uri: str) -> Option<strata.fs.Location> {
+    if uri.is_empty() { return .None }
+    .Some(clean_location(uri))
+}
+
+/// A location from GIO, without a password that may stand in it.
+fn clean_location(uri: str) -> strata.fs.Location {
+    let l = strata.fs.Location.from_text(uri)
+    if l.remote && strata.fs.Uri.parse(uri) is .Some(u) && u.has_credentials() { return strata.fs.Location.uri(clean_target(uri)) }
+    l
+}
+
+fn Monitors.seat(m: Monitors, v: Volume) -> Seat {
+    if !v.activation.is_empty() {
+        let at = strata.fs.Location.from_text(v.activation)
+        for i in 0..m.shares.len() { if m.shares[i].visible && at.within(strata.fs.Location.from_text(m.shares[i].root)) { return .Share(i) } }
+    }
+    if !v.mount.is_empty() {
+        let i = m.mount_at(v.monitor, v.mount)
+        if i < m.mounts.len() { return .Mount(i) }
+    }
+    .None
+}
+
+fn Monitors.drive_of(m: Monitors, monitor: u32, id: str) -> Option<Drive> {
+    if id.is_empty() { return .None }
+    let i = m.drive_at(monitor, id)
+    if i < m.drives.len() { .Some(m.drives[i].clone()) } else { .None }
+}
+
+/// The volume of a mount, if its monitor lists it.
+fn Monitors.volume_of(m: Monitors, mount: Mount) -> Option<Volume> {
+    if mount.volume.is_empty() { return .None }
+    let i = m.volume_at(mount.monitor, mount.volume)
+    if i < m.volumes.len() { .Some(m.volumes[i].clone()) } else { .None }
+}
+
+fn powers_off(d: Option<Drive>) -> bool { match d { .Some(d) => d.can_stop && d.stops == STOPS_POWER, .None => false } }
+fn ejects(d: Option<Drive>) -> bool { match d { .Some(d) => d.can_eject, .None => false } }
+fn device_of(d: Option<Drive>) -> str { match d { .Some(d) => d.device.clone(), .None => "" } }
+/// Only what can be taken out may be formatted.
+fn formats(d: Option<Drive>) -> bool { match d { .Some(d) => d.removable || d.media_removable, .None => false } }
+
+/// Thunar's order. GVfs never lets drives with removable media stop, so card readers and
+/// optical drives keep Eject.
+pub fn release_for(power_off: bool, eject_volume: bool, eject_mount: bool, unmount: bool) -> Release {
+    if power_off { .PowerOff } else if eject_volume { .EjectVolume } else if eject_mount { .EjectMount } else if unmount { .Unmount } else { .None }
+}
+
+fn first_of(a: str, b: str, c: str = "") -> str {
+    for s in [std.text.trim(a), std.text.trim(b), std.text.trim(c)] { if !s.is_empty() { return s.clone() } }
+    ""
+}
+
+fn drive_identity(d: Option<Drive>) -> str { match d { .Some(d) => first_of(d.device, d.uuid), .None => "" } }
+
+/// The id of a volume. Clones and partitions can share a UUID, a drive or a name, so without a device
+/// the root keeps them apart.
+fn volume_id(device: str, uuid: str, drive: str, root: str, name: str) -> str {
+    let id = first_of(device, uuid, drive)
+    if id.is_empty() { id = "volume:$name" }
+    if std.text.trim(device).is_empty() && !std.text.trim(root).is_empty() { "$id@${std.text.trim(root)}" } else { id }
+}
+
+fn label_key(uuid: str, root: str) -> str {
+    let u = std.text.trim(uuid)
+    if !u.is_empty() { return "volume:$u" }
+    let r = std.text.trim(root)
+    if r.is_empty() { "" } else { "root:$r" }
+}
+
+// Order.
+
+priv enum Home { System, Drive { key: str, name: str, identity: str }, NoDrive, Network }
+priv struct Placed { home: Home, rank: u8, name: str, row: Row }
+
+priv fn home_number(h: Home) -> u8 { match h { .System => 0, .Drive { .. } => 1, .NoDrive => 2, .Network => 3 } }
+
+priv fn compare_text(a: str, b: str) -> std.Ordering {
+    let by = strata.fs.compare_names(a, b)
+    if by is .Equal { std.bytes.cmp(a, b) } else { by }
+}
+
+priv fn compare_homes(a: Home, b: Home) -> std.Ordering {
+    let x = home_number(a)
+    let y = home_number(b)
+    if x != y { return if x < y { .Less } else { .Greater } }
+    if a is .Drive { key, name, identity } && b is .Drive { key: key2, name: name2, identity: identity2 } {
+        if key.is_empty() != key2.is_empty() { return if key.is_empty() { .Greater } else { .Less } }
+        let by = std.bytes.cmp(key, key2)
+        if !(by is .Equal) { return by }
+        by = compare_text(name, name2)
+        if !(by is .Equal) { return by }
+        return compare_text(identity, identity2)
+    }
+    .Equal
+}
+
+priv fn compare_placed(a: Placed, b: Placed) -> std.Ordering {
+    let by = compare_homes(a.home, b.home)
+    if !(by is .Equal) { return by }
+    if a.rank != b.rank { return if a.rank < b.rank { .Less } else { .Greater } }
+    by = compare_text(a.name, b.name)
+    if !(by is .Equal) { return by }
+    compare_text(a.row.id, b.row.id)
+}
+
+priv fn home_of(d: Option<Drive>) -> Home {
+    match d { .Some(d) => .Drive { key: d.sort_key.clone(), name: d.name.clone(), identity: first_of(d.device, d.uuid) }, .None => .NoDrive }
+}
+
+priv fn in_order(list: Vec<Placed>) -> Vec<Row> {
+    let order: Vec<u64> = []
+    for i in 0..list.len() {
+        let k = order.len()
+        order.push(i)
+        while k > 0 && compare_placed(list[order[k]], list[order[k - 1]]) is .Less {
+            let v = order[k]
+            order[k] = order[k - 1]
+            order[k - 1] = v
+            k -= 1
+        }
+    }
+    let out: Vec<Row> = Vec.with_capacity(list.len())
+    for i in 0..order.len() {
+        let r = list[order[i]].row.clone()
+        r.first = i > 0 && !(compare_homes(list[order[i - 1]].home, list[order[i]].home) is .Equal)
+        out.push(r)
+    }
+    // Every id once.
+    for i in 1..out.len() {
+        let id = out[i].id.clone()
+        let n: u64 = 2
+        while named_before(out, i) {
+            out[i].id = "$id#$n"
+            n += 1
+        }
+    }
+    out
+}
+priv fn named_before(rows: Vec<Row>, i: u64) -> bool {
+    for k in 0..i { if rows[k].id == rows[i].id { return true } }
+    false
+}
+
+// The rows.
+
+fn describe(l: strata.fs.Location, folder: [u8]) -> str {
+    if folder.len() > 0 { return std.text.from_utf8_lossy(folder) }
+    if !l.remote { return l.display() }
+    // Account names stay, but no tokens of a query.
+    let text = l.uri_text()
+    strata.fs.Location.uri(text[0..end_of(text, 0, "?#")]).display()
+}
+
+priv fn Monitors.volume_row(m: Monitors, v: Volume, f: Facts) -> Row {
+    let drive = m.drive_of(v.monitor, v.drive)
+    let seat = m.seat(v)
+    let root = ""
+    let uuid = v.uuid.clone()
+    let folder: Vec<u8> = []
+    let unmounts = false
+    match seat {
+        .Mount(i) => { root = m.mounts[i].root.clone(); unmounts = m.mounts[i].can_unmount; if uuid.is_empty() { uuid = m.mounts[i].uuid.clone() } },
+        .Share(i) => { root = v.activation.clone(); unmounts = true; folder = m.shares[i].folder.clone() },
+        .None => {},
+    }
+    let at = root_of(root)
+    let mounted = !root.is_empty()
+    let c = f.crypto(v.device)
+    let icons = v.icons.clone()
+    let stops: u32 = match drive { .Some(d) => d.stops, .None => 0 }
+    Row {
+        id: volume_id(v.device, v.uuid, drive_identity(drive), if mounted { root } else { v.activation }, v.name),
+        name: v.name.clone(),
+        label_key: label_key(uuid, root),
+        place: match at { .Some(l) => describe(l, folder), .None => v.device.clone() },
+        release: release_for(powers_off(drive), ejects(drive), mounted && ejects(drive), unmounts),
+        lock: if !is_encrypted(icons, stops, c) { .None } else if is_locked(icons, mounted, c.open) { .Locked } else { .Unlocked },
+        can_mount: formats(drive) && !mounted && v.can_mount,
+        can_format: formats(drive),
+        has_properties: true,
+        system: f.is_system(at),
+        source: .Volume(v.monitor, v.id.clone()),
+        device: first_of(v.device, device_of(drive)),
+        uuid: v.uuid.clone(),
+        root: at,
+    }
+}
+
+priv fn Monitors.hides(m: Monitors, v: Volume, f: Facts, how: Shown) -> bool {
+    match m.seat(v) {
+        .None => {
+            if v.class == "loop" && !v.automounts { return true }
+            if !v.device.is_empty() && f.held(v.device) { return true }
+            how.local_only && (v.device.is_empty() || (!v.activation.is_empty() && strata.fs.Location.from_text(v.activation).remote))
+        },
+        .Mount(i) => how.local_only && strata.fs.Location.from_text(m.mounts[i].root).remote,
+        .Share(_) => how.local_only,
+    }
+}
+
+/// A drive that asks for a password before it shows any volume.
+priv fn Monitors.is_orphan(m: Monitors, d: Drive) -> bool {
+    if d.stops != STOPS_PASSWORD { return false }
+    let me = first_of(d.device, d.uuid)
+    for v in m.volumes {
+        if v.monitor == d.monitor && v.drive == d.id { return false }
+        if !me.is_empty() && first_of(v.device, v.uuid, drive_identity(m.drive_of(v.monitor, v.drive))) == me { return false }
+    }
+    true
+}
+
+priv fn Monitors.mount_row(m: Monitors, mount: Mount, f: Facts) -> Row {
+    let volume = m.volume_of(mount)
+    let drive = match volume { .Some(v) => m.drive_of(v.monitor, v.drive), .None => Option<Drive>.None }
+    let device = match volume { .Some(v) => v.device.clone(), .None => device_of(drive) }
+    let icons = match volume { .Some(v) => v.icons.clone(), .None => mount.icons.clone() }
+    let stops: u32 = match drive { .Some(d) => d.stops, .None => 0 }
+    let at = clean_location(mount.root)
+    let network = at.is_share()
+    let locks = !network && is_encrypted(icons, stops, f.crypto(device))
+    Row {
+        id: mount.root.clone(),
+        name: mount.name.clone(),
+        label_key: label_key(mount.uuid, mount.root),
+        place: describe(at, []),
+        release: if network { .None } else { release_for(powers_off(drive), false, ejects(drive), mount.can_unmount) },
+        lock: if locks { .Unlocked } else { .None },
+        can_format: !network && formats(drive),
+        has_properties: !network,
+        network,
+        can_disconnect: network && mount.can_unmount,
+        system: !network && f.is_system(.Some(at.clone())),
+        claimable: network,
+        source: .Mount(mount.monitor, mount.id.clone()),
+        device: first_of(device_of(drive), device),
+        uuid: match volume { .Some(v) => v.uuid.clone(), .None => match drive { .Some(d) => d.uuid.clone(), .None => "" } },
+        root: .Some(at),
+    }
+}
+
+priv fn share_row(s: Share) -> Row {
+    let at = clean_location(s.root)
+    let network = at.is_share()
+    Row {
+        id: at.uri_text(),
+        name: s.name.clone(),
+        label_key: label_key("", at.uri_text()),
+        place: describe(at, s.folder),
+        release: if network { .None } else { .Unmount },
+        has_properties: !network,
+        network,
+        can_disconnect: network,
+        claimable: network,
+        source: .Share(s.service.clone(), s.object.clone()),
+        root: .Some(at),
+    }
+}
+
+priv fn has_root(list: Vec<Placed>, r: Row, from: u64) -> bool {
+    let .Some(root) = r.root else { return false }
+    for i in from..list.len() { if list[i].row.root is .Some(l) && l == root { return true } }
+    false
+}
+
+/// The rows, and the disks of the system that can be shown or hidden.
+fn rows(m: Monitors, t: MountTable, f: Facts, how: Shown) -> (Vec<Row>, Vec<SystemDisk>) {
+    let list: Vec<Placed> = []
+    for v in m.volumes {
+        if m.hides(v, f, how) { continue }
+        list.push(Placed { home: home_of(m.drive_of(v.monitor, v.drive)), rank: 1, name: v.name.clone(), row: m.volume_row(v, f) })
+    }
+    for d in m.drives {
+        if !m.is_orphan(d) { continue }
+        let id = first_of(d.device, d.uuid)
+        let r = Row { id: if id.is_empty() { "drive:${d.name}" } else { id }, name: d.name.clone(), release: release_for(false, d.can_eject, false, false), lock: .Locked, source: .PasswordDrive(d.monitor, d.id.clone()), device: d.device.clone(), uuid: d.uuid.clone() }
+        list.push(Placed { home: home_of(.Some(d.clone())), rank: 1, name: d.name.clone(), row: r })
+    }
+    let from = list.len()
+    for mount in m.mounts {
+        if m.volume_of(mount) is .Some(_) { continue }
+        let r = m.mount_row(mount, f)
+        if (how.local_only && r.mount_point() is .None) || has_root(list, r, from) { continue }
+        list.push(Placed { home: if r.network { .Network } else { .NoDrive }, rank: 1, name: r.name.clone(), row: r })
+    }
+    if !how.local_only {
+        for i in 0..m.shares.len() {
+            let taken = !m.shares[i].visible
+            for v in m.volumes { if m.seat(v) is .Share(k) && k == i { taken = true } }
+            if taken { continue }
+            let r = share_row(m.shares[i])
+            if has_root(list, r, from) { continue }
+            list.push(Placed { home: if r.network { .Network } else { .NoDrive }, rank: 1, name: r.name.clone(), row: r })
+        }
+    }
+    if !m.has_disks() && m.complete { from = list.len(); plain_disks(t, f, mut list) }
+    let disks: Vec<SystemDisk> = []
+    if how.system_disks { system_disks(t, f, how, mut list, mut disks) }
+    let out = in_order(list)
+    for i in 0..out.len() {
+        let .Some(p) = out[i].mount_point() else { continue }
+        if t.is_deviceless(p) { out[i].claimable = true }
+        if out[i].network { continue }
+        for u in f.fullness { if strata.sys.parse.same(u.path, p) { out[i].used = u.used; out[i].total = u.total } }
+    }
+    (out, disks)
+}
+
+/// Without GVfs's monitor: what is mounted where people's disks are.
+priv fn plain_disks(t: MountTable, f: Facts, mut list: Vec<Placed>) {
+    for i in t.disks() {
+        let e: view MountEntry = t.entries[i]
+        if !strata.fs.path_within(e.point, "/media") && !strata.fs.path_within(e.point, "/run/media") && !strata.fs.path_within(e.point, "/mnt") { continue }
+        let at = strata.fs.Location.local(e.point)
+        let name = std.text.from_utf8_lossy(strata.fs.base_name(e.point))
+        let uri = at.to_uri()
+        let r = Row { id: uri, name, label_key: label_key("", uri), place: at.display(), release: .Unmount, has_properties: true, system: f.is_system(.Some(at.clone())), source: .Mount(0, ""), device: std.text.from_utf8_lossy(e.source), root: .Some(at) }
+        list.push(Placed { home: .NoDrive, rank: 1, name: r.name.clone(), row: r })
+    }
+}
+
+priv fn system_disks(t: MountTable, f: Facts, how: Shown, mut list: Vec<Placed>, mut disks: Vec<SystemDisk>) {
+    let old = list.len()
+    for i in t.disks() {
+        let e: view MountEntry = t.entries[i]
+        let listed = false
+        for k in 0..old {
+            let r: view Row = list[k].row
+            // A monitor may name a device by another link than the kernel does.
+            if strata.sys.parse.same(r.device, e.source) { listed = true }
+            let .Some(p) = r.mount_point() else { continue }
+            if strata.sys.parse.same(p, e.point) { listed = true }
+            for o in t.entries { if strata.sys.parse.same(o.point, p) && (strata.sys.parse.same(o.source, e.source) || (o.major != 0 && o.major == e.major && o.minor == e.minor)) { listed = true } }
+        }
+        if listed { continue }
+        let root = e.point.len() == 1
+        let at = strata.fs.Location.local(e.point)
+        let uri = at.to_uri()
+        let name = if root { say("Root") } else { std.text.from_utf8_lossy(strata.fs.base_name(e.point)) }
+        let shown = std.text.from_utf8_lossy(e.point)
+        let key = if strata.sys.parse.same(shown, e.point) { shown } else { uri.clone() }
+        disks.push(SystemDisk { key: key.clone(), label: name.clone(), path: at.display() })
+        let hidden = false
+        for h in how.hidden { hidden = hidden || h == key }
+        if hidden { continue }
+        let r = Row { id: "system:$uri", name: name.clone(), label_key: label_key("", uri), place: at.display(), has_properties: true, system: true, source: .System, device: std.text.from_utf8_lossy(e.source), hide_key: key, root: .Some(at) }
+        list.push(Placed { home: .System, rank: if root { 0 } else { 1 }, name, row: r })
+    }
+}
+
+/// The second line of a row: its path, and how full it is.
+pub fn place_text(place: str, used: u64, total: u64, size: u64 -> str) -> str {
+    if total == 0 { return place.clone() }
+    let free = size(total - std.num.min(used, total))
+    if place.is_empty() { return say_with("%{free} free of %{total}", [("free", free), ("total", size(total))]) }
+    say_with("%{path} — %{free} free of %{total}", [("path", place.clone()), ("free", free), ("total", size(total))])
+}
+
+/// A label people gave a device, as they typed it: empty takes it away, and `.Err` has the
+/// reason why it can't be.
+pub fn label_from(typed: str) -> std.Result<str, str> {
+    let t = std.text.trim(typed)
+    let letters: u64 = 0
+    for b in std.bytes.of_str(t) { if b < 0x80 || b >= 0xc0 { letters += 1 } }
+    if letters > 255 { return .Err(say("Strata labels hold at most 255 characters.")) }
+    if !shows(t) { return .Err(say("Labels cannot contain control characters.")) }
+    .Ok(t)
+}
+/// False for a label with characters that can't be shown, which only a changed settings file has.
+pub fn shows(label: str) -> bool {
+    let d: [u8] = label
+    for i in 0..d.len() { if d[i] < ' ' || d[i] == 0x7f || (d[i] == 0xc2 && i + 1 < d.len() && d[i + 1] < 0xa0) { return false } }
+    true
+}
