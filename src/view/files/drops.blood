@@ -1,0 +1,257 @@
+/// Dragging files: out of a listing, within the window, and in from other programs. Which of
+/// copying and moving it is, a question when that isn't clear, and folders that open under it.
+///
+/// Whatever takes files calls `drop_on` for its area: rows and columns here, the sidebar and tabs.
+namespace strata.view.files
+
+/// What is dragged from here.
+struct Carried { items: Vec<strata.fs.Location>, tab: u64, watch: u64, ids: Vec<u32>, can_move: bool }
+
+/// Whether two places are on the same disk.
+@derive(Copy, Eq)
+enum Disks { Unknown, Same, Different }
+
+@derive(Copy, Eq)
+enum Fate { No, Copy, Move, Ask }
+
+/// Files that were let go over a folder.
+struct Fall { items: Vec<strata.fs.Location>, to: strata.fs.Location, tab: u64, ctrl: bool, shift: bool, can_copy: bool, can_move: bool }
+
+struct Drops {
+    out: Option<Carried> = .None,
+    /// Which folder was asked about last, with what number, and what came of it.
+    to: Option<strata.fs.Location> = .None,
+    asked: u64 = 0,
+    disks: Disks = .Unknown,
+    /// What waits for that answer.
+    fallen: Option<Fall> = .None,
+    /// The dialog that asks, by its number.
+    questions: Vec<(u64, Fall)> = [],
+    /// The folder under the pointer, and since when; 0 once it was opened.
+    over: u32 = strata.fs.browser.NONE,
+    watch: u64 = 0,
+    since: i64 = 0,
+    /// The last pass that had something over a folder.
+    pass: u32 = 0,
+    /// Goes to and fro near the edges of a listing.
+    pushed: i64 = 0,
+}
+
+/// How long something is held over a folder until it opens.
+priv const OPENS_AFTER: i64 = 750
+/// How near to the edge a listing scrolls by itself, and how fast at most, in a second.
+priv const EDGE: f64 = 28.0
+priv const FASTEST: f64 = 900.0
+
+/// Copy or move: a key decides, else moving within a disk; between disks the settings do.
+fn fate_of(ctrl: bool, shift: bool, can_copy: bool, can_move: bool, disks: Disks, across: strata.desktop.AcrossDisks) -> Fate {
+    if !can_copy && !can_move { return .No }
+    if ctrl { if can_copy { return .Copy } } else if shift && can_move { return .Move }
+    if disks == .Same { return if can_move { .Move } else { .Copy } }
+    match across {
+        .Ask => if can_copy && can_move { .Ask } else if can_copy { .Copy } else { .Move },
+        .Move => if can_move { .Move } else { .Copy },
+        .Copy => if can_copy { .Copy } else { .Move },
+    }
+}
+
+/// What of these can go into a folder: not itself, nothing that is in it already, and no folder into
+/// one below it.
+fn movable(items: [strata.fs.Location], to: strata.fs.Location) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    for i in items {
+        if i == to || to.within(i) { continue }
+        if i.parent() is .Some(p) { if p == to { continue } }
+        out.push(i.clone())
+    }
+    out
+}
+
+/// Whether files can be put there at all.
+fn takes_files(app: strata.view.App, to: strata.fs.Location) -> bool {
+    if to.is_trash() || to.is_recent() || to.is_network_root() { return false }
+    for c in app.win.tabs[app.win.at].b.columns { if c.list.folder == to { return !c.disconnected && !(c.state is .Listed && !c.loaded.can_write && to.remote) } }
+    true
+}
+
+/// Begins to drag what is selected in a column.
+fn carry(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64) {
+    let t = app.win.at
+    let c: view strata.fs.browser.Column = app.win.tabs[t].b.columns[depth]
+    let ids = c.targets()
+    if ids.is_empty() || c.disconnected { return }
+    let items = c.locations(ids)
+    let can_move = items.all(|i| strata.view.act.can_remove(i)) && !(items[0].remote && !c.loaded.can_write)
+    let actions: Vec<strata.ui.Action> = if can_move { [.Copy, .Move, .Ask] } else { [.Copy] }
+    let name = c.list.name(ids[0])
+    ui.drag(strata.ui.Drag { clips: strata.view.act.clips_of(items, false), actions, label: std.text.from_utf8_lossy(name), icon: glyph(c.list.entries[ids[0].to_u64()], name), count: ids.len() })
+    app.list.drops.out = .Some(Carried { items, tab: app.win.tabs[t].number, watch: c.watch, ids, can_move })
+    app.list.drops.to = .None
+}
+
+/// Whether files are being dragged over an area with `strata.ui.DROPS` and would go into `to`; when
+/// they are let go, that is done. Call it in every pass for what is under the pointer.
+pub fn drop_on(mut ui: strata.ui.Ui, mut app: strata.view.App, area: strata.ui.Id, to: strata.fs.Location) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    if !ui.drop_over(area) { return false }
+    let own = ui.drag_is_own() && app.list.drops.out.is_some()
+    if !own && !ui.drag_has(strata.ui.URI_LIST) && !ui.drag_has(strata.ui.COPIED_FILES) || !takes_files(app, to) { return false }
+    let can_move = true
+    let items: Vec<strata.fs.Location> = []
+    if own { if app.list.drops.out is .Some(o) { items = movable(o.items, to); can_move = o.can_move }; if items.is_empty() { return false } }
+    if own && app.list.drops.to != .Some(to.clone()) { ask_disks(mut app, items, to) }
+    let (ctrl, shift) = (ui.mods() & strata.ui.CTRL != 0, ui.mods() & strata.ui.SHIFT != 0)
+    let fate = fate_of(ctrl, shift, true, can_move, if own { app.list.drops.disks } else { .Unknown }, app.saved.now.across_disks)
+    if fate == .No { return false }
+    ui.accept(strata.ui.file_kinds(), match fate { .Move => .Move, .Ask => .Ask, _ => .Copy })
+    let .Some((clip, _)) = ui.dropped(area) else { return true }
+    if !own {
+        let .Some((uris, _)) = clip.files() else { return true }
+        let all: Vec<strata.fs.Location> = []
+        for u in uris { all.push(strata.fs.Location.from_text(u)) }
+        items = movable(all, to)
+        if items.is_empty() { return true }
+    }
+    let fall = Fall { items, to: to.clone(), tab: app.win.tabs[app.win.at].number, ctrl, shift, can_copy: true, can_move }
+    // The answer matters only when no key and no setting has decided already.
+    if own && app.list.drops.asked == 0 || fate_of(ctrl, shift, true, can_move, .Same, app.saved.now.across_disks) == fate_of(ctrl, shift, true, can_move, .Different, app.saved.now.across_disks) { land(mut ui, mut app, fall, app.list.drops.disks) }
+    else {
+        if app.list.drops.asked == 0 || !own { ask_disks(mut app, fall.items, fall.to) }
+        if app.list.drops.asked == 0 { land(mut ui, mut app, fall, app.list.drops.disks) } else { app.list.drops.fallen = .Some(fall) }
+    }
+    app.list.drops.over = strata.fs.browser.NONE
+    ui.again()
+    true
+}
+
+/// Finds out whether they are on the disk of `to`, without waiting for it.
+priv fn ask_disks(mut app: strata.view.App, items: [strata.fs.Location], to: strata.fs.Location) needs { strata.sys.Sys, std.sys.Threads } {
+    app.list.drops.to = .Some(to.clone())
+    app.list.drops.asked = 0
+    app.list.drops.disks = .Unknown
+    let .Some(there) = to.path() else {
+        // On a server: the same one or another.
+        let same = true
+        for i in items { if !i.remote || root_of(i) != root_of(to) { same = false } }
+        app.list.drops.disks = if same { .Same } else { .Different }
+        return
+    }
+    let paths: Vec<Vec<u8>> = [there.to_vec()]
+    for i in items {
+        let .Some(p) = i.path() else { app.list.drops.disks = .Different; return }
+        // The folder tells for a file in it; a folder can be a disk of its own.
+        let from = i.parent() ?? continue
+        if from.path() is .Some(q) { if !paths.contains(q.to_vec()) { paths.push(q.to_vec()) } }
+        if paths.len() < 64 { paths.push(p.to_vec()) }
+    }
+    app.list.drops.asked = app.files.check(paths)
+}
+
+/// The server or device that an address is on.
+priv fn root_of(l: strata.fs.Location) -> strata.fs.Location {
+    let at = l.clone()
+    while at.parent() is .Some(p) { at = p }
+    at
+}
+
+/// Whether an event of the files was the answer to that.
+pub fn hear(mut ui: strata.ui.Ui, mut app: strata.view.App, e: strata.fs.Event) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let .Checked { id, looks } = e else { return false }
+    if id != app.list.drops.asked || id == 0 { return false }
+    app.list.drops.asked = 0
+    app.list.drops.disks = disks_of(looks)
+    let fallen = std.mem.replace(mut app.list.drops.fallen, .None)
+    if move fallen is .Some(f) { land(mut ui, mut app, f, app.list.drops.disks) }
+    true
+}
+/// The first is where they go. What isn't a folder says nothing: its folder is in the list as well.
+fn disks_of(looks: [strata.fs.Look]) -> Disks {
+    if looks.is_empty() { return .Unknown }
+    let .Ok(to) = looks[0] else { return .Unknown }
+    let out: Disks = .Unknown
+    for i in 1..looks.len() {
+        match looks[i] {
+            .Ok(s) => { if s.dev != to.dev { return .Different }; out = .Same },
+            .NotFolder => {},
+            _ => return .Unknown,
+        }
+    }
+    out
+}
+
+priv fn land(mut ui: strata.ui.Ui, mut app: strata.view.App, move f: Fall, disks: Disks) needs { strata.ui.Kit, std.sys.Threads } {
+    match fate_of(f.ctrl, f.shift, f.can_copy, f.can_move, disks, app.saved.now.across_disks) {
+        .No => {},
+        .Copy => strata.view.act.drop(mut ui, mut app, f.items, f.to, .Copy),
+        .Move => strata.view.act.drop(mut ui, mut app, f.items, f.to, .Move),
+        .Ask => {
+            let n = app.ask.ask(f.tab, .Say(strata.view.ask.Say {
+                title: strata.words.t("Copy or move?"), summary: strata.words.t2("%{items} to %{destination}", "items", strata.words.count("items", f.items.len()), "destination", strata.view.act.compact(f.to, app.home)), icon: "copy",
+                text: [strata.words.t(if disks == .Different { "The destination is on a different device." } else { "Strata could not determine whether the destination is on the same device." })],
+                buttons: [strata.view.ask.Button { label: strata.words.t("Cancel") }, strata.view.ask.Button { label: strata.words.t("Move") }, strata.view.ask.Button { label: strata.words.t("Copy") }], focus: 2,
+            }))
+            app.list.drops.questions.push((n, f))
+        },
+    }
+}
+
+/// Follows a drag from pass to pass: the answers to the dialog, and the end.
+fn mind_drops(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit, std.sys.Threads } {
+    if ui.drag_over().is_some() { app.list.drops.out = .None }
+    let i: u64 = 0
+    while i < app.list.drops.questions.len() {
+        let .Some(a) = app.ask.answer(app.list.drops.questions[i].0) else { i += 1; continue }
+        let .Some(one) = app.list.drops.questions.try_remove(i) else { break }
+        let (_, f) = move one
+        if a is .Button(1, _) { strata.view.act.drop(mut ui, mut app, f.items, f.to, .Move) } else if a is .Button(2, _) { strata.view.act.drop(mut ui, mut app, f.items, f.to, .Copy) }
+    }
+}
+
+/// Whether the entry is being dragged from here.
+fn State.carries(s: State, watch: u64, id: u32) -> bool { if s.drops.out is .Some(o) { o.watch == watch && o.ids.contains(id) } else { false } }
+
+/// Files dragged over a listing: they go into the folder under the pointer, or into the listing's
+/// own. Answers the row that lights up. A folder they are held over opens, and near the ends the
+/// listing goes on.
+fn dropping(mut ui: strata.ui.Ui, mut app: strata.view.App, depth: u64, area: strata.ui.Id, v: strata.ui.View, l: strata.fs.browser.Layout) -> Option<u64> needs { strata.ui.Kit, std.sys.Threads } {
+    if !ui.drop_over(area) { return .None }
+    let t = app.win.at
+    let (x, y) = ui.pointer()
+    push(mut ui, mut app, v, l, y)
+    let (px, py) = v.of(x, y)
+    let row = l.row_at(px, py)
+    let watch = app.win.tabs[t].b.columns[depth].watch
+    if row is .Some(r) {
+        let id = app.win.tabs[t].b.columns[depth].rows[r]
+        if app.win.tabs[t].b.columns[depth].list.entries[id.to_u64()].is_folder() && !app.list.carries(watch, id) {
+            let to = app.win.tabs[t].b.columns[depth].list.location(id)
+            if !drop_on(mut ui, mut app, area, to) { return .None }
+            if app.list.drops.over != id || app.list.drops.watch != watch || app.list.drops.pass + 1 < app.list.pass { app.list.drops.over = id; app.list.drops.watch = watch; app.list.drops.since = ui.now }
+            app.list.drops.pass = app.list.pass
+            if app.list.drops.since != 0 && app.saved.now.drag_hover_navigation {
+                let left = app.list.drops.since + OPENS_AFTER - ui.now
+                if left > 0 { ui.again_in(left.to_f64()) } else {
+                    app.list.drops.since = 0
+                    if app.win.tabs[t].mode == .Columns { app.win.tabs[t].b.descend(depth, to, .Nothing) } else { app.win.tabs[t].b.activate_in_place(depth, id) }
+                    ui.again()
+                }
+            }
+            return .Some(r)
+        }
+    }
+    app.list.drops.over = strata.fs.browser.NONE
+    let own: strata.fs.Location = app.win.tabs[t].b.columns[depth].list.folder.clone()
+    let _ = drop_on(mut ui, mut app, area, own)
+    .None
+}
+
+/// Near the top and the bottom the listing scrolls while something is held there.
+priv fn push(mut ui: strata.ui.Ui, mut app: strata.view.App, v: strata.ui.View, l: strata.fs.browser.Layout, y: f64) {
+    let up = v.box.y + EDGE - y
+    let down = y - (v.box.bottom() - EDGE)
+    let most = std.num.max(l.height() - v.box.h, 0.0)
+    let gone = std.num.clamp((ui.now - app.list.drops.pushed).to_f64(), 0.0, 50.0) / 1000.0
+    app.list.drops.pushed = ui.now
+    let by = if up > 0.0 && v.y > 0.0 { 0.0 - std.num.min(up / EDGE, 1.0) } else if down > 0.0 && v.y < most { std.num.min(down / EDGE, 1.0) } else { return }
+    ui.scroll_to(v.id, v.x, std.num.clamp(v.y + by * FASTEST * gone, 0.0, most))
+    ui.again()
+}
