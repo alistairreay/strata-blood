@@ -1,0 +1,294 @@
+/// The player in the preview panel: which files it takes, where they begin, the next one and the one before, and what
+/// concerns the settings and other programs. `Stage` is what a panel has of it, and `Shared` what all windows share.
+namespace strata.view.play
+
+/// So much of a file on a server is fetched at the most, and that for sounds and videos alike.
+const FAR: strata.remote.Preview = .Film
+
+/// What a panel has of the player.
+pub struct Stage {
+    /// None or one.
+    pub decks: Vec<Deck> = [],
+    /// They are quiet, and are closed with the next `go_on`.
+    ended: Vec<Deck> = [],
+    /// A file is to be opened: where it is, and the pixels there are for it.
+    wish: Option<Wish> = .None,
+    /// The file that a step has gone to, and how.
+    stepped: Option<Step> = .None,
+    /// Another program plays this one: it doesn't begin by itself.
+    handed: Option<strata.fs.Location> = .None,
+    /// Its name was wrong about what it is, or could be.
+    tries: Tries = .Name,
+    maybe: Option<Kind> = .None,
+    unseen: bool = false,
+    row: Row = Row {},
+}
+@derive(Copy, Eq)
+enum Tries { Name, Media, Other }
+struct Wish { path: Vec<u8>, name: str, kind: Kind, w: u32, h: u32, at: strata.fs.Location }
+struct Step { to: strata.fs.Location, plays: bool, keys: bool }
+
+pub struct Shared {
+    places: Places = Places {},
+    /// Of the endings of names: 1 for videos, 2 for sounds, 3 for others.
+    ends: std.Map<str, u8>,
+    gone: Vec<Deck> = [],
+}
+/// When it wants `go_on`.
+pub fn Shared.due(s: Shared) -> i64 { if s.gone.is_empty() { std.i64.MAX } else { 0 } }
+pub fn Shared.new() -> Shared { Shared { ends: std.Map.new() } }
+
+/// Where the file stands among those of its kind, as long as the listing is the same.
+struct Row { watch: u64 = 0, revision: u64 = std.u64.MAX, edition: u64 = 0, at: str = "", ids: Vec<u32> = [], here: Option<u64> = .None, found: bool = false }
+
+// ---- which files
+
+/// What plays a file, by its type.
+pub fn kind_of(kind: str) -> Option<Kind> {
+    if kind.starts_with("video/") { return .Some(.Video) }
+    // Lists of songs, and notes for instruments.
+    if kind is "audio/x-mpegurl" | "audio/mpegurl" | "audio/x-scpls" | "audio/midi" | "audio/x-midi" | "audio/sp-midi" { return .None }
+    if kind.starts_with("audio/") { .Some(.Sound) } else { .None }
+}
+
+/// The same by its name alone. Not for one whose ending other files have too, such as `.ts`: those are looked into first.
+pub fn kind_by_name(types: strata.fs.Types, name: [u8]) -> Option<Kind> {
+    let ext = strata.preview.extension(name)
+    if ext.is_empty() || strata.preview.doc.code.by_name(name) < strata.preview.doc.code.COUNT { return .None }
+    kind_of(types.guess(std.bytes.of_str("a.$ext"), []).0)
+}
+priv fn Shared.kind(mut s: Shared, types: strata.fs.Types, name: [u8]) -> Option<Kind> {
+    let ext = strata.preview.extension(name)
+    let known = s.ends.get(ext) ?? 0
+    if known == 0 {
+        known = match kind_by_name(types, name) { .Some(.Video) => 1, .Some(.Sound) => 2, .None => 3 }
+        s.ends.insert(ext, known)
+    }
+    match known { 1 => .Some(.Video), 2 => .Some(.Sound), _ => .None }
+}
+
+// ---- what the panel tells
+
+/// Another file is shown, or none: it is quiet from now on.
+pub fn Stage.end(mut s: Stage) {
+    s.wish = .None
+    s.ended.append_move(std.mem.take(mut s.decks))
+}
+/// What it is asked for as: by its name, unless that has shown to be wrong. When other files have such names too, it is
+/// tried as one of them first.
+pub fn Stage.wants(mut s: Stage, types: strata.fs.Types, name: [u8]) -> Option<Kind> {
+    s.maybe = .None
+    if s.tries == .Other { return .None }
+    let kind = kind_of(types.guess(name, []).0)
+    if kind is .None || s.tries == .Media || kind_by_name(types, name).is_some() { return kind }
+    s.maybe = kind
+    .None
+}
+/// Plays the file, once `go_on` comes.
+pub fn Stage.begin(mut s: Stage, move at: strata.fs.Location, path: [u8], name: [u8], kind: Kind, w: u32, h: u32) {
+    s.wish = .Some(Wish { path: path.to_vec(), name: std.text.from_utf8_lossy(name), kind, w, h, at })
+}
+/// Another file comes: what was learnt about this one doesn't count.
+pub fn Stage.renew(mut s: Stage) { s.tries = .Name; s.maybe = .None }
+pub fn Stage.is_on(s: Stage) -> bool { !s.decks.is_empty() || s.wish.is_some() }
+/// The panel is in sight, or it isn't.
+pub fn Stage.in_sight(mut s: Stage, on: bool) { s.unseen = !on }
+
+pub fn Stage.fds(s: Stage, mut out: Vec<i32>) { for d in s.decks { out.append_move(d.fds()) } }
+pub fn Stage.due(s: Stage) -> i64 {
+    if s.wish.is_some() || !s.ended.is_empty() { return 0 }
+    let at = std.i64.MAX
+    for d in s.decks { at = std.num.min(at, d.due()) }
+    at
+}
+/// Whether an answer of the helper is for it.
+pub fn Stage.asks(s: Stage, id: u64) -> bool { s.decks.any(|d| d.asks_for(id)) }
+
+/// Takes an answer of the helper that is for a player.
+pub fn landed(mut app: strata.view.App, now: i64, move e: strata.preview.Event) -> Option<strata.preview.Event> needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    if app.win.peek.panel.stage.asks(e.id) { app.win.peek.panel.stage.decks[0].land(mut app.peek.helper, now, e); return .None }
+    for i in 0..app.others.len() { if app.others[i].peek.panel.stage.asks(e.id) { app.others[i].peek.panel.stage.decks[0].land(mut app.peek.helper, now, e); return .None } }
+    .Some(e)
+}
+
+/// The file couldn't be read as what its name says, and nothing is known about it: it may be something else. True once.
+pub fn Stage.is_other(mut s: Stage) -> bool {
+    if s.tries != .Name || !s.decks.any(|d| d.player.facts.length == 0 && d.player.trouble is .Some(.NoDecoder | .Other(.Damaged | .Unsupported | .Nothing))) { return false }
+    s.tries = .Other
+    true
+}
+/// It is nothing else, so it is worth a try. True once.
+pub fn Stage.may_be(mut s: Stage) -> bool {
+    if s.maybe is .None || s.tries != .Name { return false }
+    s.tries = .Media
+    true
+}
+
+/// What the player wants next, in one window. Whether anything that it shows is different.
+pub fn go_on(mut s: Stage, mut shared: Shared, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures, saved: strata.desktop.Settings, now: i64) -> bool needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let changed = false
+    let cover = NONE
+    let (was_at, played): (Vec<u8>, bool) = ([], false)
+    while shared.gone.try_pop() is .Some(d) { let one = d; one.close(mut helper, mut all) }
+    while s.ended.try_pop() is .Some(d) {
+        let one = d
+        was_at = one.path.clone()
+        played = one.playing()
+        if one.kind == .Video && one.player.length() > 0 { shared.places.left(one.path, one.player.position(now), one.player.length(), saved.preview_video_start > 0) }
+        if s.wish is .Some(w) { if w.kind == .Sound && cover == NONE { cover = one.take_cover() } }
+        one.close(mut helper, mut all)
+        changed = true
+    }
+    if std.mem.replace(mut s.wish, .None) is .Some(w) {
+        let step = std.mem.replace(mut s.stepped, .None)
+        // The same file, written anew.
+        let same = was_at == w.path
+        let goes_on = same && played || (if step is .Some(x) { x.plays && x.to == w.at } else { false })
+        let here = if s.handed is .Some(x) { x == w.at } else { false }
+        if !here { s.handed = .None }
+        // Raw streams can't be sought but by decoding all before.
+        let raw = strata.preview.extension(w.path) is "h264" | "264" | "h265" | "265" | "hevc"
+        let start: strata.preview.media.Start = if w.kind != .Video { .At(0) } else if shared.places.of(w.path) is .Some(at) { .At(at) } else if raw { .At(0) } else { .Percent(saved.preview_video_start) }
+        let deck = Deck.open(Begin { path: w.path.clone(), name: w.name.clone(), kind: w.kind, start, plays: !here && (saved.preview_autoplay || goes_on), volume: saved.preview_volume.to_f64() / 100.0, muted: saved.preview_muted, w: w.w, h: w.h }, now)
+        if cover != NONE { deck.follow_cover(cover, now); cover = NONE }
+        if s.unseen { deck.hide(true, now) }
+        s.decks.push(deck)
+        changed = true
+    }
+    if cover != NONE { all.drop(cover) }
+    for i in 0..s.decks.len() {
+        if s.decks[i].hidden != s.unseen { s.decks[i].hide(s.unseen, now); changed = true }
+        // Set in another window, or by the settings.
+        let v = saved.preview_volume.to_f64() / 100.0
+        if s.decks[i].volume_was is .None && !s.decks[i].asks.contains(.Loud) && (s.decks[i].volume != v || s.decks[i].muted != saved.preview_muted) { s.decks[i].hear(v, saved.preview_muted); changed = true }
+        if s.decks[i].take(mut helper, mut all, now) != .Nothing { changed = true }
+        if s.decks[i].playing() { s.handed = .None }
+    }
+    changed
+}
+/// The window is gone: what it played ends with the next `go_on` of another one, or with the program.
+pub fn Shared.take_over(mut shared: Shared, move s: Stage) {
+    let one = s
+    one.end()
+    shared.gone.append_move(std.mem.take(mut one.ended))
+}
+
+// ---- in a window
+
+/// Whether a part of the player has the keyboard. `id` is the panel's.
+pub fn has_keys(ui: strata.ui.Ui, id: strata.ui.Id) -> bool {
+    for x in ["timeline", "volume", "play", "mute", "before", "after"] { if ui.has_focus(id.with(x)) { return true } }
+    false
+}
+
+/// Shows it.
+pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    if app.win.peek.panel.stage.decks.is_empty() { return }
+    find_row(mut app)
+    let with = surroundings(app)
+    app.win.peek.panel.stage.decks[0].show(mut ui, id, b, with)
+    answer(mut ui, mut app, id)
+}
+
+/// Which of the files that are listed are of its kind, and which of them it is.
+priv fn find_row(mut app: strata.view.App) {
+    let .Some(it) = app.win.peek.panel.shown else { return }
+    let t = app.win.at
+    let depth = app.win.tabs[t].b.active
+    if depth >= app.win.tabs[t].b.columns.len() { return }
+    let kind = app.win.peek.panel.stage.decks[0].kind
+    let (watch, revision, edition) = (app.win.tabs[t].b.columns[depth].watch, app.win.tabs[t].b.columns[depth].revision, app.win.tabs[t].b.columns[depth].edition)
+    let uri = "${it.at.to_uri()} ${kind}"
+    let old = app.win.peek.panel.stage.row
+    if old.watch == watch && old.revision == revision && old.edition == edition && old.at == uri { return }
+    let ids: Vec<u32> = []
+    let here: Option<u64> = .None
+    let me = app.win.tabs[t].b.columns[depth].find(it.at)
+    for id in app.win.tabs[t].b.columns[depth].rows {
+        let l = app.win.tabs[t].b.columns[depth].list
+        let e = l.entries[id.to_u64()]
+        if me == .Some(id) { here = .Some(ids.len()) } else if !e.is_file() || app.peek.play.kind(app.files.types, l.name_of(e)) != .Some(kind) { continue }
+        ids.push(id)
+    }
+    app.win.peek.panel.stage.row = Row { watch, revision, edition, at: uri, ids, here, found: app.win.tabs[t].b.columns[depth].is_filtered() || app.win.tabs[t].b.finds(depth) }
+}
+
+priv fn surroundings(app: strata.view.App) -> Around needs { strata.sys.Sys } {
+    let r = app.win.peek.panel.stage.row
+    let sound = app.win.peek.panel.stage.decks[0].kind == .Sound
+    let out = Around {
+        tip_play: strata.view.peek.with_keys(app, "Play/Pause (%{keys})", "Play or pause", .MediaPlayPause),
+        tip_mute: strata.view.peek.with_keys(app, "Mute/unmute (%{keys})", "Mute / unmute", .MediaMute),
+        tip_before: if sound { strata.view.peek.with_keys(app, "Previous audio file (%{keys})", "Previous audio file", .MediaPrevious) } else { strata.view.peek.with_keys(app, "Previous video (%{keys})", "Previous video", .MediaPrevious) },
+        tip_after: if sound { strata.view.peek.with_keys(app, "Next audio file (%{keys})", "Next audio file", .MediaNext) } else { strata.view.peek.with_keys(app, "Next video (%{keys})", "Next video", .MediaNext) },
+    }
+    if app.win.peek.panel.stage.decks[0].player.trouble is .Some(.Other(why)) { out.why = strata.view.peek.reason(why, app.peek.helper.trouble()) }
+    if r.here is .Some(n) {
+        out.before = n > 0
+        out.after = n + 1 < r.ids.len()
+        out.place = strata.words.tf(if r.found { "%{position} of %{count} in results" } else { "%{position} of %{count} in folder" }, [("position", "${n + 1}"), ("count", "${r.ids.len()}")])
+    }
+    out
+}
+
+/// Does what the player can't do itself.
+priv fn answer(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id) needs { strata.ui.Kit, std.sys.Threads } {
+    for a in move std.mem.take(mut app.win.peek.panel.stage.decks[0].asks) {
+        match a {
+            .Step(by) => step(mut ui, mut app, by, ui.has_focus(id) || ui.has_focus(id.with("timeline"))),
+            .Open => strata.view.peek.open_shown(mut ui, mut app),
+            .Loud => {
+                app.saved.now.preview_volume = (app.win.peek.panel.stage.decks[0].volume * 100.0).round().to_u32()
+                app.saved.now.preview_muted = app.win.peek.panel.stage.decks[0].muted
+                app.save(mut ui)
+            },
+            .Drag => strata.view.peek.drag_shown(mut ui, app),
+        }
+    }
+}
+
+/// The next file of its kind, or the one before, from where the cursor is: keys that repeat are faster than the preview.
+priv fn step(mut ui: strata.ui.Ui, mut app: strata.view.App, by: i32, keys: bool) {
+    let t = app.win.at
+    let depth = app.win.tabs[t].b.active
+    let r = app.win.peek.panel.stage.row
+    if depth >= app.win.tabs[t].b.columns.len() || r.watch != app.win.tabs[t].b.columns[depth].watch { return }
+    let from = r.here
+    if app.win.tabs[t].b.columns[depth].cursor() is .Some(c) { for i in 0..r.ids.len() { if r.ids[i] == c { from = .Some(i) } } }
+    let .Some(n) = from else { return }
+    let to = n.to_i64() + by.to_i64()
+    if to < 0 || to >= r.ids.len().to_i64() { return }
+    let id = r.ids[to.to_u64()]
+    if id.to_u64() >= app.win.tabs[t].b.columns[depth].list.entries.len() { return }
+    let plays = if app.win.peek.panel.stage.stepped is .Some(s) { s.plays } else { app.win.peek.panel.stage.decks[0].playing() }
+    app.win.peek.panel.stage.stepped = .Some(Step { to: app.win.tabs[t].b.columns[depth].list.location(id), plays, keys })
+    app.win.tabs[t].b.columns[depth].sel.only(id)
+    app.win.tabs[t].b.columns[depth].look = id
+    ui.again()
+}
+
+/// The file is opened in its own program: it is quiet here, and a player begins where it was.
+pub fn hands_over(mut ui: strata.ui.Ui, mut app: strata.view.App) -> Option<i64> {
+    if app.win.peek.panel.stage.decks.is_empty() { return .None }
+    if app.win.peek.panel.stage.decks[0].playing() { app.win.peek.panel.stage.decks[0].player.pause(ui.now) }
+    if app.win.peek.panel.shown is .Some(it) { app.win.peek.panel.stage.handed = .Some(it.at.clone()) }
+    ui.again()
+    if app.win.peek.panel.stage.decks[0].kind == .Video { app.win.peek.panel.stage.decks[0].leaves_at(ui.now) } else { .None }
+}
+
+/// A command. `inside` when the preview has the keyboard: some are only for then.
+pub fn command(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, c: strata.desktop.keys.Command, inside: bool) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let what: Do = match c {
+        .MediaPlayPause => .Toggle, .MediaSeekBack => .Back, .MediaSeekForward => .Forward, .MediaVolumeUp => .Louder, .MediaVolumeDown => .Quieter,
+        .MediaMute => .Mute, .MediaPrevious | .TenxerMediaPrevious => .Previous, .MediaNext | .TenxerMediaNext => .Next,
+        .TenxerMediaMute if inside => .Mute, .MediaSeekBackPage if inside => .BackPage, .MediaSeekForwardPage if inside => .ForwardPage,
+        .MediaSeekStart if inside => .Start, .MediaSeekEnd if inside => .End, .MediaVolumeStepUp if inside => .Louder, .MediaVolumeStepDown if inside => .Quieter,
+        _ => return false,
+    }
+    if app.win.peek.panel.stage.decks.is_empty() || ui.is_typing() { return false }
+    if !app.win.peek.panel.stage.decks[0].run(what, ui.now) { return false }
+    find_row(mut app)
+    answer(mut ui, mut app, id)
+    ui.again()
+    true
+}
