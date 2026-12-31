@@ -1,0 +1,353 @@
+/// The shelf at the right edge of the window, and the button in the bar that opens it.
+namespace strata.view.act
+
+priv const DRAWER: f64 = 320.0
+
+/// What the user asked of the shelf.
+priv enum Ask { Nothing, Close, Leave, Empty, Out, Put(bool), Reveal(u64), Drag }
+
+fn drawer_id() -> strata.ui.Id { strata.ui.id("shelf") }
+priv fn rows_id() -> strata.ui.Id { drawer_id().with("rows") }
+/// Whether the keyboard is in the drawer.
+fn in_drawer(ui: strata.ui.Ui) -> bool {
+    let f = ui.focused()
+    if f == rows_id() { return true }
+    for n in ["out", "empty", "close", "copy", "move"] { if f == drawer_id().with(n) { return true } }
+    false
+}
+
+pub fn shelf_is_open(app: strata.view.App) -> bool { app.win.act.shelf.open }
+
+/// Shows the drawer, with the keyboard in it if it has rows.
+fn open_shelf(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if !app.win.act.shelf.open {
+        app.win.act.shelf.open = true
+        // How large things are may have changed since it was open.
+        for i in 0..app.win.act.shelf.items.len() { app.win.act.shelf.items[i].sum = .None }
+        let (ids, paths) = app.win.act.shelf.local(false)
+        if !ids.is_empty() { app.win.act.shelf.look(paths, .Learn(ids)) }
+    }
+    app.win.act.shelf.seek = !app.win.act.shelf.items.is_empty()
+    ui.again()
+}
+/// Hides the drawer, and answers whether it was there. The files get the keyboard if it had it.
+pub fn close_shelf(mut ui: strata.ui.Ui, mut app: strata.view.App) -> bool {
+    if !app.win.act.shelf.open { return false }
+    app.win.act.shelf.open = false
+    app.win.act.shelf.seek = false
+    if in_drawer(ui) { strata.view.files.focus(mut ui, app) }
+    ui.again()
+    true
+}
+/// Whether the command to show it closes it: the keyboard is there already, or nothing else is.
+priv fn toggle_closes(ui: strata.ui.Ui, app: strata.view.App) -> bool { app.win.act.shelf.open && (in_drawer(ui) || app.win.act.shelf.items.is_empty()) }
+fn toggle_shelf(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if toggle_closes(ui, app) { let _ = close_shelf(mut ui, mut app) } else { open_shelf(mut ui, mut app) }
+}
+
+/// What the keys after the one for the shelf do, in the 10xer mode: the name of a command each, and
+/// what it says.
+pub fn shelf_steps(ui: strata.ui.Ui, app: strata.view.App) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("shelf.add", "Add to shelf")]
+    if !app.win.act.shelf.items.is_empty() {
+        for s in [("shelf.copy_here", "Copy shelf here"), ("shelf.move_here", "Move shelf here"), ("shelf.copy_to", "Copy shelf to…"), ("shelf.move_to", "Move shelf to…"), ("shelf.empty", "Empty the shelf")] { out.push((s.0.clone(), s.1.clone())) }
+    }
+    out.push(("shelf.enter", if toggle_closes(ui, app) { "Close the shelf" } else { "Show the shelf" }))
+    out
+}
+
+priv fn say(mut app: strata.view.App, move text: str) { if app.saved.now.tenxer_mode { strata.view.find.flash(mut app, text) } }
+
+/// Puts items there and says so where there is a place for that.
+fn add_to_shelf(mut app: strata.view.App, items: [Item]) needs { strata.sys.Sys, std.sys.Threads } {
+    let (added, refused) = shelve(mut app, items)
+    say(mut app, if added > 0 { strata.words.t1("Added to shelf: %{items}", "items", strata.words.count("items", added)) } else if refused > 0 { strata.words.t("Items in Trash can’t go on the shelf") } else { strata.words.t("Already on the shelf") })
+}
+
+/// The shelf's commands. False when it is none or can't be done now.
+fn run_shelf(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
+    let empty = app.win.act.shelf.items.is_empty()
+    match c {
+        .AddToShelf => {
+            let .Some(s) = scene_commanded(app) else { return false }
+            if s.items.is_empty() { return false }
+            if !s.away { add_to_shelf(mut app, s.items) }
+        },
+        .ShelfAdd => {
+            let s = scene_commanded(app)
+            match s {
+                .Some(s) => if s.items.is_empty() { say(mut app, strata.words.t("Nothing to add")) } else if !s.away { add_to_shelf(mut app, s.items) },
+                .None => say(mut app, strata.words.t("Nothing to add")),
+            }
+        },
+        .ShelfCopyHere | .ShelfMoveHere => {
+            if empty { say(mut app, strata.words.t("The shelf is empty")) } else if !put_shelf_here(mut app, c == .ShelfMoveHere) { say(mut app, strata.words.t("The shelf can’t be copied or moved here")) }
+        },
+        .ShelfEmpty => {
+            let keyed = in_drawer(ui)
+            let _ = app.win.act.shelf.empty()
+            say(mut app, strata.words.t(if empty { "The shelf is empty" } else { "Shelf emptied" }))
+            if keyed && !empty { keep_keys(mut ui, mut app) }
+        },
+        .ShelfCopyTo | .ShelfMoveTo => strata.view.find.prompt_shelf(mut ui, mut app, c == .ShelfMoveTo),
+        .ShelfEnter | .OpenShelf => toggle_shelf(mut ui, mut app),
+        _ => return false,
+    }
+    ui.again()
+    true
+}
+
+/// Rows have gone: the keyboard stays in the drawer.
+priv fn keep_keys(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    if app.win.act.shelf.items.is_empty() { ui.focus(drawer_id().with("close"), true) } else { app.win.act.shelf.seek = true }
+    ui.again()
+}
+
+/// Cuts the drawer off the window, if it is open.
+fn show_shelf(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    if !app.win.act.shelf.open { return }
+    let to = paste_place(app)
+    let into: Option<str> = match to { .Some(at) => .Some(compact(at, app.home)), .None => .None }
+    let all = b.cut_right(std.num.min(DRAWER, b.w))
+    let s = std.mem.replace(mut app.win.act.shelf, Shelf {})
+    let what = keys(mut ui, app, mut s)
+    let did = draw(mut ui, app, mut s, all, into)
+    if what is .Nothing { what = did }
+    app.win.act.shelf = move s
+    app.win.act.shelf.held = drops_on(mut ui, mut app, drawer_id().with("drops"), all)
+    match what {
+        .Nothing => {},
+        .Close => { let _ = close_shelf(mut ui, mut app) },
+        .Leave => strata.view.files.focus(mut ui, app),
+        .Empty => { if app.win.act.shelf.empty() { keep_keys(mut ui, mut app) } },
+        .Out => { let ids = app.win.act.shelf.targets(); if app.win.act.shelf.take_out(ids) { keep_keys(mut ui, mut app) } },
+        .Put(moving) => { let _ = put_shelf_here(mut app, moving) },
+        .Reveal(id) => reveal_shelved(mut app, id),
+        .Drag => drag_shelved(mut ui, mut app),
+    }
+    if !(what is .Nothing) { ui.again() }
+}
+
+priv fn reveal_shelved(mut app: strata.view.App, id: u64) {
+    let .Some(i) = app.win.act.shelf.at(id) else { return }
+    let at = app.win.act.shelf.items[i].item.at.clone()
+    let .Some(folder) = at.parent() else { return }
+    let _ = app.win.tabs[app.win.at].b.reveal(folder, [at], app.files.types)
+}
+
+priv fn drag_shelved(mut ui: strata.ui.Ui, mut app: strata.view.App) {
+    let ids = app.win.act.shelf.targets()
+    let items: Vec<strata.fs.Location> = []
+    let folders = true
+    let icon = ""
+    let name = ""
+    for s in app.win.act.shelf.items {
+        if !ids.contains(s.id) { continue }
+        if items.is_empty() { icon = strata.view.files.glyph(s.item.entry, std.bytes.of_str(s.item.name)); name = s.item.name.clone() }
+        folders = folders && s.item.is_folder()
+        items.push(s.item.at.clone())
+    }
+    if !items.is_empty() { strata.view.files.drag_items(mut ui, mut app, items, folders, name, icon) }
+}
+
+/// Whether files are held over an area that puts them on the shelf; when they are let go there, it
+/// does. The files stay where they are, so it is never a move.
+priv fn drops_on(mut ui: strata.ui.Ui, mut app: strata.view.App, id: strata.ui.Id, b: strata.ui.Box) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    if !ui.dragged_over() { return false }
+    let _ = ui.area(id, b, strata.ui.DROPS)
+    if !ui.drop_over(id) || !files_dragged(ui) { return false }
+    if ui.drag_is_own() { if strata.view.files.dragged_items(app) is .Some((items, _, _)) { if !app.win.act.shelf.takes(items.view_of()) { return false } } }
+    ui.accept(strata.ui.file_kinds(), .Copy)
+    let .Some((clip, _)) = ui.dropped(id) else { return true }
+    let .Some((uris, _)) = clip.files() else { return true }
+    let places: Vec<strata.fs.Location> = []
+    for u in uris { places.push(strata.fs.Location.from_text(u)) }
+    shelve_places(mut app, places)
+    ui.again()
+    true
+}
+priv fn files_dragged(ui: strata.ui.Ui) -> bool { ui.dragged_over() && (ui.drag_has(strata.ui.URI_LIST) || ui.drag_has(strata.ui.COPIED_FILES)) }
+
+/// What a key does while the drawer has the keyboard.
+priv fn keys(mut ui: strata.ui.Ui, app: strata.view.App, mut s: Shelf) -> Ask {
+    if s.seek {
+        s.seek = false
+        if !s.items.is_empty() {
+            if s.at(s.cursor) is .None { s.go(0, false) }
+            ui.focus(rows_id(), true)
+            show_row(mut ui, s)
+        }
+    }
+    if !in_drawer(ui) || ui.any_open() || app.win.find.armed is .Some(_) { return .Nothing }
+    let .Some(k) = ui.stroke() else { return .Nothing }
+    let p = app.keys.read(strata.view.pressed(k), false)
+    let tenxer = app.saved.now.tenxer_mode
+    // What goes to the window.
+    if tenxer && p.modifiers() & (strata.desktop.keys.CTRL | strata.desktop.keys.ALT | strata.desktop.keys.SUPER) != 0 && !app.keys.is(p, .PageUp) && !app.keys.is(p, .PageDown) && !app.keys.is(p, .SelectAll) { return .Nothing }
+    if app.keys.is(p, .Escape) {
+        ui.take_key()
+        if s.picked.len() > 1 && s.at(s.cursor) is .Some(i) { s.go(i, false); ui.again(); return .Nothing }
+        return .Close
+    }
+    if app.keys.is(p, .Left) || (tenxer && p.key == strata.ui.BACKSPACE) { ui.take_key(); return .Leave }
+    if (if tenxer { app.keys.is(p, .MoveToTrash) } else { p.key == strata.ui.DELETE && p.modifiers() == 0 }) { ui.take_key(); return .Out }
+    // The next key of a sequence, and Tab, are for the window.
+    if tenxer && app.keys.is(p, .Shelf) || app.keys.is(p, .FocusNext) || app.keys.is(p, .FocusPrevious) { return .Nothing }
+    if ui.focused() == rows_id() && !s.items.is_empty() {
+        let did = row_key(mut ui, app, mut s, p)
+        if did is .Some(a) { ui.take_key(); ui.again(); return a }
+    }
+    // Any other plain key would do something to the files; Space and Enter are the button's.
+    if tenxer && !(ui.focused() != rows_id() && (p.key == ' ' || p.key == strata.ui.RETURN)) { ui.take_key() }
+    .Nothing
+}
+priv fn row_key(mut ui: strata.ui.Ui, app: strata.view.App, mut s: Shelf, p: strata.desktop.keys.Press) -> Option<Ask> {
+    let row = s.at(s.cursor) ?? 0
+    let last = s.items.len() - 1
+    let shift = p.modifiers() & strata.desktop.keys.SHIFT != 0
+    let page = std.num.max((s.shown / (ui.look.control * 2.0)).floor(), 1.0).to_u64()
+    let loose = strata.desktop.keys.Loose { with: strata.desktop.keys.SHIFT }
+    let to: u64 = if app.keys.is(p, .Up, loose.clone()) { row.saturating_sub(1) } else if app.keys.is(p, .Down, loose) { std.num.min(row + 1, last) }
+        else if p.key == strata.ui.HOME { 0 } else if p.key == strata.ui.END { last }
+        else if app.keys.is(p, .PageUp) { row.saturating_sub(page) } else if app.keys.is(p, .PageDown) { std.num.min(row + page, last) }
+        else if app.keys.is(p, .SelectAll) { s.picked = []; for i in s.items { s.picked.push(i.id) }; return .Some(.Nothing) }
+        else if p.key == strata.ui.RETURN { return .Some(.Reveal(s.items[row].id)) }
+        else if p.key == ' ' { s.flip(s.items[row].id); return .Some(.Nothing) }
+        else { return .None }
+    s.go(to, shift)
+    show_row(mut ui, s)
+    .Some(.Nothing)
+}
+priv fn show_row(mut ui: strata.ui.Ui, s: Shelf) { if s.at(s.cursor) is .Some(i) { ui.reveal_row(rows_id(), i, ui.look.control * 2.0) } }
+
+priv fn draw(mut ui: strata.ui.Ui, app: strata.view.App, mut s: Shelf, all: strata.ui.Box, into: Option<str>) -> Ask needs { strata.ui.Kit } {
+    let id = drawer_id()
+    let l = ui.look
+    let out: Ask = .Nothing
+    let b = all
+    let _ = ui.area(id, all)
+    ui.fill(all, l.bg_base)
+    ui.say(id, .Group, strata.words.t("Shelf"), all)
+    ui.fill(b.cut_left(1.0), if s.held { l.border_focus } else { l.border_base })
+
+    let head = b.cut_top(l.bar + 2.0 * l.inset)
+    if in_drawer(ui) {
+        ui.fill(head, l.columns.header_fill)
+        ui.fill(strata.ui.box(head.x, head.y, head.w, l.columns.header_indicator), l.bg_accent)
+    }
+    ui.fill(head.cut_bottom(1.0), l.border_base)
+    head = head.trim(left: l.md, right: l.sm)
+    ui.icon(head.cut_left(l.icon_md, l.sm), "package-plus", l.icon_accent)
+    let c = l.control
+    let empty = s.items.is_empty()
+    if ui.icon_button(id.with("close"), head.cut_right(c, l.sm).center(c, c), "panel-right-close", strata.words.t("Close the shelf"), color: l.icon_accent) { out = .Close }
+    if ui.icon_button(id.with("empty"), head.cut_right(c, l.sm).center(c, c), "circle-x", strata.words.t("Empty the shelf"), enabled: !empty, color: l.icon_accent) { out = .Empty }
+    if ui.icon_button(id.with("out"), head.cut_right(c, l.sm).center(c, c), "minus", strata.words.t("Take off the shelf"), enabled: !s.targets().is_empty(), color: l.icon_accent) { out = .Out }
+    let title = strata.words.t("Shelf")
+    let w = ui.text_width(title, l.ui_medium).ceil()
+    let _ = ui.label(head.cut_left(w, l.sm), title, l.ui_medium.in_color(l.text_base))
+    if !empty {
+        let _ = ui.label(head, strata.words.t2("%{items} · %{size}", "items", strata.words.count("items", s.items.len()), "size", s.weight().text()), l.small.in_color(l.text_muted))
+    }
+
+    // Under the list: where the buttons put the items.
+    let small = small_button(l)
+    let foot = b.cut_bottom(1.0 + 2.0 * l.md + small + (if into is .Some(_) { l.small.line + l.sm } else { 0.0 }))
+    ui.fill(foot.cut_top(1.0), l.border_base)
+    foot = foot.inset(l.md)
+    if into is .Some(folder) { let _ = ui.label(foot.cut_top(l.small.line, l.sm), strata.words.t1("Into %{folder}", "folder", folder), l.small.in_color(l.text_muted), .Start, true) }
+    let half = ((foot.w - l.sm) / 2.0).round()
+    let ready = !empty && into is .Some(_)
+    if ui.button(id.with("copy"), foot.cut_left(half, l.sm), strata.words.t("Copy here"), kind: .Confirm, enabled: ready) { out = .Put(false) }
+    if ui.button(id.with("move"), foot, strata.words.t("Move here"), enabled: ready) { out = .Put(true) }
+
+    if empty {
+        let hint = strata.words.t("Drag files here, or choose Add to shelf from a file or folder’s menu.")
+        let st = l.ui.in_color(l.text_muted)
+        let width = b.w - 2.0 * l.lg
+        let h = ui.paragraph_height(width, hint, st)
+        let size = 2.0 * l.icon_md
+        let y = (b.y + (b.h - size - l.md - h) / 2.0).round()
+        ui.icon(strata.ui.box(b.x, y, b.w, size), "package-plus", l.icon_muted, size)
+        let _ = ui.paragraph(strata.ui.box(b.x + l.lg, y + size + l.md, width, h), hint, st, align: .Center)
+    } else if rows(mut ui, app, mut s, b) is .Some(a) { out = a }
+    if s.held { ui.fill(all, strata.ui.color.fade(l.bg_accent, 0.08)) }
+    out
+}
+/// How high the small buttons are.
+priv fn small_button(l: strata.ui.Look) -> f64 { l.control }
+
+priv fn rows(mut ui: strata.ui.Ui, app: strata.view.App, mut s: Shelf, b: strata.ui.Box) -> Option<Ask> needs { strata.ui.Kit } {
+    let own = rows_id()
+    let l = ui.look
+    let high = l.control * 2.0
+    let out: Option<Ask> = .None
+    s.shown = b.h
+    let v = ui.scroll(own, b, b.w, high * s.items.len().to_f64(), .Listing)
+    let area = own.with("area")
+    let t = ui.area(area, v.box, strata.ui.TRACKS | strata.ui.DRAGS)
+    let focused = ui.focusable(own, false)
+    let (_, y) = v.of(t.x, t.y)
+    let under: Option<u64> = if y >= 0.0 && (y / high).to_u64() < s.items.len() { .Some((y / high).to_u64()) } else { .None }
+    if t.pressed { ui.focus(own); s.pressed = match under { .Some(r) => s.items[r].id, .None => 0 } }
+    if t.dragging && s.at(s.pressed) is .Some(r) {
+        if !s.picked.contains(s.pressed) { s.go(r, false) }
+        s.pressed = 0
+        out = .Some(.Drag)
+    }
+    if t.clicked && under is .Some(r) {
+        if s.items[r].id == s.pressed {
+            if t.count > 1 { out = .Some(.Reveal(s.pressed)) } else if ui.mods() & strata.ui.CTRL != 0 { s.flip(s.pressed) } else { s.go(r, ui.mods() & strata.ui.SHIFT != 0) }
+        }
+    }
+    let first = (v.y / high).to_u64()
+    for r in first..std.num.min(((v.y + b.h) / high).to_u64() + 1, s.items.len()) {
+        let i: view Shelved = s.items[r]
+        let at = v.at(0.0, r.to_f64() * high, b.w, high)
+        let picked = s.picked.contains(i.id)
+        strata.view.files.plain_ground(mut ui, at, picked, focused && ui.ring(own) && s.cursor == i.id, t.hovered && under == .Some(r), focused)
+        let c = at.trim(left: l.md, right: l.md)
+        let bytes = std.bytes.of_str(i.item.name)
+        strata.view.files.entry_icon(mut ui, c.cut_left(l.icon_md, l.md), l.icon_md, strata.view.files.glyph(i.item.entry, bytes), app.saved.now.file_icon_colors == strata.desktop.IconColors.Brand)
+        let detail = i.detail()
+        if !detail.is_empty() { let w = ui.text_width(detail, l.small).ceil(); let _ = ui.label(c.cut_right(w, l.md), detail, l.small.in_color(l.text_muted)) }
+        let text = c.center(c.w, l.ui.line + l.small.line)
+        let _ = ui.label(text.cut_top(l.ui.line), i.item.name, l.ui.in_color(l.text_base), .Start, true)
+        let origin = match i.item.at.parent() { .Some(up) => compact(up, app.home), .None => "" }
+        let _ = ui.label(text, origin, l.small.in_color(l.text_muted), .Start, true)
+        ui.say(own.at(i.id), .Row, i.item.name, at, if picked { strata.ui.SELECTED } else { 0 }, if detail.is_empty() { origin.clone() } else { "$origin, $detail" })
+    }
+    ui.scroll_end(v)
+    ui.say(own, .List, strata.words.t("Shelf items"), b)
+    out
+}
+
+/// The button with the number of items, cut off the right of the bar: while there are any, the drawer
+/// is open, or files are dragged over the window.
+pub fn shelf_pill(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    let total = app.win.act.shelf.items.len()
+    let open = app.win.act.shelf.open
+    if total == 0 && !open && !files_dragged(ui) { return }
+    let l = ui.look
+    let id = drawer_id().with("pill")
+    let h = small_button(l)
+    let st = l.gtk().in_color(l.text_base)
+    let size = l.px(14.0)
+    let w = ui.text_width("$total", st).ceil() + size + 6.0 + 2.0 * l.md
+    let at = b.cut_right(w, l.inset).center(w, h)
+    let t = ui.press(id, at)
+    let held = drops_on(mut ui, mut app, id.with("drops"), at)
+    let (fill, line): (f64, f64) = if open || held { (0.4, 1.0) } else { (0.14, 0.4) }
+    let r = l.round(5.0)
+    ui.c.fill(at, strata.ui.color.fade(l.icon_accent, fill), r)
+    if t.hovered { ui.c.fill(at, l.hover, r) }
+    ui.c.frame(at, strata.ui.color.fade(l.icon_accent, line), r)
+    let c = at.trim(left: l.md)
+    ui.icon(c.cut_left(size, 6.0), "package-plus", l.icon_accent, size)
+    let _ = ui.label(c, "$total", st)
+    ui.focus_ring(id, at, r)
+    let does = strata.words.t(if open { "Close the shelf" } else { "Open the shelf" })
+    ui.tip(id, at, does)
+    ui.say(id, .Button, strata.words.t1("Shelf: %{items}", "items", strata.words.count("items", total)), at, if open { strata.ui.CHECKED } else { 0 }, does)
+    if t.clicked { if open { let _ = close_shelf(mut ui, mut app) } else { open_shelf(mut ui, mut app) } }
+}
