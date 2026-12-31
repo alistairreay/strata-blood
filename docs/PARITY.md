@@ -2,8 +2,7 @@
 
 `[x]` works and is tested · `[~]` works in part · `[ ]` missing · `[>]` left for a later build · `[-]` left out on purpose
 
-The first build is the file manager with previews of images and text. These wait for a later one; what was
-written of them is on the branch named:
+These wait for a later build; what was written of them is on the branch named:
 
 - `[>]` Plugins in Luau, their extras and catalog (`later-plugins`)
 - `[>]` Previews of office documents, sheets, 3D models and routes (`later-documents`)
@@ -178,7 +177,7 @@ Flatpak programs, xdg-desktop-portal 1.19 and newer, a session with systemd.
 - [x] Sound through PulseAudio (PipeWire has it too), else ALSA, else a clock and a note that there is none. Both libraries were tried on x86-64 and with 32-bit ARM's own ones under qemu
 - [~] Decoding on graphics processors (VA-API, Vulkan) in a wider cage of its own, with both settings and the exception for AMD's Polaris. Without one here only the way back was tried: a device that is none, after which ffmpeg decodes on the processor
 - [x] Small pictures of videos (`ffmpegthumbnailer`, else ffmpeg) and the covers of sounds in the lists
-- [~] On 32-bit ARM, with a Linux kernel in qemu (`tools/test-cage-armv7`): 107 tests of the previews in the whole cage, with a PDF drawn by poppler, a picture read by ImageMagick, and a small video with sound of which all pictures came. Starting ffprobe and ffmpeg took about 3 s each there, once per video and once per jump. Never tried on an iPad
+- [~] On 32-bit ARM, with a Linux kernel in qemu (`tools/test-cage-armv7`): 108 tests of the previews with the program of the package in the whole cage, with a PDF drawn by poppler, a picture read by ImageMagick, and a small video with sound of which all pictures came. Starting ffprobe and ffmpeg took about 3 s each there, once per video and once per jump. Never tried on an iPad
 - [>] Pictures of cameras in RAW
 - [x] PDF: all pages one below the other, the bar with the page's number, going to a page, zoom with the keys, Ctrl and the wheel, two fingers and a double tap (sharp after a moment, the old picture until then), selecting over pages, copying, searching the whole document with counts and marks. Drawn by poppler-glib in the helper when it is installed, else the preview names the package. Tried with 500 and 10,000 pages, pictures of 6000 by 6000, locked, cut and lying files, and on 32-bit ARM under qemu (without a window). Compared with the original beside it: scrolling by keys and wheel, zoom, the find bar with its counts, selecting and copying, the page's number, pages of different sizes, files that lost their end, locked, empty and broken ones
 - [~] PDF: a damaged one says that the preview couldn't be completed in other words than the original, and one without a catalog isn't rebuilt. A notch of the wheel zooms by 15 %, as the original's source says; its program does it by 52 %. More than the original: files on servers up to 64 MiB, zoom with two fingers and with plus and minus, selecting past the edge scrolls. As in the original there are no links, no turning and no table of contents
@@ -387,7 +386,7 @@ One window for other programs, "Move to…", "Copy to…", "Extract to folder…
 ## Packages
 
 - [x] Arch Linux: x86-64 and aarch64, each built and tested on a machine of its kind; ARMv7 with NEON, built on x86-64 with the ARMv7 port of Blood. The original has none for ARMv7
-- [~] The program on ARMv7: all tests pass under qemu but those that qemu can't run, and the whole program was used in a window there: columns, icons, copying, renaming, the trash and undo, search, settings. Previews need a sandbox that qemu doesn't have; their tests passed with a real ARM kernel. Nobody has started it on a device
+- [~] The program on ARMv7: all tests pass under qemu but those that qemu can't run, and the whole program was used in a window there: columns, icons, copying, renaming, the trash and undo, search, settings. Previews need a sandbox that qemu doesn't have; their tests passed with a real ARM kernel. 1.5.1 was used on a third iPad and scrolled at 60 pictures a second there; what came after it was not yet
 - [x] The desktop entry, its icon and the notices. The D-Bus service for "show in folder" comes along turned off; the README says how to turn it on
 - [x] The program is one file with its fonts, icons, themes and languages, and links only glibc
 - [x] A checksum for each file of a release

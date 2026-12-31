@@ -13,30 +13,34 @@ servers, the driver for the GPU.
 It reads and writes the same settings, folder views, tabs, pins, themes and
 custom actions as the original, so either can take over from the other.
 
-This first build is the file manager itself, with previews of images and text.
-What it leaves out is [below](#what-is-missing).
+It previews images, text, Markdown, PDF, sound and video, is the file chooser of
+other programs if you like, and has a form for [fingers](#with-fingers), which
+the original doesn't. What it leaves out is [below](#what-is-missing).
 
 ## Compared with the original
 
 |                                     | Original 1.5.1 | This port |
 |-------------------------------------|---------------:|----------:|
-| Program                             |       107.9 MB |    9.4 MB |
-| Start until the window appears      |         136 ms |     25 ms |
-| CPU time for that                   |          80 ms |     20 ms |
-| Memory (PSS), home folder           |          77 MB |     13 MB |
-| Memory (PSS), 100,000 files         |         176 MB |     34 MB |
-| CPU time to open those              |         520 ms |     90 ms |
-| CPU time, 150 rows down             |       2,430 ms |    290 ms |
-| CPU time, 40 pages down             |       1,190 ms |    180 ms |
-| CPU time, 3 s of scrolling          |       2,320 ms |    220 ms |
+| Program                             |       107.9 MB |   10.1 MB |
+| Start until the window appears      |         156 ms |     26 ms |
+| CPU time for that                   |         100 ms |     30 ms |
+| Memory (PSS), home folder           |          79 MB |     16 MB |
+| Memory (PSS), 100,000 files         |         179 MB |     36 MB |
+| CPU time to open those              |         580 ms |    110 ms |
+| CPU time, 150 rows down             |       2,950 ms |    400 ms |
+| CPU time, 40 pages down             |       1,510 ms |    210 ms |
+| CPU time, 3 s of scrolling          |       2,790 ms |    300 ms |
 | CPU when left open for 6 s          |        0-10 ms |         0 |
+| CPU while a 720p video plays        |  185 % of a core |    35 % |
+| Memory (PSS) while it plays         |         193 MB |    124 MB |
 
 Both ran in turn on the same x86-64 virtual machine under Sway without a screen,
-five times each with nothing else going on; these are the medians. There was no
+five times each (the video three times) with nothing else going on; these are the
+medians. ffmpeg, which decodes the video in both, is counted with it. There was no
 GPU: the original drew with Mesa's software renderer, the port with its own. On
 a machine with a GPU the original spends less CPU on drawing; that was not
 measured, and neither was what either takes of a GPU. `tools/compare` repeats
-all of this. The original also does more: see below.
+all of this but the video. The original also does more: see below.
 
 ## Install
 
@@ -61,8 +65,10 @@ the place of the packages `strata`, `strata-bin` and `strata-rc-bin`: pacman
 asks before it removes one of those. Your settings stay. To remove it again,
 `sudo pacman -R strata-blood`.
 
-Phones, network shares and drives need `gvfs` and `udisks2`, as with the
-original; pacman lists what else is optional.
+Some things use other programs and libraries when they are there: phones,
+network shares and drives `gvfs` and `udisks2`, sound and video `ffmpeg` and
+`libpulse`, PDF `poppler-glib`. Without them the preview says what to install;
+pacman lists all of them as optional.
 
 ### As your file manager
 
@@ -113,13 +119,23 @@ The package for ARMv7 is built on an x86-64 machine, with the
 
 `pkgbuild/armv7` lists what that needs. It leaves
 `dist/strata-blood-armv7h.pkg.tar.zst`. The program is built for speed and for
-the Cortex-A9 with NEON, which makes it larger: 15 MB. It was tested and used
-under emulation; nobody has run it on a device yet.
+the Cortex-A9 with NEON, which makes it larger: 17 MB. Version 1.5.1 scrolls at
+60 pictures a second on a third iPad; what came after it was only tried under
+emulation so far.
 
 Previews and small pictures of files are made in a sandbox, on every
 architecture: that needs a kernel with user namespaces, seccomp and Landlock
 (`CONFIG_SECURITY_LANDLOCK`, Linux 6.2). Without them the preview says so, and
 everything else works.
+
+## With fingers
+
+Rows, buttons and text get larger, a long press opens a menu or picks a file up,
+"Select" puts ticks on rows and a bar with what to do with them at the bottom,
+and in narrow windows the sidebar is a drawer and the preview a sheet. That comes
+and goes by itself, with a touch or a click of the mouse, or stays as Settings >
+Appearance says. With a mouse nothing looks different. [docs/TOUCH.md](docs/TOUCH.md)
+says how it is meant.
 
 ## Drawing
 
@@ -146,7 +162,8 @@ what each cost, and what drew them.
 Left for a later build:
 
 - plugins in Luau
-- previews of office documents, sheets, 3D models and camera RAW
+- previews of office documents, sheets, 3D models, routes and camera RAW
+- formulas and diagrams in Markdown, which are shown as they are written
 - installing new versions from within the program, which only tells of them
 
 [docs/PARITY.md](docs/PARITY.md) goes through everything the original does, and
@@ -172,7 +189,10 @@ system doesn't let them run: overlay file systems and small disks need root.
 
     tools/test-as-user src/ops     # as an ordinary user, when you are root
     tools/test-armv7 src/ops       # for ARMv7, under qemu
+    tools/test-cage-armv7          # previews in their sandbox, with a Linux of its own for ARMv7
     tools/pair SCRIPT              # the same steps here and in the original, pictures side by side
+    tools/fingers SCRIPT           # used with fingers, on a made-up tablet
+    tools/portal SCRIPT            # other programs ask it for files, through xdg-desktop-portal
     tools/monkey out/strata 1 120  # random keys and clicks in a cage
     tools/compare out/strata       # what it costs
 

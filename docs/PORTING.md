@@ -11,7 +11,7 @@ a fraction of that here.
 
 ## Scope
 
-The first build (1.5.1) is the whole file manager, with previews of images, text and archives. The second adds:
+The first release (1.5.1) is the whole file manager, with previews of images, text and archives. The second (1.6.0) adds:
 
 - previews of Markdown and HTML as pages, of PDF, and of sound and video with a player
 - the file chooser for other programs (XDG portal), which also asks for folders within the program ("Move to…", "Browse")
