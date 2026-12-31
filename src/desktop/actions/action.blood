@@ -1,0 +1,332 @@
+/// Actions that the user adds to the menus: a script, or a program with arguments, and for which
+/// files it is. Each has a folder in `~/.config/strata/actions` with an `action.toml` that the
+/// original reads and writes the same; docs/custom-actions.md there says what is in it.
+namespace strata.desktop.actions
+
+@derive(Copy, Eq) pub enum Runtime { Python, Bash, Command }
+/// The folder a script starts in: the one the files are in, the home folder, or its own.
+@derive(Copy, Eq) pub enum Start { Parent, Home, Action }
+/// When the list of jobs opens by itself.
+@derive(Copy, Eq) pub enum Panel { Always, OnError, Never }
+@derive(Copy, Eq) pub enum Kind { File, Folder }
+
+/// An action as it is written down.
+@derive(Eq)
+pub struct Definition {
+    /// The name of its folder.
+    pub id: str,
+    pub name: str,
+    pub description: Option<str> = .None,
+    pub icon: Option<str> = .None,
+    pub enabled: bool = true,
+    /// In the menu itself, or in the submenu `submenu`.
+    pub top: bool = false,
+    pub submenu: Option<str> = .None,
+    /// What it is for. An empty list is for everything.
+    pub kinds: Vec<Kind> = [],
+    pub extensions: Vec<str> = [],
+    pub mime_types: Vec<str> = [],
+    pub min_items: u64 = 1,
+    pub max_items: Option<u64> = .None,
+    pub runtime: Runtime = .Python,
+    /// The script beside `action.toml`.
+    pub entrypoint: Option<str> = .None,
+    /// For `.Command`: a program and its arguments, of which `{path}`, `{paths}` and `{parent}` stand for files.
+    pub program: Option<str> = .None,
+    pub args: Vec<str> = [],
+    /// Runs once for each file, not once for all.
+    pub per_item: bool = false,
+    /// Doesn't go on with the next file after one that failed.
+    pub stop: bool = false,
+    pub panel: Panel = .Always,
+    pub start: Start = .Parent,
+    /// Asks before it runs.
+    pub confirm: bool = false,
+}
+
+const MAX_ID: u64 = 64
+const MAX_NAME: u64 = 64
+const MAX_DESCRIPTION: u64 = 240
+const MAX_LIST: u64 = 64
+const MAX_ARGS: u64 = 32
+const MAX_ARG: u64 = 512
+const MAX_ITEMS: u64 = 10_000
+
+pub fn Runtime.label(r: Runtime) -> str needs { strata.sys.Sys } { match r { .Python => "Python", .Bash => "Bash", .Command => strata.words.t("Command") } }
+/// What runs a script that doesn't say what runs it.
+pub fn Runtime.interpreter(r: Runtime) -> str { match r { .Python => "python3", .Bash => "bash", .Command => "" } }
+/// What a new script is called.
+pub fn Runtime.script(r: Runtime) -> str { match r { .Python => "main.py", .Bash => "run.sh", .Command => "" } }
+
+const RUNTIMES: [(str, Runtime); 3] = [("python", .Python), ("bash", .Bash), ("command", .Command)]
+const STARTS: [(str, Start); 3] = [("parent", .Parent), ("home", .Home), ("action", .Action)]
+const PANELS: [(str, Panel); 3] = [("always", .Always), ("on-error", .OnError), ("never", .Never)]
+const KINDS: [(str, Kind); 2] = [("file", .File), ("folder", .Folder)]
+const TOPS: [(str, bool); 2] = [("submenu", false), ("top", true)]
+const MODES: [(str, bool); 2] = [("whole-selection", false), ("per-item", true)]
+const STOPS: [(str, bool); 2] = [("continue", false), ("stop", true)]
+
+fn wrong(why: str) -> strata.desktop.Refused { strata.desktop.Refused { why: why.clone() } }
+/// What the TOML library of the original says; it is never translated.
+priv fn not_toml(what: str) -> strata.desktop.Refused needs { strata.sys.Sys } { wrong(strata.words.t1("The action file is not valid TOML: %{error}", "error", what)) }
+
+priv fn shape(v: strata.desktop.toml.Value) -> str {
+    match v {
+        .Str(s) => "string \"$s\"", .Int(n) => "integer `$n`", .Float(s) => "floating point `$s`", .Bool(b) => if b { "boolean `true`" } else { "boolean `false`" },
+        .Date(_) => "map", .List(_) => "sequence", .Table(_) => "map",
+    }
+}
+priv fn mismatch(v: strata.desktop.toml.Value, want: str) -> strata.desktop.Refused needs { strata.sys.Sys } { not_toml("invalid type: ${shape(v)}, expected $want") }
+priv fn only(t: strata.desktop.toml.Table, keys: [str]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    for k in t.keys {
+        if keys.any(|x| x == k) { continue }
+        let list: Vec<str> = []
+        for x in keys { list.push("`$x`") }
+        fail not_toml("unknown field `$k`, expected one of ${std.text.join(list, ", ")}")
+    }
+}
+priv fn text_in(t: strata.desktop.toml.Table, key: str) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let v = t.get(key) ?? return .None
+    .Some(v.as_str() ?? fail mismatch(v, "a string"))
+}
+priv fn flag_in(t: strata.desktop.toml.Table, key: str, usual: bool) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let v = t.get(key) ?? return usual
+    t.bool_of(key) ?? fail mismatch(v, "a boolean")
+}
+priv fn number_in(t: strata.desktop.toml.Table, key: str, kind: str) -> Option<u64> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let v = t.get(key) ?? return .None
+    let n = v.as_int() ?? fail mismatch(v, kind)
+    if n < 0 { fail not_toml("invalid value: integer `$n`, expected $kind") }
+    .Some(n.to_u64())
+}
+priv fn texts_in(t: strata.desktop.toml.Table, key: str) -> Vec<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let v = t.get(key) ?? return []
+    if v is .List(l) {
+        for x in l { if !(x is .Str(_)) { fail mismatch(x, "a string") } }
+        return v.as_strs() ?? []
+    }
+    fail mismatch(v, "a sequence")
+}
+priv fn choose<T: std.Copy>(word: str, all: [(str, T)]) -> T needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    for x in all { if x.0 == word { return x.1 } }
+    let list: Vec<str> = []
+    for x in all { list.push("`${x.0}`") }
+    fail not_toml(if list.len() == 2 { "unknown variant `$word`, expected ${list[0]} or ${list[1]}" } else { "unknown variant `$word`, expected one of ${std.text.join(list, ", ")}" })
+}
+priv fn choice<T: std.Copy>(t: strata.desktop.toml.Table, key: str, all: [(str, T)]) -> T needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let word = text_in(t, key)? ?? return all[0].1
+    choose(word, all)?
+}
+priv fn named<T: std.Copy + std.Eq>(v: T, all: [(str, T)]) -> str {
+    for x in all { if x.1 == v { return x.0.clone() } }
+    ""
+}
+priv fn table_in(t: strata.desktop.toml.Table, key: str) -> strata.desktop.toml.Table needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let v = t.get(key) ?? fail not_toml("missing field `$key`")
+    t.table_of(key) ?? fail mismatch(v, "a table")
+}
+
+/// Reads an `action.toml`. Why it can't be used is for the user.
+pub fn Definition.parse(source: str) -> Definition needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let t = strata.desktop.toml.parse(source) catch { strata.desktop.toml.Malformed { what, .. } => fail not_toml(what) }
+    only(t, ["schema_version", "id", "name", "description", "icon", "enabled", "menu", "submenu", "when", "run"])?
+    let schema = number_in(t, "schema_version", "u32")? ?? fail not_toml("missing field `schema_version`")
+    let when = table_in(t, "when")?
+    let run = table_in(t, "run")?
+    only(when, ["kinds", "extensions", "mime_types", "min_items", "max_items"])?
+    only(run, ["runtime", "entrypoint", "program", "args", "mode", "on_error", "jobs_panel", "working_directory", "confirm"])?
+    let kinds: Vec<Kind> = []
+    for k in texts_in(when, "kinds")? { kinds.push(choose(k, KINDS)?) }
+    let d = Definition {
+        id: text_in(t, "id")? ?? fail not_toml("missing field `id`"),
+        name: text_in(t, "name")? ?? fail not_toml("missing field `name`"),
+        description: text_in(t, "description")?,
+        icon: text_in(t, "icon")?,
+        enabled: flag_in(t, "enabled", true)?,
+        top: choice(t, "menu", TOPS)?,
+        submenu: text_in(t, "submenu")?,
+        kinds,
+        extensions: texts_in(when, "extensions")?,
+        mime_types: texts_in(when, "mime_types")?,
+        min_items: number_in(when, "min_items", "usize")? ?? 1,
+        max_items: number_in(when, "max_items", "usize")?,
+        runtime: if run.has("runtime") { choice(run, "runtime", RUNTIMES)? } else { fail not_toml("missing field `runtime`") },
+        entrypoint: text_in(run, "entrypoint")?,
+        program: text_in(run, "program")?,
+        args: texts_in(run, "args")?,
+        per_item: choice(run, "mode", MODES)?,
+        stop: choice(run, "on_error", STOPS)?,
+        panel: choice(run, "jobs_panel", PANELS)?,
+        start: choice(run, "working_directory", STARTS)?,
+        confirm: flag_in(run, "confirm", false)?,
+    }
+    if schema != 1 { fail wrong(strata.words.t2("This action uses schema version %{found}, but this Strata build supports %{supported}", "found", "$schema", "supported", "1")) }
+    d.check()?
+    d
+}
+
+/// The `action.toml` of it.
+pub fn Definition.text(d: Definition) -> str {
+    let out = "# See docs/custom-actions.md.\n\nschema_version = 1\n"
+    put(mut out, "id", .Str(d.id.clone()))
+    put(mut out, "name", .Str(d.name.clone()))
+    if d.description is .Some(s) { put(mut out, "description", .Str(s.clone())) }
+    if d.icon is .Some(s) { put(mut out, "icon", .Str(s.clone())) }
+    put(mut out, "enabled", .Bool(d.enabled))
+    put(mut out, "menu", .Str(named(d.top, TOPS)))
+    if d.submenu is .Some(s) { put(mut out, "submenu", .Str(s.clone())) }
+    out.push("\n[when]\n")
+    let kinds: Vec<str> = []
+    for k in d.kinds { kinds.push(named(k, KINDS)) }
+    put_list(mut out, "kinds", kinds)
+    put_list(mut out, "extensions", d.extensions)
+    put_list(mut out, "mime_types", d.mime_types)
+    put(mut out, "min_items", .Int(d.min_items.to_i64()))
+    if d.max_items is .Some(n) { put(mut out, "max_items", .Int(n.to_i64())) }
+    out.push("\n[run]\n")
+    put(mut out, "runtime", .Str(named(d.runtime, RUNTIMES)))
+    if d.entrypoint is .Some(s) { put(mut out, "entrypoint", .Str(s.clone())) }
+    if d.program is .Some(s) { put(mut out, "program", .Str(s.clone())) }
+    put_list(mut out, "args", d.args)
+    put(mut out, "mode", .Str(named(d.per_item, MODES)))
+    put(mut out, "on_error", .Str(named(d.stop, STOPS)))
+    if d.panel != Panel.Always { put(mut out, "jobs_panel", .Str(named(d.panel, PANELS))) }
+    put(mut out, "working_directory", .Str(named(d.start, STARTS)))
+    put(mut out, "confirm", .Bool(d.confirm))
+    out
+}
+priv fn put(mut out: str, key: str, move v: strata.desktop.toml.Value) { out.push("$key = ${v.text(true)}\n") }
+priv fn put_list(mut out: str, key: str, l: Vec<str>) {
+    if l.is_empty() { return }
+    let all: Vec<strata.desktop.toml.Value> = []
+    for s in l { all.push(.Str(s.clone())) }
+    put(mut out, key, .List(all))
+}
+
+priv fn length(s: str) -> u64 { let n: u64 = 0; for _ in s.chars() { n += 1 }; n }
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() { let n: u32 = c; if n < 32 || (n >= 127 && n < 160) { return true } }
+    false
+}
+priv fn is_label(s: str, most: u64) -> bool { !s.is_empty() && !s.starts_with(" ") && !s.ends_with(" ") && length(s) <= most && !has_control(s) }
+priv fn is_low(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') }
+
+pub fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > MAX_ID || !is_low(id.byte(0)) { return false }
+    for i in 0..id.len() { let c = id.byte(i); if !is_low(c) && c != '.' && c != '_' && c != '-' { return false } }
+    true
+}
+priv fn is_icon(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    for i in 0..s.len() { if !is_low(s.byte(i)) && s.byte(i) != '-' { return false } }
+    true
+}
+priv fn is_extension(s: str) -> bool {
+    if s.is_empty() || s.starts_with(".") || length(s) > 24 || has_control(s) { return false }
+    for c in s.chars() {
+        let n: u32 = c
+        if n == 47 || n == 92 || n == 42 || n == 32 || n == 0xa0 || n == 0x1680 || (n >= 0x2000 && n <= 0x200a) || n == 0x2028 || n == 0x2029 || n == 0x202f || n == 0x205f || n == 0x3000 { return false }
+    }
+    true
+}
+priv fn is_mime_part(s: str) -> bool {
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '+' && c != '.' && c != '-' && c != '_' { return false } }
+    !s.is_empty()
+}
+priv fn is_mime(s: str) -> bool {
+    if s.len() > 128 { return false }
+    let at = s.find("/") ?? return false
+    let rest = s[at + 1..s.len()]
+    is_mime_part(s[0..at]) && (rest == "*" || is_mime_part(rest))
+}
+fn is_script_name(s: str) -> bool { !s.is_empty() && length(s) <= 128 && s != "." && s != ".." && !s.contains("/") && !s.contains("\0") && !s.starts_with("-") }
+priv fn is_program(s: str) -> bool { !s.is_empty() && length(s) <= 512 && !s.starts_with("-") && !has_control(s) }
+
+/// Whether it can be used and saved.
+pub fn Definition.check(d: Definition) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if !is_id(d.id) { fail wrong(strata.words.t1("The action id “%{id}” must start with a lowercase letter or digit and use only lowercase letters, digits, dots, dashes, or underscores", "id", d.id)) }
+    if !is_label(d.name, MAX_NAME) || !is_label(d.submenu ?? "x", MAX_NAME) { fail wrong(strata.words.t1("Enter a name of 1–%{max} characters without control characters", "max", "$MAX_NAME")) }
+    if !is_label(d.description ?? "x", MAX_DESCRIPTION) { fail wrong(strata.words.t1("Descriptions are limited to %{max} characters", "max", "$MAX_DESCRIPTION")) }
+    if !is_icon(d.icon ?? "x") { fail wrong(strata.words.t("Icons must be a Lucide icon name of lowercase letters, digits, and dashes")) }
+    if d.extensions.len() > MAX_LIST { fail wrong(strata.words.t1("At most %{max} extensions can be listed", "max", "$MAX_LIST")) }
+    if d.mime_types.len() > MAX_LIST { fail wrong(strata.words.t1("At most %{max} content types can be listed", "max", "$MAX_LIST")) }
+    for x in d.extensions { if !is_extension(x) { fail wrong(strata.words.t1("“%{extension}” is not a usable extension: write it without a dot, for example “png”", "extension", x)) } }
+    for x in d.mime_types { if !is_mime(x) { fail wrong(strata.words.t1("“%{mime}” is not a usable content type: write “image/png” or “image/*”", "mime", x)) } }
+    let most = d.max_items ?? MAX_ITEMS
+    if d.min_items < 1 || d.min_items > most || most > MAX_ITEMS { fail wrong(strata.words.t1("Item counts must be at least 1, at most %{max}, and max_items cannot be smaller than min_items", "max", "$MAX_ITEMS")) }
+    if d.runtime == Runtime.Command {
+        if d.entrypoint is .Some(_) { fail wrong(strata.words.t("Command actions must not declare an entrypoint script")) }
+        let program = d.program ?? fail wrong(strata.words.t("A command action needs a program"))
+        if !is_program(program) { fail wrong(strata.words.t1("“%{name}” is not a usable program name: it cannot be empty, start with a dash, or contain a NUL byte", "name", program)) }
+        if d.args.len() > MAX_ARGS { fail wrong(strata.words.t1("Commands accept at most %{max} arguments", "max", "$MAX_ARGS")) }
+        for a in d.args {
+            if length(a) > MAX_ARG { fail wrong(strata.words.t1("Arguments are limited to %{max} characters", "max", "$MAX_ARG")) }
+            if !a.contains("{") && !a.contains("}") { continue }
+            if a == "{path}" && !d.per_item { fail wrong(strata.words.t("{path} is for per-item actions; use {paths} for a whole selection")) }
+            if a == "{paths}" && d.per_item { fail wrong(strata.words.t("{paths} is for whole-selection actions; use {path} for a per-item action")) }
+            if a != "{path}" && a != "{paths}" && a != "{parent}" { fail unusable(a) }
+        }
+    } else {
+        if d.program is .Some(_) { fail wrong(strata.words.t("Python and Bash actions must not declare a program; the interpreter comes from the script")) }
+        if !d.args.is_empty() { fail unusable(d.args[0]) }
+        let script = d.entrypoint ?? fail wrong(strata.words.t("A Python or Bash action needs an entrypoint script"))
+        if !is_script_name(script) { fail wrong(strata.words.t1("“%{name}” must be a plain file name beside action.toml without a path or leading dash", "name", script)) }
+    }
+}
+priv fn unusable(a: str) -> strata.desktop.Refused needs { strata.sys.Sys } {
+    wrong(strata.words.t1("“%{argument}” is not a usable argument. Write literal text, or one of {path}, {paths}, or {parent} on its own", "argument", a))
+}
+
+/// What the first line of a script says runs it, with its arguments; `.None` when it says nothing.
+pub fn Definition.runs_with(d: Definition, script: str) -> Option<(str, Vec<str>)> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if d.runtime == Runtime.Command || !script.starts_with("#!") { return .None }
+    let words = shebang(script)
+    if words.is_empty() { fail wrong(strata.words.t("The script starts with “#!” but does not name a program, so the interpreter is unknown")) }
+    if family(words[0]) != d.runtime { fail wrong(strata.words.t2("The script declares “%{declared}”, which does not match the %{runtime} runtime", "declared", "#!${words[0]}", "runtime", d.runtime.label())) }
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    .Some((words[0].clone(), rest))
+}
+/// The words behind `#!`, without `env` and what is for it; none when no program is named.
+fn shebang(script: str) -> Vec<str> {
+    if !script.starts_with("#!") { return [] }
+    let end = std.num.min(script.find("\n") ?? script.len(), 256)
+    while !script.is_char_boundary(end) { end -= 1 }
+    let out: Vec<str> = []
+    let from: u64 = 2
+    for i in 2..=end {
+        if i < end { let c = script.byte(i); if c != ' ' && c != '\t' && c != '\r' && c != 12 { continue } }
+        if i > from { out.push(script[from..i].clone()) }
+        from = i + 1
+    }
+    if out.is_empty() { return [] }
+    if last_name(out[0]) == "env" {
+        let n: u64 = 1
+        while n < out.len() && (out[n].starts_with("-") || out[n].contains("=")) { n += 1 }
+        let rest: Vec<str> = []
+        for i in n..out.len() { rest.push(out[i].clone()) }
+        out = rest
+    }
+    if out.is_empty() || last_name(out[0]).is_empty() { [] } else { out }
+}
+priv fn last_name(program: str) -> str { let at = program.rfind("/") ?? return program.clone(); program[at + 1..program.len()].clone() }
+/// Whose interpreter a program is; `.Command` for none of them.
+fn family(program: str) -> Runtime {
+    let name = std.text.ascii_lower_str(last_name(program))
+    if name.starts_with("python") { return .Python }
+    let stem = name[0..name.find(".") ?? name.len()]
+    match stem { "sh" | "bash" | "dash" | "zsh" | "ksh" | "mksh" | "ash" | "yash" | "oksh" => .Bash, _ => .Command }
+}
+
+/// An id made of a name.
+pub fn suggest_id(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { return "action" }
+    if out.len() > MAX_ID { out = out[0..MAX_ID].clone() }
+    out
+}

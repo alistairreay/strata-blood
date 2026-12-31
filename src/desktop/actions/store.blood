@@ -1,0 +1,225 @@
+/// The folder with the actions. All of this reads or writes the disk: it is for threads, and what
+/// changes something for one at a time.
+namespace strata.desktop.actions
+
+/// The original's name of the file.
+const MANIFEST: str = "action.toml"
+const MAX_MANIFEST: u64 = 65536
+const MAX_SCRIPT: u64 = 1048576
+
+pub fn actions_folder() -> Vec<u8> needs { strata.sys.Sys } { strata.desktop.join_str(strata.desktop.config_dir(), "actions") }
+
+/// An action to be written. Without a script the one that is there stays.
+@derive(Eq)
+pub struct Draft { pub what: Definition, pub script: Option<str> = .None }
+
+const NO_ENTRY: str = "“%{path}” does not contain an action.toml file"
+
+priv fn failed(code: i32) -> strata.desktop.Refused needs { strata.sys.Sys } { wrong(strata.words.error(code)) }
+priv fn plain_folder(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let k = strata.desktop.kind_at(path)
+    if k < 0 { fail failed(-k) }
+    if k != strata.desktop.IS_FOLDER { fail wrong("“${strata.desktop.shown(path)}” is not a folder") }
+}
+/// The text of a file that is no link. `.None` when there is none.
+priv fn plain_text(folder: [u8], name: str, most: u64) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let path = strata.desktop.join_str(folder, name)
+    let k = strata.desktop.kind_at(path)
+    if k == -strata.sys.ENOENT { return .None }
+    if k < 0 { fail failed(-k) }
+    if k != strata.desktop.IS_FILE { fail wrong(strata.words.t1("“%{name}” must be a regular file, not a link or directory", "name", name)) }
+    if strata.desktop.disk_state(path).size > most { fail too_large(name, most) }
+    strata.desktop.read_text(path)?
+}
+priv fn too_large(name: str, most: u64) -> strata.desktop.Refused { wrong("“$name” is larger than ${most / 1024} KiB") }
+
+/// Reads the action in a folder, whatever that is called.
+priv fn definition_in(folder: [u8]) -> Definition needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    plain_folder(folder)?
+    let text = plain_text(folder, MANIFEST, MAX_MANIFEST)? ?? fail wrong(strata.words.t1(NO_ENTRY, "path", strata.desktop.shown(folder)))
+    Definition.parse(text)?
+}
+priv fn script_in(folder: [u8], d: Definition) -> Option<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if d.runtime == Runtime.Command { return .None }
+    let name = d.entrypoint ?? ""
+    .Some(plain_text(folder, name, MAX_SCRIPT)? ?? fail wrong(strata.words.t1("The script “%{name}” is missing beside action.toml", "name", name)))
+}
+/// The first line of a script, or a little more.
+priv fn first_line(folder: [u8], name: str) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let path = strata.desktop.join_str(folder, name)
+    let k = strata.desktop.kind_at(path)
+    if k == -strata.sys.ENOENT { fail wrong(strata.words.t1("The script “%{name}” is missing beside action.toml", "name", name)) }
+    if k < 0 { fail failed(-k) }
+    if k != strata.desktop.IS_FILE { fail wrong(strata.words.t1("“%{name}” must be a regular file, not a link or directory", "name", name)) }
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, 0)
+    if fd < 0 { fail failed(-fd) }
+    let d: [u8; 1024] = [0; 1024]
+    let n = strata.sys.get(fd, mut d)
+    let _ = strata.sys.Sys.close(fd)
+    if n < 0 { fail failed((-n).to_i32()) }
+    std.text.from_utf8_lossy(d[0..n.to_u64()])
+}
+/// The folder of an action that is there.
+priv fn folder_of(root: [u8], id: str) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if !is_id(id) { fail wrong(strata.words.t1("The action id “%{id}” must start with a lowercase letter or digit and use only lowercase letters, digits, dots, dashes, or underscores", "id", id)) }
+    let folder = strata.desktop.join_str(root, id)
+    let k = strata.desktop.kind_at(folder)
+    if k == -strata.sys.ENOENT { fail wrong(strata.words.t1("The action “%{id}” no longer exists", "id", id)) }
+    if k < 0 { fail failed(-k) }
+    if k != strata.desktop.IS_FOLDER { fail wrong(strata.words.t1("“%{name}” must be a regular file, not a link or directory", "name", id)) }
+    folder
+}
+priv fn own_definition(folder: [u8], id: str) -> Definition needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = definition_in(folder)?
+    if d.id != id { fail wrong(strata.words.t2("The manifest declares id “%{declared}”, but its folder is named “%{directory}”; they must match", "declared", d.id, "directory", id)) }
+    d
+}
+
+/// The file of a program or interpreter: a whole path, or a name that is looked for in `$PATH`.
+pub fn program_file(name: str, path: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if name.contains("/") && !name.starts_with("/") { return .None }
+    strata.sys.launch.find(path, std.bytes.of_str(name))
+}
+
+/// Reads them all. One that is wrong doesn't hide the others.
+pub fn Catalog.load(root: [u8], path: [u8]) -> Catalog needs { strata.sys.Sys } {
+    let out = Catalog {}
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, root, strata.sys.o_directory())
+    if fd < 0 { return out }
+    let names: Vec<str> = []
+    strata.sys.each_name(fd) { n => if n[0] != '.' { names.push(std.text.from_utf8_lossy(n)) } }
+    let _ = strata.sys.Sys.close(fd)
+    names.sort()
+    let known: Vec<(str, Option<Vec<u8>>)> = []
+    for id in names {
+        let folder = strata.desktop.join_str(root, id)
+        if strata.desktop.kind_at(folder) == strata.desktop.IS_FILE { continue }
+        let a = read_action(folder, id) catch { strata.desktop.Refused { why } => { out.broken.push(Broken { folder: id.clone(), why }); continue } }
+        let name = strata.desktop.shown(a.program)
+        let at: u64 = 0
+        while at < known.len() && known[at].0 != name { at += 1 }
+        if at == known.len() { known.push((name.clone(), program_file(name, path))) }
+        if known[at].1 is .Some(p) { a.program = p.clone() } else {
+            a.lacks = if a.what.runtime == Runtime.Command { strata.words.t1("“%{program}” was not found on your PATH", "program", name) }
+                else { strata.words.t1("The interpreter “%{program}” was not found. Install it, or point the action at an interpreter that exists", "program", name) }
+        }
+        out.actions.push(a)
+    }
+    out
+}
+/// One action, with its program as it is written.
+priv fn read_action(folder: [u8], id: str) -> Action needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = own_definition(folder, id)?
+    if d.runtime == Runtime.Command { return Action { folder: folder.to_vec(), program: std.bytes.of_str(d.program ?? ""), what: d } }
+    let (program, args) = d.runs_with(first_line(folder, d.entrypoint ?? "")?)? ?? (d.runtime.interpreter(), [])
+    let before: Vec<Vec<u8>> = []
+    for a in args { before.push(std.bytes.of_str(a)) }
+    before.push(strata.desktop.join_str(folder, d.entrypoint ?? ""))
+    Action { folder: folder.to_vec(), program: std.bytes.of_str(program), before, what: d }
+}
+
+/// What is on the disk now, to be sure that what runs is what was shown.
+pub fn definition(root: [u8], id: str) -> Definition needs { strata.sys.Sys } fails { strata.desktop.Refused } { own_definition(folder_of(root, id)?, id)? }
+/// An action with its script, to be edited or copied.
+pub fn draft(root: [u8], id: str) -> Draft needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let folder = folder_of(root, id)?
+    let d = own_definition(folder, id)?
+    Draft { script: script_in(folder, d)?, what: d }
+}
+/// The action in a folder somewhere else.
+pub fn foreign(folder: [u8]) -> Draft needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = definition_in(folder)?
+    let script = script_in(folder, d)?
+    let _ = d.runs_with(script ?? "")?
+    Draft { what: d, script }
+}
+
+/// Adds an action. `false` when there is one with this id.
+pub fn create(root: [u8], d: Draft) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    d.what.check()?
+    private_folders(root)?
+    let folder = strata.desktop.join_str(root, d.what.id)
+    let error = strata.desktop.new_folder(folder)
+    if error == EEXIST { return false }
+    if error != 0 { fail failed(error) }
+    put_in(folder, d) catch { strata.desktop.Refused { why } => { let _ = strata.desktop.remove_tree(folder); fail wrong(why) } }
+    true
+}
+const EEXIST: i32 = 17
+/// What the user reads when there is one already.
+pub fn taken(id: str) -> str needs { strata.sys.Sys } { strata.words.t1("An action named “%{name}” already exists", "name", id) }
+priv fn private_folders(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if strata.desktop.kind_at(path) == -strata.sys.ENOENT {
+        let above = strata.desktop.parent(path)
+        if above.len() > 1 && strata.desktop.kind_at(above) == -strata.sys.ENOENT { private_folders(above)? }
+        let error = strata.desktop.new_folder(path)
+        if error != 0 && error != EEXIST { fail failed(error) }
+    }
+    plain_folder(path)?
+}
+/// Changes one that is there.
+pub fn write(root: [u8], d: Draft) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    d.what.check()?
+    put_in(folder_of(root, d.what.id)?, d)?
+}
+/// Writes the script first, so that an `action.toml` never names one that isn't there.
+priv fn put_in(folder: [u8], d: Draft) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if d.what.runtime != Runtime.Command {
+        let name = d.what.entrypoint ?? ""
+        if d.script is .Some(s) {
+            if s.len() > MAX_SCRIPT { fail too_large(name, MAX_SCRIPT) }
+            let _ = d.what.runs_with(s)?
+            let _ = strata.desktop.write_file(strata.desktop.join_str(folder, name), std.bytes.of_str(s), .Refuse)?
+        } else {
+            let k = strata.desktop.kind_at(strata.desktop.join_str(folder, name))
+            if k == -strata.sys.ENOENT { fail wrong(strata.words.t1("The script “%{name}” is missing beside action.toml", "name", name)) }
+            if k != strata.desktop.IS_FILE { fail wrong(strata.words.t1("“%{name}” must be a regular file, not a link or directory", "name", name)) }
+        }
+    } else if d.script is .Some(_) { fail wrong(strata.words.t("Command actions must not declare an entrypoint script")) }
+    let _ = strata.desktop.write_file(strata.desktop.join_str(folder, MANIFEST), std.bytes.of_str(d.what.text()), .Refuse)?
+}
+pub fn enable(root: [u8], id: str, on: bool) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = definition(root, id)?
+    d.enabled = on
+    write(root, Draft { what: d })?
+}
+pub fn delete(root: [u8], id: str) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let error = strata.desktop.remove_tree(folder_of(root, id)?)
+    if error != 0 { fail failed(error) }
+}
+
+/// Creates it under the first id that is free; `next` tells the one to try after so many. Answers the id.
+priv fn create_free(root: [u8], move d: Draft, next: (u64) -> str) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let first = d.what.id.clone()
+    for n in 0..1000 {
+        d.what.id = next(n)
+        if d.what.id.len() <= MAX_ID && create(root, d)? { return d.what.id }
+    }
+    fail wrong(strata.words.t1("No free action name is available for “%{id}”", "id", first))
+}
+/// Copies an action under a new name. Answers its id.
+pub fn duplicate(root: [u8], id: str, name: str) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = draft(root, id)?
+    d.what.name = name.clone()
+    create_free(root, d, { n =>
+        let end = if n == 0 { "-copy" } else { "-copy-$n" }
+        "${id[0..std.num.min(id.len(), MAX_ID - end.len())]}$end"
+    })?
+}
+/// Adds what `foreign` read, switched off until the user has looked at it. Answers its id.
+pub fn adopt(root: [u8], move d: Draft) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let id = d.what.id.clone()
+    d.what.enabled = false
+    create_free(root, d, { n => if n == 0 { id.clone() } else { "$id-$n" } })?
+}
+/// Puts an action into a folder of its own in `to`. Answers that folder.
+pub fn export(root: [u8], id: str, to: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let d = draft(root, id)?
+    plain_folder(to)?
+    let folder = strata.desktop.join_str(to, id)
+    let error = strata.desktop.new_folder(folder)
+    if error == EEXIST { fail wrong(taken(id)) }
+    if error != 0 { fail failed(error) }
+    put_in(folder, d)?
+    folder
+}

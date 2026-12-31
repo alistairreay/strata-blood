@@ -1,0 +1,212 @@
+namespace strata.desktop.actions
+
+priv const RESIZE: str = "schema_version = 1\nid = \"resize-images\"\nname = \"Resize images\"\nicon = \"image\"\nmenu = \"submenu\"\n[when]\nkinds = [\"file\"]\nextensions = [\"png\", \"jpg\"]\n[run]\nruntime = \"python\"\nentrypoint = \"main.py\"\nmode = \"per-item\"\non_error = \"continue\"\n"
+priv const MAKE: str = "schema_version = 1\nid = \"build-project\"\nname = \"Build project\"\nmenu = \"top\"\n[when]\nkinds = [\"folder\"]\nmin_items = 1\nmax_items = 1\n[run]\nruntime = \"command\"\nprogram = \"make\"\nargs = [\"-C\", \"{path}\"]\nmode = \"per-item\"\nworking_directory = \"parent\"\nconfirm = true\n"
+priv const SUMS: str = "schema_version = 1\nid = \"checksums\"\nname = \"Generate checksums\"\n[when]\n[run]\nruntime = \"bash\"\nentrypoint = \"run.sh\"\n"
+priv const SH_RUN: str = "runtime = \"bash\"\nentrypoint = \"r.sh\""
+priv const PY: str = "#!/usr/bin/env python3\nprint('hi')\n"
+
+/// Why a manifest isn't accepted, or "".
+priv fn t_why(text: str) -> str needs { strata.sys.Sys } { try { let _ = Definition.parse(text)?; "" } catch { strata.desktop.Refused { why } => why } }
+priv fn t_made(top: str, when: str, run: str) -> str needs { strata.sys.Sys } { t_why("schema_version = 1\n$top\n[when]\n$when\n[run]\n$run\n") }
+priv fn t_run(run: str) -> str needs { strata.sys.Sys } { t_made("id = \"a1\"\nname = \"Action\"", "kinds = [\"file\"]", run) }
+priv fn t_command(rest: str) -> str needs { strata.sys.Sys } { t_run("runtime = \"command\"\nprogram = \"c\"\n$rest") }
+fn t_of(text: str) -> Definition needs { strata.sys.Sys } { try { Definition.parse(text)? } catch { strata.desktop.Refused { why } => { assert why == ""; Definition { id: "", name: "" } } } }
+
+test "manifests are read, checked and written as they were" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let py = t_of(RESIZE)
+        let sh = t_of(SUMS)
+        assert !py.top && py.entrypoint == Option<str>.Some("main.py") && py.per_item && !sh.per_item
+        let text = sh.text()
+        for k in ["extensions", "mime_types", "max_items", "description", "jobs_panel"] { assert !text.contains(k) }
+        for d in [py, t_of(MAKE)] { let s = d.text(); assert s.starts_with("# See docs/custom-actions.md.\n\nschema_version = 1\n") && t_of(s) == d }
+        assert t_of(MAKE).text() == "# See docs/custom-actions.md.\n\nschema_version = 1\nid = \"build-project\"\nname = \"Build project\"\nenabled = true\nmenu = \"top\"\n\n[when]\nkinds = [\"folder\"]\nmin_items = 1\nmax_items = 1\n\n[run]\nruntime = \"command\"\nprogram = \"make\"\nargs = [\n    \"-C\",\n    \"{path}\",\n]\nmode = \"per-item\"\non_error = \"continue\"\nworking_directory = \"parent\"\nconfirm = true\n"
+
+        assert t_why("schema_version = 99\nid = \"a1\"\nname = \"A\"\n[when]\n[run]\n$SH_RUN\n").contains("schema version 99")
+        assert t_why("${SUMS}jobs_panel = \"sometimes\"\n") == "The action file is not valid TOML: unknown variant `sometimes`, expected one of `always`, `on-error`, `never`"
+        assert t_made("id = \"a1\"\nname = \"A\"\nshell = true", "", SH_RUN).contains("unknown field `shell`")
+        assert t_made("id = \"a1\"\nname = \"A\"", "", "$SH_RUN\n[env]\nF = \"1\"").contains("unknown field `env`")
+        assert t_why("schema_version = 1\nid = \"a1\"\nname = \"A\"\n[when]\n") == "The action file is not valid TOML: missing field `run`"
+
+        let long = ""
+        for _ in 0..65 { long.push("a") }
+        for id in ["", "-lead", "Upper", "a/b", "..", long.clone()] { assert t_made("id = \"$id\"\nname = \"A\"", "", SH_RUN).starts_with("The action id “$id” must") }
+        for name in ["", " pad", "a\\nb", long.clone()] {
+            assert t_made("id = \"a1\"\nname = \"$name\"", "", SH_RUN).starts_with("Enter a name of 1–64")
+            assert t_made("id = \"a1\"\nname = \"A\"\nsubmenu = \"$name\"", "", SH_RUN).starts_with("Enter a name of 1–64")
+        }
+        assert t_made("id = \"a1\"\nname = \"A\"\nicon = \"../x\"", "", SH_RUN).starts_with("Icons must")
+        let many = ""
+        for i in 0..=64 { many.push("\"e$i\",") }
+        for x in [("extensions = [\".png\"]", "“.png” is not a usable extension"), ("mime_types = [\"image\"]", "“image” is not a usable content type"), ("min_items = 0", "Item counts"), ("min_items = 3\nmax_items = 2", "Item counts"), ("extensions = [$many]", "At most 64 extensions")] {
+            assert t_made("id = \"a1\"\nname = \"A\"", x.0, SH_RUN).starts_with(x.1)
+        }
+        for e in ["..", "sub/a.py", "/a.py", "-a.py"] { assert t_run("runtime = \"python\"\nentrypoint = \"$e\"").starts_with("“$e” must be a plain file name") }
+        for p in ["", "-rf", "nul\\u0000name"] { assert t_run("runtime = \"command\"\nprogram = \"$p\"").contains("is not a usable program name") }
+        assert t_run("runtime = \"python\"") == "A Python or Bash action needs an entrypoint script"
+        assert t_run("runtime = \"command\"") == "A command action needs a program"
+        assert t_run("runtime = \"python\"\nentrypoint = \"a.py\"\nprogram = \"p\"").starts_with("Python and Bash actions must not declare a program")
+        assert t_run("runtime = \"bash\"\nentrypoint = \"r.sh\"\nargs = [\"-x\"]").starts_with("“-x” is not a usable argument")
+        let args = ""
+        let arg = ""
+        for _ in 0..=32 { args.push("\"x\",") }
+        for _ in 0..=512 { arg.push("x") }
+        for x in [("entrypoint = \"a.py\"", "Command actions must not"), ("args = [\"{path}\"]\nmode = \"whole-selection\"", "{path} is for per-item"), ("args = [\"{paths}\"]\nmode = \"per-item\"", "{paths} is for whole-selection"),
+            ("args = [\"p-{path}\"]\nmode = \"per-item\"", "“p-{path}” is not a usable argument"), ("args = [\"{?}\"]", "“{?}” is not"), ("args = [$args]", "Commands accept at most 32"), ("args = [\"$arg\"]", "Arguments are limited to 512")] {
+            assert t_command(x.0).starts_with(x.1)
+        }
+        assert t_command("args = [\"-f\", \"{parent}\", \"\"]") == ""
+    }
+}
+
+test "what runs a script, and an id for a name" {
+    for x in [("#!/bin/bash\n", ["/bin/bash"].to_vec()), ("#!/usr/bin/env -S bash -e\n", ["bash", "-e"].to_vec()), ("#!/usr/bin/env PYTHONPATH=/tmp python3 -u\n", ["python3", "-u"].to_vec()),
+        ("#!/usr/bin/python3.12 -B\n", ["/usr/bin/python3.12", "-B"].to_vec()), ("#! /bin/sh\r\n", ["/bin/sh"].to_vec()), ("#!/usr/bin/env\n", []), ("#!/\n", []), ("\n#!/bin/bash\n", [])] {
+        assert shebang(x.0) == x.1
+    }
+    provide { std.Unsafe, strata.sys.Sys } {
+        let py = t_of(RESIZE)
+        let sh = t_of(SUMS)
+        assert py.runs_with("#!/usr/bin/env python3\n")? == Option<(str, Vec<str>)>.Some(("python3", []))
+        assert py.runs_with("print(1)\n")? is .None
+        assert (try { let _ = py.runs_with("#!/\n")?; "" } catch { strata.desktop.Refused { why } => why }).starts_with("The script starts with")
+        assert (try { let _ = py.runs_with("#!/bin/bash\n")?; "" } catch { strata.desktop.Refused { why } => why }) == "The script declares “#!/bin/bash”, which does not match the Python runtime"
+        assert sh.runs_with("#!/bin/sh\n")? is .Some(_)
+        assert (try { let _ = sh.runs_with("#!/usr/bin/env python3\n")?; "" } catch { strata.desktop.Refused { why } => why }).ends_with("the Bash runtime")
+        assert t_of(MAKE).runs_with("#!/usr/bin/perl\n")? is .None
+    }
+    for x in [("WebP  (fast)", "webp-fast"), ("///", "action"), ("2x resize", "2x-resize"), ("Größe", "gr-e")] { assert suggest_id(x.0) == x.1 }
+}
+
+priv fn t_file(name: str) -> Input { Input { name: std.bytes.of_str(name) } }
+test "which files an action is for" {
+    let d = Definition { id: "a", name: "a", kinds: [.File], extensions: ["png"], mime_types: ["image/*"], max_items: .Some(2) }
+    assert d.accepts(t_file("Photo.PNG"), { => "image/png" })
+    assert !d.accepts(Input { name: std.bytes.of_str("d.png"), folder: true }, { => "image/png" })
+    assert !d.accepts(t_file("a.png"), { => "application/pdf" }) && !d.accepts(t_file("a.png"), { => "" }) && !d.accepts(t_file("a.jpg"), { => "image/jpeg" })
+    assert !d.accepts(t_file(".png"), { => "image/png" }) && !d.accepts(t_file("png"), { => "image/png" }) && !d.accepts(t_file("a.png."), { => "image/png" })
+    assert d.accepts(Input { name: b"p\xff.png".to_vec() }, { => "image/png" })
+    d.extensions = []
+    d.mime_types = ["inode/directory"]
+    d.kinds = []
+    assert d.accepts(Input { name: std.bytes.of_str("x"), folder: true }, { => "" }) && !d.accepts(t_file("x"), { => "image/png" })
+    let any = Definition { id: "a", name: "a", max_items: .Some(2) }
+    let t = strata.fs.Types.none()
+    assert !any.matches([], t) && any.matches([t_file("a")], t) && any.matches([t_file("a"), t_file("a")], t) && !any.matches([t_file("a"), t_file("a"), t_file("a")], t)
+}
+
+priv fn t_action(id: str, name: str, enabled: bool = true, top: bool = false, lacks: str = "") -> Action {
+    Action { what: Definition { id: id.clone(), name: name.clone(), enabled, top, extensions: ["png"], runtime: .Command, program: .Some("true") }, folder: [], lacks: lacks.clone() }
+}
+priv fn Catalog.t_ids(c: Catalog, l: Vec<u64>) -> str { let out: Vec<str> = []; for i in l { out.push(c.actions[i].what.id.clone()) }; std.text.join(out, " ") }
+test "the menu, the numbers, and places in the list" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let t = strata.fs.Types.none()
+        let png = [t_file("a.png")]
+        let txt = [t_file("a.txt")]
+        let c = Catalog { actions: [t_action("sub", "alpha"), t_action("top-z", "Zebra", true, true), t_action("top-a", "Apple", true, true), t_action("off", "Off", false, true), t_action("broken", "broken", true, true, "missing")] }
+        for i in 0..9 { c.actions.push(t_action("m$i", "M$i")) }
+        c.actions[6].what.submenu = .Some("Media")
+        assert c.t_ids(c.matching(png, t)) == "sub top-a broken m0 m1 m2 m3 m4 m5 m6 m7 m8 top-z"
+        assert c.matching(txt, t).is_empty() && c.matching([], t).is_empty() && c.menu(txt, t).is_empty()
+        assert c.t_ids(c.numbered(png, t)) == "top-a top-z sub m0 m1 m2 m3 m4 m5 m6"
+        let m = c.menu(png, t)
+        assert m.len() == 3 && m[0].label == "" && c.t_ids(m[0].actions) == "top-a broken top-z"
+        assert m[1].label == "Actions" && m[2].label == "Media" && c.t_ids(m[2].actions) == "m1"
+        assert c.listed(3, png, t) is .None && c.listed(4, png, t) is .None && c.listed(0, txt, t) is .None && c.listed(99, png, t) is .None && c.listed(0, png, t) == Option<u64>.Some(0)
+    }
+}
+
+priv fn t_mode(path: str) -> u32 needs { strata.sys.Sys } { strata.desktop.disk_state(std.bytes.of_str(path)).mode & 0o777 }
+test "actions are made, changed, deleted, brought in and given away" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let d = strata.desktop.test_dir("actions")
+        let root = std.bytes.of_str("$d/actions")
+        let path = strata.sys.env_bytes("PATH")
+        assert Catalog.load(root, path) == Catalog {}
+        let first = Draft { what: t_of(RESIZE), script: .Some(PY) }
+        assert create(root, first)?
+        let c = Catalog.load(root, path)
+        assert c.actions.len() == 1 && c.actions[0].lacks == "" && c.actions[0].before == [std.bytes.of_str("$d/actions/resize-images/main.py")]
+        assert strata.desktop.shown(c.actions[0].program).ends_with("/python3")
+        assert t_mode("$d/actions") == 0o700 && t_mode("$d/actions/resize-images") == 0o700 && t_mode("$d/actions/resize-images/action.toml") == 0o600 && t_mode("$d/actions/resize-images/main.py") == 0o600
+
+        // Whatever has the name already stays.
+        let _ = strata.desktop.new_folder(std.bytes.of_str("$d/actions/dir"))
+        strata.desktop.put_text("$d/actions/file", "keep")
+        strata.desktop.link("missing", "$d/actions/link")
+        for id in ["resize-images", "dir", "file", "link"] {
+            let again = first.clone()
+            again.what.id = id.clone()
+            assert !create(root, again)?
+        }
+        // Without a script the one that is there stays, if it is there.
+        let renamed = Draft { what: first.what.clone() }
+        renamed.what.name = "Resized"
+        write(root, renamed)?
+        assert draft(root, "resize-images")? == Draft { what: renamed.what.clone(), script: .Some(PY) }
+        enable(root, "resize-images", false)?
+        assert !definition(root, "resize-images")?.enabled
+        strata.desktop.remove_file(std.bytes.of_str("$d/actions/resize-images/main.py"), .Refuse)?
+        assert (try { write(root, renamed)?; "" } catch { strata.desktop.Refused { why } => why }) == "The script “main.py” is missing beside action.toml"
+        assert (try { delete(root, "../escape")?; "" } catch { strata.desktop.Refused { why } => why }).starts_with("The action id")
+        assert (try { delete(root, "missing")?; "" } catch { strata.desktop.Refused { why } => why }) == "The action “missing” no longer exists"
+        delete(root, "resize-images")?
+        assert (try { write(root, first)?; "" } catch { strata.desktop.Refused { why } => why }).ends_with("no longer exists")
+
+        let _ = strata.desktop.new_folder(std.bytes.of_str("$d/outside"))
+        strata.desktop.put_text("$d/outside/keep.txt", "keep")
+        strata.desktop.link("$d/outside", "$d/actions/linked")
+        assert (try { delete(root, "linked")?; "" } catch { strata.desktop.Refused { why } => why }) != "" && strata.desktop.text_at("$d/outside/keep.txt") == "keep"
+
+        // Those that can't be read are listed with why.
+        let two = std.bytes.of_str("$d/check")
+        for f in ["check", "check/empty", "check/broken", "check/wrong-name", "check/tree", "check/tree/sub"] { let _ = strata.desktop.new_folder(std.bytes.of_str("$d/$f")) }
+        strata.desktop.put_text("$d/check/broken/action.toml", "schema_version = nope\n")
+        strata.desktop.put_text("$d/check/wrong-name/action.toml", RESIZE)
+        strata.desktop.put_text("$d/check/wrong-name/main.py", PY)
+        strata.desktop.put_text("$d/check/notes.txt", "")
+        strata.desktop.link("$d/outside", "$d/check/linked-dir")
+        strata.desktop.link("$d/outside", "$d/check/tree/sub/away")
+        let c = Catalog.load(two, path)
+        let list = ""
+        for b in c.broken { list.push("${b.folder} ") }
+        assert c.actions.is_empty() && list == "broken empty linked-dir tree wrong-name "
+        assert c.broken[1].why.contains("does not contain an action.toml") && c.broken[4].why.starts_with("The manifest declares id “resize-images”")
+        assert strata.desktop.remove_tree(std.bytes.of_str("$d/check/tree")) == 0 && strata.desktop.kind_at(std.bytes.of_str("$d/check/tree")) < 0 && strata.desktop.text_at("$d/outside/keep.txt") == "keep"
+        strata.desktop.remove_file(std.bytes.of_str("$d/check/wrong-name/main.py"), .Refuse)?
+        strata.desktop.put_text("$d/check/wrong-name/action.toml", std.text.replace(RESIZE, "resize-images", "wrong-name"))
+        strata.desktop.link("/bin/echo", "$d/check/wrong-name/main.py")
+        assert Catalog.load(two, path).broken[3].why.contains("must be a regular file")
+
+        // A program that isn't there is no reason to hide the action.
+        let bad = first.clone()
+        bad.script = .Some("#!/bin/bash\n")
+        assert (try { let _ = create(root, bad)?; "" } catch { strata.desktop.Refused { why } => why }).contains("does not match") && strata.desktop.kind_at(std.bytes.of_str("$d/actions/resize-images")) < 0
+        bad.script = .Some("#!/nonexistent/python-really-not-here\n")
+        assert create(root, bad)?
+        let none = Draft { what: t_of(MAKE) }
+        none.what.program = .Some("definitely-not-a-real-program-xyz")
+        assert create(root, none)?
+        let c = Catalog.load(root, path)
+        assert c.actions[0].lacks == "“definitely-not-a-real-program-xyz” was not found on your PATH" && c.actions[1].lacks.starts_with("The interpreter “/nonexistent/python-really-not-here”")
+
+        // What comes from elsewhere is off at first, and gets a name of its own.
+        let three = std.bytes.of_str("$d/three")
+        for f in ["in", "in/extra", "out"] { let _ = strata.desktop.new_folder(std.bytes.of_str("$d/$f")) }
+        strata.desktop.put_text("$d/in/action.toml", RESIZE)
+        strata.desktop.put_text("$d/in/main.py", PY)
+        let from = std.bytes.of_str("$d/in")
+        assert adopt(three, foreign(from)?)? == "resize-images" && adopt(three, foreign(from)?)? == "resize-images-1"
+        assert !definition(three, "resize-images")?.enabled && strata.desktop.names_in("$d/three/resize-images") == ["action.toml", "main.py"]
+        assert duplicate(three, "resize-images", "Again")? == "resize-images-copy" && duplicate(three, "resize-images", "Again")? == "resize-images-copy-1"
+        assert definition(three, "resize-images-copy")?.name == "Again"
+        strata.desktop.link("$d/in", "$d/in-link")
+        assert (try { let _ = foreign(std.bytes.of_str("$d/in-link"))?; "" } catch { strata.desktop.Refused { why } => why }).ends_with("is not a folder")
+        let out = std.bytes.of_str("$d/out")
+        assert export(three, "resize-images", out)? == std.bytes.of_str("$d/out/resize-images") && strata.desktop.text_at("$d/out/resize-images/main.py") == PY
+        assert (try { let _ = export(three, "resize-images", out)?; "" } catch { strata.desktop.Refused { why } => why }) == "An action named “resize-images” already exists"
+        strata.desktop.clear(d)
+    }
+}
