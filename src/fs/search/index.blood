@@ -191,11 +191,22 @@ pub fn Keeper.build(mut k: Keeper, anew: bool) needs { strata.sys.Sys, std.sys.T
 /// Reads folders on servers, and gives up those that don't answer.
 pub fn Keeper.wait_far(k: Keeper, w: Walk) needs { strata.sys.Sys, std.sys.Threads } {
     let all: Vec<Far> = Vec.new_linear()
+    let sent: Vec<Sent> = Vec.new_linear()
     while true {
         let next = std.sync.Shared.with_mutex(k.line.crew, { mut c => std.mem.take(mut c.far) })
-        for d in move next { send_far(k.line, w, d, mut all) }
-        let now = strata.sys.now_ms()
+        for d in move next {
+            if is_address(d.path) { sent.push_linear(k.send(w.twin(), Place { uri: d.path, below: [], root: d.root, depth: 0 })) } else { send_far(k.line, w, d, mut all) }
+        }
         let i: u64 = 0
+        while i < sent.len_linear() {
+            let .Some(back) = sent[i].look(k.line, w.end) else { i += 1; continue }
+            std.sync.Shared.with_mutex(k.line.crew, { mut c => c.cover.add(back.cover) })
+            sent.swap(i, sent.len_linear() - 1)
+            let s = sent.pop_linear() catch { _ => break }
+            s.release()
+        }
+        let now = strata.sys.now_ms()
+        i = 0
         while i < all.len_linear() {
             let count = std.sync.Shared.with(all[i].heard, { h => h.load(.Relaxed) })
             if count != all[i].count { all[i].count = count; all[i].since = now }
@@ -209,11 +220,14 @@ pub fn Keeper.wait_far(k: Keeper, w: Walk) needs { strata.sys.Sys, std.sys.Threa
             if over { thread.join(); continue }
             // If it does answer one day, what it finds is still added.
             std.sync.Shared.with_mutex(k.line.crew, { mut c => if late { c.cover.time = true } else { c.cover.unreadable = true } })
-            std.sync.Shared.with_mutex(k.line.mail, { mut m => m.left.push_linear(move thread) })
+            // Most end at once when they are told to.
+            for _ in 0..40 { if thread.is_finished() { break }; nap(5) }
+            if thread.is_finished() { thread.join() } else { std.sync.Shared.with_mutex(k.line.mail, { mut m => m.left.push_linear(move thread) }) }
         }
-        if all.len_linear() == 0 && std.sync.Shared.with_mutex(k.line.crew, { mut c => c.far.is_empty() }) { break }
+        if all.len_linear() == 0 && sent.len_linear() == 0 && std.sync.Shared.with_mutex(k.line.crew, { mut c => c.far.is_empty() }) { break }
         nap(5)
     }
+    sent.drain_with({ move s => s.release() })
     all.drain_with({ move f => let Far { thread, heard, .. } = move f; std.sync.Shared.release_atomic(move heard); thread.join() })
 }
 
@@ -260,6 +274,8 @@ pub fn Keeper.refresh(mut k: Keeper, folder: Vec<u8>) needs { strata.sys.Sys, st
     if at == std.u64.MAX { blocks.release(); return }
     let root = k.scope.roots[at].len()
     let below = if folder.len() == root { [] } else { folder[root + if root > 1 { 1 } else { 0 }..folder.len()].to_vec() }
+    let server = is_address(folder)
+    if server { below = strata.fs.unescape(below) ?? below }
     if !k.scope.deep && !below.is_empty() { blocks.release(); return }
     // Its items so far, the folders among them, and whether it is searched at all.
     let drop = Drop { runs: [] }
@@ -292,14 +308,26 @@ pub fn Keeper.refresh(mut k: Keeper, folder: Vec<u8>) needs { strata.sys.Sys, st
     for r in k.scope.roots { w.real.push(strata.fs.real_path(r)) }
     w.others = all - items
     let depth: u64 = if below.is_empty() { 0 } else { 1 + std.bytes.count_byte(below, '/') }
-    let d = Dir { rules: if k.scope.deep { rules_above(mut w.rules, folder) } else { 0 }, path: folder.clone(), root: at.to_u16(), depth: std.num.min(depth, 255).to_u8(), work: 0, turn: w.next(), batch: 1 }
     // New rules may count for all that is in it.
-    let anew = k.scope.deep && has_new_rules(folder, k.read_at)
+    let anew = !server && k.scope.deep && has_new_rules(folder, k.read_at)
     if !anew { w.known = folders.clone() }
-    w.plant(d)
-    let nobody: Vec<std.sys.Thread<()>> = Vec.new_linear()
-    let halt = w.run(k.line, mut nobody, 0)
-    nobody.drain_with({ move t => t.join() })
+    let halt: Halt = .Go
+    if server {
+        let sent = k.send(std.mem.replace(mut w, Walk.new(k.scope, k.mounts)), Place { uri: folder.clone(), below: below.clone(), root: at.to_u16(), depth: std.num.min(depth, 255).to_u8() })
+        while true {
+            if sent.look(k.line, std.i64.MAX) is .Some(back) { w = back; break }
+            nap(5)
+        }
+        sent.release()
+        // What can't be read now stays as it is known.
+        if k.line.stopped() || w.cover.remote || w.cover.unreadable { blocks.release(); return }
+    } else {
+        let d = Dir { rules: if k.scope.deep { rules_above(mut w.rules, folder) } else { 0 }, path: folder.clone(), root: at.to_u16(), depth: std.num.min(depth, 255).to_u8(), work: 0, turn: w.next(), batch: 1 }
+        w.plant(d)
+        let nobody: Vec<std.sys.Thread<()>> = Vec.new_linear()
+        halt = w.run(k.line, mut nobody, 0)
+        nobody.drain_with({ move t => t.join() })
+    }
     if halt is .Cancel { blocks.release(); return }
     let still: std.Set<Vec<u8>> = std.Set.new()
     if !anew {

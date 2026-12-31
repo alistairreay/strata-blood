@@ -1,0 +1,189 @@
+/// Searching on servers and devices that have no place in the file system, by way of GIO.
+namespace strata.fs.search
+
+/// A root that is a URI.
+pub fn is_address(root: [u8]) -> bool { !root.is_empty() && root[0] != '/' }
+
+/// A folder there: its URI, and its names below the root as they are, with slashes between.
+pub struct Place { uri: Vec<u8>, below: Vec<u8>, root: u16, depth: u8 }
+
+/// Such a server is given up when it says nothing for so long, in milliseconds.
+priv const PATIENCE: i64 = 30_000
+
+/// How others end what a thread waits for in GIO: the addresses of a GCancellable and of the function for it.
+pub struct Reins { off: bool = false, stop: u64 = 0, pull: u64 = 0 }
+
+/// A folder on a server that is to be read. Only the main loop can start a thread that may use GIO, so it comes
+/// to `Search.take` for one.
+pub linear struct Errand {
+    line: Line, walk: Walk, at: Place, reins: std.sync.Shared<std.sync.Mutex<Reins>>,
+    /// `walk` goes in here when it is done.
+    back: std.sync.Shared<std.sync.Mutex<Vec<Walk>>>,
+    /// For `Mail.over`.
+    id: u64 = 0,
+    ready: i32,
+}
+/// What the keeper has of an errand.
+pub linear struct Sent {
+    reins: std.sync.Shared<std.sync.Mutex<Reins>>, back: std.sync.Shared<std.sync.Mutex<Vec<Walk>>>, heard: std.sync.Shared<std.sync.Atomic<u32>>,
+    count: u32 = 0, since: i64,
+}
+
+pub fn Keeper.send(k: Keeper, move w: Walk, move at: Place) -> Sent needs { strata.sys.Sys } {
+    let line = k.line.share()
+    let heard = line.heard.share()
+    let reins = std.sync.Shared.new_mutex(Reins {})
+    let back: std.sync.Shared<std.sync.Mutex<Vec<Walk>>> = std.sync.Shared.new_mutex([])
+    let e = Errand { line, walk: w, at, reins: reins.share(), back: back.share(), ready: k.ready }
+    std.sync.Shared.with_mutex(k.line.mail, { mut m => m.errands.push_linear(move e) })
+    strata.fs.ring(k.ready)
+    Sent { reins, back, heard, since: strata.sys.now_ms() }
+}
+/// The walk of an errand that is done; `.None` while it goes on. When the server is silent for too long, or `end`
+/// has come, or nobody wants it any more, it is told to stop, and that is what it then comes back with.
+pub fn Sent.look(mut s: Sent, l: Line, end: i64) -> Option<Walk> needs { strata.sys.Sys } {
+    let done = std.sync.Shared.with_mutex(s.back, { mut b => std.mem.take(mut b) })
+    for w in move done { return .Some(w) }
+    let now = strata.sys.now_ms()
+    let count = std.sync.Shared.with(s.heard, { h => h.load(.Relaxed) })
+    if count != s.count { s.count = count; s.since = now }
+    if l.stopped() || now >= end || now - s.since >= PATIENCE {
+        // The thread takes `stop` back under the same lock before it lets go of the object.
+        std.sync.Shared.with_mutex(s.reins, { mut r => if !r.off { r.off = true; if r.stop != 0 { let _ = strata.sys.call(r.pull, r.stop) } } })
+    }
+    .None
+}
+pub fn Sent.release(move s: Sent) {
+    let Sent { reins, back, heard, .. } = move s
+    std.sync.Shared.release_mutex(move reins)
+    std.sync.Shared.release_mutex(move back)
+    std.sync.Shared.release_atomic(move heard)
+}
+
+/// The thread of an errand.
+priv fn run_errand(move e: Errand) needs { strata.sys.Sys, strata.remote.Glib } {
+    let Errand { line, walk, at, reins, back, id, ready } = move e
+    let w = walk
+    let _ = w.read_server(line, at, reins)
+    std.sync.Shared.with_mutex(back, { mut b => b.push(w) })
+    std.sync.Shared.release_mutex(move reins)
+    std.sync.Shared.release_mutex(move back)
+    std.sync.Shared.with_mutex(line.mail, { mut m => m.over.push(id) })
+    strata.fs.ring(ready)
+    line.release()
+}
+/// Nobody goes: the server wasn't read.
+pub fn Errand.give_up(move e: Errand) needs { strata.sys.Sys } {
+    let Errand { line, walk, reins, back, .. } = move e
+    let w = walk
+    w.cover.remote = true
+    std.sync.Shared.with_mutex(back, { mut b => b.push(w) })
+    std.sync.Shared.release_mutex(move reins)
+    std.sync.Shared.release_mutex(move back)
+    line.release()
+}
+/// The search ended before anyone went.
+pub fn Errand.drop(move e: Errand) needs { strata.sys.Sys } {
+    let Errand { line, reins, back, .. } = move e
+    std.sync.Shared.release_mutex(move reins)
+    std.sync.Shared.release_mutex(move back)
+    line.release()
+}
+/// Starts threads for what the keepers want from servers.
+pub fn Search.send_out(mut s: Search) needs { strata.sys.Sys, std.sys.Threads, strata.remote.Glib } {
+    let all = std.sync.Shared.with_mutex(s.mail, { mut m => std.mem.replace(mut m.errands, Vec.new_linear()) })
+    while true {
+        let next = all.pop_linear() catch { _ => break }
+        s.trips += 1
+        next.id = std.u64.MAX - s.trips
+        let index = next.id
+        match std.sys.Thread.spawn(move next, std.sys.Thread.Options { name: .Some("search"), stack_bytes: .Some(262144) }, { move e => run_errand(move e) }) {
+            .Ok(thread) => s.readers.push_linear(Reader { index, thread }),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; arg.give_up() },
+        }
+    }
+    all.drain_with({ move e => e.give_up() })
+}
+
+/// Goes through a folder and those in it, the ones nearest to it first.
+priv fn Walk.read_server(mut w: Walk, l: Line, move at: Place, reins: std.sync.Shared<std.sync.Mutex<Reins>>) -> Halt needs { strata.sys.Sys, strata.remote.Glib } {
+    let .Some(gio) = strata.remote.Gio.open() else { w.cover.remote = true; return .Go }
+    let g = gio
+    let off = std.sync.Shared.with_mutex(reins, { mut r => r.stop = g.stop; r.pull = g.f[strata.remote.STOP]; r.off })
+    let halt = if off { w.server_failed(l, at.depth, reins) } else { Halt.Go }
+    let queue: std.VecDeque<Place> = std.VecDeque.new()
+    queue.push_back(at)
+    while halt is .Go {
+        let .Some(p) = queue.pop_front() else { break }
+        halt = w.read_place(l, g, p, mut queue, reins)
+    }
+    if !(halt is .Cancel) { w.hand_in(l) }
+    std.sync.Shared.with_mutex(reins, { mut r => r.stop = 0 })
+    g.drop(g.stop)
+    g.close()
+    halt
+}
+
+/// How it goes on after GIO failed.
+priv fn Walk.server_failed(mut w: Walk, l: Line, depth: u8, reins: std.sync.Shared<std.sync.Mutex<Reins>>) -> Halt needs { strata.sys.Sys } {
+    if l.stopped() { return .Cancel }
+    if strata.sys.now_ms() >= w.end { w.cover.time = true; return .Limit }
+    if depth == 0 { w.cover.remote = true } else { w.cover.unreadable = true }
+    if std.sync.Shared.with_mutex(reins, { mut r => r.off }) { .Limit } else { .Go }
+}
+
+priv fn Walk.read_place(mut w: Walk, l: Line, g: strata.remote.Gio, at: Place, mut queue: std.VecDeque<Place>, reins: std.sync.Shared<std.sync.Mutex<Reins>>) -> Halt needs { strata.sys.Sys, strata.remote.Glib } {
+    let here = strata.fs.Location.uri(at.uri)
+    let folder = g.file(here)
+    defer g.drop(folder)
+    // A link is listed, but nobody goes in: it may lead back.
+    let list = g.list(folder, strata.remote.FOR_LIST, false) catch { strata.remote.Failure { .. } => return w.server_failed(l, at.depth, reins) }
+    defer g.end(list)
+    let begun = false
+    while true {
+        if l.stopped() { return .Cancel }
+        let now = strata.sys.now_ms()
+        if now >= w.end { w.cover.time = true; return .Limit }
+        if w.block.items() >= BLOCK_ITEMS || now - w.told >= TELL && w.block.items() > 0 { w.hand_in(l); begun = false }
+        let info = g.next(list) catch { strata.remote.Failure { .. } => return w.server_failed(l, at.depth, reins) }
+        std.sync.Shared.with(l.heard, { h => let _ = h.fetch_add(1, .Relaxed) })
+        if info == 0 { return .Go }
+        defer g.drop(info)
+        let name = g.name(info)
+        let .Some(place) = here.child(name) else { continue }
+        if !w.scope.hidden && (name[0] == '.' || (g.flag(info, strata.remote.IS_HIDDEN) ?? false)) { continue }
+        let kind: strata.fs.Kind = match g.number(info, strata.remote.KIND) ?? 0 {
+            strata.remote.IS_FOLDER => .Folder,
+            strata.remote.IS_FILE => .File,
+            strata.remote.IS_SYMLINK => .FileLink,
+            _ => .Other,
+        }
+        let is_dir = kind is .Folder
+        let below = if at.below.is_empty() { name.clone() } else { strata.fs.join_path(at.below, name) }
+        if w.scope.deep && is_dir && is_generated(below, name) { continue }
+        w.path = strata.fs.join_path(at.uri, name)
+        if is_dir && w.scope.exclusions.skips(place.text, name) { continue }
+        if at.depth.to_u64() >= w.scope.limits.depth { w.cover.depth = true; continue }
+        if w.mine + w.others >= w.scope.limits.entries { w.cover.entries = true; return .Limit }
+        w.mine += 1
+        if !begun { w.block.begin(at.root, at.depth, at.below); begun = true }
+        w.block.add(name, kind)
+        if !is_dir || !w.scope.deep || w.known.contains(w.path) { continue }
+        if queue.len() >= w.scope.limits.waiting { w.cover.folders = true; continue }
+        queue.push_back(Place { uri: place.text, below, root: at.root, depth: at.depth + 1 })
+    }
+    .Go
+}
+
+/// Where an item is: `folder` are the names from the root to it.
+pub fn address_of(root: [u8], folder: [u8], name: [u8]) -> strata.fs.Location {
+    if !is_address(root) { return strata.fs.Location.local(strata.fs.join_path(if folder.is_empty() { root.to_vec() } else { strata.fs.join_path(root, folder) }, name)) }
+    let at = strata.fs.Location.uri(root)
+    let from: u64 = 0
+    while from < folder.len() {
+        let to = std.bytes.find_byte(folder, from, folder.len(), '/')
+        at = at.child(folder[from..to]) ?? at
+        from = to + 1
+    }
+    at.child(name) ?? at
+}

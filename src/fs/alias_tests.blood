@@ -1,0 +1,85 @@
+namespace strata.fs
+
+priv fn t_item(mut d: Vec<u8>, kind: u32, what: [u8]) -> u32 {
+    let at = d.len().to_u32()
+    d.push_u32_le(what.len().to_u32())
+    d.push_u32_le(kind)
+    d.push_bytes(what)
+    while d.len() % 4 != 0 { d.push(0) }
+    at
+}
+/// An alias as Finder writes it.
+priv fn t_alias(volume: str, parts: Vec<str>) -> Vec<u8> {
+    let d: Vec<u8> = [0, 0, 0, 0]
+    let v = t_item(mut d, 0x101, std.bytes.of_str(volume))
+    let list: Vec<u8> = []
+    for p in parts { list.push_u32_le(t_item(mut d, 0x101, std.bytes.of_str(p))) }
+    let array = t_item(mut d, 0x601, list)
+    let table = d.len().to_u32()
+    for n in [36u32, 0xffff_fffe, 1, 0, 2, 0x1004, array, 0, 0x2002, v, 0] { d.push_u32_le(n) }
+    t_put(mut d, 0, table)
+    let out: Vec<u8> = BOOKMARK.to_vec()
+    for n in [48u32, 48, d.len().to_u32(), 0, 0, 0, 0, 0] { out.push_u32_le(n) }
+    out.push_bytes(d)
+    out
+}
+priv fn t_put(mut d: Vec<u8>, at: u64, v: u32) { for i in 0..4u64 { d[at + i] = ((v >> (i * 8).to_u32()) & 255).to_u8() } }
+/// Where the number `v` is.
+priv fn t_find(d: Vec<u8>, v: u32) -> u64 {
+    for i in 0..d.len() - 3 { if std.bytes.load_u32_le(d.view_of(), i) == v { return i } }
+    assert false
+    0
+}
+
+test "the bookmark in an alias" {
+    let whole = t_alias("/Volumes/Share", ["real", "dir"])
+    if parse_bookmark(whole) is .Some(b) { assert b.volume == "/Volumes/Share" && b.parts == ["real", "dir"] } else { assert false }
+    for n in 0..whole.len() { assert parse_bookmark(whole[0..n]).is_none() }
+    let table = t_find(whole, 0xffff_fffe)
+    let (list, text) = (t_find(whole, 0x601), t_find(whole, 0x101))
+    // Places beyond the end, sizes that can't be, and a table that is its own next one.
+    for (at, v) in [(0u64, 1u32), (20u64, 52u32), (24u64, 0xffff_ffffu32), (48u64, 0xffff_ffffu32), (table + 20, 0xffff_ffffu32), (table + 32, 0xffff_ffffu32), (list + 4, 0xffff_ffffu32), (text - 4, 0xffff_ffffu32), (list - 4, 0xffff_ffffu32),
+        (table + 12, 0xffff_ffffu32), (table - 4, 0xffff_ffffu32), (table + 8, table.to_u32() - 4 - 48)] {
+        let bad = whole.clone()
+        t_put(mut bad, at, v)
+        assert parse_bookmark(bad).is_none()
+    }
+}
+
+/// Where an alias at `where` leads.
+priv fn t_to(where: str, volume: str, parts: Vec<str>) -> str needs { strata.sys.Sys } {
+    t_write(where, t_alias(volume, parts))
+    match alias_target(std.bytes.of_str(where)) { .None => "none", .Folder(p) => "folder ${std.text.from_utf8_lossy(p)}", .File(p) => "file ${std.text.from_utf8_lossy(p)}", .Broken => "broken" }
+}
+
+test "an alias leads to a place on the share it is on" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let dir = t_dir()
+        let share = "$dir/Share"
+        for p in ["$share/real/dir", "$share/links", "$share/real/Share/links", "$share/Café", "$dir/gvfs/smb-share:server=nas,share=Team%20Films/real/dir"] { strata.sys.make_dirs(p) }
+        t_write("$share/real/notes.txt", "notes")
+        let x = "$share/links/x"
+        assert t_to(x, "/Volumes/Share", ["real", "dir"]) == "folder $share/real/dir"
+        assert t_to(x, "/Volumes/Share", ["Volumes", "Share", "real", "dir"]) == "folder $share/real/dir"
+        assert t_to(x, "/Volumes/Share", ["real", "notes.txt"]) == "file $share/real/notes.txt"
+        assert t_to(x, "/Volumes/Share", ["real", "missing"]) == "broken" && t_to(x, "/Volumes/Share", ["real", "..", "links"]) == "broken"
+        assert t_to(x, "/Volumes/Share", ["Cafe\u{301}"]) == "folder $share/Café"
+        // The outermost folder with the name of the volume.
+        assert t_to("$share/real/Share/links/x", "/Volumes/share", ["real", "dir"]) == "folder $share/real/dir"
+        let far = "$dir/gvfs/smb-share:server=nas,share=Team%20Films"
+        assert t_to("$far/x", "/Volumes/Team Films", ["real", "dir"]) == "folder $far/real/dir"
+        t_write(x, "bookkeeping notes, and more of them than a head")
+        assert alias_target(std.bytes.of_str(x)) is .None
+        let large = t_alias("/Volumes/Share", ["real"])
+        large.push_bytes(Vec.filled(MOST_ALIAS, 0u8))
+        t_write(x, large)
+        assert alias_target(std.bytes.of_str(x)) is .None && alias_target(std.bytes.of_str(share)) is .None
+        t_clean(std.bytes.of_str(dir))
+    }
+}
+
+test "the share in a folder of GVfs" {
+    for (name, share) in [("smb-share:server=nas,share=Projects", "Projects"), ("smb-share:share=Projects,server=nas", "Projects"), ("smb-share:share=Team%20Share,server=nas", "Team Share"), ("smb-share:server=nas,user=me", "-"), ("smb-share:share=", ""), ("afp-volume:server=nas,share=Projects", "-"), ("smb-share", "-"), ("Projects", "-")] {
+        assert (share_name(std.bytes.of_str(name)) ?? "-") == share
+    }
+}

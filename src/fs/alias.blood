@@ -1,0 +1,176 @@
+/// The aliases that Finder makes on a Mac, which are files here, on shares that a Mac uses too. In one
+/// is an Apple bookmark: `book....mark`, where its data starts, and tables of keys and places in it.
+namespace strata.fs
+
+/// They may have a picture in them. What is larger isn't one.
+priv const MOST_ALIAS: u64 = 1048576
+priv const MOST_PARTS: u64 = 256
+priv const BOOKMARK: [u8; 16] = [98, 111, 111, 107, 0, 0, 0, 0, 109, 97, 114, 107, 0, 0, 0, 0]
+priv const TABLE_MARK: u64 = 0xffff_fffe
+priv const PATH_KEY: u64 = 0x1004
+priv const VOLUME_KEY: u64 = 0x2002
+
+priv const REGULAR: u32 = 0o100000
+@inline
+priv fn kind_bits(s: strata.sys.Stat) -> u32 { s.mode.to_u32() & 0o170000 }
+priv fn there(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0
+}
+
+pub enum Alias { None, Folder(Vec<u8>), File(Vec<u8>), Broken }
+
+/// Where an alias leads: under the share that it is on. Reads the disk, so not for the main thread.
+pub fn alias_target(path: [u8]) -> Alias needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    // Opening something else might wait for ever.
+    if strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) != 0 || kind_bits(s) != REGULAR || s.size >= MOST_ALIAS || s.size < 28 { return .None }
+    let d: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !starts_as_bookmark(path) || strata.sys.read_at(strata.sys.AT_FDCWD, path, mut d) != 0 || !std.bytes.starts_with(d.view_of(), BOOKMARK) { return .None }
+    let .Some(b) = parse_bookmark(d.view_of()) else { return .Broken }
+    let .Some(to) = b.here(path) else { return .Broken }
+    if strata.sys.stat(strata.sys.AT_FDCWD, to, 0, mut s) != 0 { return .Broken }
+    match kind_bits(s) { 0o040000 => .Folder(to), REGULAR => .File(to), _ => .Broken }
+}
+/// So that no megabyte is read of every file that is opened.
+priv fn starts_as_bookmark(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, 0)
+    if fd < 0 { return false }
+    let head: [u8; 16] = [0; 16]
+    let n = strata.sys.Sys.read(fd, mut head) catch { std.os.Errno { .. } => 0 }
+    let _ = strata.sys.Sys.close(fd)
+    n == 16 && std.bytes.eq(head, BOOKMARK)
+}
+
+priv struct Bookmark { volume: str, parts: Vec<str> }
+
+/// The number at `at`, or one that is no place in any file.
+priv const NOWHERE: u64 = 0xffff_ffff_ffff
+@inline
+priv fn number_at(d: [u8], at: u64) -> u64 { if at + 4 > d.len() { NOWHERE } else { std.bytes.load_u32_le(d, at).to_u64() } }
+
+priv fn parse_bookmark(all: [u8]) -> Option<Bookmark> {
+    if !std.bytes.starts_with(all, BOOKMARK) { return .None }
+    let start = number_at(all, 16)
+    let len = number_at(all, 24)
+    if start < 28 || number_at(all, 20) != start || start + len > all.len() { return .None }
+    let d = all[start..start + len]
+    let parts: Option<Vec<str>> = .None
+    let volume: Option<str> = .None
+    let table = number_at(d, 0)
+    let seen: u64 = 0
+    while table != 0 {
+        seen += 1
+        if seen > d.len() / 20 + 1 { return .None }
+        let size = number_at(d, table)
+        let mark = number_at(d, table + 4)
+        if mark == NOWHERE { return .None }
+        if mark != TABLE_MARK { break }
+        let next = number_at(d, table + 12)
+        let count = number_at(d, table + 16)
+        if size < 12 || table + 8 + size > d.len() || table + 20 + count * 12 > table + 8 + size { return .None }
+        for i in 0..count {
+            let e = table + 20 + i * 12
+            match number_at(d, e) {
+                PATH_KEY => if parts.is_none() {
+                    let .Some(list) = strings_at(d, number_at(d, e + 4)) else { return .None }
+                    parts = .Some(list)
+                },
+                VOLUME_KEY => if volume.is_none() {
+                    let at = number_at(d, e + 4)
+                    if string_at(d, at) is .Some(s) { volume = .Some(s) } else {
+                        let .Some(list) = strings_at(d, at) else { return .None }
+                        let path = std.text.join(list, "/")
+                        volume = .Some(if path.starts_with("/") { path } else { "/$path" })
+                    }
+                },
+                _ => {},
+            }
+        }
+        table = next
+    }
+    let .Some(v) = volume else { return .None }
+    let .Some(p) = parts else { return .None }
+    .Some(Bookmark { volume: v, parts: p })
+}
+/// Where the content of the item at `at` is, when it is of this kind.
+priv fn item_at(d: [u8], at: u64, kind: u64) -> Option<(u64, u64)> {
+    let len = number_at(d, at)
+    if number_at(d, at + 4) & 0xffff_ff00 != kind || at + 8 + len > d.len() { .None } else { .Some((at + 8, at + 8 + len)) }
+}
+priv fn string_at(d: [u8], at: u64) -> Option<str> {
+    let .Some(p) = item_at(d, at, 0x100) else { return .None }
+    if p.1 - p.0 > 4096 { return .None }
+    .Some(std.text.from_utf8(d[p.0..p.1].to_vec()) catch { std.Malformed { .. } => return .None })
+}
+priv fn strings_at(d: [u8], at: u64) -> Option<Vec<str>> {
+    let .Some(p) = item_at(d, at, 0x600) else { return .None }
+    let n = (p.1 - p.0) / 4
+    if (p.1 - p.0) % 4 != 0 || n > MOST_PARTS { return .None }
+    let out: Vec<str> = []
+    for i in 0..n {
+        let .Some(s) = string_at(d, number_at(d, p.0 + i * 4)) else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+/// The path on this machine of what the bookmark is for.
+priv fn Bookmark.here(b: Bookmark, alias: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let volume: Vec<str> = []
+    for p in std.text.split(b.volume, "/") { if p != "" && p != "." { volume.push(p.clone()) } }
+    if volume.is_empty() { return .None }
+    let .Some(at) = share_root(alias, volume[volume.len() - 1]) else { return .None }
+    let from: u64 = 0
+    if b.parts.len() >= volume.len() {
+        from = volume.len()
+        for i in 0..volume.len() { if b.parts[i] != volume[i] { from = 0 } }
+    }
+    for i in from..b.parts.len() {
+        let name = std.bytes.of_str(b.parts[i])
+        if name.is_empty() || name == b"." || name == b".." || name.contains('/') { return .None }
+        let exact = join_path(at, name)
+        if !there(exact) {
+            // A Mac takes letters and accents apart; the server may have put them together.
+            let one = join_path(at, compose(b.parts[i]))
+            if there(one) { exact = one }
+        }
+        at = exact
+    }
+    .Some(at)
+}
+priv fn compose(name: str) -> Vec<u8> {
+    let chars: Vec<std.text.Char> = []
+    for c in name.chars() { push_decomposed(mut chars, c) }
+    compose_all(mut chars)
+    let out: Vec<u8> = []
+    for c in chars { let _ = out.push_scalar(c) }
+    out
+}
+
+priv fn is_named(path: [u8], name: str) -> bool { std.text.eq_ignore_ascii_case(std.text.from_utf8_lossy(base_name(path)), name) }
+
+/// The folder that is the Mac's volume `name` here.
+priv fn share_root(alias: [u8], name: str) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let mounts = Mounts.read()
+    let point: Option<Vec<u8>> = match mounts.of(alias) { .Some(m) => .Some(m.point.clone()), .None => .None }
+    let far: Option<Vec<u8>> = .None
+    let at = parent_path(alias)
+    while at is .Some(p) {
+        if point is .Some(m) { if !path_within(p, m) { break } }
+        // GVfs has all shares below one mount.
+        if share_name(base_name(p)) is .Some(s) { if std.text.eq_ignore_ascii_case(s, name) { return .Some(p.to_vec()) } }
+        if is_named(p, name) { far = .Some(p.to_vec()) }
+        at = parent_path(p)
+    }
+    if point is .Some(m) { if is_named(m, name) { return point } }
+    if far.is_some() { far } else { point }
+}
+/// The share in a name like `smb-share:server=nas,share=Films`.
+priv fn share_name(name: [u8]) -> Option<str> {
+    if !std.bytes.starts_with(name, "smb-share:") { return .None }
+    for f in std.text.split(std.text.from_utf8_lossy(name[10..name.len()]), ",") {
+        if f.starts_with("share=") { return .Some(std.text.from_utf8_lossy(unescape(f[6..f.len()]) ?? std.bytes.of_str(f[6..f.len()]))) }
+    }
+    .None
+}
