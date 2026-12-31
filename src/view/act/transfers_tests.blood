@@ -1,0 +1,124 @@
+namespace strata.view.act
+
+priv fn place(path: str) -> strata.fs.Location { strata.fs.Location.from_text(path) }
+
+
+test "what is there already stays, and nothing goes into itself" {
+    assert goes_nowhere(place("/a/b"), place("/a/b"), false)
+    assert goes_nowhere(place("/a/b"), place("/a/b/c"), false)
+    assert !goes_nowhere(place("/a/b"), place("/a/bc"), false)
+    // Copying into the same folder is duplicating.
+    assert !goes_nowhere(place("/a/b"), place("/a"), false)
+    assert goes_nowhere(place("/a/b"), place("/a"), true)
+    assert !goes_nowhere(place("/a/b"), place("/"), true)
+    assert goes_nowhere(place("sftp://h/a/b"), place("sftp://h/a"), true)
+}
+
+test "the trash and recent files take nothing" {
+    assert !takes_items(place("trash:///"))
+    assert !takes_items(place("trash:///x"))
+    assert !takes_items(place("recent:///"))
+    assert takes_items(place("/tmp"))
+}
+
+/// Lets a desk work until something is to be told.
+priv fn next(mut d: Desk, mut dock: Dock) -> Option<News> needs { strata.sys.Sys } {
+    let end = strata.sys.now_ms() + 20_000
+    while strata.sys.now_ms() < end {
+        let _ = strata.sys.wait(d.ready, 50, strata.sys.POLLIN)
+        let (news, _) = d.take(mut dock, strata.sys.now_ms())
+        for n in move news { if !(n is .Went(_)) { return .Some(n) } }
+    }
+    .None
+}
+/// The number of the operation that asks next, or 0.
+priv fn asks(mut d: Desk, mut dock: Dock) -> u64 needs { strata.sys.Sys } { if next(mut d, mut dock) is .Some(.Asks(n, _)) { n } else { 0 } }
+priv fn ends(mut d: Desk, mut dock: Dock) -> strata.ops.Report needs { strata.sys.Sys } {
+    if next(mut d, mut dock) is .Some(.Done(_, r)) { r } else { strata.ops.Report { why: "it didn't end" } }
+}
+priv fn order(b: strata.ops.Bench, names: Vec<str>, kind: Kind) -> Order {
+    let items: Vec<strata.fs.Location> = []
+    let paths: Vec<Vec<u8>> = []
+    for n in names { items.push(local(b.at(n))); paths.push(b.at(n)) }
+    Order { tab: 1, kind, items, to: .Some(local(b.at("to"))), work: .Put(strata.ops.Paste { items: paths, to: b.at("to"), how: if kind == .Move { .Move } else { .Copy } }) }
+}
+
+test "operations run beside, ask, and can be called off" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["home", "from", "to"] { b.folder(f) }
+        b.write("from/a", "one"); b.write("from/b", "two"); b.write("to/b", "old")
+        let activity = strata.fs.Activity.new()
+        let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 })
+        let dock = Dock {}
+        assert !desk.is_busy()
+        assert desk.start(order(b, ["from/a"], .Copy), 1, [], activity, 0) == 1
+        assert desk.is_busy() && desk.is_busy(1) && !desk.is_busy(2) && !desk.in_front(1)
+        let r = ends(mut desk, mut dock)
+        assert r.good() && r.done.len() == 1
+        assert b.tree("to") == "a=one b=old"
+        assert !desk.is_busy()
+
+        // Closing the question leaves everything as it was.
+        let _ = desk.start(order(b, ["from/b"], .Move), 2, [], activity, 0)
+        assert desk.in_front(1)
+        assert asks(mut desk, mut dock) == 2
+        desk.answer(2, strata.ops.Answer { what: .Ask })
+        let r2 = ends(mut desk, mut dock)
+        assert r2.cancelled && r2.done.is_empty()
+        assert b.tree("from") == "a=one b=two"
+        assert b.tree("to") == "a=one b=old"
+
+        // The same when it is stopped while it asks.
+        let _ = desk.start(order(b, ["from/b"], .Move), 3, [], activity, 0)
+        assert asks(mut desk, mut dock) == 3
+        assert desk.stop(3)
+        let r3 = ends(mut desk, mut dock)
+        assert r3.cancelled
+        assert b.tree("from") == "a=one b=two"
+        assert !desk.stop(3)
+
+        // And when the program ends.
+        let _ = desk.start(order(b, ["from/b"], .Move), 4, [], activity, 0)
+        assert asks(mut desk, mut dock) == 4
+        desk.close()
+        assert b.tree("from") == "a=one b=two"
+        assert b.tree("to") == "a=one b=old"
+        activity.release()
+    } }
+}
+
+test "what is replaced is in the trash" {
+    provide { std.Unsafe, strata.sys.Sys, strata.ops.Calls, std.sys.Threads.Live } { provide { strata.ops.Files.Live } {
+        let b = strata.ops.Bench.new()
+        defer b.drop()
+        for f in ["home", "from", "to"] { b.folder(f) }
+        b.write("from/b", "two"); b.write("to/b", "old")
+        let activity = strata.fs.Activity.new()
+        let desk = Desk.new(strata.ops.Bins { path: b.at("home/Trash"), home: b.at("home"), uid: 0 })
+        let dock = Dock {}
+        let _ = desk.start(order(b, ["from/b"], .Move), 1, [], activity, 0)
+        assert asks(mut desk, mut dock) == 1
+        desk.answer(1, strata.ops.Answer { what: .Replace })
+        let r = ends(mut desk, mut dock)
+        assert r.good()
+        assert b.tree("from") == ""
+        assert b.tree("to") == "b=two"
+        assert b.tree("home/Trash/files") == "b=old"
+        assert r.undo is .Some(_)
+        desk.close()
+        activity.release()
+    } }
+}
+
+test "the history has 32 steps, and something new ends what could be done again" {
+    let h = History {}
+    let one = strata.ops.Undo { deed: .Copy, made: [b"/a".to_vec()] }
+    h.push(strata.ops.Undo { deed: .Copy }, false)
+    assert h.past.is_empty()
+    h.future.push(Step { undo: one.clone() })
+    for _ in 0..40 { h.push(one.clone(), false) }
+    assert h.past.len() == 32
+    assert h.future.is_empty()
+}

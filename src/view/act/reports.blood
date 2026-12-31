@@ -1,0 +1,141 @@
+/// What an operation reports, in words: names that had to change, items that were left out or left
+/// where they were.
+namespace strata.view.act
+
+/// At most so many lines under a heading.
+priv const LISTED: u64 = 8
+/// A line of at most so many characters may be a note.
+priv const NOTE_LONG: u64 = 120
+
+priv struct Section { head: str, lines: Vec<str>, note: str = "" }
+
+priv fn named_of(path: [u8]) -> str { strata.ops.seen(strata.fs.base_name(path)) }
+priv fn folder_of(path: [u8]) -> str { strata.ops.seen(strata.fs.base_name(strata.ops.split_path(path).0)) }
+
+/// With the folder that has it, when that isn't where the item was.
+priv fn saved_name(saved: [u8], path: [u8]) -> str {
+    if strata.ops.split_path(saved).0.eq(strata.ops.split_path(path).0) { named_of(saved) } else { "${folder_of(saved)}/${named_of(saved)}" }
+}
+
+priv fn renamed_head(c: strata.ops.Cause, one: bool) -> str {
+    match c {
+        .Alias => if one { "The destination can’t tell this name apart from another" } else { "The destination can’t tell these names apart" },
+        .Invalid => if one { "The destination doesn’t allow this name" } else { "The destination doesn’t allow these names" },
+        .TooLong => if one { "This name was too long for the destination" } else { "These names were too long for the destination" },
+        .Taken | .None => if one { "This name was already taken" } else { "These names were already taken" },
+    }
+}
+
+priv fn special(path: [u8], k: strata.ops.Kind) -> str needs { strata.sys.Sys } {
+    strata.words.t1(match k { .Pipe => "“%{name}” (named pipe)", .Socket => "“%{name}” (socket)", .Link => "“%{name}” (symbolic link)", _ => "“%{name}” (device file)" }, "name", named_of(path))
+}
+
+priv fn kept_line(k: strata.ops.Kept, in_trash: bool) -> str needs { strata.sys.Sys } {
+    let (name, folder) = (named_of(k.path), folder_of(k.path))
+    match k.why {
+        .Refused(e) => strata.words.t2("Could not delete “%{name}”: %{error}", "name", name, "error", strata.words.error_detail(e)),
+        .NotCopied(kind) => special(k.path, kind),
+        .Changed => if in_trash { strata.words.t1("“%{name}” changed during the restore and was left in the Trash", "name", name) }
+            else { strata.words.t2("“%{name}” changed during the move and was left in “%{folder}”", "name", name, "folder", folder) },
+        .ReplacementChanged => strata.words.t1("“%{name}” was left in the Trash, as what replaced it may have changed since", "name", name),
+        .CopyGone => strata.words.t2("“%{name}” was left in “%{folder}”, as its copy was no longer where the move put it", "name", name, "folder", folder),
+        .StillOpen => if k.holder == "Strata" { strata.words.t2("“%{name}” was left in “%{folder}”, as a file in it is still in use by Strata", "name", name, "folder", folder) }
+            else if k.holder.is_empty() { strata.words.t2("“%{name}” was left in “%{folder}”, as a file in it is still open in another program", "name", name, "folder", folder) }
+            else { strata.words.t3("“%{name}” was left in “%{folder}”, as a file in it is still open in %{program}", "name", name, "folder", folder, "program", k.holder) },
+        .NameStays(e) => strata.words.t3("“%{new_name}” could not be renamed back to “%{name}”: %{error}", "new_name", saved_name(k.saved_as, k.path), "name", name, "error", strata.words.error_detail(e)),
+        .OriginalStays(e) => strata.words.t3("“%{name}” was replaced, but its original could not be removed from “%{kept}”: %{error}", "name", name, "kept", folder, "error", strata.words.error_detail(e)),
+    }
+}
+
+priv fn Section.text(s: Section) -> str needs { strata.sys.Sys } {
+    let out = ""
+    for i in 0..std.num.min(s.lines.len(), LISTED) { if i > 0 { out.push("\n\n") }; out.push("• "); out.push(s.lines[i]) }
+    if s.lines.len() > LISTED { out.push("\n\n"); out.push(strata.words.count("more_items", s.lines.len() - LISTED)) }
+    if !s.note.is_empty() { out.push("\n\n"); out.push(s.note) }
+    out
+}
+priv fn together(all: Vec<Section>) -> str needs { strata.sys.Sys } {
+    let out = ""
+    for s in all { if !out.is_empty() { out.push("\n\n") }; out.push("${s.head}\n\n${s.text()}") }
+    out
+}
+
+priv fn renamed_sections(r: strata.ops.Report) -> Vec<Section> needs { strata.sys.Sys } {
+    let causes: Vec<strata.ops.Cause> = []
+    for x in r.renamed { if !causes.contains(x.cause) { causes.push(x.cause) } }
+    let out: Vec<Section> = []
+    for c in causes {
+        let lines: Vec<str> = []
+        for x in r.renamed { if x.cause == c { lines.push(strata.words.t2("“%{name}” was saved as “%{new_name}”", "name", named_of(x.wanted), "new_name", named_of(x.saved))) } }
+        out.push(Section { head: strata.words.t(renamed_head(c, lines.len() == 1)), lines })
+    }
+    out
+}
+
+/// What isn't where it should be.
+priv fn left_sections(r: strata.ops.Report) -> Vec<Section> needs { strata.sys.Sys } {
+    let out: Vec<Section> = []
+    for links in [false, true] {
+        let lines: Vec<str> = []
+        for s in r.skipped { if (s.kind == .Link) == links { lines.push(special(s.path, s.kind)) } }
+        if lines.is_empty() { continue }
+        let one = lines.len() == 1
+        out.push(Section { head: strata.words.t(match (links, one) {
+            (false, true) => "This special file can’t be copied and was left out",
+            (false, false) => "These special files can’t be copied and were left out",
+            (true, true) => "This symbolic link can’t be stored at the destination and was left out",
+            (true, false) => "These symbolic links can’t be stored at the destination and were left out",
+        }), lines })
+    }
+    if !r.kept.is_empty() {
+        let s = Section { head: strata.words.count("items_kept", r.kept.len()), lines: [] }
+        for k in r.kept { s.lines.push(kept_line(k, false)) }
+        if !r.beyond_undo.is_empty() {
+            let n = Section { head: strata.words.t(if r.beyond_undo.len() == 1 { "Undo can’t move this item back, as part of it stayed in its original folder." } else { "Undo can’t move these items back, as part of each stayed in its original folder." }), lines: [] }
+            for p in r.beyond_undo { n.lines.push(strata.words.quoted(named_of(p))) }
+            s.note = "${n.head}\n\n${n.text()}"
+        }
+        out.push(s)
+    }
+    if !r.kept_in_trash.is_empty() {
+        let s = Section { head: strata.words.count("items_kept_in_trash", r.kept_in_trash.len()), lines: [] }
+        for k in r.kept_in_trash { s.lines.push(kept_line(k, true)) }
+        out.push(s)
+    }
+    out
+}
+
+/// A sentence about how it ended, and all that there is to say besides.
+fn with_report(how: str, r: strata.ops.Report) -> str needs { strata.sys.Sys } {
+    let all = renamed_sections(r)
+    all.append_move(left_sections(r))
+    if all.is_empty() { how.clone() } else { "$how\n\n${together(all)}" }
+}
+
+fn cancelled_text(done: u64, failed: u64, left: u64) -> str needs { strata.sys.Sys } {
+    let parts: [str; 3] = [strata.words.count("items_completed", done), strata.words.count("items_failed", failed), strata.words.count("items_not_attempted", left)]
+    let w = strata.words.here()
+    w.tf("%{results}.\n\nCompleted changes were not reverted.", [("results", w.capitalized(w.list(parts)))])
+}
+
+/// How a report of something that went well is given.
+enum Saying {
+    Nothing,
+    /// A note in the dock.
+    Note { title: str, text: str },
+    Dialog(strata.view.ask.Trouble),
+}
+fn saying(r: strata.ops.Report) -> Saying needs { strata.sys.Sys } {
+    let renamed = renamed_sections(r)
+    let left = left_sections(r)
+    if !left.is_empty() {
+        renamed.append_move(left)
+        return .Dialog(strata.view.ask.Trouble { title: strata.words.t("Completed with errors"), summary: strata.words.t("Some items could not be processed"), text: together(renamed) })
+    }
+    if renamed.is_empty() { return .Nothing }
+    let title = strata.words.count("items_renamed", r.renamed.len())
+    if renamed.len() > 1 { return .Dialog(strata.view.ask.Trouble { title, tone: .Info, summary: strata.words.t("Names changed for different reasons"), text: together(renamed) }) }
+    let s = renamed[0]
+    if s.lines.len() == 1 && std.text.char_count(s.lines[0]) <= NOTE_LONG { return .Note { title: s.head.clone(), text: s.lines[0].clone() } }
+    .Dialog(strata.view.ask.Trouble { title, tone: .Info, summary: s.head.clone(), text: s.text() })
+}

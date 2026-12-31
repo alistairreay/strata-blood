@@ -4,6 +4,7 @@ namespace strata.view.act
 /// What a dialog that is open is about.
 enum About {
     Run { tab: u64, path: Vec<u8> },
+    Conflict { job: u64 },
 }
 
 /// What becomes of items that are put into a folder.
@@ -21,17 +22,28 @@ pub struct State {
     menu: Option<Opened> = .None,
     /// Dialogs that wait for an answer, by their number.
     asked: Vec<(u64, About)> = [],
+    desk: Desk,
+    dock: Dock = Dock {},
+    history: History = History {},
+    pasting: Option<Pasting> = .None,
+    /// Items that were moved away, until the clipboard is told.
+    gone: Vec<strata.fs.Location> = [],
 }
 
-pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new() } }
+pub fn State.new() -> State needs { strata.sys.Sys } { State { marks: Marks.new(), servers: Servers.new(), crew: Crew.new(), desk: Desk.new(strata.ops.Bins.here()) } }
 pub fn State.close(move s: State) needs { strata.sys.Sys } {
-    let State { servers, crew, .. } = move s
+    let State { servers, crew, desk, .. } = move s
+    desk.close()
     servers.close()
     crew.close()
 }
 
 /// Declares this part. It cuts what it needs off `b`; the files get what is left.
-pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } { show_menu(mut ui, mut app) }
+pub fn show(mut ui: strata.ui.Ui, mut app: strata.view.App, mut b: strata.ui.Box) needs { strata.ui.Kit, std.sys.Threads } {
+    show_menu(mut ui, mut app)
+    hear_paste(mut ui, mut app)
+    if app.act.dock.show(mut ui) is .Some(p) { press_dock(mut app, p) }
+}
 
 /// Does a command if it is one of this part's and can be done now.
 pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.keys.Command) -> bool needs { strata.ui.Kit, std.sys.Threads } {
@@ -41,6 +53,8 @@ pub fn run(mut ui: strata.ui.Ui, mut app: strata.view.App, c: strata.desktop.key
         .Unyank => unyank(mut ui, mut app),
         .CopyPath | .CopyAsPath => copy_text(mut ui, mut app, "copy-path"),
         .CopyAsName => copy_text(mut ui, mut app, "copy-name"),
+        .Paste | .PasteKeepBoth | .PasteReplace => { let .Some(to) = paste_place(app) else { return false }; begin_paste(mut ui, mut app, app.win.tabs[app.win.at].number, to, false, c == .PasteKeepBoth); true },
+        .Duplicate => { let .Some(s) = scene_here(app) else { return false }; if s.away { return false }; duplicate(mut ui, mut app, s) },
         .Terminal => { let .Some(at) = terminal_place(app) else { return false }; open_terminal_at(mut app, app.win.tabs[app.win.at].number, at); true },
         .ActionsTerminal => { let .Some(s) = scene_here(app) else { return false }; open_terminal_at(mut app, s.tab, s.at); true },
         _ => false,
@@ -86,10 +100,11 @@ fn ask_to_run(mut app: strata.view.App, tab: u64, i: Item) needs { strata.sys.Sy
 pub fn fds(app: strata.view.App) -> Vec<i32> {
     let out = app.act.servers.files.fds()
     out.push(app.act.crew.ready)
+    out.push(app.act.desk.ready)
     out
 }
-pub fn due(app: strata.view.App) -> i64 { app.act.servers.files.due() }
-pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, std.sys.Threads } {
+pub fn due(app: strata.view.App) -> i64 { std.num.min(app.act.servers.files.due(), app.act.desk.due()) }
+pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool needs { strata.ui.Kit, strata.remote.Glib, strata.ops.Calls, std.sys.Threads } {
     let changed = hear_servers(mut app, now)
     if app.act.marks.check(ui.clip_own && ui.can_paste([strata.ui.COPIED_FILES.clone()]), ui.now) { app.act.cut_count = 0; changed = true }
     for (_, tab, back) in move app.act.crew.take() {
@@ -108,12 +123,16 @@ pub fn take(mut ui: strata.ui.Ui, mut app: strata.view.App, now: i64) -> bool ne
         changed = true
         answered(mut ui, mut app, one.1, a)
     }
+    if hear_desk(mut app, ui.now) { changed = true }
+    if start_waiting(mut app, ui.now) { changed = true }
+    if !app.act.gone.is_empty() { let gone = std.mem.take(mut app.act.gone); have_moved(mut ui, mut app, gone) }
     changed
 }
 
 priv fn answered(mut ui: strata.ui.Ui, mut app: strata.view.App, move about: About, move a: strata.view.ask.Answer) needs { strata.ui.Kit, std.sys.Threads } {
     match move about {
         .Run { tab, path } => if a is .Button(1, _) { let _ = app.act.crew.send(tab, .Program { path, preferred: preferred_terminal(app.saved.now) }) },
+        .Conflict { job } => answer_conflict(mut app, job, a, ui.now),
     }
 }
 

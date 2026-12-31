@@ -1,0 +1,256 @@
+/// Copying, moving and linking: what is refused, what waits, what is asked, and what is shown when
+/// it is over.
+namespace strata.view.act
+
+fn local(path: [u8]) -> strata.fs.Location { strata.fs.Location.local(path) }
+
+/// Nothing new can be put into the trash or among the recent files.
+fn takes_items(at: strata.fs.Location) -> bool { !at.is_trash() && !at.is_recent() }
+
+/// There is nothing to do: it is there already, or would go into itself.
+fn goes_nowhere(item: strata.fs.Location, to: strata.fs.Location, moving: bool) -> bool {
+    if item == to || to.within(item) { return true }
+    moving && item.parent() is .Some(up) && up == to
+}
+
+/// Where a paste goes: into the one folder that people selected, or the one that is shown.
+fn paste_place(app: strata.view.App) -> Option<strata.fs.Location> {
+    let .Some(s) = scene_here(app) else { return .None }
+    let c = app.win.tabs[app.win.at].b.columns[s.depth]
+    let into = s.items.len() == 1 && s.items[0].is_folder() && !c.sel.automatic
+    let at = if into { s.items[0].at.clone() } else { s.at.clone() }
+    if s.away || !takes_items(at) { .None } else { .Some(at) }
+}
+
+/// The folder a duplicate goes to: the one that all of them are in.
+fn shared_parent(items: [Item]) -> Option<strata.fs.Location> {
+    if items.is_empty() { return .None }
+    let .Some(up) = items[0].at.parent() else { return .None }
+    for i in items { if !(i.at.parent() is .Some(p) && p == up) { return .None } }
+    if up.is_trash() { .None } else { .Some(up) }
+}
+
+fn say_read_only(mut app: strata.view.App, tab: u64, at: strata.fs.Location) needs { strata.sys.Sys } {
+    trouble(mut app, tab, strata.words.t("Unable to complete operation"), strata.words.t1("%{name}: This location is read-only.", "name", at.display_name()))
+}
+/// A folder on a server that is open and known to take no changes.
+fn takes_no_changes(app: strata.view.App, at: strata.fs.Location) -> bool {
+    if !at.remote || at.is_trash() || at.is_recent() { return false }
+    for t in app.win.tabs { if t.b.depth_of(at) is .Some(d) { let c = t.b.columns[d]; if c.state is .Listed { return !c.loaded.can_write } } }
+    false
+}
+
+/// Has an operation begin as soon as it can. Whatever can't be done is said here.
+fn begin_transfer(mut app: strata.view.App, move o: Order, now: i64) needs { strata.sys.Sys } {
+    let .Some(to) = o.to.clone() else { return }
+    let moving = o.kind == .Move
+    if !takes_items(to) || (moving && !o.items.all(|i| can_remove(i))) { return }
+    if takes_no_changes(app, to) { say_read_only(mut app, o.tab, to); return }
+    if moving { for i in o.items { if i.parent() is .Some(up) && takes_no_changes(app, up) { say_read_only(mut app, o.tab, up); return } } }
+    if o.kind != .Link { o.items.retain { i => !goes_nowhere(i, to, moving) } }
+    if o.items.is_empty() { return }
+    if to.remote || o.items.any(|i| i.remote) {
+        // Operations work on paths; those that a server's address stands for aren't known yet.
+        let at = if to.remote { to.clone() } else { o.items[0].clone() }
+        trouble(mut app, o.tab, strata.words.t("Unable to transfer"), strata.words.t2("%{name}: %{error}", "name", at.display_name(), "error", strata.words.error_detail(EOPNOTSUPP)))
+        return
+    }
+    if app.act.desk.is_stopping(o.tab) {
+        trouble(mut app, o.tab, strata.words.t("Transfer cancellation pending"), strata.words.t("The device may still be writing. Wait for the transfer to finish or fail before starting another file operation. Do not unplug until you can safely eject it."))
+        return
+    }
+    if app.act.desk.prepares(o) { return }
+    let paths: Vec<Vec<u8>> = []
+    for i in o.items { paths.push(i.text.clone()) }
+    o.place = "→ ${compact(to, app.home)}"
+    o.work = .Put(strata.ops.Paste { items: paths, to: to.text.clone(), how: match o.kind { .Move => .Move, .Link => .Link, .Copy => .Copy } })
+    let card = app.act.dock.number()
+    app.act.dock.start(card_of(o, card, now))
+    app.act.desk.waiting.push((card, o))
+}
+priv const EOPNOTSUPP: i32 = 95
+
+fn transfer(mut app: strata.view.App, tab: u64, move items: Vec<strata.fs.Location>, to: strata.fs.Location, kind: Kind, reveal: bool, now: i64, go: bool = false, keep_first: bool = false) needs { strata.sys.Sys } {
+    begin_transfer(mut app, Order { tab, kind, work: .Put(strata.ops.Paste { items: [], to: [], how: .Copy }), items, to: .Some(to.clone()), reveal, go, keep_first }, now)
+}
+
+/// Something was dropped on a folder.
+pub fn drop(mut ui: strata.ui.Ui, mut app: strata.view.App, move items: Vec<strata.fs.Location>, to: strata.fs.Location, how: How) needs { strata.sys.Sys } {
+    if app.win.tabs.is_empty() { return }
+    let kind: Kind = match how { .Copy => .Copy, .Move => .Move, .Link => .Link }
+    transfer(mut app, app.win.tabs[app.win.at].number, items, to, kind, app.saved.now.open_folder_after_drop, ui.now)
+}
+
+fn duplicate(mut ui: strata.ui.Ui, mut app: strata.view.App, s: Scene) -> bool needs { strata.sys.Sys } {
+    let .Some(to) = shared_parent(s.items) else { return false }
+    transfer(mut app, s.tab, places_of(s.items), to, .Copy, true, ui.now)
+    true
+}
+
+// ---- pasting
+
+/// The clipboard was asked for its files.
+struct Pasting { tab: u64, to: strata.fs.Location, link: bool, keep_first: bool }
+priv fn paste_id() -> strata.ui.Id { strata.ui.id("act-paste") }
+
+fn begin_paste(mut ui: strata.ui.Ui, mut app: strata.view.App, tab: u64, to: strata.fs.Location, link: bool = false, keep_first: bool = false) needs { strata.sys.Sys } {
+    if link && to.remote { trouble(mut app, tab, strata.words.t("Unable to transfer"), strata.words.t("Symlinks can only be created for local files and folders.")); return }
+    app.act.pasting = .Some(Pasting { tab, to: to.clone(), link, keep_first })
+    ui.paste(paste_id(), strata.ui.file_kinds())
+}
+
+/// Takes what the clipboard had.
+fn hear_paste(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.sys.Sys } {
+    if app.act.pasting is .None { return }
+    let .Some(clip) = ui.pasted(paste_id()) else { return }
+    let .Some(p) = std.mem.replace(mut app.act.pasting, .None) else { return }
+    let items: Vec<strata.fs.Location> = []
+    let cut = false
+    if clip.files() is .Some((uris, c)) { cut = c; for u in uris { items.push(strata.fs.Location.from_text(u)) } }
+    if items.is_empty() {
+        if p.link { trouble(mut app, p.tab, strata.words.t("Unable to transfer"), strata.words.t("Nothing to paste")) }
+        return
+    }
+    if p.link && items.any(|i| i.remote) { trouble(mut app, p.tab, strata.words.t("Unable to transfer"), strata.words.t("Symlinks can only be created for local files and folders.")); return }
+    let kind: Kind = if p.link { .Link } else if cut || app.act.marks.is_cut(items) { .Move } else { .Copy }
+    transfer(mut app, p.tab, items, p.to, kind, true, ui.now, false, p.keep_first)
+}
+
+// ---- running them
+
+/// Starts what waits, as far as its tab is free.
+fn start_waiting(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys, strata.ops.Calls, std.sys.Threads } {
+    let changed = false
+    let rest: Vec<(u64, Order)> = []
+    for (card, o) in move std.mem.take(mut app.act.desk.waiting) {
+        if app.act.desk.in_front(o.tab) || rest.any(|r| r.1.tab == o.tab) { rest.push((card, o)); continue }
+        changed = true
+        let .Some(t) = tab_at(app, o.tab) else { app.act.dock.drop(card); continue }
+        let (tab, front) = (o.tab, o.kind.in_front())
+        let from = whereabouts(app.win.tabs[t].b)
+        if app.act.desk.start(o, card, from, app.files.activity, now) == 0 {
+            app.act.dock.drop(card)
+            trouble(mut app, tab, strata.words.t("Unable to transfer"), strata.words.error(strata.sys.EAGAIN))
+            continue
+        }
+        if front { app.win.tabs[t].b.hold(true, app.files.types) }
+    }
+    app.act.desk.waiting = rest
+    changed
+}
+
+/// The folders that are open and the one with the keyboard: the same as long as nobody goes elsewhere.
+fn whereabouts(b: strata.fs.browser.Browser) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    for c in b.columns { out.push(c.at().to_owned()) }
+    if b.here() is .Some(l) { out.push(l.to_owned()) }
+    out
+}
+
+fn press_dock(mut app: strata.view.App, p: Pressed) needs { strata.sys.Sys } {
+    let .Cancel(card) = p else { return }
+    for i in 0..app.act.desk.waiting.len() { if app.act.desk.waiting[i].0 == card { let _ = app.act.desk.waiting.try_remove(i); app.act.dock.drop(card); return } }
+    for j in app.act.desk.jobs { if j.card == card { let id = j.id; let _ = app.act.desk.stop(id); return } }
+}
+
+/// Reads what operations say and shows it.
+fn hear_desk(mut app: strata.view.App, now: i64) -> bool needs { strata.sys.Sys } {
+    let (news, changed) = app.act.desk.take(mut app.act.dock, now)
+    for n in move news {
+        match move n {
+            .Asks(id, q) => ask_about(mut app, id, q),
+            .Went(all) => for m in all {
+                if m is .Moved(from, to, _) { for t in 0..app.win.tabs.len() { app.win.tabs[t].b.relocate(local(from), local(to)) } }
+            },
+            .Done(j, r) => finish(mut app, j, r, now),
+        }
+    }
+    changed
+}
+
+priv fn ask_about(mut app: strata.view.App, id: u64, move q: strata.ops.Question) needs { strata.sys.Sys } {
+    for k in 0..app.act.desk.jobs.len() {
+        if app.act.desk.jobs[k].id != id { continue }
+        let j = app.act.desk.jobs[k]
+        let (tab, card, link, keep_first) = (j.order.tab, j.card, j.order.kind == .Link, j.order.keep_first)
+        let t = strata.view.ask.Taken { others: q.others, discard: q.discard, keep_first, trash: q.trash, moving: q.moving, renames_inside: q.renames_inside, short_name: q.short_name, fixed: q.fixed, of: q }
+        if link { t.of.mergeable = false }
+        let n = app.ask.ask(tab, .Taken(t), id)
+        app.act.desk.jobs[k].question = n
+        app.act.asked.push((n, .Conflict { job: id }))
+        if app.act.dock.at(card) is .Some(c) { app.act.dock.cards[c].shows_at = std.i64.MAX }
+        return
+    }
+}
+
+/// What people answered. Closing the dialog calls the operation off.
+fn answer_conflict(mut app: strata.view.App, id: u64, a: strata.view.ask.Answer, now: i64) needs { strata.sys.Sys } {
+    let given: strata.ops.Answer = match a { .Taken(t) => t, .Discard => strata.ops.Answer { what: .Skip }, _ => strata.ops.Answer { what: .Ask } }
+    for k in 0..app.act.desk.jobs.len() {
+        if app.act.desk.jobs[k].id != id { continue }
+        let j = app.act.desk.jobs[k]
+        let (card, wait) = (j.card, shows_after(j.order.items.len()))
+        if given.what == .Ask { app.act.desk.jobs[k].called_off = true } else {
+            app.act.desk.jobs[k].shows_at = now + wait
+            if app.act.dock.at(card) is .Some(c) { app.act.dock.cards[c].shows_at = now + wait }
+        }
+        break
+    }
+    app.act.desk.answer(id, given)
+}
+
+/// An operation has ended.
+priv fn finish(mut app: strata.view.App, j: Job, move r: strata.ops.Report, now: i64) needs { strata.sys.Sys } {
+    if j.question != 0 { app.ask.withdraw(j.question) }
+    let tab = j.order.tab
+    let at = tab_at(app, tab)
+    let folders: Vec<strata.fs.Location> = []
+    if j.order.to is .Some(to) { folders.push(to.clone()) }
+    for i in j.order.items { if i.parent() is .Some(up) && !folders.contains(up) { folders.push(up) } }
+    if j.order.kind.in_front() && at is .Some(t) { app.win.tabs[t].b.hold(false, app.files.types) }
+    for t in 0..app.win.tabs.len() { app.win.tabs[t].b.refresh_at(folders) }
+    if j.order.kind == .Move { let gone: Vec<strata.fs.Location> = []; for p in r.done { gone.push(local(p)) }; app.act.gone.append_move(gone) }
+    if std.mem.replace(mut r.undo, .None) is .Some(u) { app.act.history.push(u, !j.order.kind.in_front()) }
+
+    if r.cancelled {
+        app.act.dock.drop(j.card)
+        if j.called_off && r.done.is_empty() { return }
+        trouble(mut app, tab, strata.words.t("Operation cancelled"), with_report(cancelled_text(r.done.len(), r.failed.len(), r.left.len()), r))
+        return
+    }
+    if !r.good() {
+        app.act.dock.drop(j.card)
+        trouble(mut app, tab, strata.words.t("Unable to complete operation"), with_report(r.why, r))
+        return
+    }
+    let said = j.order.kind.finished()
+    if said.is_empty() { app.act.dock.drop(j.card) } else { let _ = app.act.dock.complete(j.card, strata.words.t(said), now) }
+    match saying(r) {
+        .Nothing => {},
+        .Note { title, text } => app.act.dock.note(Note { title, text }, true, RENAMED_STAYS, now),
+        .Dialog(t) => app.ask.tell(tab, t),
+    }
+    let .Some(t) = at else { return }
+    let .Some(to) = j.order.to else { return }
+    // Only when nobody went elsewhere, and nothing was begun since.
+    let still = whereabouts(app.win.tabs[t].b) == j.from && !app.act.desk.jobs.any(|o| o.order.tab == tab && o.id > j.id)
+    if j.order.reveal && still && !r.made.is_empty() {
+        let made: Vec<strata.fs.Location> = []
+        for p in r.made { made.push(local(p)) }
+        show_new(mut app, t, to, made)
+    } else if j.order.go && j.order.kind.in_front() { app.win.tabs[t].b.go_to(to.clone()) }
+}
+priv const RENAMED_STAYS: i64 = 6000
+
+/// More than this many aren't selected, only the first of them.
+priv const SELECTED: u64 = 64
+/// Shows and selects what is new in a folder, which is opened for that beside its parent if that is
+/// what the tab shows.
+fn show_new(mut app: strata.view.App, t: u64, to: strata.fs.Location, move made: Vec<strata.fs.Location>) {
+    if made.len() > SELECTED { made.truncate(1) }
+    if app.win.tabs[t].b.depth_of(to) is .None && app.win.tabs[t].mode == .Columns && to.parent() is .Some(up) && app.win.tabs[t].b.depth_of(up) is .Some(d) {
+        app.win.tabs[t].b.reveal_below(d, to.clone(), made, app.files.types)
+        return
+    }
+    let _ = app.win.tabs[t].b.reveal(to.clone(), made, app.files.types)
+}
