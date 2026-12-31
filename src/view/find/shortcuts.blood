@@ -1,0 +1,416 @@
+/// The list of keyboard shortcuts: a panel with a search, the categories and the keys.
+namespace strata.view.find
+
+priv const PANEL: f64 = 1440.0
+/// A narrower panel has its categories in a row, and one column.
+priv const NARROW: f64 = 1400.0
+priv const SIDE: f64 = 225.0
+priv const BODY: f64 = 560.0
+priv const BETWEEN: f64 = 48.0
+
+/// A text as the search compares it, with the place in the text that each byte is from.
+struct Folded { text: Vec<u8> = [], from: Vec<u64> = [], len: u64 = 0 }
+
+/// Small letters, and one dash for all.
+fn folded(text: str) -> Folded {
+    let out = Folded { len: text.len() }
+    let d = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < d.len() {
+        let (c, n) = strata.fs.scalar(d, i)
+        if c == 0x2212 || c == 0x2013 { out.text.push('-'); out.from.push(i) } else {
+            let small = strata.fs.fold_search(text[i..i + n])
+            for b in small { out.text.push(b); out.from.push(i) }
+        }
+        i += n
+    }
+    out
+}
+/// The bytes of the text that show `query`; both ends are the same when it isn't in it.
+fn Folded.hit(f: Folded, query: [u8]) -> (u64, u64) {
+    if query.len() == 0 { return (0, 0) }
+    let at = std.bytes.find(f.text.view_of(), 0, f.text.len(), query)
+    if at + query.len() > f.text.len() { return (0, 0) }
+    let last = f.from[at + query.len() - 1]
+    let end = at + query.len()
+    while end < f.from.len() && f.from[end] == last { end += 1 }
+    (f.from[at], if end < f.from.len() { f.from[end] } else { f.len })
+}
+fn Folded.has(f: Folded, query: [u8]) -> bool { query.len() == 0 || std.bytes.find(f.text.view_of(), 0, f.text.len(), query) + query.len() <= f.text.len() }
+
+struct Entry { action: str, keys: str, in_action: Folded, in_keys: Folded, english: Folded }
+struct Category { title: str, heading: str, entries: Vec<Entry> }
+
+@derive(Copy, Eq)
+enum Part { Heading { category: u64, count: u64 }, Entries { category: u64, first: u64, second: Option<u64> } }
+
+struct Made { text: str = "", category: str = "", width: f64 = -1.0 }
+
+struct Shortcuts {
+    text: str = "",
+    /// The title of the category that is shown; all without one.
+    category: str = "",
+    all: Vec<Category> = [],
+    note: Vec<str> = [],
+    /// What `lines` were made of, and where each begins; the last is where they end.
+    made: Made = Made {},
+    lines: Vec<Part> = [],
+    tops: Vec<f64> = [],
+    /// How much of the list is in sight.
+    page: f64 = 0.0,
+}
+
+priv fn shortcuts_id() -> strata.ui.Id { strata.ui.id("find.shortcuts") }
+
+/// What the list has at the moment, in the user's language.
+fn categories(k: strata.desktop.keys.Keys, view: strata.desktop.keys.View) -> Vec<Category> needs { strata.sys.Sys } {
+    let out: Vec<Category> = []
+    let (here, english) = (strata.words.here(), strata.words.Words.load(.English))
+    for s in k.reference(view, .None) {
+        let entries: Vec<Entry> = []
+        for r in s.rows {
+            let (before, after) = r.around()
+            let keys = "$before${k.label(here, r.keys)}$after"
+            let action = r.action_in(k, here)
+            let (in_action, in_keys, in_english) = (folded(action), folded(keys), folded(r.search_text(k, english)))
+            entries.push(Entry { action, keys, in_action, in_keys, english: in_english })
+        }
+        let title = strata.words.t(s.title)
+        out.push(Category { heading: strata.words.upper(title), title, entries })
+    }
+    english.free()
+    out
+}
+
+/// The lines of the list: a heading for each category with something in it, and its entries.
+fn lines_of(all: [Category], query: [u8], only: str, columns: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for c in 0..all.len() {
+        if only != "" && all[c].title != only { continue }
+        let kept: Vec<u64> = []
+        for i in 0..all[c].entries.len() {
+            let e: view Entry = all[c].entries[i]
+            if e.in_action.has(query) || e.in_keys.has(query) || e.english.has(query) { kept.push(i) }
+        }
+        if kept.is_empty() { continue }
+        out.push(.Heading { category: c, count: kept.len() })
+        let i: u64 = 0
+        while i < kept.len() {
+            out.push(.Entries { category: c, first: kept[i], second: if columns > 1 && i + 1 < kept.len() { .Some(kept[i + 1]) } else { .None } })
+            i += columns
+        }
+    }
+    out
+}
+
+fn toggle_shortcuts(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let id = shortcuts_id()
+    if ui.is_open(id) { ui.close(id); return }
+    let view: strata.desktop.keys.View = match app.win.tabs[app.win.at].mode { .Columns => .Columns, .Icons => .Icons, .List => .List }
+    app.find.shortcuts.all = categories(app.keys, view)
+    app.find.shortcuts.note = app.keys.reference_note()
+    app.find.shortcuts.made = Made {}
+    ui.open(id)
+    ui.focus(id.with("search"))
+    ui.select_all(id.with("search"))
+    ui.scroll_to(id.with("results"), 0.0, 0.0)
+}
+
+fn show_shortcuts(mut ui: strata.ui.Ui, mut app: strata.view.App) needs { strata.ui.Kit } {
+    let id = shortcuts_id()
+    if !ui.is_open(id) { return }
+    let s = std.mem.replace(mut app.find.shortcuts, Shortcuts {})
+    if !s.all.any(|c| c.title == s.category) { s.category = "" }
+    let shown = ui.ease(id.with("shown"), 1.0, 200.0, .Out, .Some(0.0))
+    ui.layer(.Dialog, true)
+    let all = strata.ui.box(0.0, 0.0, ui.w, ui.h)
+    let outside = ui.area(id.with("outside"), all)
+    let had = ui.fade(shown)
+    ui.fill(all, strata.ui.color.fade(ui.look.bg_base, 0.55))
+
+    let l: view strata.ui.Look = ui.look
+    let (pad_x, pad_y, line) = (l.xl + l.xs, l.lg + l.xxs, l.ui.line)
+    let field_h = std.num.max(l.control + 10.0, 34.0)
+    let w = std.num.min(PANEL, ui.w - 2.0 * l.lg)
+    let narrow = w < NARROW
+    let head_h = 2.0 * pad_y + (if narrow { line + l.lg + field_h } else { field_h })
+    let note_h = if s.note.is_empty() { 0.0 } else { 2.0 * pad_y + l.text_xsmall.line }
+    let h = std.num.min(head_h + BODY + note_h, ui.h - 2.0 * l.lg)
+    let b = strata.ui.box(((ui.w - w) / 2.0).floor(), ((ui.h - h) / 2.0).floor(), w, h)
+    let title = strata.words.t("Keyboard shortcuts")
+    let _ = ui.area(id, b)
+    ui.surface(b, ui.look.layer_01, ui.look.round(9.0))
+    ui.say(id, .Dialog, title, b)
+
+    // The head: the title and the search.
+    let head = b
+    let body = head
+    head = body.cut_top(head_h)
+    rule(mut ui, strata.ui.box(head.x, head.bottom() - 1.0, head.w, 1.0))
+    head = head.trim(left: pad_x, right: pad_x, top: pad_y, bottom: pad_y)
+    let st = ui.look.ui
+    st.font = strata.ui.UI_SEMI
+    let tw = ui.text_width(title, st)
+    let at = if narrow { head.cut_top(line, ui.look.lg) } else {
+        // The title and the field share what is left over.
+        let least = 140.0 + 2.0 * (ui.look.md + 1.0)
+        let f = std.num.min(least + (head.w - ui.look.lg - tw - least) / 2.0, head.w)
+        head.cut_left(head.w - ui.look.lg - f, ui.look.lg)
+    }
+    let _ = ui.label(at, title, st)
+    let field = id.with("search")
+    let words = strata.words.t("Search actions or keys…")
+    let had_focus = ui.has_focus(field)
+    ui.fill(head, strata.ui.color.fade(ui.look.bg_base, 0.72), ui.look.radius_sm)
+    ui.frame(head, if had_focus { ui.look.border_focus } else { ui.look.border_weak }, ui.look.radius_sm)
+    let inner = head.trim(left: ui.look.md + 1.0, right: ui.look.md + 1.0)
+    if s.text == "" { let _ = ui.label(inner, words, ui.look.ui.in_color(ui.look.text_muted)) }
+    // `~` is typed into the field, except where it is the key of this list.
+    let shut = outside.pressed
+    if app.keys.is(strata.desktop.keys.press_of(strata.desktop.keys.Binding { key: '~' }), .Reference) && ui.own_key(field, "~") { shut = true }
+    let e = ui.field(field, inner, mut s.text, words, bare: true, style: .Some(ui.look.ui), pad: 0.0)
+    if e.changed { ui.scroll_to(id.with("results"), 0.0, 0.0) }
+
+    if note_h > 0.0 {
+        let low = body.cut_bottom(note_h)
+        rule(mut ui, strata.ui.box(low.x, low.y, low.w, 1.0))
+        note_of(mut ui, id.with("note"), s.note, low, pad_x)
+    }
+    if picks(mut ui, id, mut s, if narrow { body.cut_top(2.0 * (ui.look.md + ui.look.xxs) + ui.look.control) } else { body.cut_left(SIDE) }, narrow) { ui.scroll_to(id.with("results"), 0.0, 0.0) }
+    draw_lines(mut ui, id.with("results"), mut s, body, narrow)
+
+    if keys_of_shortcuts(mut ui, app, id, s) { shut = true }
+    ui.layer_end()
+    ui.unfade(had)
+    app.find.shortcuts = s
+    if shut { ui.close(id) }
+}
+
+priv fn rule(mut ui: strata.ui.Ui, b: strata.ui.Box) { ui.fill(b, ui.look.std_border) }
+
+priv fn tint(ui: strata.ui.Ui, a: f64) -> u32 { strata.ui.color.with_alpha(ui.look.text_accent, a) }
+
+/// All, and each category. Answers whether another was chosen.
+priv fn picks(mut ui: strata.ui.Ui, id: strata.ui.Id, mut s: Shortcuts, b: strata.ui.Box, narrow: bool) -> bool needs { strata.ui.Kit } {
+    let (k, count) = (id.with("category"), s.all.len() + 1)
+    ui.say(k, .Tabs, strata.words.t("Categories"), b)
+    rule(mut ui, if narrow { strata.ui.box(b.x, b.bottom() - 1.0, b.w, 1.0) } else { strata.ui.box(b.right() - 1.0, b.y, 1.0, b.h) })
+    let on: u64 = 0
+    let total: u64 = 0
+    for i in 0..s.all.len() { total += s.all[i].entries.len(); if s.all[i].title == s.category { on = i + 1 } }
+    let all = strata.words.t("All")
+    // Tab stops at the one with the keyboard, or at the chosen one.
+    let stop = on
+    for i in 0..count { if ui.has_focus(k.at(i)) { stop = i } }
+    let (small, st) = (ui.look.text_xsmall, if narrow { ui.look.ui_compact } else { ui.look.ui })
+    let (pad, high) = if narrow { (ui.look.md + 1.0, ui.look.control) } else { (ui.look.xl + ui.look.xxs, ui.look.ui.line + 2.0 * (ui.look.md + 1.0)) }
+    let widths: Vec<f64> = []
+    let wide = 2.0 * ui.look.lg - ui.look.md
+    for i in 0..count {
+        let w = if narrow { ui.text_width(if i == 0 { all } else { s.all[i - 1].title }, st).ceil() + 2.0 * pad } else { SIDE - 1.0 }
+        widths.push(w)
+        wide += w + ui.look.md
+    }
+    let v = if narrow { ui.scroll(id.with("categories"), b.trim(bottom: 1.0), wide, b.h - 1.0, .None) } else { ui.scroll(id.with("categories"), b.trim(right: 1.0), b.w - 1.0, 2.0 * ui.look.lg + count.to_f64() * high) }
+    let (x, y) = if narrow { (ui.look.lg, ui.look.md + ui.look.xxs) } else { (0.0f64, ui.look.lg) }
+    let chosen = false
+    for i in 0..count {
+        let (own, at) = (k.at(i), v.at(x, y, widths[i], high))
+        let title = if i == 0 { all.clone() } else { s.all[i - 1].title.clone() }
+        let t = ui.area(own, at)
+        if i == stop { let _ = ui.focusable(own) }
+        let ink = if i == on { ui.look.text_base } else { ui.look.text_muted }
+        if narrow {
+            let r = std.num.min(ui.look.round(14.0), high / 2.0)
+            ui.fill(at, if t.hovered { tint(ui, 0.1) } else if i == on { tint(ui, 0.2) } else { ui.look.layer_01 }, r)
+            ui.frame(at, if i == on { ui.look.text_accent } else { strata.ui.color.with_alpha(ui.look.border_base, 0.4) }, r)
+            let _ = ui.label(at, title, st.in_color(ink), .Center)
+            ui.focus_ring(own, at, r)
+            x += widths[i] + ui.look.md
+        } else {
+            if t.hovered { ui.fill(at, tint(ui, 0.1)) } else if i == on { ui.fill(at, tint(ui, 0.16)) }
+            if i == on { ui.fill(strata.ui.box(at.x, at.y, 3.0, at.h), ui.look.text_accent) }
+            let row = at.trim(left: pad, right: pad)
+            let n = "${if i == 0 { total } else { s.all[i - 1].entries.len() }}"
+            let _ = ui.label(row.cut_right(ui.text_width(n, small).ceil(), ui.look.md), n, small.in_color(ui.look.text_muted), .Right)
+            let _ = ui.label(row, title, st.in_color(ink))
+            ui.focus_ring(own, at, 0.0)
+            y += high
+        }
+        ui.say(own, .Tab, title, at, if i == on { strata.ui.SELECTED } else { 0 })
+        if t.clicked || ui.own_key(own, "Enter|Space") {
+            if t.clicked { ui.focus(own) }
+            chosen = true
+            s.category = if i == 0 { "" } else { title }
+        }
+        if ui.has_focus(own) { ui.reveal(id.with("categories"), strata.ui.box(at.x - v.box.x + v.x, at.y - v.box.y + v.y, at.w, at.h)) }
+    }
+    ui.scroll_end(v)
+    chosen
+}
+
+/// The part of a text that was searched for is in the accent colour.
+priv fn marked_text(mut ui: strata.ui.Ui, b: strata.ui.Box, text: str, st: strata.ui.Style, hit: (u64, u64)) needs { strata.ui.Kit } {
+    let _ = ui.label(b, text, st)
+    if hit.1 <= hit.0 { return }
+    for (from, to) in ui.c.marked(text, st, hit.0, hit.1) {
+        let was = ui.clip(strata.ui.box(b.x + from, b.y, to - from, b.h))
+        // Over the first, so that the edges of the letters keep their weight.
+        ui.fill(strata.ui.box(b.x + from, b.y, to - from, b.h), ui.look.layer_01)
+        let _ = ui.label(b, text, st.in_color(ui.look.text_accent))
+        ui.unclip(was)
+    }
+}
+
+priv fn cap_of(mut ui: strata.ui.Ui, e: Entry, most: f64) -> f64 needs { strata.ui.Kit } { std.num.min(ui.text_width(e.keys, ui.look.text_xsmall).ceil() + 2.0 * ui.look.md, most) }
+
+priv fn draw_lines(mut ui: strata.ui.Ui, id: strata.ui.Id, mut s: Shortcuts, b: strata.ui.Box, narrow: bool) needs { strata.ui.Kit } {
+    let (px, py) = if narrow { (ui.look.xl, ui.look.lg) } else { (ui.look.xxl, ui.look.xl + ui.look.xs) }
+    let w = b.w - 2.0 * px
+    s.page = b.h
+    let col = if narrow { w } else { (w - BETWEEN) / 2.0 }
+    let (st, small) = (ui.look.ui, ui.look.text_xsmall)
+    let cap = small.line + 2.0 * (ui.look.xxs + 1.0)
+    let query = folded(std.text.trim(s.text).clone()).text
+    if s.made.text != s.text || s.made.category != s.category || s.made.width != w {
+        s.made = Made { text: s.text.clone(), category: s.category.clone(), width: w }
+        s.lines = lines_of(s.all, query, s.category, if narrow { 1 } else { 2 })
+        s.tops = []
+        let y = py
+        for i in 0..s.lines.len() {
+            s.tops.push(y)
+            y += match s.lines[i] {
+                .Heading { .. } => (if i == 0 { 0.0 } else { ui.look.lg }) + st.line + ui.look.xl,
+                .Entries { category, first, second } => {
+                    let high: f64 = 0.0
+                    for n in [Option.Some(first), second] {
+                        let .Some(n) = n else { continue }
+                        let e: view Entry = s.all[category].entries[n]
+                        let room = if narrow { col } else { col - ui.look.sm - cap_of(mut ui, e, col) }
+                        let text = ui.paragraph_height(std.num.max(room, 40.0), e.action, st)
+                        high = std.num.max(high, if narrow { text + ui.look.sm + cap } else { std.num.max(text, cap) })
+                    }
+                    high + ui.look.lg
+                },
+            }
+        }
+        s.tops.push(y + py)
+    }
+    let v = ui.scroll(id, b, b.w, if s.lines.is_empty() { b.h } else { s.tops[s.lines.len()] })
+    let _ = ui.focusable(id)
+    if s.lines.is_empty() {
+        let none = strata.words.t("No matching shortcuts")
+        let _ = ui.label(b.trim(left: px, right: px), none, small.in_color(ui.look.text_muted), .Center)
+        ui.say(id, .Label, none, b)
+        ui.scroll_end(v)
+        return
+    }
+    let found: u64 = 0
+    for l in s.lines { if l is .Heading { count, .. } { found += count } }
+    ui.say(id, .Table, strata.words.t("Shortcuts"), b, 0, strata.words.count(if query.is_empty() { "shortcuts" } else { "matching_shortcuts" }, found))
+    for i in 0..s.lines.len() {
+        let at = v.at(px, s.tops[i], w, s.tops[i + 1] - s.tops[i])
+        if !ui.sees(at) { continue }
+        match s.lines[i] {
+            .Heading { category, count } => {
+                if i > 0 { let _ = at.cut_top(ui.look.lg) }
+                let row = at.cut_top(st.line)
+                let bold = st.in_color(ui.look.text_accent)
+                bold.font = strata.ui.UI_SEMI
+                let c: view Category = s.all[category]
+                let x = ui.label(row, c.heading, bold)
+                let _ = row.cut_left(x, ui.look.lg)
+                x = ui.label(row, "$count", small.in_color(ui.look.text_muted))
+                let _ = row.cut_left(x, ui.look.lg)
+                if row.w > 0.0 { ui.fill(strata.ui.box(row.x, (row.y + (row.h - 1.0) / 2.0).floor(), row.w, 1.0), ui.look.text_accent) }
+                ui.say(id.with("heading").at(category), .Header, c.title, at, 0, strata.words.count("shortcuts", count))
+            },
+            .Entries { category, first, second } => {
+                let row = at.trim(bottom: ui.look.lg)
+                for (n, x) in [(Option.Some(first), row.x), (second, row.x + col + BETWEEN)] {
+                    let .Some(n) = n else { continue }
+                    let e: view Entry = s.all[category].entries[n]
+                    let cw = cap_of(mut ui, e, col)
+                    let one = strata.ui.box(x, row.y, col, row.h)
+                    let room = if narrow { one.cut_top(row.h - cap - ui.look.sm, ui.look.sm) } else { one.trim(right: cw + ui.look.sm) }
+                    let chip = if narrow { strata.ui.box(x, one.y, cw, cap) } else { strata.ui.box(x + col - cw, (row.y + (row.h - cap) / 2.0).floor(), cw, cap) }
+                    let high = ui.paragraph_height(std.num.max(room.w, 40.0), e.action, st)
+                    if high > st.line + 1.0 { let _ = ui.paragraph(room.center(room.w, high), e.action, st) } else { marked_text(mut ui, room, e.action, st, e.in_action.hit(query)) }
+                    let r = ui.look.round(5.0)
+                    ui.fill(chip, strata.ui.color.with_alpha(ui.look.text_base, 0.06), r)
+                    ui.frame(chip, ui.look.std_border, r)
+                    marked_text(mut ui, chip.trim(left: ui.look.md, right: ui.look.md), e.keys, small, e.in_keys.hit(query))
+                    ui.say(id.at(category).at(n), .Row, e.action, one, 0, e.keys)
+                }
+            },
+        }
+    }
+    ui.scroll_end(v)
+}
+
+priv fn note_of(mut ui: strata.ui.Ui, id: strata.ui.Id, note: [str], b: strata.ui.Box, pad: f64) needs { strata.ui.Kit } {
+    let st = ui.look.text_xsmall.in_color(ui.look.text_muted)
+    let texts: Vec<str> = []
+    let whole = ""
+    let w = 2.0 * pad - ui.look.sm
+    for i in 0..note.len() {
+        texts.push(if i + 1 < note.len() { "${note[i]} ·" } else { note[i].clone() })
+        w += ui.text_width(texts[i], st) + ui.look.sm
+    }
+    let v = ui.scroll(id, b, w, b.h, .None)
+    let x = pad
+    for t in texts { whole.push(t); whole.push(" "); x += ui.label(v.at(x, 0.0, w, b.h), t, st) + ui.look.sm }
+    ui.scroll_end(v)
+    ui.say(id, .Label, whole, b)
+}
+
+/// The keys of the panel. Answers whether it is to be closed. Nothing goes on to the window.
+priv fn keys_of_shortcuts(mut ui: strata.ui.Ui, app: strata.view.App, id: strata.ui.Id, s: Shortcuts) -> bool needs { strata.ui.Kit } {
+    let .Some(k) = ui.stroke() else { return false }
+    let p = app.keys.read(strata.view.pressed(k), ui.is_typing())
+    if k.sym == strata.ui.TAB || k.sym == 0xfe20 { return false }
+    if p.modifier { return false }
+    ui.take_key()
+    if k.sym == strata.ui.ESCAPE || app.keys.is(p, .Reference) { return !k.repeat }
+    let (search, results) = (id.with("search"), id.with("results"))
+    let category = id.with("category")
+    let on: u64 = 0
+    for i in 0..s.all.len() { if s.all[i].title == s.category { on = i + 1 } }
+    if app.keys.is(p, .ReferenceSearch) { ui.focus(search, true); return false }
+    if app.keys.is(p, .ReferenceList) { ui.focus(results, true); return false }
+    let count = s.all.len() + 1
+    let at: Option<u64> = .None
+    for i in 0..count { if ui.has_focus(category.at(i)) { at = .Some(i) } }
+    if app.keys.is(p, .ReferenceCategories) { if at.is_none() { ui.focus(category.at(on), true) }; return false }
+    let held = k.mods & (strata.ui.CTRL | strata.ui.ALT | strata.ui.SUPER) != 0
+    if held { return false }
+    let shift = k.mods & strata.ui.SHIFT != 0
+    if at is .Some(i) {
+        let to = match k.sym {
+            strata.ui.UP | strata.ui.LEFT => (i + count - 1) % count,
+            strata.ui.DOWN | strata.ui.RIGHT => (i + 1) % count,
+            strata.ui.HOME => 0,
+            strata.ui.END => count - 1,
+            0x68 | 0x6b => if shift { i } else { (i + count - 1) % count },
+            0x6a | 0x6c => if shift { i } else { (i + 1) % count },
+            _ => i,
+        }
+        if to != i { ui.focus(category.at(to), true) }
+        return false
+    }
+    let whole = ui.has_focus(results)
+    if !whole && !ui.has_focus(search) { return false }
+    let (_, y) = ui.scroll_offset(results)
+    let (_, most) = ui.scroll_most(results)
+    let page = s.page
+    let to = match k.sym {
+        strata.ui.DOWN => y + 40.0, strata.ui.UP => y - 40.0,
+        strata.ui.PAGE_DOWN => y + page * 0.9, strata.ui.PAGE_UP => y - page * 0.9,
+        strata.ui.RIGHT => if whole { y + 40.0 } else { y }, strata.ui.LEFT => if whole { y - 40.0 } else { y },
+        strata.ui.HOME => if whole { 0.0 } else { y }, strata.ui.END => if whole { most } else { y },
+        0x6a => if whole && !shift { y + 40.0 } else { y }, 0x6b => if whole && !shift { y - 40.0 } else { y },
+        _ => y,
+    }
+    if to != y { ui.scroll_to(results, 0.0, std.num.clamp(to, 0.0, most), k.sym != strata.ui.HOME && k.sym != strata.ui.END) }
+    false
+}
