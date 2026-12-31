@@ -2,8 +2,12 @@
 namespace strata.desktop.apps
 
 /// A file for a program: where it is on this computer, if it is, and its URI.
-pub struct Target { pub path: Option<Vec<u8>>, pub uri: str }
-pub fn Target.of(l: strata.fs.Location) -> Target { Target { path: if l.path() is .Some(p) { .Some(p.to_vec()) } else { .None }, uri: l.to_uri() } }
+pub struct Target {
+    pub path: Option<Vec<u8>>,
+    pub uri: str,
+    /// Its type, once somebody looked.
+    pub kind: str = "",
+}
 
 /// The command lines that open the files: one for all, or one for each when the program takes no
 /// more at a time. `.None` when its entry is wrong.
@@ -41,45 +45,40 @@ priv fn App.field(a: App, c: u8, files: Vec<Target>, mut at: u64) -> Vec<Vec<u8>
     out
 }
 
-/// Starts a program that has nothing more to do with this one, in a folder. For a thread: it takes
-/// some milliseconds. False when it can't be started at all.
-pub fn start_free(argv: Vec<Vec<u8>>, folder: [u8]) -> bool needs { strata.sys.Sys } {
-    // The shell goes at once, so that nobody has to wait for the program; its own session keeps it
-    // from what happens to the terminal of this one.
-    let script = "cd -- \"$$1\" 2>/dev/null; shift; unset XDG_ACTIVATION_TOKEN DESKTOP_STARTUP_ID; if command -v setsid >/dev/null 2>&1; then setsid -- \"$$@\" </dev/null >/dev/null 2>&1 & else \"$$@\" </dev/null >/dev/null 2>&1 & fi"
-    let all: Vec<Vec<u8>> = [std.bytes.of_str("/bin/sh"), std.bytes.of_str("-c"), std.bytes.of_str(script), std.bytes.of_str("strata"), if folder.is_empty() { std.bytes.of_str("/") } else { folder.to_vec() }]
-    for a in argv { all.push(a.clone()) }
-    let .Some(c) = strata.sys.child.start_bytes(all, [], false) else { return false }
-    while true { if c.advance() is .Some(code) { return code == 0 } }
-    false
-}
+/// Programs that want a terminal, for whoever knows the user's: command lines, and where to run them.
+pub struct InTerminal { pub commands: Vec<Vec<Vec<u8>>> = [], pub folder: Vec<u8> = [] }
 
-/// Opens files with a program, on a thread; `terminal` is what `wanted_terminal` says. Why not is
-/// for the user to read.
-pub fn App.launch(a: App, files: Vec<Target>, terminal: str) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+/// Opens files with a program, on a thread, and answers what is still to be run in a terminal.
+/// Why it can't be is for the user to read.
+pub fn App.launch(a: App, files: Vec<Target>) -> InTerminal needs { strata.sys.Sys } fails { strata.desktop.Refused } {
     let remote = files.any(|f| f.path is .None)
     if remote && !a.takes_uris() && a.bus_name.is_empty() { fail strata.desktop.Refused { why: strata.words.t("This application cannot open files at this location") } }
-    if !a.bus_name.is_empty() { if a.call(files)? { return } }
+    if !a.bus_name.is_empty() { if a.call(files)? { return InTerminal {} } }
     let folder = std.bytes.of_str(a.folder)
-    if folder.is_empty() { if !files.is_empty() { if files[0].path is .Some(p) { folder = strata.desktop.parent(p) } } }
-    let all = a.commands(files) ?? fail strata.desktop.Refused { why: strata.words.t("No application is registered for this file") }
-    for argv in all {
-        if a.terminal { run_in_terminal(terminal, argv, folder)? }
-        else if !start_free(argv, folder) { fail strata.desktop.Refused { why: strata.words.error(strata.sys.ENOENT) } }
+    if folder.is_empty() && !files.is_empty() { if files[0].path is .Some(p) { folder = strata.desktop.parent(p) } }
+    let commands = a.commands(files) ?? fail strata.desktop.Refused { why: strata.words.t("No application is registered for this file") }
+    if a.terminal { return InTerminal { commands, folder } }
+    for argv in commands {
+        let pid = strata.sys.launch.detached(argv, folder)
+        if pid < 0 { fail strata.desktop.Refused { why: strata.words.error(-pid) } }
     }
+    InTerminal {}
 }
 
-/// Asks a program that the bus starts. False when there is no bus, or it isn't there after all.
-priv fn App.call(a: App, files: Vec<Target>) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
-    let bus = strata.bus.Bus.connect(strata.bus.session_address())
-    if !bus.connected() { return false }
+fn App.request(a: App, mut bus: strata.bus.Bus, files: Vec<Target>) -> u32 needs { strata.sys.Sys } {
     let b = strata.bus.Body.new()
     let uris: Vec<str> = []
     for f in files { uris.push(f.uri.clone()) }
     if !uris.is_empty() { b.texts(uris) }
     b.close(b.open(8))
     let path = "/${std.text.replace(std.text.replace(a.bus_name, ".", "/"), "-", "_")}"
-    let n = bus.call(a.bus_name, path, "org.freedesktop.Application", if uris.is_empty() { "Activate" } else { "Open" }, if uris.is_empty() { "a{sv}" } else { "asa{sv}" }, b, 0, strata.bus.USUAL_WAIT)
+    bus.call(a.bus_name, path, "org.freedesktop.Application", if uris.is_empty() { "Activate" } else { "Open" }, if uris.is_empty() { "a{sv}" } else { "asa{sv}" }, b, 0, strata.bus.USUAL_WAIT)
+}
+/// Asks a program that the bus starts. False when there is no bus, or it isn't there after all.
+priv fn App.call(a: App, files: Vec<Target>) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let bus = strata.bus.Bus.connect(strata.bus.session_address())
+    if !bus.connected() { return false }
+    let n = a.request(mut bus, files)
     // Who leaves before the program is there has not asked.
     let answer: Option<strata.bus.Message> = .None
     while answer is .None {

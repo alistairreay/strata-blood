@@ -1,0 +1,179 @@
+/// Opening as a whole: what files are, which programs there are for them, and starting one. All of
+/// this asks the disk and the bus, so call it on a thread. The caller has refused the trash and
+/// folders opened as administrator.
+namespace strata.desktop.apps
+
+/// A place on another computer that GVfs has in the file system of this one too, for programs that
+/// know only files.
+pub struct Share { pub root: strata.fs.Location, pub folder: Vec<u8> }
+
+/// Files, and what can be done with them.
+pub struct Offer {
+    pub files: Vec<Target>,
+    /// Their types, each once.
+    pub kinds: Vec<str>,
+    pub choices: Choices = Choices {},
+}
+/// Why no program is offered, or "".
+pub fn Offer.lacks(o: Offer) -> str needs { strata.sys.Sys } {
+    if !o.choices.is_empty() { return "" }
+    strata.words.t(if o.kinds.len() > 1 { "No application can open all selected file types" } else { "No compatible applications were found" })
+}
+
+pub enum Opened {
+    Done,
+    /// These programs want the user's terminal.
+    InTerminal(InTerminal),
+    /// It leads to a folder: go there.
+    Folder(strata.fs.Location),
+    /// Nothing opens it, but it can be run itself, if the user says so.
+    Program(Vec<u8>),
+    /// Nothing opens it: ask with what.
+    Ask(Offer),
+    /// A title, and what is wrong.
+    Trouble(str, str),
+}
+
+/// Opens each file as its type wants it.
+pub fn open_files(d: strata.desktop.Dirs, files: Vec<strata.fs.Location>, shares: Vec<Share>) -> Opened needs { strata.sys.Sys } {
+    let targets: Vec<Target> = []
+    for f in files { targets.push(Target.of(f, shares)) }
+    if targets.len() == 1 {
+        // What backends such as MTP would have to load as a whole isn't looked into.
+        if targets[0].path is .Some(path) { match Alias.read(path) {
+            .No => {},
+            .Folder(to) => return .Folder(located(to, shares)),
+            .File(to) => targets[0] = Target.of(located(to, shares), shares),
+            .Broken => return .Trouble(strata.words.t("Unable to open item"), strata.words.t("The target of this alias could not be found")),
+        } }
+        if targets[0].path is .Some(path) { if read_link(path) is .Some(address) { return open_uri(d, address) } }
+    }
+    let t = strata.fs.Types.open(type_folders(d))
+    let kinds = kinds_of(t, mut targets) catch { strata.desktop.Refused { why } => return .Trouble(strata.words.t("Unable to open file"), why) }
+    let a = Apps.open(d, t)
+    let uris = targets.any(|f| f.path is .None)
+    let one = a.default_for(t, kinds[0], uris)
+    for i in 1..kinds.len() {
+        let next = a.default_for(t, kinds[i], uris)
+        if one is .Some(x) { if next is .Some(y) { if x.id != y.id { one = .None } } else { one = .None } }
+    }
+    if one is .Some(app) { return started(d, a, app, targets, kinds) }
+    if targets.len() > 1 { return .Trouble(strata.words.t("Unable to open file"), strata.words.t("No application can open all selected file types")) }
+    if files[0].path() is .Some(path) {
+        let s = strata.desktop.disk_state(path)
+        if s.mode & 0o170000 == 0o100000 && s.mode & 0o111 != 0 { return .Program(path.to_vec()) }
+    }
+    .Ask(Offer { choices: a.choices(t, kinds, uris, History.read(history_path(d))), files: targets, kinds })
+}
+
+/// Opens an address with the program for its scheme.
+pub fn open_uri(d: strata.desktop.Dirs, uri: str) -> Opened needs { strata.sys.Sys } {
+    let t = strata.fs.Types.open(type_folders(d))
+    let a = Apps.open(d, t)
+    let kind = "x-scheme-handler/${std.text.ascii_lower_str(strata.fs.scheme_of(uri))}"
+    let app = a.default_for(t, kind, true) ?? return .Trouble(strata.words.t("Unable to open file"), strata.words.t("No application is registered for this file"))
+    let rest = app.launch([Target { path: .None, uri: uri.clone() }]) catch { strata.desktop.Refused { why } => return .Trouble(strata.words.t("Unable to open file"), why) }
+    if rest.commands.is_empty() { .Done } else { .InTerminal(rest) }
+}
+
+/// What "Open With" shows for files. Why it can't is for the user to read.
+pub fn programs_for(d: strata.desktop.Dirs, files: Vec<strata.fs.Location>, shares: Vec<Share>) -> Offer needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let targets: Vec<Target> = []
+    for f in files { targets.push(Target.of(f, shares)) }
+    let t = strata.fs.Types.open(type_folders(d))
+    let kinds = kinds_of(t, mut targets)?
+    let choices = Apps.open(d, t).choices(t, kinds, targets.any(|f| f.path is .None), History.read(history_path(d)))
+    Offer { files: targets, kinds, choices }
+}
+/// Opens them with a program of the offer; `always` makes it the one for these types.
+pub fn open_with(d: strata.desktop.Dirs, o: Offer, app: App, always: bool) -> Opened needs { strata.sys.Sys } {
+    if always { set_default(d, app.id, o.kinds) catch { strata.desktop.Refused { .. } => {} } }
+    started(d, Apps.open(d, strata.fs.Types.none()), app, o.files, o.kinds)
+}
+
+/// Starts it and takes notes. A list of recent files that can't be written is no reason to complain.
+priv fn started(d: strata.desktop.Dirs, a: Apps, app: App, files: Vec<Target>, kinds: Vec<str>) -> Opened needs { strata.sys.Sys } {
+    let rest = app.launch(files) catch { strata.desktop.Refused { why } => return .Trouble(strata.words.t("Unable to open file"), why) }
+    let h = History.read(history_path(d))
+    h.note(kinds, app.id)
+    let known: Vec<str> = []
+    for x in a.all() { known.push(x.id.clone()) }
+    h.prune(known)
+    strata.desktop.make_folders(d.data)
+    let _ = strata.desktop.write_file(history_path(d), h.text(), .Follow) catch { strata.desktop.Refused { .. } => .None }
+    let seen: Vec<(str, str)> = []
+    for f in files { if f.kind != FOLDER && strata.fs.scheme_of(f.uri) != "recent" { seen.push((f.uri.clone(), if f.kind.is_empty() { kinds[0].clone() } else { f.kind.clone() })) } }
+    note_files(d, seen)
+    if rest.commands.is_empty() { .Done } else { .InTerminal(rest) }
+}
+
+const FOLDER: str = "inode/directory"
+
+priv fn type_folders(d: strata.desktop.Dirs) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [d.data_home.clone()]
+    out.append_cloned(d.data_dirs)
+    out
+}
+
+/// Fills in what the files are, and answers the types, each once.
+priv fn kinds_of(t: strata.fs.Types, mut files: Vec<Target>) -> Vec<str> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let out: Vec<str> = []
+    for f in mut files {
+        f.kind = f.look(t)?
+        if !out.contains(t.unalias(f.kind)) { out.push(t.unalias(f.kind)) }
+    }
+    out
+}
+/// The type of a file as GIO has it. One on another computer that isn't in this one's file system is
+/// judged by its name.
+priv fn Target.look(f: Target, t: strata.fs.Types) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let .Some(path) = f.path else {
+        let raw = std.bytes.of_str(f.uri)
+        let name = strata.fs.base_name(raw)
+        return if strata.fs.Location.uri(raw).parent() is .None { FOLDER } else { t.guess(strata.fs.unescape(name) ?? name.to_vec(), "").0 }
+    }
+    let s = strata.desktop.disk_state(path)
+    if s.error == strata.sys.ENOENT {
+        let link = strata.sys.Stat.empty()
+        if strata.sys.stat(strata.sys.AT_FDCWD, path, strata.sys.AT_SYMLINK_NOFOLLOW, mut link) == 0 { fail strata.desktop.Refused { why: strata.words.t("Broken symbolic links cannot be opened with an application") } }
+    }
+    if s.error != 0 { fail strata.desktop.Refused { why: strata.words.error(s.error) } }
+    match s.mode & 0o170000 {
+        0o100000 => t.guess(strata.fs.base_name(path), head_of(path, std.num.max(t.reach(), 4096)).view_of()).0,
+        0o040000 => FOLDER,
+        0o020000 => "inode/chardevice",
+        0o060000 => "inode/blockdevice",
+        0o010000 => "inode/fifo",
+        0o140000 => "inode/socket",
+        _ => fail strata.desktop.Refused { why: strata.words.t("Unable to determine the selected file type") },
+    }
+}
+/// The first bytes of an ordinary file; nothing when it can't be read.
+fn head_of(path: [u8], most: u64) -> Vec<u8> needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, 0)
+    if fd < 0 { return [] }
+    let out: Vec<u8> = Vec.filled(most, 0)
+    let n: u64 = 0
+    while n < most {
+        let more = strata.sys.get(fd, mut out[n..most])
+        if more <= 0 { break }
+        n += more.to_u64()
+    }
+    let _ = strata.sys.Sys.close(fd)
+    out.truncate(n)
+    out
+}
+
+// ---- files of other computers
+
+pub fn Target.of(l: strata.fs.Location, shares: Vec<Share>) -> Target {
+    let at = l.clone()
+    if l.remote { for s in shares { if !s.folder.is_empty() { at = l.rebase(s.root, strata.fs.Location.local(s.folder)) ?? continue; break } } }
+    Target { path: if at.path() is .Some(p) { .Some(p.to_vec()) } else { .None }, uri: l.to_uri() }
+}
+/// The place that a path is, which may be on another computer.
+priv fn located(path: [u8], shares: Vec<Share>) -> strata.fs.Location {
+    let l = strata.fs.Location.local(path)
+    for s in shares { if !s.folder.is_empty() { return l.rebase(strata.fs.Location.local(s.folder), s.root) ?? continue } }
+    l
+}

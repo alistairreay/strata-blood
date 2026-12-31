@@ -1,0 +1,148 @@
+/// Alias files that the Finder of a Mac leaves on shares: a bookmark with where its target is, seen
+/// from that Mac. The target is looked for on the same share.
+namespace strata.desktop.apps
+
+/// One of these may have the target's icon in it. What is larger isn't read.
+const MAX_ALIAS: u64 = 1048576
+
+@derive(Eq, Show)
+pub enum Alias {
+    /// It is an ordinary file.
+    No,
+    Folder(Vec<u8>),
+    File(Vec<u8>),
+    /// Its target isn't there.
+    Broken,
+}
+
+pub fn Alias.read(path: [u8]) -> Alias needs { strata.sys.Sys } {
+    let s = strata.desktop.disk_state(path)
+    if s.error != 0 || s.mode & 0o170000 != 0o100000 || s.size < 16 || s.size >= MAX_ALIAS { return .No }
+    if !head_of(path, 16).eq(b"book\0\0\0\0mark\0\0\0\0") { return .No }
+    let d = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, path, mut d) != 0 { return .Broken }
+    let m = Mark.of(d.view_of()) ?? return .Broken
+    let to = m.target(path) ?? return .Broken
+    match strata.desktop.disk_state(to).mode & 0o170000 { 0o040000 => .Folder(to), 0o100000 => .File(to), _ => .Broken }
+}
+
+@derive(Eq, Show)
+struct Mark {
+    /// Where the share was on the Mac.
+    volume: str,
+    /// The names from the top of the Mac's file system, or of the share.
+    names: Vec<str>,
+}
+
+priv fn number(d: [u8], at: u64) -> Option<u64> {
+    if at + 4 > d.len() { return .None }
+    .Some(d[at].to_u64() | d[at + 1].to_u64() << 8 | d[at + 2].to_u64() << 16 | d[at + 3].to_u64() << 24)
+}
+
+/// All offsets count from the start of the data, and none of them is to be believed.
+fn Mark.of(file: [u8]) -> Option<Mark> {
+    if file.len() < 28 || !file[0..16].eq(b"book\0\0\0\0mark\0\0\0\0") { return .None }
+    let start = number(file, 16)?
+    let len = number(file, 24)?
+    if number(file, 20)? != start || start < 28 || start + len > file.len() { return .None }
+    let d = file[start..start + len]
+    let volume: Option<str> = .None
+    let names: Option<Vec<str>> = .None
+    let table = number(d, 0)?
+    let seen: u64 = 0
+    while table != 0 {
+        seen += 1
+        if seen > d.len() / 20 + 1 { return .None }
+        let size = number(d, table)?
+        if number(d, table + 4)? != 0xffff_fffe { break }
+        let next = number(d, table + 12)?
+        let count = number(d, table + 16)?
+        let end = table + 8 + size
+        if size < 12 || end > d.len() || table + 20 + count * 12 > end { return .None }
+        for i in 0..count {
+            let row = table + 20 + i * 12
+            let key = number(d, row)?
+            let value = number(d, row + 4)?
+            if key == 0x1004 && names is .None { names = .Some(texts_at(d, value)?) }
+            if key == 0x2002 && volume is .None { volume = .Some(path_at(d, value)?) }
+        }
+        table = next
+    }
+    .Some(Mark { volume: volume?, names: names? })
+}
+priv struct Piece { kind: u64, from: u64, to: u64 }
+priv fn piece(d: [u8], at: u64) -> Option<Piece> {
+    let len = number(d, at)?
+    let kind = number(d, at + 4)? & 0xffff_ff00
+    if at + 8 + len > d.len() { return .None }
+    .Some(Piece { kind, from: at + 8, to: at + 8 + len })
+}
+priv fn text_in(d: [u8], p: Piece) -> Option<str> {
+    if p.kind != 0x100 || p.to - p.from > 4096 { return .None }
+    let text = std.text.from_utf8_slice(d[p.from..p.to]) catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+priv fn texts_at(d: [u8], at: u64) -> Option<Vec<str>> {
+    let p = piece(d, at)?
+    if p.kind != 0x600 || (p.to - p.from) % 4 != 0 || p.to - p.from > 1024 { return .None }
+    let out: Vec<str> = []
+    let i = p.from
+    while i < p.to { out.push(text_in(d, piece(d, number(d, i)?)?)?); i += 4 }
+    .Some(out)
+}
+priv fn path_at(d: [u8], at: u64) -> Option<str> {
+    let p = piece(d, at)?
+    if p.kind == 0x100 { return text_in(d, p) }
+    let all = std.text.join(texts_at(d, at)?, "/")
+    .Some(if all.starts_with("/") { all } else { "/$all" })
+}
+
+/// Where the target is here.
+fn Mark.target(m: Mark, alias: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let above: Vec<str> = []
+    for p in m.volume.split("/") { if !p.is_empty() && p != "." { above.push(p.clone()) } }
+    if above.is_empty() || above[above.len() - 1] == ".." { return .None }
+    let at = share_of(alias, above[above.len() - 1])?
+    let skip = above.len()
+    if m.names.len() < skip { skip = 0 }
+    for i in 0..skip { if m.names[i] != above[i] { skip = 0; break } }
+    for i in skip..m.names.len() {
+        let n = m.names[i]
+        if n.is_empty() || n == "." || n == ".." || n.contains("/") { return .None }
+        let next = strata.desktop.join_str(at, n)
+        if strata.desktop.disk_state(next).error != 0 {
+            let other = strata.desktop.join_str(at, strata.fs.composed(n))
+            if strata.desktop.disk_state(other).error == 0 { next = other }
+        }
+        at = next
+    }
+    if strata.desktop.disk_state(at).error == 0 { .Some(at) } else { .None }
+}
+
+/// The folder that is the share here: a mount, or a folder that is called like it.
+priv fn share_of(alias: [u8], name: str) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let mount: Option<Vec<u8>> = .None
+    if strata.fs.Mounts.read().of(alias) is .Some(m) { mount = .Some(m.point.clone()) }
+    let named: Option<Vec<u8>> = .None
+    let at = strata.desktop.parent(alias)
+    while true {
+        let own = strata.fs.base_name(at)
+        // GVfs has all its shares below one mount.
+        if gvfs_share(own) is .Some(share) { if same(share, name) { return .Some(at) } }
+        if same(std.text.from_utf8_lossy(own), name) { named = .Some(at.clone()) }
+        if mount is .Some(m) { if m == at { if same(std.text.from_utf8_lossy(own), name) { return mount }; break } }
+        let up = strata.desktop.parent(at)
+        if up == at || up.is_empty() { break }
+        at = up
+    }
+    if named is .Some(_) { named } else { mount }
+}
+priv fn same(a: str, b: str) -> bool { std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b) }
+/// The share in a name like `smb-share:server=nas,share=Projects`.
+fn gvfs_share(name: [u8]) -> Option<str> {
+    if !strata.sys.parse.starts(name, "smb-share:") { return .None }
+    for f in std.text.from_utf8_lossy(name[10..name.len()]).split(",") {
+        if f.starts_with("share=") { let raw = std.bytes.of_str(f[6..]); return .Some(std.text.from_utf8_lossy(strata.fs.unescape(raw) ?? raw)) }
+    }
+    .None
+}

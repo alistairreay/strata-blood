@@ -1,0 +1,93 @@
+namespace strata.desktop.apps
+
+priv fn put(mut d: Vec<u8>, v: u64) { for i in 0..4 { d.push(((v >> (i * 8)) & 255).to_u8()) } }
+priv fn block(mut d: Vec<u8>, kind: u64, what: [u8]) -> u64 {
+    let at = d.len()
+    put(mut d, what.len())
+    put(mut d, kind)
+    d.push_bytes(what)
+    while d.len() % 4 != 0 { d.push(0) }
+    at
+}
+/// An alias as the Finder writes it, with one table.
+fn alias_bytes(volume: str, names: Vec<str>) -> Vec<u8> {
+    let d: Vec<u8> = [0, 0, 0, 0]
+    let v = block(mut d, 0x101, std.bytes.of_str(volume))
+    let list: Vec<u8> = []
+    for n in names { let at = block(mut d, 0x101, std.bytes.of_str(n)); put(mut list, at) }
+    let all = block(mut d, 0x601, list)
+    let table = d.len()
+    for n in [36u64, 0xffff_fffe, 1, 0, 2, 0x1004, all, 0, 0x2002, v, 0] { put(mut d, n) }
+    for i in 0..4 { d[i] = ((table >> (i * 8)) & 255).to_u8() }
+    let out: Vec<u8> = b"book\0\0\0\0mark\0\0\0\0".to_vec()
+    for n in [48u64, 48, d.len()] { put(mut out, n) }
+    while out.len() < 48 { out.push(0) }
+    out.append_move(d)
+    out
+}
+priv fn find(d: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    while (number(d, i) ?? 0) != n { i += 1 }
+    i
+}
+priv fn spoilt(d: Vec<u8>, at: u64, n: u64) -> Vec<u8> {
+    let out = d.clone()
+    for i in 0..4 { out[at + i] = ((n >> (i * 8)) & 255).to_u8() }
+    out
+}
+
+test "an alias: its names, and nothing from one that was cut or is wrong" {
+    let d = alias_bytes("/Volumes/Share", ["real", "dir"])
+    assert Mark.of(d) == .Some(Mark { volume: "/Volumes/Share", names: ["real", "dir"] })
+    for n in 0..d.len() { assert Mark.of(d[0..n]) is .None }
+    let most: u64 = 0xffff_ffff
+    let magic = find(d, 0xffff_fffe)
+    let array = find(d, 0x601)
+    let text = find(d, 0x101)
+    for (at, n) in [(0u64, 0u64), (20, 52), (48, most), (24, most), (magic + 20, most), (magic + 32, most), (array + 4, most), (text - 4, most), (array - 4, most), (magic + 12, most), (magic - 4, most), (magic + 8, magic - 52)] { assert Mark.of(spoilt(d, at, n)) is .None }
+}
+
+priv fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+priv fn go(path: str) -> Alias needs { strata.sys.Sys } { Alias.read(std.bytes.of_str(path)) }
+priv fn store(path: str, d: Vec<u8>) needs { strata.sys.Sys } { assert strata.sys.replace_file(path, d) }
+
+test "an alias is found on the share where it lies" { provide { std.Unsafe, strata.sys.Sys } {
+    let home = strata.desktop.test_dir("alias")
+    let share = "$home/Share"
+    for f in ["real/dir", "links", "Café", "real/Share/links"] { strata.desktop.make_folders(b("$share/$f")) }
+    strata.desktop.put_text("$share/real/notes.txt", "notes")
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["real", "dir"]))
+    assert go("$share/links/x") == .Folder(b("$share/real/dir"))
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["Volumes", "Share", "real", "dir"]))
+    assert go("$share/links/x") == .Folder(b("$share/real/dir"))
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["real", "missing"]))
+    assert go("$share/links/x") is .Broken
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["real", "..", "real", "dir"]))
+    assert go("$share/links/x") is .Broken
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["real", "notes.txt"]))
+    assert go("$share/links/x") == .File(b("$share/real/notes.txt"))
+    // A Mac writes the letter and its accent apart.
+    store("$share/links/x", alias_bytes("/Volumes/Share", ["Cafe\u{301}"]))
+    assert go("$share/links/x") == .Folder(b("$share/Café"))
+    // The outermost folder with the name is the share.
+    store("$share/real/Share/links/x", alias_bytes("/Volumes/Share", ["real", "dir"]))
+    assert go("$share/real/Share/links/x") == .Folder(b("$share/real/dir"))
+    let far = "$home/gvfs/smb-share:server=nas,share=Team%20Share"
+    strata.desktop.make_folders(b("$far/real/dir"))
+    store("$far/x", alias_bytes("/Volumes/team share", ["real", "dir"]))
+    assert go("$far/x") == .Folder(b("$far/real/dir"))
+    strata.desktop.put_text("$share/notes", "bookkeeping notes, more than sixteen")
+    assert go("$share/notes") is .No && go("$share/real") is .No && go("$share/none") is .No
+    let large = alias_bytes("/Volumes/Share", ["real", "dir"])
+    while large.len() < MAX_ALIAS { large.push(0) }
+    store("$share/links/x", large)
+    assert go("$share/links/x") is .No
+    let _ = strata.sys.child.run(["mkfifo", "$share/pipe"])
+    assert go("$share/pipe") is .No
+    strata.desktop.clear(home)
+} }
+
+test "the share in the name of GVfs' folder" {
+    for (name, share) in [("smb-share:server=nas,share=Projects", "Projects"), ("smb-share:share=Projects,server=nas", "Projects"), ("smb-share:server=nas,user=me,domain=corp,share=Projects", "Projects"), ("smb-share:share=Team%20Share,server=nas", "Team Share"), ("smb-share:share=", "")] { assert gvfs_share(name) == .Some(share.clone()) }
+    for name in ["smb-share:server=nas,user=me", "afp-volume:server=nas,share=Projects", "smb-share", "Projects"] { assert gvfs_share(name) is .None }
+}

@@ -1,0 +1,268 @@
+namespace strata.desktop.apps
+
+/// A home with a few programs, and nothing of the system's. `launched` writes what they were
+/// started with.
+priv fn stage(name: str) -> (str, strata.desktop.Dirs) needs { strata.sys.Sys } {
+    let home = strata.desktop.test_dir(name)
+    let d = strata.desktop.Dirs.under(std.bytes.of_str(home))
+    d.data_dirs = [std.bytes.of_str("$home/system")]
+    strata.desktop.make_folders(strata.desktop.join_str(d.data_home, "applications"))
+    strata.desktop.make_folders(std.bytes.of_str("$home/system/applications/kde"))
+    strata.desktop.make_folders(d.config_home)
+    strata.desktop.link("/usr/share/mime", "$home/system/mime")
+    strata.desktop.put_text("$home/argdump", "#!/bin/sh\n{ pwd; echo \"token:$$XDG_ACTIVATION_TOKEN\"; for a in \"$$@\"; do echo \"$$a\"; done; } > '$home/said.new'\nmv '$home/said.new' '$home/said'\n")
+    let _ = strata.sys.child.run(["chmod", "755", "$home/argdump"])
+    (home, d)
+}
+priv fn entry(home: str, file: str, text: str) needs { strata.sys.Sys } { strata.desktop.put_text("$home/$file.desktop", "[Desktop Entry]\nType=Application\n$text\n") }
+priv fn said(home: str) -> str needs { strata.sys.Sys } {
+    for _ in 0..300 {
+        let d = std.bytes.Bytes.new()
+        if strata.sys.read_path("$home/said", mut d) { return std.text.from_utf8_lossy(d.view_of()) }
+        let _ = strata.sys.wait(-1, 10, 0)
+    }
+    ""
+}
+priv fn ids(apps: Vec<App>) -> str { let out = ""; for a in apps { out.push(a.id[0..a.id.len() - 8]); out.push(" ") }; out.trim().clone() }
+priv fn place(path: str) -> strata.fs.Location { strata.fs.Location.local(std.bytes.of_str(path)) }
+
+test "programs: what is hidden, shadowed, for another desktop or not installed" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-list")
+    let mine = "$home/.local/share/applications"
+    let its = "$home/system/applications"
+    entry(its, "zed", "Name=Zed\nName[de]=Zett\nExec=$home/argdump %F\nIcon=zed.png")
+    entry(its, "kde/b", "Name=beta\nX-GNOME-FullName=Beta Editor\nComment=Edits  things\\tetc\nExec=$home/argdump %U")
+    entry(its, "gone", "Name=Gone\nExec=no-such-program-here %f")
+    entry(its, "tried", "Name=Tried\nExec=$home/argdump\nTryExec=no-such-program-here")
+    entry(its, "deleted", "Name=Deleted\nExec=$home/argdump")
+    entry(mine, "deleted", "Name=Deleted\nExec=$home/argdump\nHidden=true")
+    entry(its, "quiet", "Name=Quiet\nExec=$home/argdump\nNoDisplay=true")
+    entry(its, "other", "Name=Other\nExec=$home/argdump\nOnlyShowIn=NoSuchDesktop;")
+    entry(mine, "alpha", "Name=Älpha\nExec=$home/argdump")
+    let a = Apps.open(d, strata.fs.Types.none())
+    let all = a.all()
+    assert ids(all) == "kde-b other quiet zed alpha"
+    assert a.find("deleted.desktop") is .None && a.find("gone.desktop") is .None && a.find("tried.desktop") is .None
+    let .Some(b) = a.find("kde-b.desktop") else { assert false; return }
+    assert b.title == "Beta Editor" && b.name == "beta" && b.comment == "Edits  things\tetc" && b.takes_uris() && b.shown && b.program() == "$home/argdump"
+    let .Some(z) = a.find("zed.desktop") else { assert false; return }
+    assert z.icon == "zed" && !z.takes_uris()
+    assert !(all[1].shown || all[2].shown)
+    strata.desktop.clear(home)
+} }
+
+test "which program: defaults, the desktop's list, additions, removals, special kinds" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-types")
+    let its = "$home/system/applications"
+    for n in ["a", "b", "c", "e"] { entry(its, n, "Name=$n\nExec=$home/argdump %f") }
+    entry(its, "u", "Name=u\nExec=$home/argdump %u")
+    strata.desktop.put_text("$its/mimeinfo.cache", "[MIME Cache]\ntext/plain=a.desktop;b.desktop;u.desktop;\ntext/x-python=c.desktop;\napplication/pdf=a.desktop;b.desktop;\napplication/x-pdf=e.desktop;\n")
+    let t = strata.fs.Types.read()
+    let a = Apps.open(d, t)
+    assert ids(a.all_for(t, "text/x-python")) == "c a b u" && ids(a.all_for(t, "application/x-pdf")) == "a b e"
+    let .Some(first) = a.default_for(t, "text/x-python") else { assert false; return }
+    assert first.id == "c.desktop"
+    // What isn't on this computer needs a program that takes addresses.
+    let .Some(far) = a.default_for(t, "text/x-python", true) else { assert false; return }
+    assert far.id == "u.desktop"
+    strata.desktop.put_text("$home/.config/mimeapps.list", "[Default Applications]\ntext/plain=missing.desktop;b.desktop\n\n[Added Associations]\ntext/plain=e.desktop;\n\n[Removed Associations]\ntext/plain=a.desktop;\n")
+    a = Apps.open(d, t)
+    let .Some(chosen) = a.default_for(t, "text/plain") else { assert false; return }
+    assert chosen.id == "b.desktop" && ids(a.all_for(t, "text/plain")) == "e b u"
+    strata.desktop.clear(home)
+} }
+
+test "Open With: used last, for the type with the default first, and the others" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-choices")
+    let its = "$home/system/applications"
+    for n in ["one", "two", "three", "four", "five"] { entry(its, n, "Name=$n\nExec=$home/argdump %U") }
+    entry(its, "local", "Name=local\nExec=$home/argdump %f")
+    strata.desktop.put_text("$its/mimeinfo.cache", "[MIME Cache]\ntext/plain=one.desktop;two.desktop;local.desktop;three.desktop;\nimage/png=two.desktop;four.desktop;\n")
+    strata.desktop.put_text("$its/mimeapps.list", "[Default Applications]\ntext/plain=two.desktop;\nimage/png=two.desktop;\n")
+    let t = strata.fs.Types.read()
+    let a = Apps.open(d, t)
+    let h = History {}
+    let c = a.choices(t, ["text/plain"], false, h)
+    assert c.recent.is_empty() && ids(c.recommended) == "two local one three" && ids(c.other) == "five four"
+    assert ids(a.choices(t, ["text/plain"], true, h).recommended) == "two one three"
+    h.note(["text/plain"], "five.desktop")
+    h.note(["text/plain"], "one.desktop")
+    c = a.choices(t, ["text/plain"], false, h)
+    assert ids(c.recent) == "one five" && ids(c.recommended) == "two local three" && ids(c.other) == "four"
+    // Several types: what opens all of them, and nothing that was used for only one.
+    c = a.choices(t, ["text/plain", "image/png"], false, h)
+    assert ids(c.recent) == "" && ids(c.recommended) == "two" && ids(c.other) == "five four local one three"
+    let .Some(both) = c.default else { assert false; return }
+    assert both.id == "two.desktop"
+    assert a.choices(t, [], false, h).is_empty()
+    strata.desktop.clear(home)
+} }
+
+test "programs that were used last: five for a type, without those that are gone" { provide { std.Unsafe, strata.sys.Sys } {
+    let home = strata.desktop.test_dir("apps-history")
+    let h = History {}
+    h.note(["text/plain"], "alpha.desktop")
+    h.note(["text/plain", "image/png"], "beta.desktop")
+    for i in 0..7 { h.note(["application/pdf"], "pdf-$i.desktop") }
+    assert h.last_for(["application/pdf"]).len() == 5
+    h.prune(["alpha.desktop", "beta.desktop", "pdf-6.desktop", "pdf-5.desktop"])
+    let path = std.bytes.of_str("$home/recent-apps.toml")
+    let _ = strata.desktop.write_file(path, h.text(), .Follow)?
+    let r = History.read(path)
+    assert r.last_for(["text/plain", "image/png"]) == ["beta.desktop", "alpha.desktop"] && r.last_for(["application/pdf"]) == ["pdf-6.desktop", "pdf-5.desktop"]
+    assert History.parse("version = 1\n[types]\n\"text/plain\" = [{ app = \"b.desktop\", seq = 7 }]\n").last_for(["text/plain"]) == ["b.desktop"]
+    for bad in ["not = [valid", "version = 2\n", "version = 1\n[types]\n\"a/b\" = [{ app = \"b.desktop\" }]\n"] { assert History.parse(bad).types.is_empty() }
+    r.prune([])
+    assert r.last_for(["text/plain"]).len() == 2
+    strata.desktop.clear(home)
+} }
+
+test "the default for a type is written beside what else is in the user's list" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-default")
+    let list = "$home/.config/mimeapps.list"
+    strata.desktop.put_text(list, "# mine\n[Default Applications]\ntext/html=browser.desktop\n\n[Added Associations]\ntext/plain=old.desktop;\n\n[Removed Associations]\ntext/plain=new.desktop;x.desktop;\n")
+    set_default(d, "new.desktop", ["text/plain"])?
+    let text = strata.desktop.read_text(std.bytes.of_str(list))? ?? ""
+    assert text == "# mine\n[Default Applications]\ntext/html=browser.desktop\ntext/plain=new.desktop\n\n[Added Associations]\ntext/plain=old.desktop;new.desktop;\n\n[Removed Associations]\ntext/plain=x.desktop;\n"
+    set_default(d, "new.desktop", ["text/plain"])?
+    assert (strata.desktop.read_text(std.bytes.of_str(list))? ?? "") == text
+    strata.desktop.clear(home)
+} }
+
+priv fn run(mut app: App, exec: str, most: u64) -> str {
+    let files: Vec<Target> = [Target.of(place("/d/a b"), []), Target.of(place("/d/c#d"), []), Target.of(strata.fs.Location.uri("sftp://h/x%20y"), [])]
+    files.truncate(most)
+    app.exec = exec.clone()
+    let out = ""
+    for argv in app.commands(files) ?? [] { for a in argv { out.push("<${std.text.from_utf8_lossy(a)}>") }; out.push(" ") }
+    out.trim().clone()
+}
+test "command lines: fields, quotes, one file at a time" {
+    let app = App { id: "x.desktop", file: std.bytes.of_str("/a/x.desktop"), name: "Äx", title: "", comment: "", icon: "pic", shown: true, hidden: false, exec: "", files_only: true, folder: "", terminal: false, bus_name: "" }
+    assert run(mut app, "p %f", 2) == "<p></d/a b> <p></d/c#d>"
+    assert run(mut app, "p %F --end", 2) == "<p></d/a b></d/c#d><--end>"
+    assert run(mut app, "p %u", 3) == "<p></d/a b> <p></d/c#d> <p><sftp://h/x%20y>"
+    assert run(mut app, "p", 1) == "<p></d/a b>" && run(mut app, "p %U", 0) == "<p>"
+    assert run(mut app, "p \"a \\\"q\\\" \\$$x\" 'b %f' 100%% %i %c %k", 1) == "<p><a \"q\" $$x><b %f><100%><--icon><pic><Äx></a/x.desktop></d/a b>"
+    assert run(mut app, "p \"open", 1) == "" && run(mut app, "", 1) == ""
+    app.files_only = false
+    assert run(mut app, "p %u", 1) == "<p><file:///d/a%20b>"
+}
+
+test "opening a file: its program starts in its folder, and is remembered" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-open")
+    let its = "$home/system/applications"
+    entry(its, "show", "Name=Show\nExec=$home/argdump --x %f")
+    entry(its, "term", "Name=Term\nTerminal=true\nPath=/usr\nExec=$home/argdump %f")
+    strata.desktop.put_text("$its/mimeinfo.cache", "[MIME Cache]\ntext/plain=show.desktop;\nimage/png=term.desktop;\n")
+    strata.desktop.make_folders(std.bytes.of_str("$home/docs"))
+    strata.desktop.put_text("$home/docs/a b.txt", "hello\n")
+    strata.desktop.put_text("$home/docs/p.png", "x")
+    strata.desktop.put_text("$home/docs/run", "\u{7f}ELF\u{0}\u{1}")
+    let one: Vec<strata.fs.Location> = [place("$home/docs/a b.txt")]
+    assert open_files(d, one, []) is .Done
+    assert said(home) == "$home/docs\ntoken:\n--x\n$home/docs/a b.txt\n"
+    assert History.read(history_path(d)).last_for(["text/plain"]) == ["show.desktop"]
+    let list = strata.desktop.read_text(strata.desktop.join_str(d.data_home, "recently-used.xbel"))? ?? ""
+    assert list.contains("href=\"file://$home/docs/a%20b.txt\"") && list.contains("type=\"text/plain\"")
+    match open_files(d, [place("$home/docs/p.png")], []) {
+        .InTerminal(t) => { assert t.commands.len() == 1 && t.commands[0].len() == 2 && std.text.from_utf8_lossy(t.folder) == "/usr" },
+        _ => { assert false },
+    }
+    // Two kinds of files with different programs have none that opens both.
+    assert open_files(d, [place("$home/docs/p.png"), place("$home/docs/a b.txt")], []) is .Trouble(_, _)
+    match open_files(d, [place("$home/docs/run")], []) {
+        .Ask(o) => { assert o.choices.recommended.is_empty() && ids(o.choices.other).contains("show") },
+        _ => { assert false },
+    }
+    let _ = strata.sys.child.run(["chmod", "755", "$home/docs/run"])
+    assert open_files(d, [place("$home/docs/run")], []) is .Program(_)
+    strata.desktop.link("nowhere", "$home/docs/broken")
+    match open_files(d, [place("$home/docs/broken")], []) { .Trouble(title, why) => { assert title == "Unable to open file" && why.starts_with("Broken symbolic links") }, _ => { assert false } }
+    strata.desktop.clear(home)
+} }
+
+test "Open With: always this one" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-always")
+    let its = "$home/system/applications"
+    entry(its, "show", "Name=Show\nExec=$home/argdump %f")
+    entry(its, "edit", "Name=Edit\nExec=$home/argdump --edit %F")
+    strata.desktop.put_text("$its/mimeinfo.cache", "[MIME Cache]\ntext/plain=show.desktop;\n")
+    strata.desktop.put_text("$home/n.txt", "x\n")
+    let files: Vec<strata.fs.Location> = [place("$home/n.txt")]
+    let o = programs_for(d, files, [])?
+    assert o.kinds == ["text/plain"] && o.lacks() == "" && o.choices.recommended[0].id == "show.desktop"
+    let edit = Apps.open(d, strata.fs.Types.none()).find("edit.desktop") ?? fail std.NotFound {}
+    assert open_with(d, o, edit, true) is .Done
+    assert said(home).ends_with("--edit\n$home/n.txt\n")
+    let next = programs_for(d, files, [])?
+    assert ids(next.choices.recent) == "edit" && next.choices.recommended[0].id == "show.desktop"
+    let .Some(now) = next.choices.default else { assert false; return }
+    assert now.id == "edit.desktop"
+    assert programs_for(d, [place("$home")], [])?.kinds == ["inode/directory"]
+    strata.desktop.clear(home)
+} }
+
+test "files on servers: through GVfs' folder, or with programs for addresses" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-far")
+    let its = "$home/system/applications"
+    entry(its, "path", "Name=Path\nExec=$home/argdump %f")
+    entry(its, "uri", "Name=Uri\nExec=$home/argdump %U")
+    strata.desktop.put_text("$its/mimeinfo.cache", "[MIME Cache]\ntext/plain=path.desktop;uri.desktop;\n")
+    let far = strata.fs.Location.uri("sftp://h/docs/a%20b.txt")
+    let o = programs_for(d, [far.clone()], [])?
+    assert o.kinds == ["text/plain"] && o.choices.recommended[0].id == "uri.desktop"
+    let path = Apps.open(d, strata.fs.Types.none()).find("path.desktop") ?? fail std.NotFound {}
+    match open_with(d, o, path, false) { .Trouble(_, why) => { assert why == "This application cannot open files at this location" }, _ => { assert false } }
+    strata.desktop.make_folders(std.bytes.of_str("$home/gvfs/sftp:host=h/docs"))
+    strata.desktop.put_text("$home/gvfs/sftp:host=h/docs/a b.txt", "x\n")
+    let shares: Vec<Share> = [Share { root: strata.fs.Location.uri("sftp://h/"), folder: std.bytes.of_str("$home/gvfs/sftp:host=h") }]
+    assert open_files(d, [far], shares) is .Done
+    assert said(home).ends_with("$home/gvfs/sftp:host=h/docs/a b.txt\n")
+    assert located(std.bytes.of_str("$home/gvfs/sftp:host=h/docs"), shares).to_uri() == "sftp://h/docs"
+    strata.desktop.clear(home)
+} }
+
+test "links to the web open the browser, and nothing else does" { provide { std.Unsafe, strata.sys.Sys } {
+    assert link_in("[Desktop Entry]\nType=Link\nName=x\nURL=https://example.com/a?b#c\n") == .Some("https://example.com/a?b#c")
+    for bad in ["[Desktop Entry]\nType=Link\nURL=file:///etc/passwd\n", "[Desktop Entry]\nType=Link\nExec=sh\nURL=https://example.com\n", "[Desktop Entry]\nType=Application\nURL=https://example.com\n", "[Desktop Entry]\nType=Link\nURL=https://a:b@example.com\n", "x"] { assert link_in(bad) is .None }
+    assert web_address("https://a b") is .None && web_address(" http://x ") == .Some("http://x") && web_address("https://") is .None && web_address("mailto:a@b") is .None
+    let (home, d) = stage("apps-links")
+    entry("$home/system/applications", "web", "Name=Web\nExec=$home/argdump %u\nMimeType=x-scheme-handler/https;")
+    strata.desktop.put_text("$home/system/applications/mimeinfo.cache", "[MIME Cache]\nx-scheme-handler/https=web.desktop;\n")
+    strata.desktop.put_text("$home/Site.desktop", "[Desktop Entry]\nType=Link\nURL=https://example.com/a\n")
+    assert open_files(d, [place("$home/Site.desktop")], []) is .Done
+    assert said(home).ends_with("https://example.com/a\n")
+    strata.desktop.clear(home)
+} }
+
+test "the list of recent files keeps each once, and what others wrote" {
+    let a = with_recent("", "file:///a%20b&c", "text/plain", "2026-01-02T03:04:05Z")
+    assert a.starts_with("<?xml") && a.contains("href=\"file:///a%20b&amp;c\"") && a.ends_with("</bookmark>\n</xbel>\n")
+    let b = with_recent(a, "file:///other", "image/png", "2026-01-02T03:04:06Z")
+    let c = with_recent(b, "file:///a%20b&c", "text/plain", "2027-01-02T03:04:05Z")
+    let items = strata.fs.parse_recent(c)
+    assert items.len() == 2 && items[0].uri == "file:///other" && items[1].uri == "file:///a%20b&c"
+    assert !c.contains("2026-01-02T03:04:05Z") && in_utc(951868800) == "2000-03-01T00:00:00Z" && in_utc(1798761599) == "2026-12-31T23:59:59Z"
+    assert with_recent("broken", "file:///x", "a/b", "t").starts_with("<?xml")
+}
+
+test "programs that the bus starts" { provide { std.Unsafe, strata.sys.Sys } {
+    let (home, d) = stage("apps-bus")
+    let app = App { id: "org.example.Viewer.desktop", file: [], name: "", title: "", comment: "", icon: "", shown: true, hidden: false, exec: "$home/argdump %U", files_only: true, folder: "", terminal: false, bus_name: "org.example.Viewer" }
+    let s = strata.bus.Stage.start(home) ?? return
+    let viewer = s.join()
+    let own = viewer.own("org.example.Viewer", strata.bus.DONT_QUEUE, 1000)
+    let _ = viewer.reply(own)
+    let bus = s.join()
+    let _ = app.request(mut bus, [Target.of(place("$home/a b"), [])])
+    bus.flush()
+    let asked = viewer.until({ m => m.member == "Open" }) ?? fail std.NotFound {}
+    assert asked.path == "/org/example/Viewer" && asked.interface == "org.freedesktop.Application" && asked.signature == "asa{sv}"
+    let at: u64 = 0
+    assert strata.bus.texts(asked.body, mut at) == ["file://$home/a%20b"]
+    viewer.close()
+    bus.close()
+    s.stop()
+    strata.desktop.clear(home)
+} }

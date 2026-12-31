@@ -61,7 +61,9 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [~] Folder settings kept on an encrypted volume: written and read, but nothing finds out which volumes are encrypted yet
 - [x] Keys: every command with its keys in both maps, own keys from the settings file, matching a press, sequences, problems of a key, labels and the list of shortcuts
 - [x] Themes: files of one's own written, changed and deleted (choosing and following them is with the settings in src/view)
-- [ ] Applications: desktop entries, defaults, Open With, launching
+- [x] Applications: desktop entries, the default for a type and Open With lists in GIO's order (compared with GIO on 400 made-up setups), making one the default, launching with field codes, over the bus, or in a terminal, programs used last, the shared list of recent files, links to the web, Finder aliases
+- [>] Players start where the preview was
+- [-] Open With through the portal: only for Flatpak
 - [ ] Custom actions and document templates
 - [ ] udiskie setup, single instance, command line options
 - [ ] Updates
