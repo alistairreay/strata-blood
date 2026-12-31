@@ -1,0 +1,156 @@
+/// The pictures of a document: which of them may be shown, asking the helper for them, and how large they are. They come from
+/// the document's own folder and nowhere else, and never from the network.
+namespace strata.view.doc
+
+const NO_PICTURE: u32 = 0xffff_ffff
+/// As in the original: so many in a document, and so many asked for at a time.
+priv const MOST: u64 = 16
+priv const AT_ONCE: u64 = 4
+
+struct Figure {
+    unit: u32,
+    /// What it is asked for with, once somebody wants it.
+    job: u64 = 0,
+    wanted: bool = false,
+    picture: u32 = 0xffff_ffff,
+    /// Its own size, once that is known.
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    /// Why there is none.
+    trouble: str = "",
+}
+
+/// Lists them, and refuses what is not to be looked for at all.
+fn Page.list_figures(mut p: Page) {
+    for n in 0..p.units.len() {
+        let b = p.doc.blocks[p.units[n].block.to_u64()]
+        if kind_of(b) != .Image { continue }
+        let target = std.text.from_utf8_lossy(p.doc.cut(b.target))
+        let f = Figure { unit: n.to_u32() }
+        if p.figures.len() >= MOST { f.trouble = "Preview limited to 16 images, diagrams, and equations" }
+        else if beside(target) is .Err(why) { f.trouble = why }
+        p.figures.push(f)
+    }
+}
+
+/// Where a picture is, from the document's folder on, or why it is not looked for.
+pub fn beside(target: str) -> Result<Vec<u8>, str> {
+    if target.contains(":") || target.starts_with("/") { return .Err("Only relative local images are loaded; remote images are blocked for privacy") }
+    let d: [u8] = target
+    let end = std.num.min(std.bytes.find_byte(d, 0, d.len(), '?'), std.bytes.find_byte(d, 0, d.len(), '#'))
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < end {
+        if d[i] != '%' { out.push(d[i]); i += 1; continue }
+        if i + 3 > end { return .Err("Invalid image URL encoding") }
+        let (a, b) = (hex(d[i + 1]), hex(d[i + 2]))
+        if a > 15 || b > 15 || a == 0 && b == 0 { return .Err("Invalid image URL encoding") }
+        out.push(a * 16 + b)
+        i += 3
+    }
+    if !out.view_of().is_valid_utf8() { return .Err("Invalid image URL encoding") }
+    if out.is_empty() || out[0] == '/' { return .Err("Image must be inside the document's folder") }
+    match strata.preview.extension(out) { "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" => .Ok(out), _ => .Err("Unsupported image format") }
+}
+priv fn hex(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 87 } else if b >= 'A' && b <= 'F' { b - 55 } else { 255 } }
+
+priv fn Page.figure_of(p: Page, unit: u64) -> Option<u64> {
+    let (lo, hi): (u64, u64) = (0, p.figures.len())
+    while lo < hi { let mid = (lo + hi) / 2; if p.figures[mid].unit.to_u64() >= unit { hi = mid } else { lo = mid + 1 } }
+    if lo < p.figures.len() && p.figures[lo].unit.to_u64() == unit { .Some(lo) } else { .None }
+}
+
+/// How large the picture of a unit is drawn, or its place while it is not there.
+fn Page.picture_size(p: Page, unit: u64) -> (f64, f64) {
+    let (_, room, _, _) = p.room(p.units[unit])
+    let .Some(i) = p.figure_of(unit) else { return (0.0, 0.0) }
+    let f = p.figures[i]
+    let wide = std.num.min(room, WIDEST)
+    if f.w <= 0.0 { return (wide, WAITING) }
+    let w = std.num.min(f.w, wide)
+    (w, std.num.max((f.h * w / f.w).round(), 1.0))
+}
+/// What is written instead of the picture.
+fn Page.trouble_of(p: Page, unit: u64) -> Option<str> needs { strata.sys.Sys } {
+    let .Some(i) = p.figure_of(unit) else { return .None }
+    if p.figures[i].trouble.is_empty() { return .None }
+    let name = std.text.from_utf8_lossy(p.doc.cut(p.doc.blocks[p.units[unit].block.to_u64()].note))
+    .Some(strata.words.tf("Image: %{alt}\n%{message}", [("alt", name), ("message", strata.words.t(p.figures[i].trouble))]))
+}
+
+fn Page.draw_picture(mut p: Page, mut ui: strata.ui.Ui, unit: u64, x: f64, y: f64) needs { strata.ui.Kit } {
+    let .Some(i) = p.figure_of(unit) else { return }
+    let (w, h) = p.picture_size(unit)
+    let b = strata.ui.box(x, y, w, h)
+    let name = std.text.from_utf8_lossy(p.doc.cut(p.doc.blocks[p.units[unit].block.to_u64()].note))
+    if p.trouble_of(unit) is .Some(why) {
+        let (_, room, _, _) = p.room(p.units[unit])
+        let st = p.style_of(strata.preview.doc.Block { kind: .Paragraph }).in_color(ui.look.text_muted)
+        let _ = ui.paragraph(strata.ui.box(x, y, room, h), why, st, anywhere: true)
+        ui.say(p.id.with("unit").at(unit), .Label, why, b)
+        return
+    }
+    p.figures[i].wanted = true
+    if p.figures[i].picture == NO_PICTURE { ui.fill(b, ui.look.layer_02, ui.look.round(5.0)) } else { ui.picture(b, p.figures[i].picture) }
+    ui.say(p.id.with("unit").at(unit), .Image, name, b)
+}
+
+/// Asks the helper for the pictures that came into sight. `path` is the document's file.
+pub fn Page.fetch(mut p: Page, mut helper: strata.preview.Previews, path: [u8], scale: f64) needs { strata.sys.Sys, strata.preview.Kernel, std.sys.Threads } {
+    let busy: u64 = 0
+    for f in p.figures { if f.job != 0 { busy += 1 } }
+    for i in 0..p.figures.len() {
+        if busy >= AT_ONCE { return }
+        let f: view Figure = p.figures[i]
+        if !f.wanted || f.job != 0 || f.picture != NO_PICTURE || !f.trouble.is_empty() { continue }
+        let target = std.text.from_utf8_lossy(p.doc.cut(p.doc.blocks[p.units[f.unit.to_u64()].block.to_u64()].target))
+        match beside(target) {
+            .Err(why) => { p.figures[i].trouble = why },
+            .Ok(name) => {
+                let side = std.num.clamp(std.num.min(p.column(), WIDEST) * scale, 64.0, 4096.0).to_u32()
+                p.figures[i].job = helper.ask_beside(path, name, strata.preview.Request { kind: .Image, ext: strata.preview.extension(name), width: side, height: 4096 })
+                busy += 1
+            },
+        }
+    }
+}
+pub fn Page.asks(p: Page, id: u64) -> bool { p.figures.any({ f => f.job == id && id != 0 }) }
+
+/// One of them has come, or can't.
+pub fn Page.put(mut p: Page, mut all: strata.ui.canvas.Pictures, id: u64, move answer: strata.preview.Answer) {
+    for i in 0..p.figures.len() {
+        if p.figures[i].job != id { continue }
+        p.figures[i].job = 0
+        match move answer {
+            .Picture(q) => {
+                p.figures[i].w = (if q.full_w > 0 { q.full_w } else { q.w }).to_f64()
+                p.figures[i].h = (if q.full_h > 0 { q.full_h } else { q.h }).to_f64()
+                let (w, h) = (q.w.to_i32(), q.h.to_i32())
+                let strata.preview.Picture { words, .. } = move q
+                p.figures[i].picture = all.add(w, h, words)
+            },
+            .Failed(why) => { p.figures[i].trouble = match why { .Cancelled => return, .NoFile => "Image is missing or outside the document's folder", .TooLarge => "Image must be a regular file no larger than 8 MB", .Unsupported => "Unsupported image format", _ => "Preview unavailable" } },
+            _ => { p.figures[i].trouble = "Unsupported image format" },
+        }
+        p.stale.push(p.figures[i].unit.to_u64())
+        return
+    }
+}
+
+/// Gives back what is far from sight: it comes again from what the helper remembers.
+fn Page.rest_figures(mut p: Page, mut all: strata.ui.canvas.Pictures, y: f64, h: f64) {
+    for i in 0..p.figures.len() {
+        let n = p.figures[i].unit.to_u64()
+        if p.tops[n + 1] >= y - 3.0 * h && p.tops[n] <= y + 4.0 * h { continue }
+        p.figures[i].wanted = false
+        if p.figures[i].picture != NO_PICTURE { all.drop(p.figures[i].picture); p.figures[i].picture = NO_PICTURE }
+    }
+}
+
+/// The page is no longer shown.
+pub fn Page.close(mut p: Page, mut helper: strata.preview.Previews, mut all: strata.ui.canvas.Pictures) needs { strata.sys.Sys, strata.preview.Kernel } {
+    for i in 0..p.figures.len() {
+        if p.figures[i].job != 0 { helper.cancel(p.figures[i].job); p.figures[i].job = 0 }
+        if p.figures[i].picture != NO_PICTURE { all.drop(p.figures[i].picture); p.figures[i].picture = NO_PICTURE }
+    }
+}

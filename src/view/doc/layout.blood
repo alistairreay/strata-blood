@@ -1,0 +1,532 @@
+/// How a document is cut into parts, and how each of them is laid out: its lines, and in them pieces of one style.
+///
+/// A part is a block, or some KB of a long one, or a row of a table. Only those near the window are laid out; the others have
+/// a height that is guessed from how many letters they have.
+namespace strata.view.doc
+
+/// "There is none", where 0 would be the first.
+const NONE: u32 = 0xffff_ffff
+/// Longer blocks are cut near this many bytes.
+priv const LONG: u32 = 3072
+
+// The original's measures.
+priv const HEADINGS: [f64; 6] = [1.6, 1.35, 1.18, 1.04, 1.04, 1.04]
+const SIDE: f64 = 16.0
+const TOP: f64 = 12.0
+priv const BOTTOM: f64 = 20.0
+priv const BLOCK_GAP: f64 = 10.0
+priv const LIST_GAP: f64 = 4.0
+priv const INDENT: f64 = 20.0
+priv const DEEPER: f64 = 18.0
+const CODE_PAD: f64 = 10.0
+const QUOTE_BAR: f64 = 3.0
+const QUOTE_PAD: f64 = 4.0
+/// The text of a page is no wider.
+const WIDEST: f64 = 1280.0
+/// A picture that has not come yet.
+const WAITING: f64 = 120.0
+/// How many cells a tab goes on to a multiple of.
+priv const TAB: f64 = 4.0
+
+@derive(Copy)
+struct Unit {
+    block: u32,
+    /// What of `Doc.text` it shows, and the first of the block's runs that reaches into it.
+    at: u32 = 0,
+    end: u32 = 0,
+    run: u32 = 0,
+    /// The beginning and the end of its block.
+    first: bool = true,
+    last: bool = true,
+    /// How many letters and line breaks, and the letters of the longest line. For a row: of its fullest cell.
+    letters: u32 = 0,
+    breaks: u32 = 0,
+    longest: u32 = 0,
+    table: u32 = 0xffff_ffff,
+}
+
+/// Letters of one style in a line. `from` and `end` count the bytes of the unit's own text (`Page.stretches`), `at` is where
+/// it begins in `Doc.text`.
+@derive(Copy)
+struct Piece { from: u32, end: u32, at: u32, run: u32, x: f64, w: f64 = 0.0, way: Way = .Any, blank: bool = false }
+/// The direction that a piece reads in; `.Any` where all is from left to right.
+@derive(Copy, Eq)
+enum Way { Any, Right, Left }
+fn Way.sign(w: Way) -> str { match w { .Any => "", .Right => ">", .Left => "<" } }
+
+@derive(Copy)
+struct Line { first: u32, count: u32, from: u32, end: u32, w: f64 }
+
+/// A text that is laid out: that of a unit, or of a cell.
+struct Flowed {
+    lines: Vec<Line> = [],
+    pieces: Vec<Piece> = [],
+    style: strata.ui.Style,
+    wide: f64 = 0.0,
+}
+fn Flowed.high(f: Flowed) -> f64 { f.lines.len().to_f64() * f.style.line }
+
+struct Laid { unit: u32, parts: Vec<Flowed> = [] }
+
+/// What all heights depend on.
+@derive(Copy, Eq)
+struct Fit { w: f64 = 0.0, size: f64 = 13.0, line: f64 = 18.0, mono_line: f64 = 18.0, wrap: bool = true }
+
+/// A letter while lines are looked for.
+@derive(Copy)
+struct Mark { from: u32, end: u32, at: u32, run: u32, w: f64 }
+
+fn kind_of(b: strata.preview.doc.Block) -> strata.preview.doc.BlockKind { if b.kind == .ItemPart { b.within } else { b.kind } }
+/// Whether it belongs to a list, and so stands closer to what follows.
+priv fn listed(b: strata.preview.doc.Block) -> bool { b.kind is .Item | .ItemPart }
+fn indent_of(b: strata.preview.doc.Block) -> f64 { if listed(b) || b.kind == .Image && b.level == 1 { INDENT + std.num.min(b.depth, 32u8).to_f64() * DEEPER } else { 0.0 } }
+
+// ---- cutting
+
+fn cut_up(d: strata.preview.doc.Doc, mut tables: Vec<Table>) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let before: Option<u8> = .None
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        let kind = kind_of(b)
+        if kind == .Row {
+            let depth = if listed(b) { b.depth + 1 } else { 0 }
+            if before != .Some(depth) { tables.push(Table { first: out.len().to_u32() }) }
+            before = .Some(depth)
+            out.push(row_of(d, i.to_u32(), b, mut tables))
+            continue
+        }
+        before = .None
+        if kind is .Rule | .Gap | .Image { out.push(Unit { block: i.to_u32() }) } else { cut_block(d, i.to_u32(), b, mut out) }
+    }
+    out
+}
+
+priv fn row_of(d: strata.preview.doc.Doc, n: u32, b: strata.preview.doc.Block, mut tables: Vec<Table>) -> Unit {
+    let t = tables.len() - 1
+    let most: u32 = 0
+    let head = b.runs.count > 0
+    for c in b.runs.first..b.runs.first + b.runs.count {
+        let cell = d.cells[c.to_u64()]
+        if !cell.header { head = false }
+        let sum: u32 = 0
+        for r in cell.runs.first..cell.runs.first + cell.runs.count { sum += d.runs[r.to_u64()].len }
+        most = std.num.max(most, sum)
+    }
+    if tables[t].count == 0 { tables[t].header = head }
+    tables[t].count += 1
+    tables[t].columns = std.num.max(tables[t].columns, b.runs.count)
+    Unit { block: n, letters: most, longest: most, table: t.to_u32(), run: if b.runs.count > 0 { d.cells[b.runs.first.to_u64()].runs.first } else { 0 } }
+}
+
+/// One unit, or several for a long block: they begin at new lines, else at new words.
+priv fn cut_block(d: strata.preview.doc.Doc, n: u32, b: strata.preview.doc.Block, mut out: Vec<Unit>) {
+    if b.runs.count == 0 { out.push(Unit { block: n }); return }
+    let t = d.text.view_of()
+    let u = Unit { block: n, at: d.runs[b.runs.first.to_u64()].at, run: b.runs.first }
+    let (size, column): (u32, u32) = (0, 0)
+    for r in b.runs.first..b.runs.first + b.runs.count {
+        let run = d.runs[r.to_u64()]
+        let last = r + 1 == b.runs.first + b.runs.count
+        for at in run.at..run.at + run.len {
+            let c = t[at.to_u64()]
+            size += 1
+            if c & 0xc0 != 0x80 { u.letters += 1; column += 1 }
+            if c == '\n' { u.breaks += 1; u.longest = std.num.max(u.longest, column); column = 0 }
+            if size < LONG || !(c == '\n' || c == ' ' && size >= LONG * 2 || size >= LONG * 4 && c < 0x80) || last && at + 1 >= run.at + run.len { continue }
+            u.longest = std.num.max(u.longest, column)
+            u.end = at + 1
+            u.last = false
+            out.push(u)
+            u = Unit { block: n, at: at + 1, run: r, first: false }
+            size = 0
+            column = 0
+        }
+        u.end = run.at + run.len
+    }
+    u.longest = std.num.max(u.longest, column)
+    out.push(u)
+}
+
+/// The runs that a unit shows, or one of its cells: their numbers, and what of `Doc.text` they are.
+fn Page.stretches(p: Page, unit: u64, part: u64) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    let u = p.units[unit]
+    let b = p.doc.blocks[u.block.to_u64()]
+    if u.table != NONE {
+        if part >= b.runs.count.to_u64() { return out }
+        let c = p.doc.cells[b.runs.first.to_u64() + part]
+        for r in c.runs.first..c.runs.first + c.runs.count { let run = p.doc.runs[r.to_u64()]; if run.len > 0 { out.push((r, run.at, run.at + run.len)) } }
+        return out
+    }
+    if kind_of(b) is .Rule | .Gap | .Image { return out }
+    for r in u.run..b.runs.first + b.runs.count {
+        let run = p.doc.runs[r.to_u64()]
+        let (a, z) = (std.num.max(run.at, u.at), std.num.min(run.at + run.len, u.end))
+        if a >= u.end { break }
+        if a < z { out.push((r, a, z)) }
+    }
+    out
+}
+
+/// The text of a unit or a cell, as places in it are counted.
+fn Page.plain(p: Page, unit: u64, part: u64) -> str {
+    let out: Vec<u8> = []
+    for (_, a, z) in p.stretches(unit, part) { out.push_bytes(p.doc.text[a.to_u64()..z.to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+/// How many of them there are: cells of a row, else one.
+fn Page.parts(p: Page, unit: u64) -> u64 { let u = p.units[unit]; if u.table == NONE { 1 } else { p.doc.blocks[u.block.to_u64()].runs.count.to_u64() } }
+
+// ---- measures
+
+/// The style that a block is written in, without a colour.
+fn Page.style_of(p: Page, b: strata.preview.doc.Block, header: bool = false) -> strata.ui.Style {
+    let f = p.fit
+    match kind_of(b) {
+        .Heading => { let size = f.size * HEADINGS[(std.num.clamp(b.level, 1u8, 6u8) - 1).to_u64()]; strata.ui.Style { size, color: 0, font: strata.ui.UI_BOLD, line: (size * 1.35).round() } },
+        .Quote => strata.ui.Style { size: f.size, color: 0, font: strata.ui.UI_ITALIC, line: f.line },
+        .Code | .Formula => strata.ui.Style { size: f.size, color: 0, font: strata.ui.MONO, line: f.mono_line, apart: true },
+        _ => strata.ui.Style { size: f.size, color: 0, font: if header { strata.ui.UI_BOLD } else { strata.ui.UI }, line: f.line },
+    }
+}
+/// The same with what a run adds.
+fn worn(base: strata.ui.Style, style: u16) -> strata.ui.Style {
+    let bold = base.font == strata.ui.UI_BOLD || style & strata.preview.doc.BOLD != 0
+    let italic = base.font == strata.ui.UI_ITALIC || style & strata.preview.doc.ITALIC != 0
+    let mono = base.font == strata.ui.MONO || style & (strata.preview.doc.MONO | strata.preview.doc.MATH) != 0
+    let st = base.in_font(if mono { if bold { strata.ui.MONO_BOLD } else if italic { strata.ui.MONO_ITALIC } else { strata.ui.MONO } } else if bold && italic { strata.ui.UI_BOLD_ITALIC } else if bold { strata.ui.UI_BOLD } else if italic { strata.ui.UI_ITALIC } else { strata.ui.UI })
+    st.apart = mono
+    st.strike = style & strata.preview.doc.STRIKE != 0
+    st.under = style & (strata.preview.doc.UNDERLINE | strata.preview.doc.LINK) != 0
+    st
+}
+
+/// How wide the column with all text is.
+fn Page.column(p: Page) -> f64 { std.num.max((if p.fit.wrap { std.num.min(p.fit.w, WIDEST) } else { p.fit.w }) - 2.0 * SIDE, 40.0) }
+/// Where the text of a block begins in the column, how much room it has, and what is above and below it.
+fn Page.room(p: Page, u: Unit) -> (f64, f64, f64, f64) {
+    let b = p.doc.blocks[u.block.to_u64()]
+    let x = indent_of(b)
+    let w = std.num.max(p.column() - x, 40.0)
+    match kind_of(b) {
+        .Quote => (x + QUOTE_BAR + CODE_PAD, w - QUOTE_BAR - 2.0 * CODE_PAD, QUOTE_PAD, QUOTE_PAD),
+        .Code | .Formula => (x + CODE_PAD + 1.0, w - 2.0 * CODE_PAD - 2.0, if u.first { CODE_PAD } else { 0.0 }, if u.last { CODE_PAD } else { 0.0 }),
+        _ => (x, w, 0.0, 0.0),
+    }
+}
+/// The gap below a unit.
+fn Page.gap_below(p: Page, n: u64) -> f64 {
+    let u = p.units[n]
+    if n + 1 == p.units.len() { return BOTTOM }
+    if !u.last { return 0.0 }
+    if u.table != NONE { let t = p.tables[u.table.to_u64()]; if n + 1 < (t.first + t.count).to_u64() { return 0.0 } }
+    let b = p.doc.blocks[u.block.to_u64()]
+    if b.kind == .Gap { 0.0 } else if listed(b) { LIST_GAP } else { BLOCK_GAP }
+}
+
+/// How high a unit may be, with the gap below.
+fn Page.guess(p: Page, n: u64) -> f64 {
+    let u = p.units[n]
+    let b = p.doc.blocks[u.block.to_u64()]
+    let (_, room, above, below) = p.room(u)
+    let st = p.style_of(b)
+    let inner = match kind_of(b) {
+        .Gap => BLOCK_GAP,
+        .Rule => 1.0 + p.fit.line,
+        .Image => p.picture_size(n).1,
+        .Row => {
+            let one = std.num.max(room / std.num.max(p.tables[u.table.to_u64()].columns, 1).to_f64() - 20.0, 30.0)
+            std.num.max((u.letters.to_f64() * st.size * 0.5 / one).ceil(), 1.0) * st.line + 2.0 * CELL_Y
+        },
+        _ => {
+            let per = room / (st.size * (if st.font == strata.ui.MONO { 0.6 } else { 0.5 }))
+            let lines = u.breaks.to_f64() + 1.0
+            if u.breaks > 0 && !u.last { lines -= 1.0 }
+            if p.fit.wrap && u.longest.to_f64() > per { lines += (u.letters.to_f64() / per).floor() }
+            lines * st.line
+        },
+    }
+    above + inner + below + p.gap_below(n)
+}
+
+/// All heights as they are guessed, for another width or size.
+fn Page.guess_all(mut p: Page) {
+    p.laid.clear()
+    p.places.clear()
+    p.highs.clear()
+    for n in 0..p.units.len() { p.places.push(NONE); p.highs.push(p.guess(n)) }
+    p.tops.clear()
+    for _ in 0..p.units.len() + 1 { p.tops.push(TOP) }
+    p.add_up(0)
+}
+/// Where the units begin, from this one on.
+fn Page.add_up(mut p: Page, from: u64) {
+    let y = p.tops[from]
+    for n in from..p.units.len() { p.tops[n] = y; y += p.highs[n] }
+    p.tops[p.units.len()] = y
+}
+/// The unit at a height of the page, or the nearest.
+fn Page.unit_at(p: Page, y: f64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, p.units.len())
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if p.tops[mid] <= y { lo = mid } else { hi = mid } }
+    lo
+}
+fn Page.is_laid(p: Page, n: u64) -> bool { p.places[n] != NONE }
+
+// ---- laying out
+
+/// Lays a unit out if it is not, and answers whether its height is another than the one that was taken for it.
+fn Page.lay(mut p: Page, mut ui: strata.ui.Ui, n: u64) -> bool needs { strata.ui.Kit } {
+    if p.is_laid(n) { return false }
+    let u = p.units[n]
+    let b = p.doc.blocks[u.block.to_u64()]
+    let (_, room, above, below) = p.room(u)
+    let out = Laid { unit: n.to_u32() }
+    let inner = 0.0
+    match kind_of(b) {
+        .Gap => { inner = BLOCK_GAP },
+        .Rule => { inner = 1.0 + p.fit.line },
+        .Image => {
+            inner = p.picture_size(n).1
+            if p.trouble_of(n) is .Some(why) { let f = p.said(mut ui, why, room); inner = f.high(); out.parts.push(f) }
+        },
+        .Row => { inner = p.lay_row(mut ui, n, mut out.parts) },
+        _ => { let f = p.flow(mut ui, n, 0, p.style_of(b), room, p.fit.wrap, .Start); inner = f.high(); out.parts.push(f) },
+    }
+    p.places[n] = p.laid.len().to_u32()
+    p.laid.push(out)
+    let high = above + inner + below + p.gap_below(n)
+    let had = p.highs[n]
+    p.highs[n] = high
+    high != had
+}
+/// It has to be laid out anew.
+fn Page.unlay(mut p: Page, n: u64) {
+    if n >= p.places.len() { return }
+    let at = p.places[n]
+    if at == NONE { return }
+    p.places[n] = NONE
+    let _ = try p.laid.swap_remove(at.to_u64())
+    if at.to_u64() < p.laid.len() { p.places[p.laid[at.to_u64()].unit.to_u64()] = at }
+}
+
+/// Lays out what is between `y` and `y + h`, and some of what is around it so that it is ready when it comes. Answers by how
+/// much what is in sight went down because something above has another height.
+fn Page.arrange(mut p: Page, mut ui: strata.ui.Ui, y: f64, h: f64, around: bool) -> f64 needs { strata.ui.Kit } {
+    let all = p.units.len()
+    if all == 0 { return 0.0 }
+    let from = p.unit_at(y)
+    let low = all
+    let shift = 0.0
+    let n = from
+    let top = p.tops[from]
+    while n < all && top < y + shift + h {
+        let had = p.highs[n]
+        if p.lay(mut ui, n) {
+            low = std.num.min(low, n)
+            // What goes over the upper edge keeps its lower end.
+            if top < y + shift - 0.5 { shift += p.highs[n] - had }
+        }
+        top += p.highs[n]
+        n += 1
+    }
+    if around {
+        let left = AHEAD
+        while n < all && top < y + shift + 2.0 * h && left > 0 {
+            if !p.is_laid(n) { left -= p.units[n].letters.to_i64() + 100; if p.lay(mut ui, n) { low = std.num.min(low, n) } }
+            top += p.highs[n]
+            n += 1
+        }
+        let k = from
+        let seen = 0.0
+        while k > 0 && seen < h && left > 0 {
+            k -= 1
+            let had = p.highs[k]
+            if !p.is_laid(k) { left -= p.units[k].letters.to_i64() + 100; if p.lay(mut ui, k) { low = k; shift += p.highs[k] - had } }
+            seen += p.highs[k]
+        }
+        if left <= 0 { ui.again_in(8.0) }
+    }
+    if low < all { p.add_up(low) }
+    if p.laid.len() > 400 { p.let_go(from, h) }
+    shift
+}
+/// How many letters are laid out ahead in one pass.
+priv const AHEAD: i64 = 5000
+
+/// Forgets what is far away.
+priv fn Page.let_go(mut p: Page, from: u64, h: f64) {
+    let y = p.tops[from]
+    let i: u64 = 0
+    while i < p.laid.len() {
+        let n = p.laid[i].unit.to_u64()
+        if p.tops[n + 1] < y - 3.0 * h || p.tops[n] > y + 4.0 * h { p.unlay(n) } else { i += 1 }
+    }
+}
+
+priv fn Page.said(mut p: Page, mut ui: strata.ui.Ui, s: str, room: f64) -> Flowed needs { strata.ui.Kit } {
+    let f = Flowed { style: p.style_of(strata.preview.doc.Block { kind: .Paragraph }) }
+    for (a, z) in ui.c.wrap(s, f.style, room, true) { f.lines.push(Line { first: 0, count: 0, from: a.to_u32(), end: z.to_u32(), w: 0.0 }) }
+    f
+}
+
+/// Where a line may end after this byte, besides spaces: hyphens and slashes within a word, and between signs of writings
+/// that have no spaces.
+priv fn may_break(t: [u8], a: Mark, b: Mark) -> bool {
+    let c = t[a.at.to_u64()]
+    if c == ' ' || c == '\t' { return true }
+    let d = t[b.at.to_u64()]
+    if c < 0x80 { return (c == '-' || c == '/') && b.at == a.at + 1 && a.from > 0 && (d >= 'a' && d <= 'z' || d >= 'A' && d <= 'Z') }
+    // From U+3040 on: kana, Han, and the full-width forms, but not before what ends a part of a sentence.
+    let wide = c >= 0xe4 && c <= 0xe9 || c == 0xe3 && a.at.to_u64() + 2 < t.len() && t[a.at.to_u64() + 1] >= 0x80
+    if !wide || d < 0xe3 { return false }
+    !(d == 0xe3 && b.at.to_u64() + 2 < t.len() && t[b.at.to_u64() + 1] == 0x80 && t[b.at.to_u64() + 2] is 0x81 | 0x82 | 0x8d | 0x8f | 0x91 || d == 0xef)
+}
+
+/// Lays out the text of a unit or of a cell.
+fn Page.flow(mut p: Page, mut ui: strata.ui.Ui, unit: u64, part: u64, base: strata.ui.Style, room: f64, wrap: bool, side: strata.preview.doc.Side) -> Flowed needs { strata.ui.Kit } {
+    let f = Flowed { style: base }
+    let marks = std.mem.take(mut p.marks)
+    let steps = std.mem.take(mut p.steps)
+    marks.clear()
+    let t = p.doc.text.view_of()
+    let from: u32 = 0
+    let right = false
+    for (run, a, z) in p.stretches(unit, part) {
+        let s = std.text.from_utf8_lossy(t[a.to_u64()..z.to_u64()])
+        if !right && has_right(s) { right = true }
+        ui.c.measure(s, worn(base, p.doc.runs[run.to_u64()].style), mut steps)
+        for q in steps { marks.push(Mark { from: from + q.from.to_u32(), end: from + q.end.to_u32(), at: a + q.from.to_u32(), run, w: q.w }) }
+        from += z - a
+    }
+    let n = marks.len()
+    // A line break at the end ends the last line, and does not begin another.
+    if n > 0 && t[marks[n - 1].at.to_u64()] == '\n' { n -= 1 }
+    let back = right && begins_right(p.plain(unit, part))
+    let cell = if base.font == strata.ui.MONO { ui.text_width("0", base) } else { base.size * 0.55 }
+    let (start, good): (u64, u64) = (0, 0)
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        let m = marks[i]
+        let c = t[m.at.to_u64()]
+        if c == '\n' {
+            f.end_line(marks, start, i, room, back, right, side, t)
+            i += 1
+            start = i
+            good = i
+            sum = 0.0
+            continue
+        }
+        let w = m.w
+        if c == '\t' { w = TAB * cell - (sum / cell + 0.01) % TAB * cell; marks[i].w = w }
+        if wrap && sum + w > room + 0.01 && i > start && c != ' ' {
+            let to = if good > start { good } else { i }
+            f.end_line(marks, start, to, room, back, right, side, t)
+            start = to
+            good = to
+            i = to
+            sum = 0.0
+            continue
+        }
+        sum += w
+        i += 1
+        if i < n && may_break(t, m, marks[i]) { good = i }
+    }
+    f.end_line(marks, start, n, room, back, right, side, t)
+    p.marks = move marks
+    p.steps = move steps
+    f
+}
+
+priv fn Flowed.end_line(mut f: Flowed, marks: Vec<Mark>, a: u64, z: u64, room: f64, back: bool, right: bool, side: strata.preview.doc.Side, t: [u8]) {
+    let first = f.pieces.len()
+    let x = 0.0
+    // What is to be seen, without the spaces at the end.
+    let seen = 0.0
+    for i in a..z {
+        let m = marks[i]
+        let c = t[m.at.to_u64()]
+        let last = f.pieces.len()
+        if c != '\t' && last > first && f.pieces[last - 1].run == m.run && !f.pieces[last - 1].blank && f.pieces[last - 1].at + (m.from - f.pieces[last - 1].from) == m.at {
+            f.pieces[last - 1].end = m.end
+            f.pieces[last - 1].w += m.w
+        } else { f.pieces.push(Piece { from: m.from, end: m.end, at: m.at, run: m.run, x, w: m.w, blank: c == '\t' }) }
+        x += m.w
+        if c != ' ' { seen = x }
+    }
+    if right { f.turn(first, back, t) }
+    let free = room - seen
+    let to = match side { .Start => if back { std.num.max(free, 0.0) - (x - seen) } else { 0.0 }, .Middle => std.num.max(free / 2.0, 0.0).floor(), .End => std.num.max(free, 0.0) }
+    if to != 0.0 { for i in first..f.pieces.len() { f.pieces[i].x += to } }
+    f.wide = std.num.max(f.wide, x)
+    let none: (u32, u32) = if a < marks.len() { (marks[a].from, marks[a].from) } else if a > 0 { (marks[a - 1].end, marks[a - 1].end) } else { (0, 0) }
+    f.lines.push(Line { first: first.to_u32(), count: (f.pieces.len() - first).to_u32(), from: none.0, end: if z > a { marks[z - 1].end } else { none.1 }, w: seen })
+}
+
+// ---- writings from right to left
+
+/// Whether there may be a letter that is written from right to left: U+0590 to U+08FF, and the forms at U+FB1D and up.
+fn has_right(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        let b = s[i]
+        if b < 0xd6 { continue }
+        if b <= 0xdf { if b > 0xd6 || i + 1 < s.len() && s[i + 1] >= 0x90 { return true } }
+        else if i + 1 < s.len() && (b == 0xe0 && s[i + 1] < 0xa4 || b == 0xef && s[i + 1] >= 0xac && s[i + 1] <= 0xbb) { return true }
+    }
+    false
+}
+/// Whether the first letter that has a direction is one of those.
+fn begins_right(s: str) -> bool {
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' { return false }
+        if b < 0xc3 { i += 1; continue }
+        let end = std.text.next_grapheme(s, i)
+        if has_right(d[i..end]) { return true }
+        // Signs, arrows and pictures have none.
+        if !(b == 0xe2 || b == 0xf0 || b == 0xef) { return false }
+        i = end
+    }
+    false
+}
+priv fn has_left(s: [u8]) -> bool { for b in s { if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= 0xc3 && b < 0xd6 || b >= 0xe1 && b != 0xe2 && b != 0xef && b != 0xf0 { return true } }; false }
+
+/// Gives the pieces of a line their places when letters of both directions may be in it. `back` is the line's own direction;
+/// neighbours that go the other way stand among themselves in that one.
+priv fn Flowed.turn(mut f: Flowed, first: u64, back: bool, t: [u8]) {
+    let end = f.pieces.len()
+    let own: Way = if back { .Left } else { .Right }
+    for i in first..end {
+        let q = f.pieces[i]
+        let s = t[q.at.to_u64()..(q.at + q.end - q.from).to_u64()]
+        let (r, l) = (has_right(s), has_left(s))
+        f.pieces[i].way = if r && !l { .Left } else if l && !r { .Right } else if r { own } else { .Any }
+    }
+    // What has no direction is like both of its neighbours, or like the line.
+    for i in first..end {
+        if f.pieces[i].way != .Any { continue }
+        let before = if i > first { f.pieces[i - 1].way } else { own }
+        let after = own
+        for k in i + 1..end { if f.pieces[k].way != .Any { after = f.pieces[k].way; break } }
+        f.pieces[i].way = if before == after { before } else { own }
+    }
+    let order: Vec<u64> = []
+    let i = first
+    while i < end {
+        let k = i
+        while k < end && f.pieces[k].way == f.pieces[i].way { k += 1 }
+        if f.pieces[i].way == own { for j in i..k { order.push(j) } } else { for j in i..k { order.push(k - 1 - (j - i)) } }
+        i = k
+    }
+    // `order` goes in the line's own direction.
+    let x = 0.0
+    for k in 0..order.len() {
+        let j = order[if back { order.len() - 1 - k } else { k }]
+        f.pieces[j].x = x
+        x += f.pieces[j].w
+    }
+}

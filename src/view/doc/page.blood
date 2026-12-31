@@ -1,43 +1,332 @@
 /// A document as a formatted page: Markdown, HTML and rich text.
+///
+/// `Page.show` declares it. Only what is in sight is laid out and drawn, however long the document is (`layout.blood`); the
+/// height of the rest is a guess, and when it turns out to be wrong above the window, what is in sight stays where it is.
 namespace strata.view.doc
 
 pub struct Page {
     pub doc: strata.preview.doc.Doc,
+    /// Long lines go on in the next one. The panel sets it.
+    pub wrap: bool = true,
+    /// How large the text is; two fingers change it.
+    pub zoom: f64 = 1.0,
+    /// The address that `Did.Open` is about.
+    pub address: str = "",
     /// The words searched for as they are compared, where they were found, and the one that is shown.
     letters: Vec<u32> = [],
-    pub found: Vec<(u32, u32)> = [],
+    pub found: Vec<Match> = [],
     pub at_match: Option<u64> = .None,
+
+    units: Vec<Unit> = [],
+    tables: Vec<Table> = [],
+    figures: Vec<Figure> = [],
+    fit: Fit = Fit {},
+    /// How high each unit is, as far as is known, and where it begins; one more for the end.
+    highs: Vec<f64> = [],
+    tops: Vec<f64> = [],
+    /// Those that are laid out, and for each unit which of them it is.
+    laid: Vec<Laid> = [],
+    places: Vec<u32> = [],
+    /// Units that must be laid out anew.
+    stale: Vec<u64> = [],
+    /// The page's width when long lines are not broken.
+    wide: f64 = 0.0,
+    marks: Vec<Mark> = [],
+    steps: Vec<strata.ui.canvas.Step> = [],
+
+    id: strata.ui.Id = strata.ui.NOBODY,
+    /// What is selected is between them. `head` is the end that moves.
+    anchor: Place = Place {},
+    head: Place = Place {},
+    /// A place was chosen since the document was opened.
+    placed: bool = false,
+    /// A finger selected it: there are handles to drag.
+    by_finger: bool = false,
+    reveal: Option<Place> = .None,
+    to_end: bool = false,
+    /// The run of the link that Tab has come to.
+    link: Option<u32> = .None,
+    /// The link under the pointer, as `Run.of`.
+    lit: u32 = 0xffff_ffff,
+    /// A table and its column that was clicked, and whether with Shift.
+    sorts: Option<(u64, u32, bool)> = .None,
+    /// How wide the column was whose edge is being moved.
+    pulled: f64 = 0.0,
+    /// The block of code that was copied, and when.
+    taken: Option<(u32, i64)> = .None,
 }
 
-pub fn Page.new(move doc: strata.preview.doc.Doc) -> Page { Page { doc } }
+pub fn Page.new(move doc: strata.preview.doc.Doc) -> Page {
+    let p = Page { doc }
+    p.units = cut_up(p.doc, mut p.tables)
+    p.first_order()
+    p.list_figures()
+    p
+}
 
 /// What the panel has to do after `show`.
 @derive(Copy, Eq)
-pub enum Did { Nothing, Leave, Menu { x: f64, y: f64 } }
+pub enum Did { Nothing, Leave, Menu { x: f64, y: f64 }, Open }
+
+/// The text's own size again. Answers whether it had another.
+pub fn Page.reset(mut p: Page) -> bool { let had = p.zoom != 1.0; p.zoom = 1.0; had }
 
 /// Declares the page in `b`. `id` has the focus while it is read with the keys.
 pub fn Page.show(mut p: Page, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box) -> Did needs { strata.ui.Kit } {
+    let b = b
+    notices(mut ui, id, mut b, p.doc.warnings)
+    p.id = id
+    if p.units.is_empty() || b.w < 1.0 || b.h < 1.0 { return .Nothing }
+    let held = 0.0
+    if ui.pinch() != 1.0 && ui.over(b) { p.zoom = std.num.clamp(p.zoom * ui.pinch(), 0.5, 4.0); held = ui.pointer().1 - b.y }
+    if p.sorts is .Some((n, c, more)) { p.sorts = .None; p.sort_table(n, c, more); for unit in p.tables[n].first.to_u64()..(p.tables[n].first + p.tables[n].count).to_u64() { p.highs[unit] = p.guess(unit) }; p.add_up(p.tables[n].first.to_u64()) }
+    p.settle(mut ui, b, held)
+    let all = p.units.len()
+
     let _ = ui.focusable(id)
-    let did: Did = if ui.has_focus(id) && ui.own_key(id, "Left") { .Leave } else { .Nothing }
-    let t = ui.area(id.with("text"), b, strata.ui.TRACKS)
-    if t.pressed { ui.focus(id) }
-    let st = ui.look.body.in_color(ui.look.text_base)
-    let w = b.w - 32.0
-    let high = 32.0
-    let some: Vec<str> = []
-    for k in p.doc.blocks { let s = std.text.from_utf8_lossy(p.doc.block_text(k)); high += ui.paragraph_height(w, s, st) + 10.0; some.push(s) }
-    let v = ui.scroll(id, b, b.w, high)
-    let y = 12.0
-    for s in some {
-        let h = ui.paragraph_height(w, s, st)
-        let at = v.at(16.0, y, w, h)
-        if ui.sees(at) { let _ = ui.paragraph(at, s, st) }
-        y += h + 10.0
+    let did: Did = .Nothing
+    if ui.has_focus(id) { did = p.keys(mut ui, b) }
+    let body = id.with("text")
+    let t = ui.area(body, b, strata.ui.TRACKS)
+
+    if std.mem.replace(mut p.to_end, false) {
+        let n = all
+        while n > 0 && p.tops[all] - p.tops[n] < b.h { n -= 1; p.need(mut ui, n) }
+        ui.scroll_to(id, 0.0, p.tops[all] - b.h)
     }
+    if std.mem.replace(mut p.reveal, .None) is .Some(c) {
+        let at = p.spot(mut ui, c)
+        ui.reveal(id, strata.ui.box(if p.fit.wrap { 0.0 } else { std.num.max(at.x - 60.0, 0.0) }, at.y, 120.0, at.h), std.num.min(b.h / 3.0, 90.0))
+    }
+    let (_, y) = ui.scroll_place(id)
+    ui.scroll_shift(id, p.arrange(mut ui, std.num.clamp(y, 0.0, std.num.max(p.tops[all] - b.h, 0.0)), b.h, true))
+    let v = ui.scroll(id, b, if p.fit.wrap { b.w } else { std.num.max(p.wide, b.w) }, p.tops[all])
+    // What the wheel has brought into sight just now.
+    let more = p.arrange(mut ui, v.y, b.h, false)
+    if more != 0.0 { ui.scroll_shift(id, more); ui.again() }
+    rest(mut p, mut ui, v.y + more, b.h)
+    let left = b.x - v.x + SIDE + (if p.fit.wrap { std.num.max((b.w - WIDEST) / 2.0, 0.0).floor() } else { 0.0 })
+    let top = b.y - v.y - more
+
+    p.lit = NONE
+    if t.pressed || t.down || t.clicked || t.right {
+        let went = p.pointer(mut ui, t, b, left, top)
+        if went != .Nothing { did = went }
+    }
+    if t.hovered {
+        ui.cursor(.Text)
+        if p.run_at(mut ui, t.x - left, t.y - top) is .Some(r) {
+            let run = p.doc.runs[r.to_u64()]
+            if run.style & strata.preview.doc.LINK != 0 {
+                p.lit = run.of
+                ui.cursor(.Hand)
+                ui.tip(id.with("link").at(r.to_u64()), strata.ui.box(t.x - 8.0, t.y - 10.0, 16.0, 20.0), p.address_of(r), 600, body)
+            }
+        }
+    }
+
+    let n = p.unit_at(b.y - top)
+    while n < all && top + p.tops[n] < b.bottom() {
+        let u = p.units[n]
+        if u.table != NONE {
+            let end = n
+            while end < all && p.units[end].table == u.table && top + p.tops[end] < b.bottom() { end += 1 }
+            p.draw_table(mut ui, u.table.to_u64(), n, end, left, top, b, t.hovered)
+            n = end
+            continue
+        }
+        p.draw_unit(mut ui, n, left, top, b)
+        n += 1
+    }
+    if p.by_finger { p.handles(mut ui, left, top, b) }
     ui.scroll_end(v)
+    if ui.ring(id) { ui.frame(b, ui.look.border_focus, 0.0, 2.0) }
     did
 }
+priv fn rest(mut p: Page, mut ui: strata.ui.Ui, y: f64, h: f64) { if !p.figures.is_empty() { p.rest_figures(mut ui.c.pictures, y, h) } }
 
-pub fn Page.find(mut _p: Page, _words: str) {}
-pub fn Page.find_step(mut _p: Page, _forward: bool) {}
-pub fn Page.find_end(mut _p: Page) {}
+/// Takes over another width or size; what stands `held` below the upper edge stays there.
+priv fn Page.settle(mut p: Page, mut ui: strata.ui.Ui, b: strata.ui.Box, held: f64) needs { strata.ui.Kit } {
+    let l: view strata.ui.Look = ui.look
+    let size = (l.body.size * p.zoom * 2.0).round() / 2.0
+    let k = size / l.body.size
+    let fit = Fit { w: b.w, size, line: (l.body.line * k).round(), mono_line: (l.mono.line * k).round(), wrap: p.wrap }
+    if fit == p.fit {
+        for n in std.mem.take(mut p.stale) { p.unlay(n) }
+        return
+    }
+    let fresh = p.highs.is_empty()
+    let (x, y) = ui.scroll_place(p.id)
+    let (n, part) = if fresh { (0u64, 0.0f64) } else { let n = p.unit_at(y + held); (n, (y + held - p.tops[n]) / std.num.max(p.highs[n], 1.0)) }
+    p.fit = fit
+    p.stale.clear()
+    p.guess_all()
+    if !p.fit.wrap { p.measure(mut ui) }
+    if fresh { return }
+    p.need(mut ui, n)
+    if y > 0.0 { ui.scroll_to(p.id, x, p.tops[n] + part * p.highs[n] - held) }
+}
+
+/// Finds how wide the longest lines are, of the eight units that seem to have them.
+priv fn Page.measure(mut p: Page, mut ui: strata.ui.Ui) needs { strata.ui.Kit } {
+    let best: Vec<(f64, u64)> = []
+    for n in 0..p.units.len() {
+        let u = p.units[n]
+        if u.table != NONE || u.longest == 0 { continue }
+        let guess = u.longest.to_f64() * p.style_of(p.doc.blocks[u.block.to_u64()]).size
+        if best.len() == 8 && best[7].0 >= guess { continue }
+        if best.len() == 8 { let _ = best.try_pop() }
+        let at = best.len()
+        while at > 0 && best[at - 1].0 < guess { at -= 1 }
+        let _ = try best.insert(at, (guess, n))
+    }
+    p.wide = 0.0
+    for (_, n) in best {
+        p.need(mut ui, n)
+        let (x, _, _, _) = p.room(p.units[n])
+        let at = p.places[n]
+        if at == NONE || p.laid[at.to_u64()].parts.is_empty() { continue }
+        p.wide = std.num.max(p.wide, (x + p.laid[at.to_u64()].parts[0].wide).ceil() + 2.0 * SIDE + CODE_PAD)
+    }
+}
+
+// ---- pointer and keys
+
+fn Page.address_of(p: Page, run: u32) -> str {
+    let r = p.doc.runs[run.to_u64()]
+    if r.style & strata.preview.doc.LINK == 0 || r.of.to_u64() >= p.doc.links.len() { return "" }
+    std.text.from_utf8_lossy(p.doc.cut(p.doc.links[r.of.to_u64()].target))
+}
+
+priv fn Page.pointer(mut p: Page, mut ui: strata.ui.Ui, t: strata.ui.Touch, b: strata.ui.Box, left: f64, top: f64) -> Did needs { strata.ui.Kit } {
+    let (x, y) = (t.x - left, std.num.clamp(t.y, b.y, b.bottom() - 1.0) - top)
+    if t.right {
+        ui.focus(p.id)
+        if !t.finger { return .Menu { x: t.x, y: t.y } }
+        // A finger that stays takes the word that it is on.
+        let (a, z) = p.word_at(p.under(mut ui, x, y))
+        p.anchor = a
+        p.head = z
+        p.placed = true
+        p.by_finger = true
+        return .Nothing
+    }
+    let quick = ui.mods() & strata.ui.SHIFT != 0
+    if t.pressed {
+        ui.focus(p.id)
+        p.link = .None
+        p.placed = true
+        let had = p.has_selection()
+        p.by_finger = false
+        if t.count >= 3 {
+            let n = p.place_at(mut ui, x, y).unit.to_u64()
+            let end = n
+            while !p.units[n].first { n -= 1 }
+            while !p.units[end].last { end += 1 }
+            p.anchor = Place { unit: n.to_u32() }
+            p.head = p.end_of(end)
+        } else if t.count == 2 {
+            let (a, z) = p.word_at(p.under(mut ui, x, y))
+            p.anchor = a
+            p.head = z
+        } else {
+            let c = p.place_at(mut ui, x, y)
+            if !quick { p.anchor = c }
+            p.head = c
+        }
+        if t.count > 1 && ui.hand == .Finger { p.by_finger = true }
+        // A tap that only takes a selection away opens nothing.
+        if had && ui.hand == .Finger { p.placed = false }
+    } else if t.dragging && t.count < 2 && !t.released {
+        p.head = p.place_at(mut ui, x, y)
+        p.come_along(mut ui, t.y, b)
+    }
+    if t.clicked && t.count == 1 && !quick && p.placed && !p.has_selection() {
+        if p.run_at(mut ui, x, y) is .Some(r) { if p.doc.runs[r.to_u64()].style & strata.preview.doc.LINK != 0 { p.address = p.address_of(r); return .Open } }
+    }
+    .Nothing
+}
+/// Past the edge the text comes along.
+fn Page.come_along(p: Page, mut ui: strata.ui.Ui, y: f64, b: strata.ui.Box) {
+    if y >= b.y && y <= b.bottom() { return }
+    let past = if y < b.y { y - b.y } else { y - b.bottom() }
+    let (x, at) = ui.scroll_place(p.id)
+    ui.scroll_to(p.id, x, at + std.num.clamp(past * 0.4, -40.0, 40.0))
+    ui.again_in(16.0)
+}
+/// The letter under a point, not the edge between two letters that is nearest.
+priv fn Page.under(mut p: Page, mut ui: strata.ui.Ui, x: f64, y: f64) -> Place needs { strata.ui.Kit } {
+    let c = p.place_at(mut ui, x, y)
+    let before = p.letter_beside(c, false)
+    if before.unit != c.unit || before.part != c.part || before == c { return c }
+    let (a, z) = (p.spot(mut ui, before), p.spot(mut ui, c))
+    if a.y == z.y && x >= std.num.min(a.x, z.x) && x < std.num.max(a.x, z.x) { before } else { c }
+}
+
+priv fn Page.keys(mut p: Page, mut ui: strata.ui.Ui, b: strata.ui.Box) -> Did needs { strata.ui.Kit } {
+    let id = p.id
+    if ui.own_key(id, "Ctrl+A") { p.select_all(); p.placed = true; return .Nothing }
+    if p.selection() is .Some((a, z)) {
+        if ui.own_key(id, "Ctrl+C|Ctrl+Insert") { ui.copy_text(p.copied()); return .Nothing }
+        if ui.own_key(id, "Left") { p.anchor = a; p.head = a; return .Nothing }
+        if ui.own_key(id, "Right") { p.anchor = z; p.head = z; return .Nothing }
+        if p.chosen_cells().is_some() && ui.own_key(id, "Escape") { p.clear_selection(); return .Nothing }
+    }
+    if ui.own_key(id, "Left") { return .Leave }
+    if ui.own_key(id, "Tab") { if !p.go_to_link(ui, true, b) { ui.turn_key(strata.ui.TAB) } else { return .Nothing } }
+    if ui.own_key(id, "Shift+Tab") { let _ = p.go_to_link(ui, false, b) }
+    if p.link is .Some(r) { if ui.own_key(id, "Enter") { p.address = p.address_of(r); return .Open } }
+    let (x, y) = ui.scroll_offset(id)
+    let page = std.num.max(b.h - 2.0 * p.fit.line, p.fit.line)
+    if ui.own_key(id, "Up") { ui.scroll_to(id, x, y - 40.0, true) }
+    if ui.own_key(id, "Down") { ui.scroll_to(id, x, y + 40.0, true) }
+    if ui.own_key(id, "Page_Up") { ui.scroll_to(id, x, y - page, true) }
+    if ui.own_key(id, "Page_Down") { ui.scroll_to(id, x, y + page, true) }
+    if ui.own_key(id, "Home|Ctrl+Home") { ui.scroll_to(id, 0.0, 0.0); p.anchor = Place {}; p.head = Place {}; p.placed = true }
+    if ui.own_key(id, "End|Ctrl+End") { p.to_end = true; p.head = p.end_of(p.units.len() - 1); p.anchor = p.head; p.placed = true }
+    if !p.placed { p.head = Place { unit: p.unit_at(ui.scroll_place(id).1).to_u32() }; p.anchor = p.head }
+    let was = p.head
+    let to = was
+    if ui.own_key(id, "Shift+Left") { to = p.letter_beside(was, false) }
+    if ui.own_key(id, "Shift+Right") { to = p.letter_beside(was, true) }
+    if ui.own_key(id, "Ctrl+Shift+Left") { to = p.word_beside(was, false) }
+    if ui.own_key(id, "Ctrl+Shift+Right") { to = p.word_beside(was, true) }
+    if ui.own_key(id, "Shift+Up") { to = p.line_beside(mut ui, was, false) }
+    if ui.own_key(id, "Shift+Down") { to = p.line_beside(mut ui, was, true) }
+    if ui.own_key(id, "Shift+Home") { to = p.line_end(mut ui, was, false) }
+    if ui.own_key(id, "Shift+End") { to = p.line_end(mut ui, was, true) }
+    if ui.own_key(id, "Ctrl+Shift+Home") { to = Place {} }
+    if ui.own_key(id, "Ctrl+Shift+End") { to = p.end_of(p.units.len() - 1) }
+    if to != was { p.head = to; p.placed = true; p.by_finger = false; p.reveal = .Some(to) }
+    .Nothing
+}
+
+/// Tab goes from link to link, first to one that is in sight. False when there is no other on that side.
+priv fn Page.go_to_link(mut p: Page, ui: strata.ui.Ui, after: bool, b: strata.ui.Box) -> bool {
+    let y = ui.scroll_place(p.id).1
+    let first = p.unit_at(y)
+    if first + 1 < p.units.len() && p.tops[first] < y - p.fit.line { first += 1 }
+    let (at, seen) = match p.link { .Some(r) => (r, p.doc.runs[r.to_u64()].of), .None => (p.units[first].run, NONE) }
+    let next: Option<u32> = .None
+    if after {
+        for r in at.to_u64()..p.doc.runs.len() { let run = p.doc.runs[r]; if run.style & strata.preview.doc.LINK != 0 && (p.link.is_none() || run.of != seen) { next = .Some(r.to_u32()); break } }
+    } else if p.link.is_some() {
+        let r = at.to_u64()
+        // To the first run of the link before.
+        while r > 0 { r -= 1; let run = p.doc.runs[r]; if run.style & strata.preview.doc.LINK == 0 || run.of == seen { if next.is_some() { break }; continue }; if next is .Some(k) { if p.doc.runs[k.to_u64()].of != run.of { break } }; next = .Some(r.to_u32()) }
+    }
+    p.link = next
+    let .Some(r) = next else { return false }
+    let run = p.doc.runs[r.to_u64()]
+    for n in 0..p.units.len() {
+        let u = p.units[n]
+        let count = p.parts(n)
+        if u.table == NONE && (run.at < u.at || run.at >= u.end) { continue }
+        for part in 0..count {
+            let before: u32 = 0
+            for (k, a, z) in p.stretches(n, part) { if k == r { p.reveal = .Some(Place { unit: n.to_u32(), part: part.to_u32(), at: before }); return true }; before += z - a }
+        }
+    }
+    let _ = b
+    true
+}

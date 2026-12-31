@@ -1,0 +1,298 @@
+/// Choosing text on a page: places in it, moving them, and what is copied.
+namespace strata.view.doc
+
+/// A place in the text: a unit, which of its cells, and how many bytes of its text come before.
+@derive(Copy, Eq)
+struct Place { unit: u32 = 0, part: u32 = 0, at: u32 = 0 }
+fn Place.before(a: Place, b: Place) -> bool { a.unit < b.unit || a.unit == b.unit && (a.part < b.part || a.part == b.part && a.at < b.at) }
+
+/// What is selected, from the first place to the last.
+fn Page.selection(p: Page) -> Option<(Place, Place)> {
+    if p.anchor == p.head { return .None }
+    if p.anchor.before(p.head) { .Some((p.anchor, p.head)) } else { .Some((p.head, p.anchor)) }
+}
+fn Page.clear_selection(mut p: Page) { p.anchor = p.head; p.by_finger = false }
+pub fn Page.has_selection(p: Page) -> bool { p.selection().is_some() }
+pub fn Page.select_all(mut p: Page) {
+    if p.units.is_empty() { return }
+    let last = p.units.len() - 1
+    p.anchor = Place {}
+    p.head = p.end_of(last)
+}
+/// Behind the last letter of a unit.
+fn Page.end_of(p: Page, unit: u64) -> Place { let part = p.parts(unit).saturating_sub(1); Place { unit: unit.to_u32(), part: part.to_u32(), at: p.length(unit, part) } }
+priv fn Page.length(p: Page, unit: u64, part: u64) -> u32 { let n: u32 = 0; for (_, a, z) in p.stretches(unit, part) { n += z - a }; n }
+
+/// Cells are chosen, not letters: both ends are in one table, in different cells. The first and last row, then column.
+fn Page.chosen_cells(p: Page) -> Option<(u64, u64, u64, u64)> {
+    let .Some((a, z)) = p.selection() else { return .None }
+    let t = p.units[a.unit.to_u64()].table
+    if t == NONE || t != p.units[z.unit.to_u64()].table || a.unit == z.unit && a.part == z.part { return .None }
+    .Some((a.unit.to_u64(), z.unit.to_u64(), std.num.min(a.part, z.part).to_u64(), std.num.max(a.part, z.part).to_u64()))
+}
+
+/// The letters of a unit or a cell that are selected.
+fn Page.chosen_in(p: Page, unit: u64, part: u64) -> (u32, u32) {
+    let .Some((a, z)) = p.selection() else { return (0, 0) }
+    let first = Place { unit: unit.to_u32(), part: part.to_u32(), at: 0 }
+    if z.before(first) || a.unit < z.unit && a.unit > first.unit || a.unit > first.unit { return (0, 0) }
+    let all = std.u32.MAX
+    let after = a.unit < first.unit || a.unit == first.unit && a.part < first.part
+    if !after && (a.unit != first.unit || a.part != first.part) { return (0, 0) }
+    if p.chosen_cells().is_some() { return (0, 0) }
+    (if after { 0 } else { a.at }, if z.unit == first.unit && z.part == first.part { z.at } else { all })
+}
+
+/// What is copied, as in the original: a block with the end of its line, cells with tabs between them, formulas in `$`.
+pub fn Page.copied(p: Page) -> str {
+    let .Some((a, z)) = p.selection() else { return "" }
+    let out = ""
+    if p.chosen_cells() is .Some((r0, r1, c0, c1)) {
+        for unit in r0..r1 + 1 {
+            if unit > r0 { out.push("\n") }
+            for c in c0..std.num.min(c1 + 1, p.parts(unit)) { if c > c0 { out.push("\t") }; p.copy_part(unit, c, 0, std.u32.MAX, mut out) }
+        }
+        return out
+    }
+    for unit in a.unit.to_u64()..z.unit.to_u64() + 1 {
+        let u = p.units[unit]
+        let b = p.doc.blocks[u.block.to_u64()]
+        let (first, last) = (unit == a.unit.to_u64(), unit == z.unit.to_u64())
+        match kind_of(b) {
+            .Gap => {},
+            .Rule => if !last || first { out.push("────────────────────────\n") },
+            .Image => out.push("[Image: ${std.text.from_utf8_lossy(p.doc.cut(b.note))}]\n"),
+            _ => {
+                let parts = p.parts(unit)
+                let (from, to) = (if first { a.part.to_u64() } else { 0 }, if last { std.num.min(z.part.to_u64() + 1, parts) } else { parts })
+                for c in from..to {
+                    if c > from { out.push("\t") }
+                    p.copy_part(unit, c, if first && c == from { a.at } else { 0 }, if last && c + 1 == to { z.at } else { std.u32.MAX }, mut out)
+                }
+                // All of it, or it goes on: with the end of the line.
+                let whole = !(first && (a.part > 0 || a.at > 0)) && (!last || z == p.end_of(unit)) && (u.table == NONE || !last || !first)
+                if u.last && (whole || !last) { out.push("\n") }
+            },
+        }
+    }
+    out
+}
+priv fn Page.copy_part(p: Page, unit: u64, part: u64, from: u32, to: u32, mut out: str) {
+    let at: u32 = 0
+    for (run, a, z) in p.stretches(unit, part) {
+        let (x, y) = (std.num.max(from, at), std.num.min(to, at + (z - a)))
+        if x < y {
+            let math = p.doc.runs[run.to_u64()].style & strata.preview.doc.MATH != 0 && y - x == z - a
+            if math { out.push("$") }
+            out.push(std.text.from_utf8_lossy(p.doc.text[(a + (x - at)).to_u64()..(a + (y - at)).to_u64()]))
+            if math { out.push("$") }
+        }
+        at += z - a
+    }
+}
+
+// ---- moving
+
+/// The next unit with text, or the one before.
+priv fn Page.unit_beside(p: Page, unit: u64, after: bool) -> Option<u64> {
+    let n = unit
+    while true {
+        if after { n += 1; if n >= p.units.len() { return .None } } else { if n == 0 { return .None }; n -= 1 }
+        let u = p.units[n]
+        if u.table != NONE || u.end > u.at { return .Some(n) }
+    }
+    .None
+}
+/// The cell or the unit after this one, or before it, at its beginning or end.
+priv fn Page.part_beside(p: Page, c: Place, after: bool) -> Option<Place> {
+    let unit = c.unit.to_u64()
+    if after && c.part.to_u64() + 1 < p.parts(unit) { return .Some(Place { unit: c.unit, part: c.part + 1 }) }
+    if !after && c.part > 0 { return .Some(Place { unit: c.unit, part: c.part - 1, at: p.length(unit, c.part.to_u64() - 1) }) }
+    let .Some(n) = p.unit_beside(unit, after) else { return .None }
+    .Some(if after { Place { unit: n.to_u32() } } else { p.end_of(n) })
+}
+fn Page.letter_beside(p: Page, c: Place, after: bool) -> Place {
+    let s = p.plain(c.unit.to_u64(), c.part.to_u64())
+    let at = std.num.min(c.at.to_u64(), s.len())
+    if after {
+        if at >= s.len() { return p.part_beside(c, true) ?? c }
+        return Place { unit: c.unit, part: c.part, at: std.text.next_grapheme(s, at).to_u32() }
+    }
+    if at == 0 { return p.part_beside(c, false) ?? c }
+    let i: u64 = 0
+    while true { let next = std.text.next_grapheme(s, i); if next >= at { break }; i = next }
+    Place { unit: c.unit, part: c.part, at: i.to_u32() }
+}
+priv fn of_word(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' }
+/// Whether what begins at `i` belongs to a word: letters of any writing do, signs and pictures don't.
+priv fn in_word(d: [u8], i: u64) -> bool {
+    let b = d[i]
+    if b < 0x80 { return of_word(b) }
+    !(b == 0xc2 || b == 0xf0 || b == 0xe2 || b == 0xe3 && i + 1 < d.len() && d[i + 1] == 0x80 || b == 0xef && i + 1 < d.len() && d[i + 1] is 0xbc | 0xb8)
+}
+fn Page.word_beside(p: Page, c: Place, after: bool) -> Place {
+    let s = p.plain(c.unit.to_u64(), c.part.to_u64())
+    let d: [u8] = s
+    let at = std.num.min(c.at.to_u64(), d.len())
+    if after {
+        if at >= d.len() { let .Some(next) = p.part_beside(c, true) else { return c }; return p.word_beside(next, true) }
+        while at < d.len() && !in_word(d, at) { at = std.text.next_grapheme(s, at) }
+        while at < d.len() && in_word(d, at) { at = std.text.next_grapheme(s, at) }
+        return Place { unit: c.unit, part: c.part, at: at.to_u32() }
+    }
+    if at == 0 { let .Some(last) = p.part_beside(c, false) else { return c }; return if last.at == 0 { last } else { p.word_beside(last, false) } }
+    // The beginning of the last word that begins before.
+    let (i, begins, was): (u64, u64, bool) = (0, 0, false)
+    while i < at { let now = in_word(d, i); if now && !was { begins = i }; was = now; i = std.text.next_grapheme(s, i) }
+    Place { unit: c.unit, part: c.part, at: begins.to_u32() }
+}
+/// The word around a place; what is no word is one letter.
+fn Page.word_at(p: Page, c: Place) -> (Place, Place) {
+    let s = p.plain(c.unit.to_u64(), c.part.to_u64())
+    let d: [u8] = s
+    let at = std.num.min(c.at.to_u64(), d.len())
+    let (i, a): (u64, u64) = (0, 0)
+    let was = false
+    while i <= at && i < d.len() { let now = in_word(d, i); if !now || !was { a = i }; was = now; i = std.text.next_grapheme(s, i) }
+    let z = a
+    if a < d.len() { if in_word(d, a) { while z < d.len() && in_word(d, z) { z = std.text.next_grapheme(s, z) } } else { z = std.text.next_grapheme(s, z) } }
+    (Place { unit: c.unit, part: c.part, at: a.to_u32() }, Place { unit: c.unit, part: c.part, at: z.to_u32() })
+}
+
+/// The line of its text that a place is in.
+priv fn line_of(f: Flowed, at: u32) -> u64 {
+    let n = f.lines.len()
+    for i in 0..n { if i + 1 == n || at < f.lines[i + 1].from { return i } }
+    0
+}
+
+/// Lays a unit out that has to be looked at, wherever it is.
+fn Page.need(mut p: Page, mut ui: strata.ui.Ui, unit: u64) needs { strata.ui.Kit } { if p.lay(mut ui, unit) { p.add_up(unit) } }
+
+/// Where a text begins: from the left of the column, and from the top of the page.
+priv fn Page.origin(p: Page, ui: strata.ui.Ui, unit: u64, part: u64) -> (f64, f64) {
+    let (x, _, above, _) = p.room(p.units[unit])
+    if p.units[unit].table == NONE { return (x, p.tops[unit] + above) }
+    let (cx, cy) = p.cell_origin(unit, part)
+    (p.table_left(ui, unit) + cx, p.tops[unit] + cy)
+}
+
+/// Where a place is on the page: a line as high as its letters. Its unit is laid out for that.
+fn Page.spot(mut p: Page, mut ui: strata.ui.Ui, c: Place) -> strata.ui.Box needs { strata.ui.Kit } {
+    let (unit, part) = (c.unit.to_u64(), c.part.to_u64())
+    p.need(mut ui, unit)
+    let (x, y) = p.origin(ui, unit, part)
+    let n = p.places[unit].to_u64()
+    if part >= p.laid[n].parts.len() { return strata.ui.box(x, y, 0.0, p.fit.line) }
+    let parts = std.mem.take(mut p.laid[n].parts)
+    let k = line_of(parts[part], c.at)
+    let out = strata.ui.box(x + p.across(mut ui, parts[part], k, c.at), y + k.to_f64() * parts[part].style.line, 0.0, parts[part].style.line)
+    p.laid[n].parts = move parts
+    out
+}
+/// How far from the left of its line a place is.
+priv fn Page.across(p: Page, mut ui: strata.ui.Ui, f: Flowed, line: u64, at: u32) -> f64 needs { strata.ui.Kit } {
+    if line >= f.lines.len() { return 0.0 }
+    let l = f.lines[line]
+    let x = 0.0
+    for q in f.pieces[l.first.to_u64()..(l.first + l.count).to_u64()] {
+        if at > q.end { x = if q.way == .Left { q.x } else { q.x + q.w }; continue }
+        if q.blank { return if at <= q.from { q.x } else { q.x + q.w } }
+        for e in ui.c.edges(p.piece_text(q), worn(f.style, p.doc.runs[q.run.to_u64()].style), q.way.sign()) { if e.at.to_u32() + q.from >= at { return q.x + e.x } }
+        return q.x + q.w
+    }
+    x
+}
+fn Page.piece_text(p: Page, q: Piece) -> str { std.text.from_utf8_lossy(p.doc.text[q.at.to_u64()..(q.at + (q.end - q.from)).to_u64()]) }
+
+/// The place in a line that is nearest to `x`.
+priv fn Page.nearest(p: Page, mut ui: strata.ui.Ui, f: Flowed, line: u64, x: f64) -> u32 needs { strata.ui.Kit } {
+    if f.lines.is_empty() { return 0 }
+    let l = f.lines[std.num.min(line, f.lines.len() - 1)]
+    let (out, off) = (l.from, 1.0e9f64)
+    for q in f.pieces[l.first.to_u64()..(l.first + l.count).to_u64()] {
+        let gap = if x < q.x { q.x - x } else if x > q.x + q.w { x - q.x - q.w } else { 0.0 }
+        if gap >= off { continue }
+        if q.blank { off = gap; out = if x < q.x + q.w / 2.0 { q.from } else { q.end }; continue }
+        let best = 1.0e9
+        for e in ui.c.edges(p.piece_text(q), worn(f.style, p.doc.runs[q.run.to_u64()].style), q.way.sign()) { if (q.x + e.x - x).abs() < best { best = (q.x + e.x - x).abs(); out = q.from + e.at.to_u32() } }
+        off = gap
+    }
+    // The space at which a line was broken belongs to this line, not to the next.
+    if out == l.end && line + 1 < f.lines.len() && f.lines[line + 1].from == out && out > l.from { let s = p.doc.text.view_of(); let q = f.pieces[(l.first + l.count - 1).to_u64()]; if s[(q.at + (q.end - q.from) - 1).to_u64()] == ' ' { out -= 1 } }
+    out
+}
+
+/// The place at `x` from the left of the column and `y` from the top of the page, or the nearest. `exact` answers where the
+/// letter there begins, or nothing beside of letters.
+fn Page.place_at(mut p: Page, mut ui: strata.ui.Ui, x: f64, y: f64) -> Place needs { strata.ui.Kit } {
+    let unit = p.unit_at(y)
+    p.need(mut ui, unit)
+    let part: u64 = 0
+    if p.units[unit].table != NONE { part = std.num.min(p.tables[p.units[unit].table.to_u64()].column_at(x - p.table_left(ui, unit)), p.parts(unit).saturating_sub(1)) }
+    let (ox, oy) = p.origin(ui, unit, part)
+    let n = p.places[unit].to_u64()
+    if part >= p.laid[n].parts.len() || p.parts(unit) == 0 { return Place { unit: unit.to_u32() } }
+    let parts = std.mem.take(mut p.laid[n].parts)
+    let line = std.num.max((y - oy) / parts[part].style.line, 0.0).to_u64()
+    let last = parts[part].lines.len().saturating_sub(1)
+    let at = if line > last && p.units[unit].table == NONE { p.length(unit, part) } else { p.nearest(mut ui, parts[part], std.num.min(line, last), x - ox) }
+    p.laid[n].parts = move parts
+    Place { unit: unit.to_u32(), part: part.to_u32(), at }
+}
+
+/// The run that is at this point of the page, if there is one.
+fn Page.run_at(mut p: Page, mut ui: strata.ui.Ui, x: f64, y: f64) -> Option<u32> needs { strata.ui.Kit } {
+    if y < TOP || y >= p.tops[p.units.len()] { return .None }
+    let unit = p.unit_at(y)
+    if !p.is_laid(unit) { return .None }
+    let part: u64 = 0
+    if p.units[unit].table != NONE { part = p.tables[p.units[unit].table.to_u64()].column_at(x - p.table_left(ui, unit)) }
+    let laid: view Laid = p.laid[p.places[unit].to_u64()]
+    if part >= laid.parts.len() { return .None }
+    let (ox, oy) = p.origin(ui, unit, part)
+    let f: view Flowed = laid.parts[part]
+    let line = (y - oy) / f.style.line
+    if line < 0.0 || line >= f.lines.len().to_f64() { return .None }
+    let l = f.lines[line.to_u64()]
+    for q in f.pieces[l.first.to_u64()..(l.first + l.count).to_u64()] { if x - ox >= q.x && x - ox < q.x + q.w { return .Some(q.run) } }
+    .None
+}
+
+/// The same place in the line above or below.
+fn Page.line_beside(mut p: Page, mut ui: strata.ui.Ui, c: Place, below: bool) -> Place needs { strata.ui.Kit } {
+    let (unit, part) = (c.unit.to_u64(), c.part.to_u64())
+    let here = p.spot(mut ui, c)
+    let n = p.places[unit].to_u64()
+    if part < p.laid[n].parts.len() {
+        let k = line_of(p.laid[n].parts[part], c.at)
+        if below && k + 1 < p.laid[n].parts[part].lines.len() || !below && k > 0 { return p.in_line(mut ui, unit, part, if below { k + 1 } else { k - 1 }, here.x) }
+    }
+    let .Some(next) = p.unit_beside(unit, below) else { return if below { p.end_of(unit) } else { Place { unit: c.unit, part: c.part } } }
+    p.need(mut ui, next)
+    let to = if p.units[next].table == NONE { 0 } else if p.units[next].table == p.units[unit].table { std.num.min(part, p.parts(next).saturating_sub(1)) } else { std.num.min(p.tables[p.units[next].table.to_u64()].column_at(here.x - p.table_left(ui, next)), p.parts(next).saturating_sub(1)) }
+    let lines = if to < p.laid[p.places[next].to_u64()].parts.len() { p.laid[p.places[next].to_u64()].parts[to].lines.len() } else { 0 }
+    p.in_line(mut ui, next, to, if below { 0 } else { lines.saturating_sub(1) }, here.x)
+}
+priv fn Page.in_line(mut p: Page, mut ui: strata.ui.Ui, unit: u64, part: u64, line: u64, x: f64) -> Place needs { strata.ui.Kit } {
+    let (ox, _) = p.origin(ui, unit, part)
+    let n = p.places[unit].to_u64()
+    if part >= p.laid[n].parts.len() { return Place { unit: unit.to_u32() } }
+    let parts = std.mem.take(mut p.laid[n].parts)
+    let at = p.nearest(mut ui, parts[part], line, x - ox)
+    p.laid[n].parts = move parts
+    Place { unit: unit.to_u32(), part: part.to_u32(), at }
+}
+/// The beginning or the end of the line that a place is in.
+fn Page.line_end(mut p: Page, mut ui: strata.ui.Ui, c: Place, end: bool) -> Place needs { strata.ui.Kit } {
+    p.need(mut ui, c.unit.to_u64())
+    let laid: view Laid = p.laid[p.places[c.unit.to_u64()].to_u64()]
+    if c.part.to_u64() >= laid.parts.len() { return c }
+    let f: view Flowed = laid.parts[c.part.to_u64()]
+    let k = line_of(f, c.at)
+    if k >= f.lines.len() { return c }
+    let l = f.lines[k]
+    // At a break between words the end is before the space.
+    let at = if !end { l.from } else if k + 1 < f.lines.len() && f.lines[k + 1].from == l.end && l.end > l.from { l.end - 1 } else { l.end }
+    Place { unit: c.unit, part: c.part, at }
+}

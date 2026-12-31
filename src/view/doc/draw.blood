@@ -1,0 +1,184 @@
+/// Drawing what is in sight of a page.
+namespace strata.view.doc
+
+/// What lies under selected letters.
+fn Page.marked_color(p: Page, ui: strata.ui.Ui) -> u32 { let _ = p; strata.ui.color.fade(ui.look.code.selection, 0.3) }
+
+priv fn tone_color(c: strata.ui.Code, t: strata.preview.doc.Tone) -> u32 {
+    match t {
+        .Keyword => c.keyword, .String | .Regex => c.string, .Number => c.constant, .Comment => c.comment, .Type => c.kind, .Preprocessor => c.preprocessor,
+        .Heading | .Link => c.heading, .Inserted => c.inserted, .Deleted => c.deleted, _ => c.text,
+    }
+}
+
+/// Draws a unit that is no row. `x` and `y` are where the column and the page begin.
+fn Page.draw_unit(mut p: Page, mut ui: strata.ui.Ui, n: u64, x: f64, y: f64, b: strata.ui.Box) needs { strata.ui.Kit } {
+    if !p.is_laid(n) { return }
+    let u = p.units[n]
+    let block = p.doc.blocks[u.block.to_u64()]
+    let kind = kind_of(block)
+    let (dx, room, above, _) = p.room(u)
+    let left = x + indent_of(block)
+    let top = y + p.tops[n]
+    let high = p.highs[n] - p.gap_below(n)
+    match kind {
+        .Gap => return,
+        .Rule => { ui.fill(strata.ui.box(left, top + (p.fit.line / 2.0).floor(), p.column() - indent_of(block), 1.0), ui.look.border_base); return },
+        .Image => { p.draw_picture(mut ui, n, left, top); return },
+        .Quote | .Code | .Formula => if u.first || top <= b.y { p.draw_ground(mut ui, n, left, y, kind == .Quote) },
+        _ => {},
+    }
+    let ink = match kind { .Heading => ui.look.text_accent, .Quote => ui.look.text_muted, .Code | .Formula => ui.look.code.text, _ => ui.look.text_base }
+    let at = p.places[n].to_u64()
+    let parts = std.mem.take(mut p.laid[at].parts)
+    if parts.len() > 0 { p.draw_flow(mut ui, parts[0], n, 0, x + dx, top + above, ink, b) }
+    p.laid[at].parts = move parts
+    if ui.listened {
+        let name = p.plain(n, 0)
+        let box = strata.ui.box(left, top, room, high)
+        if kind == .Heading { ui.say(p.id.with("unit").at(n), .Heading, name, box, 0, "${block.level}") } else { ui.say(p.id.with("unit").at(n), .Label, name, box) }
+    }
+    if (kind is .Code | .Formula) && u.first { p.copy_button(mut ui, n, left, top) }
+}
+
+/// What a quote or a block of code stands on, for all its units.
+priv fn Page.draw_ground(p: Page, mut ui: strata.ui.Ui, n: u64, x: f64, y: f64, quote: bool) {
+    let (a, z) = (n, n)
+    while !p.units[a].first { a -= 1 }
+    while !p.units[z].last { z += 1 }
+    let w = p.column() - indent_of(p.doc.blocks[p.units[n].block.to_u64()])
+    if !p.fit.wrap && !quote { w = std.num.max(p.wide - 2.0 * SIDE, p.fit.w - 2.0 * SIDE) - indent_of(p.doc.blocks[p.units[n].block.to_u64()]) }
+    let at = strata.ui.box(x, y + p.tops[a], w, p.tops[z + 1] - p.gap_below(z) - p.tops[a])
+    let l: view strata.ui.Look = ui.look
+    let round = l.round(5.0)
+    if quote {
+        ui.fill(at, strata.ui.color.fade(l.fill_highlight, 0.36), round)
+        ui.fill(at.wide(QUOTE_BAR), strata.ui.color.fade(l.border_active, 0.48), 1.0)
+    } else {
+        ui.fill(at, strata.ui.color.fade(l.fill_muted, 0.54), round)
+        ui.frame(at, l.border_base, round)
+    }
+}
+
+priv fn Page.copy_button(mut p: Page, mut ui: strata.ui.Ui, n: u64, x: f64, top: f64) needs { strata.ui.Kit } {
+    let size = std.num.max(ui.look.icon_sm + 8.0, if ui.look.touch { ui.look.target } else { 0.0 })
+    let w = std.num.min(p.column(), p.fit.w - 2.0 * SIDE) - indent_of(p.doc.blocks[p.units[n].block.to_u64()])
+    let gap = if ui.look.touch { 0.0 } else { 4.0 }
+    let b = strata.ui.box(x + w - size - gap, top + gap, size, size)
+    let block = p.units[n].block
+    let done = match p.taken { .Some((k, at)) => k == block && ui.now - at < 2000, .None => false }
+    if done { ui.again_in(2000.0) }
+    if ui.icon_button(p.id.with("copy").at(n), b, if done { "check" } else { "copy" }, strata.words.t(if done { "Code copied" } else { "Copy code" }), size: ui.look.icon_sm, color: ui.look.text_muted) {
+        let s = ""
+        let k = n
+        while k < p.units.len() && p.units[k].block == block { s.push(p.plain(k, 0)); k += 1 }
+        ui.copy_text(if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s })
+        p.taken = .Some((block, ui.now))
+        ui.again()
+    }
+}
+
+/// Draws a text that is laid out, with its marks. `b` is what can be seen.
+fn Page.draw_flow(p: Page, mut ui: strata.ui.Ui, f: Flowed, unit: u64, part: u64, x: f64, y: f64, ink: u32, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let high = f.style.line
+    if f.lines.is_empty() || high <= 0.0 { return }
+    let (from, to) = p.chosen_in(unit, part)
+    let first = std.num.clamp(((b.y - y) / high).floor(), 0.0, f.lines.len().to_f64()).to_u64()
+    let end = std.num.clamp(((b.bottom() - y) / high).ceil(), 0.0, f.lines.len().to_f64()).to_u64()
+    let kind = kind_of(p.doc.blocks[p.units[unit].block.to_u64()])
+    let code = kind == .Code || kind == .Formula
+    let focus: Option<u32> = if p.link is .Some(r) { if ui.has_focus(p.id) { .Some(p.doc.runs[r.to_u64()].of) } else { .None } } else { .None }
+    let hit = if p.found.is_empty() { 0 } else { p.match_after(unit) }
+    for i in first..end {
+        let l = f.lines[i]
+        let top = y + i.to_f64() * high
+        let k = hit
+        while k < p.found.len() && p.found[k].unit.to_u64() == unit {
+            let m = p.found[k]
+            if m.part.to_u64() == part && m.from < l.end && m.end > l.from {
+                for (a, z) in p.covered(mut ui, f, l, m.from, m.end) {
+                    let mark = strata.ui.box(x + a, top, z - a, high)
+                    ui.fill(mark, ui.look.fill_highlight, 2.0)
+                    if p.at_match == .Some(k) { ui.fill(mark, p.marked_color(ui), 2.0); ui.frame(mark, ui.look.border_focus, 2.0, 1.0) }
+                }
+            }
+            k += 1
+        }
+        if to > from && from <= l.end && to > l.from {
+            for (a, z) in p.covered(mut ui, f, l, from, to) { ui.fill(strata.ui.box(x + a, top, z - a, high), p.marked_color(ui)) }
+            // The end of a line that is selected too shows as half a letter.
+            if to > l.end && i + 1 == f.lines.len() || l.from == l.end { ui.fill(strata.ui.box(x + l.w, top, high / 4.0, high), p.marked_color(ui)) }
+        }
+        for q in f.pieces[l.first.to_u64()..(l.first + l.count).to_u64()] {
+            let px = x + q.x
+            if q.blank || px > b.right() || px + q.w < b.x { continue }
+            let run = p.doc.runs[q.run.to_u64()]
+            let st = worn(f.style, run.style)
+            let link = run.style & strata.preview.doc.LINK != 0
+            st.color = if link || run.style & strata.preview.doc.ACCENT != 0 { ui.look.text_accent } else if code { tone_color(ui.look.code, run.tone) } else { ink }
+            if link && p.lit != run.of { st.under_color = strata.ui.color.fade(ui.look.text_accent, 0.4) }
+            let s = p.piece_text(q)
+            let _ = ui.c.text(px, ui.c.beside(top, high, f.style, st), s, st, q.way.sign())
+            if !link { continue }
+            let at = strata.ui.box(px, top, q.w, high)
+            if focus == .Some(run.of) { ui.frame(at.inset(-2.0), ui.look.border_focus, 3.0, 2.0) }
+            if ui.listened { ui.say(p.id.with("link").at(q.run.to_u64()), .Link, s, at, if focus == .Some(run.of) { strata.ui.FOCUSED } else { 0 }, p.address_of(q.run)) }
+        }
+    }
+}
+
+/// The stretches of a line that the bytes from `from` to `to` cover.
+priv fn Page.covered(p: Page, mut ui: strata.ui.Ui, f: Flowed, l: Line, from: u32, to: u32) -> Vec<(f64, f64)> needs { strata.ui.Kit } {
+    let out: Vec<(f64, f64)> = []
+    for q in f.pieces[l.first.to_u64()..(l.first + l.count).to_u64()] {
+        let (a, z) = (std.num.max(from, q.from), std.num.min(to, q.end))
+        if a >= z { continue }
+        if a == q.from && z == q.end || q.blank { out.push((q.x, q.x + q.w)); continue }
+        for (m, e) in ui.c.marked(p.piece_text(q), worn(f.style, p.doc.runs[q.run.to_u64()].style), (a - q.from).to_u64(), (z - q.from).to_u64(), q.way.sign()) { out.push((q.x + m, q.x + e)) }
+    }
+    out
+}
+
+// ---- fingers
+
+/// What a finger has selected can be made longer and shorter by the handles at both ends, and copied by the buttons above it.
+fn Page.handles(mut p: Page, mut ui: strata.ui.Ui, left: f64, top: f64, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let .Some((a, z)) = p.selection() else { return }
+    let (first, last) = (p.spot(mut ui, a).move_by(left, top), p.spot(mut ui, z).move_by(left, top))
+    let color = ui.look.text_accent
+    let size = std.num.max(ui.look.target, 32.0)
+    for end in 0u64..2u64 {
+        let at = if end == 0 { first } else { last }
+        let id = p.id.with("handle").at(end)
+        let mine = ui.holds(id)
+        if !mine && (at.y < b.y - at.h || at.y > b.bottom()) { continue }
+        ui.fill(strata.ui.box(at.x - 1.0, at.y, 2.0, at.h), color)
+        let knob = strata.ui.box(at.x - 7.0, if end == 0 { at.y - 12.0 } else { at.bottom() - 2.0 }, 14.0, 14.0)
+        ui.fill(knob, color, 7.0)
+        let t = ui.area(id, knob.center(size, size), strata.ui.DRAGS)
+        // Which end it was is said when it is taken: they may change places on the way.
+        if t.pressed { p.anchor = if end == 0 { z } else { a }; p.head = if end == 0 { a } else { z }; p.pulled = at.y + at.h / 2.0 - t.y }
+        if t.dragging && t.down {
+            let c = p.place_at(mut ui, t.x - left, std.num.clamp(t.y + p.pulled, b.y, b.bottom() - 1.0) - top)
+            if c != p.anchor { p.head = c }
+            p.come_along(mut ui, t.y + p.pulled, b)
+            ui.again()
+        }
+    }
+    if ui.holds(p.id.with("handle").at(0)) || ui.holds(p.id.with("handle").at(1)) { return }
+    let (copy, all) = (strata.words.t("Copy"), strata.words.t("Select all"))
+    let (w1, w2) = (ui.button_width(copy, "copy"), ui.button_width(all))
+    let bar = strata.ui.box(0.0, 0.0, w1 + w2 + 12.0, ui.look.button_high() + 8.0)
+    bar.x = std.num.clamp((first.x + (if last.y == first.y { last.x } else { first.x })) / 2.0 - bar.w / 2.0, b.x + 8.0, std.num.max(b.right() - bar.w - 8.0, b.x + 8.0))
+    bar.y = first.y - bar.h - 18.0
+    if bar.y < b.y + 4.0 { bar.y = if last.bottom() + 22.0 + bar.h < b.bottom() { last.bottom() + 22.0 } else { b.y + 4.0 } }
+    let round = ui.look.round(5.0)
+    ui.shadow(bar, 12.0, 3.0, round)
+    ui.fill(bar, ui.look.bg_base, round)
+    ui.fill(bar, ui.look.surface_raised, round)
+    ui.frame(bar, ui.look.border_base, round)
+    let inner = bar.inset(4.0)
+    let _ = ui.area(p.id.with("tools"), bar)
+    if ui.button(p.id.with("take"), inner.cut_left(w1, 4.0), copy, icon: "copy", kind: .Ghost) { ui.copy_text(p.copied()); p.clear_selection(); ui.again() }
+    if ui.button(p.id.with("all"), inner, all, kind: .Ghost) { p.select_all(); p.by_finger = true; ui.again() }
+}
