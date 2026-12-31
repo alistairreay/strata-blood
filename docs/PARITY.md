@@ -188,6 +188,30 @@ run it on an iPad, under Hyprland, KDE or GNOME yet.
 - [ ] Devices are only tried with a stand-in for UDisks2, not with real ones; there Lock in a device's menu ended with "Could not identify the drive's block device"
 - [x] The notice of a new version at the foot of the sidebar; it opens the page Updates of the settings
 
+### The files (src/view/files)
+
+Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says otherwise.
+
+- [x] Columns: a click or an arrow opens a folder in the next one, its folder stays lit, they are resized one by one or all, scrolled sideways, closed from their headers or by a click on blank space
+- [x] The list: its columns are chosen, resized, fitted to what they hold and moved, and it is sorted by them; what is selected stays so, and the cursor stays in sight
+- [x] Icons in their sizes, with names on two lines and the size or the number of items below
+- [x] Selecting: a click, with Ctrl and Shift, a rubber band that scrolls, the arrows, Home, End, pages, by typing a name; what is left when files go away or get another name
+- [x] The outline of the cursor, which only keys bring, and what is lit under the pointer
+- [x] One or two clicks to open, for files and folders and for each view; the middle button
+- [x] Groups by type with headings that stay at the top
+- [x] Icons of types from the theme and in Catppuccin's colours; the user's own icons, emoji and colours; marks of links, of cut, copied and shelved files, of file providers (with a made-up one). The user's own icons weren't compared
+- [x] Small pictures in place of icons, asked for when the listing rests
+- [x] Renaming in place, with what is wrong with a name below it
+- [x] Files dragged within the window and to other windows: into folders, which open when something rests over them, with Ctrl and Shift; the listing scrolls near its ends
+- [~] The dialog "Copy or move?" after a drop, and dragging from and to other programs, are written; the first was only tried with tests, of the second only texts and lists of files. Pictures and links dropped from browsers aren't taken
+- [~] When a folder in icons or the list opens under something that is dragged and it is let go without another movement, it goes into that folder; in the original nothing happens
+- [x] Folders that are empty, being read, unreadable or slow, a server that is gone, results of filters and searches
+- [x] Bars that show while something moves and fade; rows are drawn at whole pixels
+- [~] Touch: scrolling, a tap that stops it, a long press for the menu; only tried with tests, not with fingers
+- [~] Small things: a row or a heading that comes under a resting pointer is lit in the header of the list, and Ctrl alone doesn't take the light from a row; columns that close don't fade; the dates in tips of search results are missing
+- [ ] Scrolling by holding the middle button
+- [ ] The red mark of a server that was lost on its entry in Network
+
 ### What is done with files (src/view/act)
 
 "The original" is the program 1.5.1 beside which this was looked at; it is older than the source that is ported, and lacks "Paste as Symlink", the menu "Extract", cards for every operation and all operations on servers.
