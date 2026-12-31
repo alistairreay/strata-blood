@@ -1,0 +1,165 @@
+/// Between a browser and `strata.fs.Files`: sends off what the browser asks and brings back what
+/// comes. Each browser has one; the numbers of `Files` are unique among them.
+namespace strata.fs.browser
+
+/// Which numbers of the browser an answer is for. 0 is none.
+priv struct Link {
+    theirs: u64,
+    mine: u64 = 0,
+    watch: u64 = 0,
+    /// For the trash and Recent, what is watched is where they are kept: whatever happens there
+    /// means to read them again. Only this name counts, if there is one.
+    kept_in: bool = false,
+    name: str = "",
+}
+
+pub struct Feed { priv links: Vec<Link> = [] }
+
+/// How many entries a peek shows, and how long it may take.
+priv const PEEK_MOST: u64 = 64
+priv const PEEK_BUDGET: i64 = 3000
+priv const MOST_ENTRIES: u64 = 250_000
+
+/// To be called after anything was done with the browser. What isn't about files on this machine is
+/// returned, for whoever knows servers or reads pictures; the answers to that go to
+/// `Browser.answer` directly.
+pub fn Feed.send(mut f: Feed, mut b: Browser, mut files: strata.fs.Files) -> Vec<Ask> needs { strata.sys.Sys, std.sys.Threads } {
+    let rest: Vec<Ask> = []
+    for ask in move b.take_asks() {
+        match move ask {
+            .Load { id, at, order, peek, watch } => {
+                let here = !at.remote || at.is_trash() || at.is_recent()
+                if !here { rest.push(.Load { id, at, order, peek, watch }); continue }
+                let options = strata.fs.LoadOptions { order, watch: watch != 0 && !at.remote, most: if peek { PEEK_MOST } else { MOST_ENTRIES }, budget: if peek { PEEK_BUDGET } else { 10_000 } }
+                let theirs = files.load(at, options)
+                f.links.push(Link { theirs, mine: id, watch: if at.remote { 0 } else { watch } })
+                if watch == 0 || !at.remote { continue }
+                if at.is_recent() {
+                    let file = strata.fs.recent_file()
+                    let theirs = files.watch(strata.fs.parent_path(file) ?? "/")
+                    f.links.push(Link { theirs, watch, kept_in: true, name: std.text.from_utf8_lossy(strata.fs.base_name(file)) })
+                } else {
+                    let theirs = files.watch(strata.fs.join_path(strata.fs.home_trash().path, "files"))
+                    f.links.push(Link { theirs, watch, kept_in: true })
+                }
+            },
+            .Check { id, at } => {
+                if at.is_trash() || at.is_recent() { b.answer(.Checked { id, why: .None, stamp: strata.fs.Stamp {} }, strata.sys.now_ms(), files.types); continue }
+                if at.remote { rest.push(.Check { id, at }); continue }
+                f.links.push(Link { theirs: files.check([at.text]), mine: id })
+            },
+            .Trace { id, at, stamp } => {
+                if at.remote { rest.push(.Trace { id, at, stamp }); continue }
+                b.answer(.Traced { id, at: .None }, strata.sys.now_ms(), files.types)
+            },
+            .Fill { id, watch, ids, items } => {
+                let done = false
+                for i in 0..b.columns.len() {
+                    if b.columns[i].watch != watch { continue }
+                    f.links.push(Link { theirs: files.fill(b.columns[i].list, ids, items), mine: id })
+                    done = true
+                }
+                if !done { b.answer(.FillDone { id, complete: false }, strata.sys.now_ms(), files.types) }
+            },
+            .Measure { id, watch, ids } => { rest.push(.Measure { id, watch, ids }) },
+            .Drop(id) => { if !f.drop(id, mut files) { rest.push(.Drop(id)) } },
+        }
+    }
+    rest
+}
+
+priv fn Feed.drop(mut f: Feed, id: u64, mut files: strata.fs.Files) -> bool needs { strata.sys.Sys } {
+    let found = false
+    for l in mut f.links {
+        if l.mine == id { files.cancel(l.theirs); l.mine = 0; found = true }
+        if l.watch == id { files.unwatch(l.theirs); l.watch = 0; found = true }
+    }
+    f.links.retain { l => l.mine != 0 || l.watch != 0 }
+    found
+}
+
+/// Gives an event to the browser. One that isn't for it comes back.
+pub fn Feed.hear(mut f: Feed, mut b: Browser, move e: strata.fs.Event, now: i64, types: strata.fs.Types) -> Option<strata.fs.Event> needs { strata.sys.Sys } {
+    let at: u64 = f.links.len()
+    let theirs = e.id()
+    for i in 0..f.links.len() { if f.links[i].theirs == theirs { at = i } }
+    if at == f.links.len() || theirs == 0 { return .Some(e) }
+    let id = f.links[at].mine
+    let watch = f.links[at].watch
+    match move e {
+        .Batch { listing, .. } => b.answer(.Batch { id, listing }, now, types),
+        .Done { loaded, .. } => { f.links[at].mine = 0; b.answer(.Done { id, loaded }, now, types) },
+        .Failed { why, .. } => { f.links[at].mine = 0; b.answer(.Failed { id, why: failure(why.code) }, now, types) },
+        .Slow { .. } => b.answer(.Slow(id), now, types),
+        .Filled { rows, .. } => b.answer(.Filled { id, rows }, now, types),
+        .FillDone { complete, .. } => { f.links[at].mine = 0; b.answer(.FillDone { id, complete }, now, types) },
+        .Checked { looks, .. } => {
+            f.links[at].mine = 0
+            let stamp = strata.fs.Stamp {}
+            let why: Option<Failure> = .None
+            if !looks.is_empty() {
+                match looks[0] {
+                    .Ok(s) => { stamp = s },
+                    .Missing => { why = .Some(failure(strata.sys.ENOENT)) },
+                    .NotFolder => { why = .Some(failure(strata.fs.ENOTDIR)) },
+                    .Denied => { why = .Some(failure(strata.sys.EACCES)) },
+                    .Failed(code) => { why = .Some(failure(code)) },
+                }
+            }
+            b.answer(.Checked { id, why, stamp }, now, types)
+        },
+        .Blind { .. } => b.answer(.Blind(watch), now, types),
+        .Changed { changes, .. } => {
+            if watch != 0 {
+                if f.links[at].kept_in { if concerns(changes, f.links[at].name) { b.answer(.Rescan(watch), now, types) } }
+                else { tell(mut b, watch, changes, now, types) }
+            }
+        },
+        .Summed { .. } | .Mounted => {},
+    }
+    f.links.retain { l => l.mine != 0 || l.watch != 0 }
+    .None
+}
+
+priv fn failure(code: i32) -> Failure needs { strata.sys.Sys } {
+    Failure {
+        message: strata.words.error(code), missing: code == strata.sys.ENOENT || code == 116, not_folder: code == strata.fs.ENOTDIR,
+        denied: code == strata.sys.EACCES || code == strata.sys.EPERM, silent: code == strata.fs.ETIMEDOUT,
+        // A FUSE mount whose program ended.
+        not_mounted: code == 107,
+    }
+}
+
+priv fn concerns(changes: [strata.fs.Change], name: str) -> bool {
+    if name == "" { return true }
+    for c in changes {
+        match c {
+            .Upsert { name: n, .. } | .Remove { name: n } | .Move { name: n, .. } => { if n.view_of().eq(name) { return true } },
+            _ => return true,
+        }
+    }
+    false
+}
+
+priv fn tell(mut b: Browser, watch: u64, move changes: Vec<strata.fs.Change>, now: i64, types: strata.fs.Types) {
+    let out: Vec<Change> = []
+    for c in move changes {
+        match move c {
+            .Upsert { entry, name } => out.push(.Upsert(Item { name, entry })),
+            .Remove { name } => out.push(.Remove(name)),
+            .Move { from, entry, name } => out.push(.Move(from, Item { name, entry })),
+            .Rescan => { b.answer(.Rescan(watch), now, types); return },
+            .Gone => { b.answer(.Gone(watch), now, types); return },
+        }
+    }
+    b.answer(.Changed { id: watch, changes: out }, now, types)
+}
+
+/// Nothing more is wanted: the tab is closed.
+pub fn Feed.close(mut f: Feed, mut files: strata.fs.Files) needs { strata.sys.Sys } {
+    for l in f.links {
+        if l.mine != 0 { files.cancel(l.theirs) }
+        if l.watch != 0 { files.unwatch(l.theirs) }
+    }
+    f.links.clear()
+}
