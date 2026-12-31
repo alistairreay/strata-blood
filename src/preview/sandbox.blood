@@ -66,8 +66,9 @@ priv fn pick(table: [i64; 3]) -> i64 { let at: u64 = match machine() { .X86 => 0
 
 /// For the supervisor and everything after it: what Landlock doesn't cover of changing a file
 /// through a descriptor (mode, owner, times, attributes), ioctls, and io_uring, which would go around
-/// all this. Calls newer than the ones this list was made for don't exist.
-pub fn guard_files() -> bool needs { strata.sys.Sys, Kernel } {
+/// all this. Calls newer than the ones this list was made for don't exist. With `graphics` ioctls are allowed: a
+/// graphics processor is told everything that way.
+pub fn guard_files(graphics: bool) -> bool needs { strata.sys.Sys, Kernel } {
     let f = Filter.new()
     f.jump(0x35, 453, 0, 1)
     f.answer(ENOSYS_ANSWER)
@@ -84,6 +85,7 @@ pub fn guard_files() -> bool needs { strata.sys.Sys, Kernel } {
         [-1, -1, -1],
     ]
     for c in calls { f.on(pick(c), ENOSYS_ANSWER) }
+    if graphics { f.answer(ALLOW); return f.install() }
     // ioctl only for a descriptor's own flags, and what glibc's if_nametoindex wants.
     let ioctl = pick([16, 29, 54])
     f.jump(0x15, ioctl.to_u32(), 0, 7)
@@ -175,8 +177,8 @@ priv fn fence(writable: Vec<str>, sealed: bool) -> bool needs { strata.sys.Sys, 
         strata.sys.cpath(mut buf, p)
         let fd = strata.sys.Sys.openat(strata.sys.AT_FDCWD, buf.view_of(), strata.sys.O_PATH | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { .. } => return false }
         let rule = std.bytes.Bytes.new()
-        // A device takes no more than writing and truncating.
-        rule.push_u64_le(if p == "/dev/null" { 0x4002 } else { WRITING })
+        // A device takes no more than writing and truncating, and a graphics processor its own calls.
+        rule.push_u64_le(if p == "/dev/null" { 0x4002 } else if p.starts_with("/dev/") && p != "/dev/shm" { if version >= 5 { 0xc002 } else { 0x4002 } } else { WRITING })
         rule.push_u32_le(fd.to_u32())
         let _ = strata.sys.Sys.copy_to(page, rule.view_of(), 12)
         let ok = sys(.LandlockAdd, set.to_u64(), 1, page) == 0
@@ -245,11 +247,14 @@ priv fn drop_capabilities() -> bool needs { strata.sys.Sys, Kernel } {
 }
 
 /// For a decoder that starts programs or loads libraries. In a process cloned with
-/// `OWN_NAMESPACES`; with `own` false, in the one process of a sandbox that is only for this file.
-pub fn outer_cage(own: bool, uid: u32, gid: u32, long: bool) -> bool needs { strata.sys.Sys, Kernel } {
+/// `OWN_NAMESPACES`; with `own` false, in the one process of a sandbox that is only for this file. With `graphics` it may
+/// use the graphics processors that are in it, whose drivers take addresses for far more memory than they use.
+pub fn outer_cage(own: bool, uid: u32, gid: u32, long: bool, graphics: bool) -> bool needs { strata.sys.Sys, Kernel } {
     let _ = sys(.Setsid)
     if own && !settle(uid, gid) { return false }
-    limits(long) && drop_capabilities() && fence(["/tmp", "/dev/shm", "/dev/null"], false) && guard_kernel()
+    let writable: Vec<str> = ["/tmp", "/dev/shm", "/dev/null"]
+    if graphics { writable.append_move(devices("/dev", VAAPI | VULKAN)) }
+    (if graphics { limit(4, 0) } else { limits(long) }) && drop_capabilities() && fence(writable, false) && guard_kernel()
 }
 
 /// For Blood's own decoders.

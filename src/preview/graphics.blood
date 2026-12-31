@@ -1,0 +1,76 @@
+/// Graphics processors that decode videos. ffmpeg uses them in a cage of their own, which is wider than that of the
+/// others: a driver talks to its device with calls that nothing else may make, and looks around in /sys.
+namespace strata.preview
+
+/// In `Request.flags` of a video: what may be tried. `FINE_ONLY` leaves it be where the processor is known for
+/// spoiling pictures.
+pub const VAAPI: u32 = 2
+pub const VULKAN: u32 = 4
+pub const FINE_ONLY: u32 = 8
+
+/// What the settings say: `on` when someone has chosen, and which way.
+pub fn graphics(on: Option<bool>, way: str) -> u32 {
+    if !(on ?? true) { return 0 }
+    (match way { "vaapi" => VAAPI, "vulkan" => VULKAN, _ => VAAPI | VULKAN }) | (if on is .None { FINE_ONLY } else { 0 })
+}
+
+/// `name` is `before` and a number.
+fn numbered(name: [u8], before: str) -> bool {
+    let d: [u8] = before
+    if name.len() <= d.len() || name[0..d.len()] != d { return false }
+    for c in name[d.len()..name.len()] { if c < '0' || c > '9' { return false } }
+    true
+}
+priv fn named(folder: str, fits: [u8] -> bool) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, folder, strata.sys.o_directory())
+    if fd < 0 { return out }
+    strata.sys.each_name(fd) { name => if fits(name) { out.push("$folder/${std.text.from_utf8_lossy(name)}") } }
+    shut(fd)
+    out.sort()
+    out
+}
+fn render_nodes(dev: str) -> Vec<str> needs { strata.sys.Sys } { named("$dev/dri", { n => numbered(n, "renderD") }) }
+fn cards(dev: str) -> Vec<str> needs { strata.sys.Sys } { named(dev, { n => numbered(n, "nvidia") }) }
+
+/// The devices that a cage needs for this; none when there is nothing to try. 32-bit ARM has no such drivers.
+fn devices(dev: str, flags: u32) -> Vec<str> needs { strata.sys.Sys } {
+    if flags & (VAAPI | VULKAN) == 0 || strata.sys.narrow() || flags & FINE_ONLY != 0 && is_polaris(dev, "/sys/class/drm") { return [] }
+    let out = render_nodes(dev)
+    if flags & VULKAN != 0 {
+        let more = cards(dev)
+        if !more.is_empty() && strata.sys.exists("$dev/nvidiactl") { more.push("$dev/nvidiactl") }
+        out.append_move(more)
+    }
+    out
+}
+/// The same as ffmpeg takes them, the best first.
+pub fn decoders(dev: str, flags: u32) -> Vec<Vec<str>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<str>> = []
+    if strata.sys.narrow() { return out }
+    let nodes = render_nodes(dev)
+    if flags & VAAPI != 0 { for n in nodes { out.push(["-hwaccel", "vaapi", "-hwaccel_device", n.clone()]) } }
+    if flags & VULKAN != 0 { for i in 0..std.num.max(nodes.len(), cards(dev).len()) { out.push(["-hwaccel", "vulkan", "-hwaccel_device", "$i"]) } }
+    out
+}
+
+/// Whether one of them is an AMD Polaris, whose decoder the original doesn't trust either unless told to.
+pub fn is_polaris(dev: str = "/dev", drm: str = "/sys/class/drm") -> bool needs { strata.sys.Sys } {
+    for node in render_nodes(dev) {
+        let at = "$drm/${node["$dev/dri/".len()..node.len()]}/device"
+        let id = sys_number("$at/device")
+        if sys_number("$at/vendor") == 0x1002 && (id >= 0x67c0 && id <= 0x67ff || id >= 0x6980 && id <= 0x699f) { return true }
+    }
+    false
+}
+/// "0x67df\n".
+priv fn sys_number(path: str) -> u64 needs { strata.sys.Sys } {
+    let b = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path(path, mut b)
+    let out: u64 = 0
+    for c in b.view_of() {
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else if c == 'x' { continue } else { break }
+        out = out << 4 & 0xffff | v.to_u64()
+    }
+    out
+}
