@@ -49,5 +49,6 @@ pass or in `take`. When nothing happens no pass is made.
 `tools/build` makes `out/strata` in half a minute (`OPT=0 tools/build` is quicker). Run it in your own headless Sway with your own
 `XDG_RUNTIME_DIR` and `HOME`; `tools/compare` shows how, with `wtype` for keys and `grim` for pictures. The original to compare with is
 `/opt/strata-orig/strata-1.5.1-x86_64-unknown-linux-gnu/strata`: take a picture of both with the same folder, window size and theme, and
-look at them side by side. Do that for everything you draw. Pointer input: see how the kit's owner does it
+look at them side by side. Do that for everything you draw. When done, `tools/quit DIR` ends
+all that runs with that `XDG_RUNTIME_DIR`: closing Sway alone leaves GVfs and the program, and the machine has 128 inotify instances for all. Pointer input: see how the kit's owner does it
 (`docs/UI.md`), or a small program that speaks `zwlr_virtual_pointer_v1`.
