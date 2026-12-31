@@ -23,6 +23,12 @@ pub struct Types {
     priv label_of: Vec<u32> = [],
     /// `labels` are texts, not yet the names of types.
     pub described: bool = false,
+    /// Endings that tell the type by themselves, as `packed` in a table with gaps of 0, and for each
+    /// its type, with `RARE` if some whole names with that ending are something else.
+    priv endings: Vec<u64> = [],
+    priv ending_type: Vec<u32> = [],
+    /// Patterns that count for more than endings do, such as `*.so.[0-9]*`.
+    priv heavy: Vec<Vec<u8>> = [],
 }
 
 /// Without a database: every file is "Other".
@@ -73,8 +79,118 @@ pub fn Types.of(move caches: Vec<Vec<u8>>) -> Types {
     let _ = t.number(mut found, RAW_TYPE)
     t.labels = [FOLDER_LABEL, BROKEN_LABEL, OTHER_LABEL]
     for i in 0..t.names.len() { t.labels.push(t.names[i].clone()); t.label_of.push((i + 3).to_u32()) }
+    t.learn_endings()
     t
 }
+
+priv const RARE: u32 = 0x8000_0000
+/// The weight that most rules have.
+priv const USUAL: u32 = 50
+
+/// Up to eight bytes as a number, in lower case if asked; 0 for longer ones, none, and bytes that
+/// aren't ASCII.
+@inline
+pub fn packed(ending: [u8], lower: bool) -> u64 {
+    if ending.len() > 8 { return 0 }
+    let v: u64 = 0
+    for b in ending {
+        if b == 0 || b >= 128 { return 0 }
+        v = v << 8 | (if lower { lower_ascii(b) } else { b }).to_u64()
+    }
+    v
+}
+@inline
+pub fn spread(key: u64, slots: u64) -> u64 { (std.u64.wrapping_mul(key, 0x9e3779b97f4a7c15) >> 32) & (slots - 1) }
+
+/// Fills `endings`: looking up a type takes a search in several lists, and folders have many files
+/// with few endings.
+priv fn Types.learn_endings(mut t: Types) {
+    let plain: Vec<u64> = []
+    let not: std.Set<u64> = std.Set.new()
+    let rare: std.Set<u64> = std.Set.new()
+    let heavy: Vec<Vec<u8>> = []
+    for d in t.caches {
+        let tree = word(d, SUFFIXES)
+        let text: Vec<u8> = []
+        endings_of(d, word(d, tree + 4), word(d, tree), mut text, mut plain, mut not)
+        let list = word(d, LITERALS)
+        for i in 0..count(d, list, 12) { let _ = rare.insert(packed(file_extension(c_text(d, word(d, list + 4 + i * 12))), true)) }
+        let globs = word(d, GLOBS)
+        for i in 0..count(d, globs, 12) {
+            let e = globs + 4 + i * 12
+            if word(d, e + 8) & 0xff > USUAL.to_u64() { heavy.push(c_text(d, word(d, e)).to_vec()) }
+        }
+    }
+    for s in STREAMS { plain.push(packed(s.0, true)) }
+    plain.sort()
+    plain.dedup()
+    let slots: u64 = 64
+    while slots < plain.len() * 2 { slots *= 2 }
+    let keys = Vec.filled(slots, 0u64)
+    let types = Vec.filled(slots, 0u32)
+    for key in plain {
+        if key == 0 || not.contains(key) { continue }
+        let name: Vec<u8> = b"\x01.".to_vec()
+        for i in 0..8u64 { let b = ((key >> (56 - i * 8)) & 255).to_u8(); if b != 0 { name.push(b) } }
+        let ending = name[2..name.len()]
+        let m = t.matches(name)
+        if m.is_empty() || m[0].weight < USUAL || (is_raw_name(ending) && rare.contains(key)) { continue }
+        let i = t.index(name)
+        if i == NO_TYPE { continue }
+        let at = spread(key, slots)
+        while keys[at] != 0 { at = (at + 1) & (slots - 1) }
+        keys[at] = key
+        types[at] = i | (if rare.contains(key) { RARE } else { 0 })
+    }
+    t.heavy = heavy
+    t.endings = keys
+    t.ending_type = types
+}
+/// Goes through the tree of suffixes. `plain` gets those that are a dot and an ending, `not` the endings
+/// of longer ones and those where capitals matter.
+priv fn endings_of(d: [u8], at: u64, n: u64, mut text: Vec<u8>, mut plain: Vec<u64>, mut not: std.Set<u64>) {
+    if text.len() > 64 { return }
+    for i in 0..std.num.min(n, d.len() / 12) {
+        let node = at + i * 12
+        let c = word(d, node)
+        if c != 0 {
+            text.push(if c < 128 { c.to_u8() } else { 255 })
+            endings_of(d, word(d, node + 8), word(d, node + 4), mut text, mut plain, mut not)
+            let _ = text.pop() catch { std.NotFound { .. } => 0u8 }
+            continue
+        }
+        let ending: Vec<u8> = []
+        while ending.len() < text.len() && text[ending.len()] != '.' { ending.push(text[ending.len()]) }
+        if ending.len() == text.len() { continue }
+        let first = ending.len() + 1 == text.len()
+        ending.reverse()
+        let key = packed(ending, true)
+        if first && key == packed(ending, false) && word(d, node + 8) & 0x100 == 0 { plain.push(key) } else { let _ = not.insert(key) }
+    }
+}
+/// The type by the ending alone, or `NO_TYPE` when more has to be looked at.
+priv fn by_ending(t: Types, name: [u8]) -> u32 {
+    let ending = file_extension(name)
+    let key = packed(ending, true)
+    let slots = t.endings.len()
+    if key == 0 || slots == 0 { return NO_TYPE }
+    let at = spread(key, slots)
+    while t.endings[at] != 0 {
+        if t.endings[at] == key {
+            let v = t.ending_type[at]
+            // In lower case the ending is found twice, and then patterns aren't asked.
+            if key != packed(ending, false) { for p in t.heavy { if glob_matches(p, name, false) { return NO_TYPE } } }
+            if v & RARE == 0 { return v }
+            let whole: Vec<Match> = []
+            t.whole_name(name, true, mut whole)
+            if whole.is_empty() { t.whole_name(name, false, mut whole) }
+            return if whole.is_empty() { v & ~RARE } else { NO_TYPE }
+        }
+        at = (at + 1) & (slots - 1)
+    }
+    NO_TYPE
+}
+
 priv fn Types.number(mut t: Types, mut found: std.Map<str, u32>, name: str) -> u32 {
     if found.get_view_str(name) is .Some(n) { return n }
     let n = t.names.len().to_u32()
@@ -186,9 +302,25 @@ priv fn Types.patterns(t: Types, name: [u8], exact: bool, mut out: Vec<Match>) {
             let e = list + 4 + i * 12
             let w = word(d, e + 8)
             if !exact && w & 0x100 != 0 { continue }
-            if glob_matches(c_text(d, word(d, e)), name, !exact) { out.push(Match { cache: c.to_u32(), at: word(d, e + 4).to_u32(), weight: (w & 0xff).to_u32() }) }
+            let pattern = c_text(d, word(d, e))
+            if could_match(pattern, name, !exact) && glob_matches(pattern, name, !exact) { out.push(Match { cache: c.to_u32(), at: word(d, e + 4).to_u32(), weight: (w & 0xff).to_u32() }) }
         }
     }
+}
+
+/// Whether the first and the last letter fit, which rules out most patterns for most names.
+priv fn could_match(pattern: [u8], name: [u8], lower: bool) -> bool {
+    if pattern.is_empty() || name.is_empty() { return true }
+    let a = if lower { lower_ascii(name[0]) } else { name[0] }
+    if !(pattern[0] is '*' | '?' | '[' | '\\') && pattern[0] != a { return false }
+    let z = if lower { lower_ascii(name[name.len() - 1]) } else { name[name.len() - 1] }
+    let from = pattern.len() - 1
+    if pattern[from] is '*' | '?' { return true }
+    if pattern[from] != ']' { return pattern[from] == z }
+    // `[]x]` has two.
+    while from > 0 && pattern[from] != '[' { from -= 1 }
+    if pattern[from] != '[' || (from > 0 && pattern[from - 1] is '[' | '\\') { return true }
+    atom_end(pattern, from, z) != 0
 }
 
 /// Matches `*`, `?` and `[a-z]`. With `lower`, the name is taken in lower case.
@@ -269,6 +401,8 @@ priv fn Types.name_at(t: Types, m: Match) -> [u8] from { t } { c_text(t.caches[m
 /// The number of the type of a file in `names`, or `NO_TYPE`.
 priv const NO_TYPE: u32 = 0xffff_ffff
 priv fn Types.index(t: Types, name: [u8]) -> u32 {
+    let quick = by_ending(t, name)
+    if quick != NO_TYPE { return quick }
     let ext = file_extension(name)
     if t.caches.is_empty() && t.names.is_empty() { return NO_TYPE }
     for s in STREAMS { if same_ascii(ext, s.0) { return t.index_of(s.1) } }
