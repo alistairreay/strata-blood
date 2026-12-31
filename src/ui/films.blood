@@ -1,0 +1,81 @@
+/// Pictures of a video as it comes out of a decoder: brightness for every pixel, and two colours for every four. A
+/// graphics processor puts them together while it draws; for the software it is done here, when it is needed.
+namespace strata.ui.canvas
+
+/// How brightness and colours belong together.
+@derive(Copy, Eq, Show)
+pub enum Matrix { Bt601, Bt709, Bt2020 }
+
+/// What becomes of brightness, Cb and Cr, each from 0 to 1: red, green and blue are `base + light * y`, and of the two
+/// colours what the names say.
+@derive(Copy)
+pub struct Mixing { pub base: [f64; 3], pub light: f64, pub cb_green: f64, pub cb_blue: f64, pub cr_red: f64, pub cr_green: f64 }
+
+/// `full` when brightness goes from 0 to 255 and not from 16 to 235.
+pub fn mixing(m: Matrix, full: bool) -> Mixing {
+    let (r, b): (f64, f64) = match m { .Bt601 => (0.299, 0.114), .Bt709 => (0.2126, 0.0722), .Bt2020 => (0.2627, 0.0593) }
+    let g = 1.0 - r - b
+    let (black, light, wide): (f64, f64, f64) = if full { (0.0, 1.0, 1.0) } else { (16.0 / 255.0, 255.0 / 219.0, 255.0 / 224.0) }
+    let (cr_red, cb_blue) = (2.0 * (1.0 - r) * wide, 2.0 * (1.0 - b) * wide)
+    let (cb_green, cr_green) = (0.0 - cb_blue * b / g, 0.0 - cr_red * r / g)
+    let middle = 128.0 / 255.0
+    let dark = 0.0 - black * light
+    Mixing { base: [dark - cr_red * middle, dark - (cb_green + cr_green) * middle, dark - cb_blue * middle], light, cb_green, cb_blue, cr_red, cr_green }
+}
+/// The colour of one pixel.
+pub fn Mixing.color(m: Mixing, y: u8, cb: u8, cr: u8) -> u32 {
+    let (y, cb, cr) = (m.light * y.to_f64(), cb.to_f64(), cr.to_f64())
+    0xff000000 | byte_of(m.base[0] * 255.0 + y + m.cr_red * cr) << 16 | byte_of(m.base[1] * 255.0 + y + m.cb_green * cb + m.cr_green * cr) << 8 | byte_of(m.base[2] * 255.0 + y + m.cb_blue * cb)
+}
+priv fn byte_of(v: f64) -> u32 { std.num.clamp(v + 0.5, 0.0, 255.0).to_u32() }
+
+/// How many bytes such a picture has: its brightness, then Cb, then Cr, without gaps.
+pub fn planes_size(w: i32, h: i32) -> u64 { if w <= 0 || h <= 0 { 0 } else { (w * h).to_u64() + ((w + 1) / 2 * ((h + 1) / 2)).to_u64() * 2 } }
+
+/// Such a picture, as `Pictures.add` takes others.
+pub fn Pictures.add_planes(mut p: Pictures, w: i32, h: i32, move planes: Vec<u8>, m: Matrix, full: bool) -> u32 {
+    let id = p.add_as(w, h, [], true)
+    p.replace_planes(id, w, h, planes, m, full)
+    id
+}
+/// The next one in its place.
+pub fn Pictures.replace_planes(mut p: Pictures, id: u32, w: i32, h: i32, move planes: Vec<u8>, m: Matrix, full: bool) {
+    if id.to_u64() >= p.all.len() || planes.len() < planes_size(w, h) { return }
+    p.turn += 1
+    p.all[id.to_u64()] = Picture { w, h, pixels: [], solid: true, turn: p.turn, planes, mix: .Some(mixing(m, full)) }
+    p.unscale(id)
+}
+
+/// Its planes and what they become, while there is no need for pixels.
+fn Pictures.planes_of(p: Pictures, id: u32) -> bool { !p.all[id.to_u64()].planes.is_empty() }
+
+fn Pictures.planes(p: Pictures, id: u32) -> [u8] from { p } { p.all[id.to_u64()].planes }
+fn Pictures.mix_of(p: Pictures, id: u32) -> Option<Mixing> { if id.to_u64() < p.all.len() { p.all[id.to_u64()].mix } else { .None } }
+
+/// Makes pixels of the planes, if that wasn't done yet.
+fn Pictures.color(mut p: Pictures, id: u32) {
+    let n = id.to_u64()
+    if !p.all[n].pixels.is_empty() || p.all[n].planes.is_empty() { return }
+    let .Some(m) = p.all[n].mix else { return }
+    let (w, h) = (p.all[n].w.to_u64(), p.all[n].h.to_u64())
+    let half = (w + 1) / 2
+    let (blue, red) = (w * h, w * h + half * ((h + 1) / 2))
+    let out: Vec<u32> = Vec.with_capacity(w * h)
+    // In 1/65536, and the same for both pixels that share their colours.
+    let k: [i32; 5] = [fine(m.light), fine(m.cb_green), fine(m.cb_blue), fine(m.cr_red), fine(m.cr_green)]
+    let base: [i32; 3] = [fine(m.base[0] * 255.0) + 32768, fine(m.base[1] * 255.0) + 32768, fine(m.base[2] * 255.0) + 32768]
+    let src = p.all[n].planes.view_of()
+    for y in 0..h {
+        let (row, line) = (src[y * w..y * w + w], y / 2 * half)
+        let (cb, cr) = (src[blue + line..blue + line + half], src[red + line..red + line + half])
+        for x in 0..w {
+            let l = row[x].to_i32() * k[0]
+            let (u, v) = (cb[x / 2].to_i32(), cr[x / 2].to_i32())
+            out.push(0xff000000 | eight(l + base[0] + k[3] * v) << 16 | eight(l + base[1] + k[1] * u + k[4] * v) << 8 | eight(l + base[2] + k[2] * u))
+        }
+    }
+    p.all[n].pixels = out
+}
+priv fn fine(v: f64) -> i32 { (v * 65536.0).round().to_i32() }
+@inline
+priv fn eight(v: i32) -> u32 { if v <= 0 { 0 } else if v >= 16711680 { 255 } else { (v >> 16).to_u32() } }

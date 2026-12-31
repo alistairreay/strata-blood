@@ -38,6 +38,8 @@ struct Pane {
     hidden: bool = false,
     /// Wants a pass whatever the kit thinks.
     woken: bool = true,
+    /// Its pictures are others than those that were painted; a pass isn't needed for them.
+    renewed: bool = false,
     /// A picture was given that the display has not shown yet, since when.
     waits: bool = false,
     since: i64 = 0,
@@ -62,6 +64,8 @@ pub struct Shell {
     /// The pane between `begin` and `end`, by its place.
     now: u64 = 0,
     passes: u32 = 0,
+    /// The window whose last pass is still listed in the canvas, or 0.
+    listed: u32 = 0,
     /// A key that is down and repeats, and when next.
     held: Option<Stroke> = .None,
     held_in: u32 = 0,
@@ -172,7 +176,7 @@ pub fn Shell.due(mut s: Shell, now: i64) -> i64 {
     out = std.num.min(out, s.on.due())
     for i in 0..s.panes.len() {
         if !s.panes[i].ready || s.panes[i].hidden { continue }
-        let at = if s.panes[i].woken { 0 } else { s.ui.due(s.panes[i].number) }
+        let at = if s.panes[i].woken || s.panes[i].renewed { 0 } else { s.ui.due(s.panes[i].number) }
         // The next picture waits until the last one is shown; one that never is has 1 s.
         if s.panes[i].waits && at != NEVER { at = std.num.max(at, s.panes[i].since + 1000) }
         out = std.num.min(out, at)
@@ -293,6 +297,7 @@ pub fn Shell.begin(mut s: Shell, window: u32, now: i64) -> bool {
     if s.panes[i].waits && now - s.panes[i].since < 1000 { return false }
     if !s.ui.wants(window, now) && !s.panes[i].woken { return false }
     s.now = i
+    s.listed = 0
     s.panes[i].woken = false
     s.passes += 1
     s.ui.window = s.on.state(window)
@@ -300,6 +305,7 @@ pub fn Shell.begin(mut s: Shell, window: u32, now: i64) -> bool {
     let p: view Pane = s.panes[i]
     s.ui.nudge = if now - p.heard < 12 { p.beat - now.to_f64() } else { 0.0 }
     s.ui.can_blur = s.on.can_blur()
+    s.ui.hard = !s.lent && !s.on.renderer().is_empty()
     s.ui.only_touch = s.on.only_touch()
     s.ui.begin(window, s.panes[i].w, s.panes[i].h, s.panes[i].scale, now)
     true
@@ -323,6 +329,32 @@ pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
     let (kinds, action) = std.mem.replace(mut s.ui.win.takes, .None) ?? ([], .None)
     s.on.accept(n, kinds, action)
     s.choose_painter(now, false)
+    s.listed = n
+    s.paint(i, now)
+    if std.mem.replace(mut s.drag, .None) is .Some((window, g)) { s.start_drag(window, move g) }
+    s.on.flush()
+}
+
+/// Paints windows again in which nothing but pictures is different, with what their last pass has listed. Comes after
+/// all passes.
+pub fn Shell.renew(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
+    for window in move std.mem.take(mut s.ui.renewed) { if s.pane(window) is .Some(i) { s.panes[i].renewed = true } }
+    let some = false
+    for i in 0..s.panes.len() {
+        if !s.panes[i].renewed || !s.panes[i].ready || s.panes[i].hidden || s.panes[i].waits && now - s.panes[i].since < 1000 { continue }
+        s.panes[i].renewed = false
+        // Another window was listed since.
+        if s.listed != s.panes[i].number { s.panes[i].woken = true; continue }
+        s.paint(i, now)
+        some = true
+    }
+    if some { s.on.flush() }
+}
+
+/// Gives the display what the canvas has listed for a window.
+priv fn Shell.paint(mut s: Shell, i: u64, now: i64) needs { Kit, strata.ui.gpu.Gl } {
+    let n = s.panes[i].number
+    s.panes[i].renewed = false
     let from = (std.perf.now_ns() / 1000).to_i64()
     let shown = s.on.present(n, mut s.ui.c, strata.ui.wayland.Showing { w: s.panes[i].w, h: s.panes[i].h, clear: s.ui.look.clear, blur: s.ui.look.frosted, now })
     s.cost = (std.perf.now_ns() / 1000).to_i64() - from
@@ -334,8 +366,6 @@ pub fn Shell.end(mut s: Shell, now: i64) needs { Kit, strata.ui.gpu.Gl } {
     } else if !s.panes[i].waits { s.pace.rested() }
     s.panes[i].since = now
     if s.on.gpu_failed() { s.error = s.on.error(); s.note("bad") } else { s.choose_painter(now, true) }
-    if std.mem.replace(mut s.drag, .None) is .Some((window, g)) { s.start_drag(window, move g) }
-    s.on.flush()
 }
 
 /// The driver of a graphics processor takes more memory than all of this program, so the software
@@ -460,6 +490,7 @@ priv fn Shell.start_drag(mut s: Shell, window: u32, move g: Drag) needs { Kit } 
     let (pw, ph) = ((w * scale).to_i32(), (h * scale).to_i32())
     let p = s.on.picture(pw, ph)
     if p.id != 0 {
+        s.listed = 0
         s.ui.c.begin(pw, ph, scale)
         s.ui.c.clear = true
         let l: view Look = s.ui.look

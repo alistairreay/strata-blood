@@ -76,6 +76,7 @@ priv const SHORT: u64 = 0x1402
 priv const FLOAT: u64 = 0x1406
 priv const ALPHA: u32 = 0x1906
 priv const RGBA: u32 = 0x1908
+priv const LUMINANCE: u32 = 0x1909
 
 /// What is drawn. Each has a program of its own, without branches, because the drivers of small
 /// graphics processors refuse one that reads a texture and decides something per pixel.
@@ -84,13 +85,14 @@ priv const RGBA: u32 = 0x1908
 /// draws the hidden part. `Tint` is the same with a colour one can see through. A `Box` costs many
 /// times that per pixel, so only the corners of large ones are drawn as such. `Soft` stretches a
 /// part of the masks' atlas; `Photo` and `Solid` show a texture of their own, and `Effect` runs a
-/// program that came with it.
+/// program that came with it. `Film` mixes the colours of a video, and `Rim` does that for its round
+/// corners, or where something shines through.
 @derive(Copy, Eq)
-enum Kind { Flat, Tint, Box, Glyph, Picture, Line, Soft, Photo, Solid, Effect }
+enum Kind { Flat, Tint, Box, Glyph, Picture, Line, Soft, Photo, Solid, Effect, Film, Rim }
 
-priv fn Kind.program(k: Kind) -> u64 { match k { .Flat | .Tint => 0, .Box => 1, .Glyph => 2, .Picture => 3, .Line => 4, .Soft => 5, .Photo | .Solid => 6, .Effect => 0 } }
+priv fn Kind.program(k: Kind) -> u64 { match k { .Flat | .Tint => 0, .Box => 1, .Glyph => 2, .Picture => 3, .Line => 4, .Soft => 5, .Photo | .Solid => 6, .Effect => 0, .Film => 7, .Rim => 8 } }
 /// Words of a corner.
-priv fn Kind.words(k: Kind) -> u64 { match k { .Flat | .Tint => 2, .Glyph | .Picture => 3, .Box => 6, .Line => 11, .Soft | .Photo | .Solid => 4, .Effect => 2 } }
+priv fn Kind.words(k: Kind) -> u64 { match k { .Flat | .Tint => 2, .Glyph | .Picture => 3, .Box => 6, .Line => 11, .Soft | .Photo | .Solid | .Film => 4, .Effect => 2, .Rim => 7 } }
 
 /// Colours leave the vertices multiplied by their alpha.
 priv const FLAT_VERTEX: str = "
@@ -135,6 +137,36 @@ varying vec2 v_from; varying vec4 v_color;
 void main() {
     v_from = from * atlas_size; v_color = vec4(color.bgr * color.a, color.a);
     gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+}
+"
+/// A video: brightness and two colours, each in a texture of its own, and in `data` what they become.
+priv const FILM_FRAGMENT: str = "
+varying vec2 v_from; varying mediump vec4 v_color;
+uniform sampler2D atlas; uniform sampler2D blue; uniform sampler2D red;
+uniform vec4 data[3];
+void main() {
+    gl_FragColor = vec4(data[0].rgb + data[0].a * texture2D(atlas, v_from).r + data[1].rgb * texture2D(blue, v_from).r + data[2].rgb * texture2D(red, v_from).r, 1.0);
+}
+"
+/// The same with round corners: `box` is where all of it lies, and `round` their radius.
+priv const RIM_VERTEX: str = "
+attribute vec2 at; attribute vec4 color; attribute vec2 from; attribute vec4 box; attribute float round;
+uniform vec2 size; uniform vec2 atlas_size;
+varying vec2 v_from; varying float v_alpha; varying vec4 v_box; varying float v_round;
+void main() {
+    v_from = from * atlas_size; v_alpha = color.a; v_box = box; v_round = round;
+    gl_Position = vec4(at * size - 1.0, 0.0, 1.0);
+}
+"
+priv const RIM_FRAGMENT: str = "
+varying vec2 v_from; varying float v_alpha; varying vec4 v_box; varying float v_round;
+uniform sampler2D atlas; uniform sampler2D blue; uniform sampler2D red;
+uniform vec4 data[3];
+void main() {
+    vec2 d = min(gl_FragCoord.xy - v_box.xy, v_box.zw - gl_FragCoord.xy);
+    float a = clamp(max(v_round, 0.5) + 0.5 - length(max(v_round - d, 0.0)), 0.0, 1.0) * v_alpha;
+    vec3 c = data[0].rgb + data[0].a * texture2D(atlas, v_from).r + data[1].rgb * texture2D(blue, v_from).r + data[2].rgb * texture2D(red, v_from).r;
+    gl_FragColor = vec4(clamp(c, 0.0, 1.0) * a, a);
 }
 "
 /// For an effect: `v_at` is the place in its box, in interface pixels.
@@ -266,6 +298,10 @@ priv const PHOTOS: u64 = 24_000_000
 /// In the place of a picture's number.
 priv const GLASS: u32 = 0xffff_fff0
 
+/// A video's textures: two sets that take turns, because the driver may still draw with the last one.
+@derive(Copy)
+struct Reel { of: u32, turn: u32 = 0, w: i32, h: i32, ids: [u32; 6] = [0; 6], now: u64 = 0, used: u32 = 0 }
+
 /// A program that came with an effect; 0 when the driver refuses it.
 @derive(Copy)
 struct Special { id: u32, size: i32, place: i32, area: i32, data: i32 }
@@ -297,6 +333,9 @@ pub struct Gpu {
     priv softs: Vec<(i32, i32, i32, u32)> = [],
     priv photos: Vec<Photo> = [],
     priv specials: Vec<Special> = [],
+    priv reels: Vec<Reel> = [],
+    /// Where the two programs for videos take what the colours become.
+    priv mixes: [i32; 2] = [-1, -1],
     /// Counts pictures drawn.
     priv turn: u32 = 0,
     /// The largest texture.
@@ -398,6 +437,7 @@ priv fn Gpu.start(mut g: Gpu) -> str needs { strata.sys.Sys, strata.ui.shaping.N
         g.program(GLYPH_VERTEX, GLYPH_FRAGMENT, glyph), g.program(GLYPH_VERTEX, PICTURE_FRAGMENT, glyph),
         g.program(LINE_VERTEX, LINE_FRAGMENT, ["at", "color", "ab", "cd", "half_width"]),
         g.program(IMAGE_VERTEX, GLYPH_FRAGMENT, ["at", "color", "from"]), g.program(IMAGE_VERTEX, PICTURE_FRAGMENT, ["at", "color", "from"]),
+        g.program(IMAGE_VERTEX, FILM_FRAGMENT, ["at", "color", "from"]), g.program(RIM_VERTEX, RIM_FRAGMENT, ["at", "color", "from", "box", "round"]),
     ]
     for p in g.programs { if p.id == 0 { return "the driver refuses the shaders" } }
     let _ = Gl.name(g.fp("glGenBuffers"), 1, mut g.vertices)
@@ -420,9 +460,20 @@ priv fn Gpu.start(mut g: Gpu) -> str needs { strata.sys.Sys, strata.ui.shaping.N
     for (which, unit) in [(2u64, 0u64), (3u64, 1u64), (5u64, 0u64), (6u64, 2u64)] {
         let program = g.programs[which].id
         let _ = g.do("glUseProgram", program.to_u64())
-        let _ = g.do("glUniform1i", low(Gl.uniform(g.fp("glGetUniformLocation"), program.to_u64(), "atlas\0").to_i64().to_u64()).to_u64(), unit)
+        g.reads(program, "atlas", unit)
+    }
+    for k in 0u64..2 {
+        let program = g.programs[7 + k].id
+        let _ = g.do("glUseProgram", program.to_u64())
+        for (name, unit) in [("atlas", 3u64), ("blue", 4), ("red", 5)] { g.reads(program, name, unit) }
+        g.mixes[k] = Gl.uniform(g.fp("glGetUniformLocation"), program.to_u64(), "data\0")
     }
     ""
+}
+
+/// Says where a program finds a texture.
+priv fn Gpu.reads(g: Gpu, program: u32, name: str, unit: u64) needs { Gl } {
+    let _ = g.do("glUniform1i", low(Gl.uniform(g.fp("glGetUniformLocation"), program.to_u64(), "$name\0").to_i64().to_u64()).to_u64(), unit)
 }
 
 /// Gives back what was opened. The libraries stay: drivers do not like to be unloaded.
@@ -640,10 +691,22 @@ pub fn Gpu.paint(mut g: Gpu, mut c: strata.ui.canvas.Canvas, t: Target) -> bool 
             let _ = g.do("glActiveTexture", 0x84C2)
             let _ = g.do("glBindTexture", TEXTURE.to_u64(), one.id.to_u64())
         }
+        if r.kind == .Film || r.kind == .Rim {
+            let one = g.reels[r.of.to_u64()]
+            wide = one.w
+            high = one.h
+            for k in 0u64..3 { let _ = g.do("glActiveTexture", 0x84C3 + k); let _ = g.do("glBindTexture", TEXTURE.to_u64(), one.ids[one.now * 3 + k].to_u64()) }
+            if c.pictures.mix_of(one.of) is .Some(m) {
+                let v = [m.base[0], m.base[1], m.base[2], m.light, 0.0, m.cb_green, m.cb_blue, 0.0, m.cr_red, m.cr_green, 0.0, 0.0]
+                let data: [f32; 12] = [0.0; 12]
+                for k in 0u64..12 { data[k] = v[k].to_f32() }
+                let _ = Gl.floats(g.fp("glUniform4fv"), g.mixes[if r.kind == .Film { 0 } else { 1 }], 3, data)
+            }
+        }
         if p.atlas_size >= 0 { g.pair(p.atlas_size, 1.0f32 / wide.to_f32(), 1.0f32 / std.num.max(high, 1).to_f32()) }
         if r.kind == .Effect { g.tell(c, r.of.to_u64()) }
-        let _ = g.do(if r.kind == .Flat || r.kind == .Solid { "glDisable" } else { "glEnable" }, 0x0BE2) // GL_BLEND
-        let used: u64 = match r.kind { .Flat | .Tint | .Effect => 2, .Glyph | .Picture | .Soft | .Photo | .Solid => 3, .Box => 4, .Line => 5 }
+        let _ = g.do(if r.kind is .Flat | .Solid | .Film { "glDisable" } else { "glEnable" }, 0x0BE2) // GL_BLEND
+        let used: u64 = match r.kind { .Flat | .Tint | .Effect => 2, .Glyph | .Picture | .Soft | .Photo | .Solid | .Film => 3, .Box => 4, .Line | .Rim => 5 }
         for n in 0u64..5u64 { let _ = g.do(if n < used { "glEnableVertexAttribArray" } else { "glDisableVertexAttribArray" }, n) }
         // As many at a time as 16 bits can number the corners of.
         let left = r.used / r.kind.words() / 4
@@ -653,7 +716,8 @@ pub fn Gpu.paint(mut g: Gpu, mut c: strata.ui.canvas.Canvas, t: Target) -> bool 
             g.input(1, 4, BYTE.to_u64(), true, each, from + 4)
             match r.kind {
                 .Flat | .Tint | .Effect => {},
-                .Soft | .Photo | .Solid => g.input(2, 2, FLOAT, false, each, from + 8),
+                .Soft | .Photo | .Solid | .Film => g.input(2, 2, FLOAT, false, each, from + 8),
+                .Rim => { g.input(2, 2, FLOAT, false, each, from + 8); g.input(3, 4, SHORT, false, each, from + 16); g.input(4, 1, FLOAT, false, each, from + 24) },
                 .Glyph | .Picture => g.input(2, 2, SHORT, false, each, from + 8),
                 .Box => { g.input(2, 4, SHORT, false, each, from + 8); g.input(3, 4, SHORT, false, each, from + 16) },
                 .Line => { g.input(2, 4, FLOAT, false, each, from + 8); g.input(3, 4, FLOAT, false, each, from + 24); g.input(4, 1, FLOAT, false, each, from + 40) },
@@ -986,6 +1050,7 @@ priv fn Gpu.collect_picture(mut g: Gpu, mut c: strata.ui.canvas.Canvas, i: strat
     let (pw, ph) = c.pictures.size(i.from)
     if pw <= 0 || ph <= 0 { return }
     let radius = std.num.min(i.radius, std.num.min(w, h) / 2)
+    if c.pictures.planes_of(i.from) && pw <= g.most && ph <= g.most { g.collect_film(c, i, r, radius); return }
     // One that changes its size all the time is stretched either way.
     let stretched = i.line == strata.ui.canvas.STRETCHED
     let grows = stretched || w > pw && h > ph && (radius == 0 || w.to_i64() * h.to_i64() > 1000000)
@@ -1004,6 +1069,74 @@ priv fn Gpu.collect_picture(mut g: Gpu, mut c: strata.ui.canvas.Canvas, i: strat
     let solid = radius == 0 && i.color >> 24 == 255 && c.pictures.is_solid(i.from)
     g.image(i.area, [0.0, 0.0, tw.to_f64(), th.to_f64()], r, i.color, if solid { .Solid } else { .Photo }, at)
 }
+
+/// A video: its middle hides what lies under it, and only the round corners look at each pixel.
+priv fn Gpu.collect_film(mut g: Gpu, c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area, radius: i32) needs { Gl } {
+    let at = g.reel(c, i.from)
+    let (b, k) = (i.area, radius)
+    if i.color >> 24 < 255 { g.rim(b, c, i, r, radius, at); return }
+    let (w, h) = c.pictures.size(i.from)
+    let to: [f64; 4] = [0.0, 0.0, w.to_f64(), h.to_f64()]
+    g.image(b, to, strata.ui.canvas.Area { x0: b.x0, y0: b.y0 + k, x1: b.x1, y1: b.y1 - k }.and(r), 0xffffffff, .Film, at)
+    if k <= 0 { return }
+    for y in [b.y0, b.y1 - k] {
+        g.image(b, to, strata.ui.canvas.Area { x0: b.x0 + k, y0: y, x1: b.x1 - k, y1: y + k }.and(r), 0xffffffff, .Film, at)
+        for x in [b.x0, b.x1 - k] { g.rim(strata.ui.canvas.Area { x0: x, y0: y, x1: x + k, y1: y + k }, c, i, r, radius, at) }
+    }
+}
+priv fn Gpu.rim(mut g: Gpu, part: strata.ui.canvas.Area, c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area, radius: i32, of: u32) {
+    let s = part.and(r)
+    if s.empty() { return }
+    let (w, h) = c.pictures.size(i.from)
+    let b = i.area
+    let (kx, ky) = (w.to_f64() / (b.x1 - b.x0).to_f64(), h.to_f64() / (b.y1 - b.y0).to_f64())
+    let n = g.place(s, .Rim, of)
+    let at = g.runs[n].room(28)
+    for (x, y) in [(s.x0, s.y0), (s.x1, s.y0), (s.x0, s.y1), (s.x1, s.y1)] {
+        let v: [u32; 7] = [two(x, y), i.color, ((x - b.x0).to_f64() * kx).to_f32().to_bits(), ((y - b.y0).to_f64() * ky).to_f32().to_bits(), two(b.x0, b.y0), two(b.x1, b.y1), radius.to_f32().to_bits()]
+        for k in 0u64..7 { g.runs[n].words[at + k] = v[k] }
+        at += 7
+    }
+}
+/// The textures of a video, with the picture of now in them.
+priv fn Gpu.reel(mut g: Gpu, c: strata.ui.canvas.Canvas, of: u32) -> u32 needs { Gl } {
+    let (w, h) = c.pictures.size(of)
+    let at = g.reels.len()
+    for n in 0..g.reels.len() { if g.reels[n].of == of { at = n } }
+    if at == g.reels.len() { g.reels.push(Reel { of, w: 0, h: 0 }) }
+    let e = g.reels[at]
+    e.used = g.turn
+    let turn = c.pictures.turn_of(of)
+    if e.turn != turn || e.w != w || e.h != h {
+        let fresh = e.w != w || e.h != h
+        if fresh && e.w != 0 { g.drop_reel(e) }
+        e.now = 1 - e.now
+        let d = c.pictures.planes(of)
+        let half = ((w + 1) / 2, (h + 1) / 2)
+        let from: u64 = 0
+        for k in 0u64..3 {
+            let (pw, ph) = if k == 0 { (w, h) } else { half }
+            let bytes = (pw * ph).to_u64()
+            if fresh {
+                for set in 0u64..2 {
+                    e.ids[set * 3 + k] = g.texture(3 + k)
+                    for what in [0x2801u64, 0x2800u64] { let _ = g.do("glTexParameteri", TEXTURE.to_u64(), what, 0x2601) }
+                    let _ = Gl.storage(g.fp("glTexImage2D"), TEXTURE, 0, LUMINANCE.to_i32(), pw, ph, 0, LUMINANCE, BYTE, 0)
+                }
+            }
+            let _ = g.do("glActiveTexture", 0x84C3 + k)
+            let _ = g.do("glBindTexture", TEXTURE.to_u64(), e.ids[e.now * 3 + k].to_u64())
+            let _ = Gl.pixels(g.fp("glTexSubImage2D"), TEXTURE, 0, 0, 0, pw, ph, LUMINANCE, BYTE, d[from..from + bytes])
+            from += bytes
+        }
+        e.turn = turn
+        e.w = w
+        e.h = h
+    }
+    g.reels[at] = e
+    at.to_u32()
+}
+priv fn Gpu.drop_reel(g: Gpu, e: Reel) needs { Gl } { for id in e.ids { let one = id; if one != 0 { let _ = Gl.name(g.fp("glDeleteTextures"), 1, mut one) } } }
 
 /// What lies under a pane of glass is drawn small and blurred by the software, and stretched here.
 priv fn Gpu.collect_frost(mut g: Gpu, mut c: strata.ui.canvas.Canvas, i: strata.ui.canvas.Item, r: strata.ui.canvas.Area) needs { Gl } {
@@ -1060,6 +1193,12 @@ priv fn Gpu.keep_photo(mut g: Gpu, move p: Photo, pixels: std.bytes.Bytes) -> u3
 
 /// Lets go of pictures that are gone, or were not shown for a while.
 priv fn Gpu.tidy(mut g: Gpu) needs { Gl } {
+    let i: u64 = 0
+    while i < g.reels.len() {
+        let e = g.reels[i]
+        // Runs know them by their places, and those are over.
+        if e.used != g.turn && e.used + 60 < g.turn { g.drop_reel(e); let _ = g.reels.try_remove(i) } else { i += 1 }
+    }
     let bytes: u64 = 0
     for p in g.photos { if p.id != 0 { bytes += (p.w * p.h * 4).to_u64() } }
     for n in 0..g.photos.len() {
