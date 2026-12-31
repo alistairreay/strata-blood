@@ -24,9 +24,13 @@ priv struct Diary {
 
 priv struct DiaryMail {
     read: Vec<(Vec<u8>, Vec<Visited>)> = [],
+    /// The thread has done all but end.
+    done: bool = false,
     /// The thread, when a disk still held it at the end.
     left: Vec<std.sys.Thread<()>>,
 }
+/// A file to be read, or saved with these visits.
+priv struct DiaryWork { root: Vec<u8>, save: Option<Vec<Visited>> }
 priv linear struct DiaryJob { root: Vec<u8>, file: Vec<u8>, save: Option<Vec<Visited>>, mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>, ready: i32 }
 
 pub linear struct History {
@@ -34,8 +38,9 @@ pub linear struct History {
     priv diaries: Vec<Diary>,
     priv mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>,
     priv ready: i32,
-    /// They come one after the other, so that an older state never replaces a newer one.
+    /// One file after the other, so that an older state never replaces a newer one. Nobody waits for it.
     priv thread: Vec<std.sys.Thread<()>>,
+    priv waiting: Vec<DiaryWork>,
 }
 
 pub fn history_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(join_path(state_home(), "strata"), VISITS_NAME) }
@@ -43,7 +48,7 @@ pub fn history_file() -> Vec<u8> needs { strata.sys.Sys } { join_path(join_path(
 /// Starts to read the file. Visits count from now on.
 pub fn History.open(file: [u8]) -> History needs { strata.sys.Sys, std.sys.Threads } {
     let ready = strata.sys.Sys.eventfd(0, strata.sys.O_CLOEXEC | strata.sys.O_NONBLOCK) catch { std.os.Errno { .. } => -1i32 }
-    let h = History { file: file.to_vec(), diaries: [Diary {}], mail: std.sync.Shared.new_mutex(DiaryMail { left: Vec.new_linear() }), ready, thread: Vec.new_linear() }
+    let h = History { file: file.to_vec(), diaries: [Diary {}], mail: std.sync.Shared.new_mutex(DiaryMail { left: Vec.new_linear() }), ready, thread: Vec.new_linear(), waiting: [] }
     h.work([], .None)
     h
 }
@@ -57,15 +62,34 @@ pub fn History.due(h: History) -> i64 {
 
 /// Reads or saves a diary on a thread.
 priv fn History.work(mut h: History, root: [u8], move save: Option<Vec<Visited>>) needs { strata.sys.Sys, std.sys.Threads } {
-    h.wait()
-    let job = DiaryJob { root: root.to_vec(), file: h.file.clone(), save, mail: h.mail.share(), ready: h.ready }
+    // What wasn't saved yet is in the newer one.
+    if save.is_some() { h.waiting.retain(|w| w.save.is_none() || w.root != root) }
+    h.waiting.push(DiaryWork { root: root.to_vec(), save })
+    h.begin()
+}
+/// Starts the next one when the last is done.
+priv fn History.begin(mut h: History) needs { strata.sys.Sys, std.sys.Threads } {
+    if h.thread.len_linear() > 0 {
+        if !std.sync.Shared.with_mutex(h.mail, { m => m.done }) { return }
+        h.wait()
+    }
+    if h.waiting.is_empty() { return }
+    let DiaryWork { root, save } = h.waiting.remove(0) catch { std.NotFound { .. } => return }
+    let job = DiaryJob { root, file: h.file.clone(), save, mail: h.mail.share(), ready: h.ready }
     match std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("history"), stack_bytes: .Some(262144) }, { move j => do_diary(move j) }) {
         .Ok(t) => h.thread.push_linear(t),
-        .Err(e) => { let std.sys.Thread.SpawnError { arg, .. } = move e; do_diary(move arg) },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            do_diary(move arg)
+            h.wait()
+        },
     }
 }
 /// Waits for the thread that reads or saves.
-pub fn History.wait(mut h: History) { while true { let t = h.thread.pop_linear() catch { _ => break }; t.join() } }
+pub fn History.wait(mut h: History) {
+    while true { let t = h.thread.pop_linear() catch { _ => break }; t.join() }
+    std.sync.Shared.with_mutex(h.mail, { mut m => m.done = false })
+}
 
 priv fn do_diary(move j: DiaryJob) needs { strata.sys.Sys } {
     let DiaryJob { root, file, save, mail, ready } = move j
@@ -74,9 +98,10 @@ priv fn do_diary(move j: DiaryJob) needs { strata.sys.Sys } {
         .None => {
             let list = read_diary(root, file)
             std.sync.Shared.with_mutex(mail, { mut m => m.read.push((root, list)) })
-            ring(ready)
         },
     }
+    std.sync.Shared.with_mutex(mail, { mut m => m.done = true })
+    ring(ready)
     release_diaries(move mail)
 }
 priv fn release_diaries(move mail: std.sync.Shared<std.sync.Mutex<DiaryMail>>) needs { strata.sys.Sys } {
@@ -198,7 +223,8 @@ pub fn History.volumes(mut h: History, roots: Vec<Vec<u8>>) needs { strata.sys.S
     let i: u64 = 1
     while i < h.diaries.len() {
         if roots.any(|r| r == h.diaries[i].root) { i += 1; continue }
-        let _ = h.diaries.remove(i) catch { std.NotFound { .. } => break }
+        let gone = h.diaries.remove(i) catch { std.NotFound { .. } => break }
+        h.waiting.retain(|w| w.root != gone.root)
     }
     for r in roots {
         if h.diaries.any(|d| d.root == r) { continue }
@@ -240,16 +266,21 @@ pub fn History.take(mut h: History, now: i64) needs { strata.sys.Sys, std.sys.Th
         }
     }
     for i in 0..h.diaries.len() { if h.diaries[i].loaded && h.diaries[i].due <= now { h.save(i) } }
+    h.begin()
 }
 priv fn History.save(mut h: History, i: u64) needs { strata.sys.Sys, std.sys.Threads } {
     h.diaries[i].due = std.i64.MAX
     h.work(h.diaries[i].root.clone(), .Some(h.diaries[i].visits.clone()))
 }
 
-/// Whether the thread that reads or saves has ended by then.
-priv fn History.ended(mut h: History, by: i64) -> bool needs { strata.sys.Sys } {
-    while h.thread.view_linear().any(|t| !t.is_finished()) { if strata.sys.now_ms() >= by { return false }; nap(2) }
-    h.wait()
+/// Whether all is read and saved by then.
+priv fn History.ended(mut h: History, by: i64) -> bool needs { strata.sys.Sys, std.sys.Threads } {
+    while true {
+        h.begin()
+        if h.thread.len_linear() == 0 && h.waiting.is_empty() { return true }
+        if strata.sys.now_ms() >= by { return false }
+        nap(2)
+    }
     true
 }
 /// Saves what isn't saved yet, unless a disk takes too long for it.
@@ -257,7 +288,7 @@ pub fn History.close(move h: History) needs { strata.sys.Sys, std.sys.Threads } 
     let all = h
     let by = strata.sys.now_ms() + 2000
     if all.ended(by) { all.take(std.i64.MIN) }
-    for i in 0..all.diaries.len() { if all.diaries[i].loaded && all.diaries[i].due != std.i64.MAX && all.ended(by) { all.save(i) } }
+    for i in 0..all.diaries.len() { if all.diaries[i].loaded && all.diaries[i].due != std.i64.MAX { all.save(i) } }
     let ended = all.ended(by)
     let History { mail, ready, thread, .. } = move all
     while true { let t = thread.pop_linear() catch { _ => break }; std.sync.Shared.with_mutex(mail, { mut m => m.left.push_linear(move t) }) }
