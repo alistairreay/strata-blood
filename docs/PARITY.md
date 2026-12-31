@@ -107,7 +107,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [x] Back, forward and up by keys, by the buttons of a mouse and from menus
 - [x] The sidebar: places and their order, pinned folders in sections that are made, named, moved, folded and removed, drives, phones and shares with what they are full to, the trash and whether it is full; full, only icons or hidden, by itself when the window is narrow; its width; menus and keys; numbers of pins
 - [x] Rows moved within the sidebar and between sections, and dragged out of it to "New tab" and between tabs
-- [~] Files dragged onto folders and the trash in the sidebar, onto tabs, names of the path and "New tab", and folders between the pins; resting opens. Written, but waits for `src/view/files` to tell what is dragged. Folders of other programs are offered a gap before it is known whether they are any
+- [~] Files dragged onto folders and the trash in the sidebar, onto tabs, names of the path and "New tab", and folders between the pins; resting opens. Folders of other programs are offered a gap before it is known whether they are any
 - [x] The line at the bottom: how many files and folders, how many of them are selected and how large, what a filter leaves, the clipboard, what can be pasted, free space
 - [x] One view for all folders or each folder's own, in all tabs and windows
 - [x] Encrypted volumes: unlocked, locked, and by `--unlock-volume`
