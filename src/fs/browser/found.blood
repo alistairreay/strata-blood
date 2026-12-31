@@ -36,7 +36,7 @@ pub fn Browser.is_reading(b: Browser, depth: u64) -> bool {
 /// Shows these entries, in their order. They belong to the folder of column `depth`; those from
 /// further below have an `Extra.place`. What was selected stays selected if it is among them, unless
 /// `clear` is set: then they are the answer to another question.
-pub fn Browser.show_found(mut b: Browser, depth: u64, move list: strata.fs.Listing, clear: bool, types: strata.fs.Types) {
+pub fn Browser.show_found(mut b: Browser, depth: u64, move list: strata.fs.Listing, clear: bool, types: strata.fs.Types, now: i64 = 0) {
     if depth >= b.columns.len() { return }
     let keep = !clear && b.finds(depth)
     if !b.finds(depth) {
@@ -50,48 +50,96 @@ pub fn Browser.show_found(mut b: Browser, depth: u64, move list: strata.fs.Listi
         c.disconnected = own.disconnected
         b.under = .Some(Under { depth, column: std.mem.replace(mut b.columns[depth], c) })
     }
-    let named = if keep { b.agree_on_name(depth, mut list) } else { NONE }
+    let named = b.agree_on_names(depth, mut list, keep, now)
     b.drop_fills(b.columns[depth].watch)
     b.columns[depth].put(list, keep, types)
     // What has another name now is in another row.
-    if named != NONE && b.columns[depth].cursor() == .Some(named) { b.columns[depth].look = named }
+    if keep && b.columns[depth].cursor() is .Some(id) { if named.any(|to| b.columns[depth].find(to) == .Some(id)) { b.columns[depth].look = id } }
 }
 
-/// Something in a folder is being given another name, or has just got it.
-struct Rename { from: strata.fs.Location, to: strata.fs.Location, done: bool }
+/// Something in a folder is being given another name, or has just got it. `had` are the names it had,
+/// one after the other: what is found may be older than several of them.
+struct Rename { had: Vec<strata.fs.Location>, to: strata.fs.Location, done: bool = false, until: i64 = 0 }
+/// So long after it got its name a result stays that the search doesn't know under it, in
+/// milliseconds from the first answer on: `until`. The search looks at a folder once a second.
+priv const NAME_SETTLES: i64 = 3000
+
+fn Rename.last(r: Rename) -> strata.fs.Location { r.had[r.had.len() - 1].clone() }
 
 /// An operation begins that gives something another name, or another folder. The disk and the search
 /// may tell of it before the operation does, or later: until all agree, a result keeps its row and
 /// stays selected. Of what goes to another folder nothing takes the selection.
 pub fn Browser.expect_name(mut b: Browser, from: strata.fs.Location, to: strata.fs.Location) {
     if b.below_found().is_none() { return }
-    if from.parent() == to.parent() { b.naming = .Some(Rename { from: from.clone(), to: to.clone(), done: false }) } else { b.expect_gone(from) }
+    if from.parent() != to.parent() { b.expect_gone(from); return }
+    for i in 0..b.naming.len() {
+        if b.naming[i].to == from { b.naming[i].had.push(from.clone()); b.naming[i].to = to.clone(); b.naming[i].done = false; return }
+    }
+    b.naming.push(Rename { had: [from.clone()], to: to.clone() })
 }
 /// It couldn't get that name.
-pub fn Browser.keep_name(mut b: Browser, from: strata.fs.Location) { if b.naming is .Some(n) { if n.from == from { b.naming = .None } } }
-/// Whether this only seems to be gone.
-fn Browser.gets_name(b: Browser, folder: strata.fs.Location, key: [u8]) -> bool { b.naming is .Some(n) && key_in(folder, n.from) == key }
-
-/// Results that were found before something got its name have it under the old one, and those that
-/// come before the operation has ended under the new one. Answers the number it has in `list`, if it
-/// has the new name there for the first time.
-priv fn Browser.agree_on_name(mut b: Browser, depth: u64, mut list: strata.fs.Listing) -> u32 {
-    let .Some(n) = b.naming else { return NONE }
-    let folder = b.columns[depth].list.folder.clone()
-    let (old, new) = (find_key(list, key_in(folder, n.from)), find_key(list, key_in(folder, n.to)))
-    if new is .None {
-        if old is .Some(id) && n.done { name_result(mut list, id, folder, n.to) }
-        return NONE
+pub fn Browser.keep_name(mut b: Browser, from: strata.fs.Location) {
+    for i in 0..b.naming.len() {
+        if b.naming[i].done || b.naming[i].last() != from { continue }
+        if b.naming[i].had.len() == 1 { let _ = b.naming.remove(i) catch { _ => return }; return }
+        let _ = b.naming[i].had.try_pop()
+        b.naming[i].to = from.clone()
+        b.naming[i].done = true
+        return
     }
-    if old.is_some() { return NONE }
-    b.rename_found(n.from, n.to)
-    if n.done { b.naming = .None }
-    new ?? NONE
+}
+/// It has the name.
+fn Browser.has_name(mut b: Browser, from: strata.fs.Location, to: strata.fs.Location) {
+    if b.below_found().is_none() { return }
+    b.rename_found(from, to)
+    if !b.naming.any(|r| !r.done && r.last() == from) { b.expect_name(from, to) }
+    for r in mut b.naming { if !r.done && r.last() == from { r.to = to.clone(); r.done = true; r.until = 0 } }
+}
+/// Whether this only seems to be gone.
+fn Browser.gets_name(b: Browser, folder: strata.fs.Location, key: [u8]) -> bool {
+    b.naming.any(|r| !(r.done && key_in(folder, r.to) == key) && r.had.any(|n| key_in(folder, n) == key))
+}
+
+/// Results that were found before something got its name have it under an old one or not at all, and
+/// those that come before the operation has ended under the new one. With `keep`, answers the new names
+/// that are there for the first time.
+priv fn Browser.agree_on_names(mut b: Browser, depth: u64, mut list: strata.fs.Listing, keep: bool, now: i64) -> Vec<strata.fs.Location> {
+    let out: Vec<strata.fs.Location> = []
+    for r in mut b.naming { if r.done && r.until == 0 { r.until = now + NAME_SETTLES } }
+    let folder = b.columns[depth].list.folder.clone()
+    let i: u64 = 0
+    while i < b.naming.len() {
+        let r = b.naming[i].clone()
+        i += 1
+        if r.done && now >= r.until { continue }
+        let old: Option<u32> = .None
+        for k in 0..r.had.len() { if find_key(list, key_in(folder, r.had[k])) is .Some(id) { old = .Some(id) } }
+        // Until the operation has ended, the other name may be that of something else.
+        if find_key(list, key_in(folder, r.to)).is_some() && (r.done || old.is_none()) {
+            if !r.done { b.rename_found(r.last(), r.to) } else { b.naming[i - 1].until = now }
+            out.push(r.to)
+            continue
+        }
+        let name = if r.done { r.to.clone() } else { r.last() }
+        if old is .Some(id) { if list.location(id) != name { name_result(mut list, id, folder, name) }; continue }
+        if !keep { continue }
+        if b.columns[depth].find(name) is .Some(id) { carry_result(mut list, b.columns[depth].list, id) }
+    }
+    b.naming.retain { r => !r.done || now < r.until }
+    out
+}
+/// Takes a result over from the ones before, into the same row.
+priv fn carry_result(mut list: strata.fs.Listing, was: strata.fs.Listing, id: u32) {
+    let extra: Option<strata.fs.Extra> = if was.extra(id) is .Some(x) { .Some(x.to_owned()) } else { .None }
+    let at = list.push(was.entries[id.to_u64()], was.name(id), extra).to_u64()
+    // The last one goes up to its row.
+    let to = std.num.min(id.to_u64(), at)
+    while at > to { list.entries.swap(at, at - 1); at -= 1 }
 }
 
 /// Shows the folder itself again, as it was left and with what changed since.
 pub fn Browser.leave_found(mut b: Browser) {
-    b.naming = .None
+    b.naming.clear()
     let .Some(u) = std.mem.take(mut b.under) else { return }
     if u.out || u.depth >= b.columns.len() { return }
     b.drop_fills(b.columns[u.depth].watch)
