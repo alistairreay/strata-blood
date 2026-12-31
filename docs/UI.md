@@ -130,7 +130,7 @@ and `~/.local/state/strata/renderer` keeps that driver from being tried again; d
 | `button(id, b, label, kind:, icon:, enabled:, tip:, on:)`, `button_width(label, icon)` | pressed |
 | `icon_button(id, b, icon, tip, enabled:, on:, size:, color:, ring:)` | pressed |
 | `check(id, b, label, mut on)`, `toggle(id, b, name, mut on)`, `radio(id, b, label, on)` | changed |
-| `segmented(id, b, labels, on)`, `dropdown(id, b, name, options, on)` | `Option<u64>`: the one chosen now |
+| `segmented(id, b, labels, on)`, `segmented_width(labels)`, `dropdown(id, b, name, options, on)` | `Option<u64>`: the one chosen now |
 | `slider(id, b, name, mut value, from, to, step:, ticks:)` | changed |
 | `field(id, b, mut text, name, hint:, secret:, wrong:, bare:, most:, style:, pad:)` | `Edited`: `changed`, `submitted`, `cancelled`, `focused`, `gained`, `lost` |
 | `select(id, from, to)`, `select_all(id)`, `selection(id)` | of a field, in bytes |
