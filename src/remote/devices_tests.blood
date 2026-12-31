@@ -1,0 +1,175 @@
+/// Against the real volume monitor of GVfs, with a stand-in for UDisks2 (tests/udisks.py).
+namespace strata.remote
+
+priv struct Seen { list: Vec<Event> = [] }
+
+priv fn Seen.until(mut s: Seen, mut d: Devices, enough: (Devices, Vec<Event>) -> bool) -> bool needs { strata.sys.Sys, std.sys.Threads, Calls } {
+    let end = strata.sys.now_ms() + 12_000
+    while strata.sys.now_ms() < end {
+        for e in d.take(strata.sys.now_ms()) { s.list.push(e.clone()) }
+        if enough(d, s.list) { return true }
+        let p: Vec<strata.sys.PollFd> = []
+        for fd in d.fds() { p.push(strata.sys.PollFd { fd, events: strata.sys.POLLIN, revents: 0 }) }
+        let wait = std.num.max(0, std.num.min(d.due() - strata.sys.now_ms(), 200))
+        let _ = strata.sys.Sys.poll(mut p, wait.to_i32()) catch { std.os.Errno { .. } => 0i32 }
+    }
+    false
+}
+
+priv fn row(d: Devices, name: str) -> Option<Row> needs { strata.sys.Sys } {
+    for r in d.rows(Shown {}) { if r.name == name || r.id == name { return .Some(r.clone()) } }
+    .None
+}
+priv fn question(list: Vec<Event>) -> Option<Prompt> {
+    let out: Option<Prompt> = .None
+    for e in list { if e is .Ask { prompt, .. } { out = .Some(prompt.clone()) } }
+    out
+}
+priv fn ended(list: Vec<Event>) -> bool { for e in list { if e is .Ended { .. } { return true } }; false }
+priv fn failure(list: Vec<Event>) -> str { for e in list { if e is .Failed { title, message, .. } { return "$title|$message" } }; "" }
+priv fn opened(list: Vec<Event>) -> str { for e in list { if e is .Opened { at, open, .. } { return "${at.display()} $open" } }; "" }
+
+priv struct Rig { stage: strata.bus.Stage, dir: str }
+
+/// `.None` without root, GVfs or Python's D-Bus: then there is nothing to test against.
+priv fn rig(name: str) -> Option<Rig> needs { strata.sys.Sys } {
+    if strata.sys.Sys.geteuid() != 0 || !strata.sys.exists("/usr/libexec/gvfs-udisks2-volume-monitor") || !strata.sys.exists("/usr/bin/python3.12") { return .None }
+    let dir = "/tmp/strata-remote-${strata.sys.Sys.getpid()}-$name"
+    strata.sys.make_dirs(dir)
+    let .Some(s) = strata.bus.Stage.start(dir) else { return .None }
+    if !s.program(["/usr/bin/python3.12", "tests/udisks.py", dir.clone()]) { return .None }
+    let b = s.join()
+    let up = false
+    for _ in 0..100 {
+        let ask = b.has_owner("org.freedesktop.secrets", 1000)
+        if b.reply(ask) is .Some(m) { let at: u64 = 0; if strata.bus.flag(m.body.view_of(), mut at) { up = true; break } }
+        let _ = strata.sys.wait(-1, 50, 0)
+    }
+    b.close()
+    if !up { s.stop(); return .None }
+    .Some(Rig { stage: s, dir })
+}
+priv fn Rig.end(mut r: Rig) needs { strata.sys.Sys } {
+    r.stage.stop()
+    let _ = strata.sys.child.run(["rm", "-r", "--one-file-system", r.dir.clone()])
+}
+priv fn Rig.has(r: Rig, line: str) -> bool needs { strata.sys.Sys } { std.text.from_utf8_lossy(file("${r.dir}/log")).contains(line) }
+priv fn Rig.touch(r: Rig, name: str) needs { strata.sys.Sys } { let _ = strata.sys.replace_file("${r.dir}/$name", "") }
+
+test "a stick: mounted, shown, switched off" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls } {
+    let .Some(r) = rig("stick") else { return }
+    let d = Devices.start(r.stage.address, Places {})
+    let s = Seen {}
+    assert s.until(mut d, { d, _ => row(d, "DATA") is .Some(_) && row(d, "PHOTOS") is .None })
+    r.touch("plug")
+    assert s.until(mut d, { d, _ => row(d, "PHOTOS") is .Some(_) })
+    let names: Vec<str> = []
+    for v in d.rows(Shown {}) { names.push("${v.name}${if v.first { " first" } else { "" }}") }
+    assert names == ["DATA", "PHOTOS first", "1.1 GB Encrypted first"]
+
+    let stick = row(d, "PHOTOS") ?? Row { id: "", name: "", source: .System }
+    assert stick.can_mount && stick.can_format && stick.root is .None
+    assert stick.release is .PowerOff
+    assert d.mount(stick, "Photos", true, strata.sys.now_ms()) != 0
+    assert d.mount(stick, "Photos", true, strata.sys.now_ms()) == 0
+    assert s.until(mut d, { _, list => ended(list) })
+    assert failure(s.list) == ""
+    assert opened(s.list) == "${r.dir}/media/PHOTOS true"
+    d.mounts_changed(strata.sys.now_ms())
+    d.show(true, strata.sys.now_ms())
+
+    stick = row(d, "PHOTOS") ?? stick
+    assert !stick.can_mount && stick.place == "${r.dir}/media/PHOTOS" && stick.release is .PowerOff
+    s.list = []
+    assert d.facts(stick, true) != 0
+    assert s.until(mut d, { _, list => { let got = false; for e in list { got = got || e is .Facts { .. } }; got } })
+    for e in s.list { if e is .Facts { facts, .. } { assert facts.mounted && facts.total > 1 << 20 && facts.size == 4 << 20 && std.text.from_utf8_lossy(facts.mount_point) == stick.place } }
+
+    // Someone uses it.
+    r.touch("busy")
+    s.list = []
+    assert d.release(stick, "Photos", strata.sys.now_ms()) != 0
+    assert (row(d, "PHOTOS") ?? stick).pending
+    assert s.until(mut d, { _, list => question(list) is .Some(_) || ended(list) })
+    assert failure(s.list) == ""
+    assert s.list[0] is .Leave { .. } || s.list[1] is .Leave { .. } || s.list[2] is .Leave { .. }
+    let .Some(q) = question(s.list) else { assert false; return }
+    assert q is .Processes { .. }
+    if q is .Processes { choices, .. } { assert choices.len() == 2 && choices[0].label == "Eject Anyway" && choices[1].rejects }
+    let op: u32 = 0
+    for e in s.list { if e is .Ask { op: o, .. } { op = o } }
+    d.reply(op, .Choice(1), strata.sys.now_ms())
+    assert s.until(mut d, { _, list => ended(list) })
+    // Whoever cancels it isn't told that it failed, and may come back.
+    assert failure(s.list) == ""
+    let back = false
+    for e in s.list { back = back || e is .Return { .. } }
+    assert back
+    let _ = strata.sys.child.run(["rm", "${r.dir}/busy"])
+
+    s.list = []
+    assert d.release(stick, "Photos", strata.sys.now_ms()) != 0
+    assert s.until(mut d, { d, list => ended(list) && row(d, "PHOTOS") is .None })
+    assert failure(s.list) == ""
+    assert r.has("power off")
+    d.close()
+    r.end()
+} } }
+
+test "an encrypted disk: a wrong password, the right one, and locked again" { provide { std.Unsafe } { provide { strata.sys.Sys, std.sys.Host, std.sys.Threads.Live, Calls } {
+    let .Some(r) = rig("vault") else { return }
+    let d = Devices.start(r.stage.address, Places { blocks: "${r.dir}/sys", system_bus: r.stage.address.clone() })
+    let s = Seen {}
+    let vault = strata.sys.read_link(strata.sys.AT_FDCWD, "${r.dir}/dev/sdb")
+    assert s.until(mut d, { d, _ => row(d, vault) is .Some(_) })
+    let v = row(d, vault) ?? Row { id: "", name: "", source: .System }
+    assert v.lock is .Locked
+    let op = d.mount(v, "Vault", true, strata.sys.now_ms())
+    for (word, last) in [("wrong", false), ("right", true)] {
+        assert s.until(mut d, { _, list => question(list) is .Some(_) })
+        let .Some(q) = question(s.list) else { assert false; return }
+        if q is .SignIn(ask) { assert ask.secret is .Passphrase && ask.needs_password && ask.error.is_empty() != last } else { assert false }
+        s.list = []
+        d.reply(op, .SignIn { user: "", domain: "", password: std.bytes.of_str(word), remember: .Never }, strata.sys.now_ms())
+    }
+    assert s.until(mut d, { _, list => ended(list) })
+    assert failure(s.list) == ""
+    assert opened(s.list) == "${r.dir}/media/SECRET true"
+    v = row(d, "SECRET") ?? v
+    assert v.lock is .Unlocked && v.release is .EjectVolume
+
+    // Its password was saved. What it is saved under is only known from the kernel.
+    assert s.until(mut d, { d, _ => !d.facts.crypto(v.device).luks.is_empty() })
+    r.touch("saved")
+    s.list = []
+    assert d.lock(v, "Vault", strata.sys.now_ms()) != 0
+    assert s.until(mut d, { _, list => question(list) is .Some(_) || ended(list) })
+    assert question(s.list) is .Some(.Forget { .. })
+    op = 0
+    for e in s.list { if e is .Ask { op: o, .. } { op = o } }
+    d.reply(op, .Choice(0), strata.sys.now_ms())
+    assert s.until(mut d, { d, list => ended(list) && (row(d, vault) ?? v).lock is .Locked })
+    assert failure(s.list) == ""
+    assert r.has("forget") && r.has("lock sdb")
+
+    // A new file system, which only takes what fits.
+    r.touch("plug")
+    assert s.until(mut d, { d, _ => row(d, "PHOTOS") is .Some(_) })
+    let stick = row(d, "PHOTOS") ?? v
+    assert d.format(stick, "Photos", .Fat32, "TOO LONG A LABEL", true, strata.sys.now_ms()) == 0
+    let data = row(d, "DATA") ?? v
+    assert d.format(data, "Data", .Exfat, "", true, strata.sys.now_ms()) == 0
+    s.list = []
+    let _ = d.mount(stick, "Photos", false, strata.sys.now_ms())
+    assert s.until(mut d, { _, list => ended(list) })
+    d.mounts_changed(strata.sys.now_ms())
+    s.list = []
+    stick = row(d, "PHOTOS") ?? stick
+    assert d.format(stick, "Photos", .Fat32, "NEW", false, strata.sys.now_ms()) != 0
+    assert s.until(mut d, { _, list => ended(list) })
+    assert failure(s.list) == ""
+    assert r.has("unmount sda")
+    assert r.has("format sda vfat erase=zero label=NEW mkfs-args=-F,32 update-partition-type=")
+    d.close()
+    r.end()
+} } }
