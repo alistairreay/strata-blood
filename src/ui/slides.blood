@@ -1,0 +1,180 @@
+/// Parts whose contents move as a whole. The pixels that a buffer already has of them are moved
+/// there, each buffer by its own way since it was drawn, and only the rest is painted.
+namespace strata.ui.canvas
+
+/// Something scrolled that is being listed.
+struct Slider {
+    id: u64,
+    /// What shows it, and where on the window its contents begin.
+    box: Area,
+    x: i32,
+    y: i32,
+    /// Its pixels can be moved: what lies below it is of one colour.
+    works: bool = false,
+    begun: bool = false,
+    /// What lies over it, in the window.
+    over: Vec<Area> = [],
+    grid: Grid = Grid {},
+}
+
+/// Hashes of tiles that move along: the first column and row, how many columns, and theirs.
+struct Grid { col: i32 = 0, row: i32 = 0, across: i32 = 0, down: i32 = 0, tiles: Vec<u32> = [] }
+
+/// What a buffer shows: the hashes of its tiles, and what was scrolled where in it.
+pub struct Seen { tiles: Vec<u32> = [], slid: Vec<Slid> = [] }
+struct Slid { id: u64, box: Area, x: i32, y: i32, over: Vec<Area>, grid: Grid }
+pub fn Seen.clear(mut s: Seen) { s.tiles.clear(); s.slid.clear() }
+
+/// Pixels in a box that are to move by so much.
+@derive(Copy)
+struct Move { box: Area, dx: i32, dy: i32 }
+
+/// Where a clip does not cut.
+const OPEN: i32 = -0x4000_0000
+/// Moving a small part is not worth the trouble.
+priv const LEAST: i32 = 20000
+
+/// What is listed until `slide_in` puts the answer back is the contents of something scrolled that
+/// the clip shows, which begin at (x, y), in device pixels.
+pub fn Canvas.slide(mut c: Canvas, id: u64, x: i32, y: i32) -> u32 {
+    let was = c.slider
+    let b = c.clip
+    if b.empty() || (b.x1 - b.x0) * (b.y1 - b.y0) < LEAST || x > b.x0 || y > b.y0 { return was }
+    for s in c.sliders { if s.id == id { return was } }
+    c.sliders.push(Slider { id, box: b, x, y })
+    c.slide_in(c.sliders.len().to_u32())
+    was
+}
+pub fn Canvas.slide_in(mut c: Canvas, n: u32) {
+    c.slider = n
+    c.origin_x = if n == 0 { 0 } else { c.sliders[n.to_u64() - 1].x }
+    c.origin_y = if n == 0 { 0 } else { c.sliders[n.to_u64() - 1].y }
+}
+
+fn Slider.name(s: Slider) -> u32 { stir(stir(stir(stir(stir(0x51de, bits(s.box.x0)), bits(s.box.y0)), bits(s.box.x1)), bits(s.box.y1)), (s.id & 0xffff_ffff).to_u32()) }
+fn Slider.place(s: Slider) -> u32 { stir(stir(s.name(), bits(s.x)), bits(s.y)) }
+
+/// Finds out which sliders can have their pixels moved, and what lies over those.
+fn Canvas.choose_sliders(mut c: Canvas) {
+    let count = c.sliders.len()
+    if count == 0 { return }
+    for k in 0..count {
+        c.sliders[k].works = true
+        c.sliders[k].begun = false
+        c.sliders[k].over.clear()
+    }
+    for i in c.items {
+        for k in 0..count {
+            if i.slider == k.to_u32() + 1 { c.sliders[k].begun = true; continue }
+            if !c.sliders[k].works { continue }
+            let b = c.sliders[k].box
+            // Of another slider, all of it at once.
+            let a = (if i.slider != 0 { c.sliders[i.slider.to_u64() - 1].box } else { i.seen }).and(b)
+            if a.empty() { continue }
+            if !c.sliders[k].begun {
+                if i.slider != 0 || i.kind != .Fill || i.radius != 0 || !a.holds(b) { c.sliders[k].works = false }
+                continue
+            }
+            let known = false
+            for o in c.sliders[k].over { if o.holds(a) { known = true; break } }
+            if known { continue }
+            if a.holds(b) || c.sliders[k].over.len() > 40 { c.sliders[k].works = false } else { c.sliders[k].over.push(a) }
+        }
+    }
+    for k in 0..count {
+        let s = std.mem.replace(mut c.sliders[k].grid, Grid {})
+        let b = c.sliders[k].box
+        c.sliders[k].works = c.sliders[k].works && c.sliders[k].begun
+        c.sliders[k].begun = false
+        s.col = (b.x0 - c.sliders[k].x) / TILE_W
+        s.row = (b.y0 - c.sliders[k].y) / TILE_H
+        s.across = (b.x1 - 1 - c.sliders[k].x) / TILE_W + 1 - s.col
+        s.down = (b.y1 - 1 - c.sliders[k].y) / TILE_H + 1 - s.row
+        if c.sliders[k].works { s.tiles = Vec.filled((s.across * s.down).to_u64(), 0x55aa) }
+        c.sliders[k].grid = move s
+    }
+}
+
+fn Slider.hash(mut s: Slider, i: Item) {
+    s.begun = true
+    let g = s.grid.across
+    for ty in (i.seen.y0 - s.y) / TILE_H - s.grid.row..(i.seen.y1 - 1 - s.y) / TILE_H + 1 - s.grid.row {
+        for tx in (i.seen.x0 - s.x) / TILE_W - s.grid.col..(i.seen.x1 - 1 - s.x) / TILE_W + 1 - s.grid.col {
+            let at = (ty * g + tx).to_u64()
+            s.grid.tiles[at] = stir(s.grid.tiles[at], i.hash)
+        }
+    }
+}
+
+fn Area.shifted(a: Area, dx: i32, dy: i32) -> Area { Area { x0: a.x0 + dx, y0: a.y0 + dy, x1: a.x1 + dx, y1: a.y1 + dy } }
+
+/// For something that shows what `seen` says: what is to be moved in it, and what is stale after
+/// that, besides the window's own tiles.
+fn Canvas.slid(c: Canvas, seen: Seen, mut moves: Vec<Move>, mut stale: Vec<Area>) {
+    // All of it is painted anyway.
+    if seen.tiles.len() != c.hashes.len() { return }
+    for s in c.sliders {
+        if !s.works { continue }
+        let b = s.box
+        let found = false
+        for o in seen.slid {
+            if o.id != s.id || o.box != b { continue }
+            found = true
+            let (dx, dy) = (s.x - o.x, s.y - o.y)
+            if dx.abs() >= b.x1 - b.x0 || dy.abs() >= b.y1 - b.y0 { stale.push(b); break }
+            if dx != 0 || dy != 0 {
+                moves.push(Move { box: b, dx, dy })
+                if dy > 0 { stale.push(Area { x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y0 + dy }) } else if dy < 0 { stale.push(Area { x0: b.x0, y0: b.y1 + dy, x1: b.x1, y1: b.y1 }) }
+                if dx > 0 { stale.push(Area { x0: b.x0, y0: b.y0, x1: b.x0 + dx, y1: b.y1 }) } else if dx < 0 { stale.push(Area { x0: b.x1 + dx, y0: b.y0, x1: b.x1, y1: b.y1 }) }
+                // What lay over it has moved along, and what does now has not.
+                for a in o.over { let one = a.shifted(dx, dy).and(b); if !one.empty() { stale.push(one) } }
+                for a in s.over { stale.push(a) }
+            }
+            for y in 0..s.grid.down {
+                let oy = y + s.grid.row - o.grid.row
+                if oy < 0 || oy >= o.grid.down { continue }
+                let x: i32 = 0
+                while x < s.grid.across {
+                    if !s.grid.differs(o.grid, x, y, oy) { x += 1; continue }
+                    let end = x + 1
+                    while end < s.grid.across && s.grid.differs(o.grid, end, y, oy) { end += 1 }
+                    let one = Area { x0: s.x + (s.grid.col + x) * TILE_W, y0: s.y + (s.grid.row + y) * TILE_H, x1: s.x + (s.grid.col + end) * TILE_W, y1: s.y + (s.grid.row + y + 1) * TILE_H }.and(b)
+                    if !one.empty() { stale.push(one) }
+                    x = end
+                }
+            }
+            break
+        }
+        if !found { stale.push(b) }
+    }
+}
+/// Whether a tile differs from that in the same place of the contents; one that was not in sight
+/// is painted already.
+priv fn Grid.differs(g: Grid, o: Grid, x: i32, y: i32, oy: i32) -> bool {
+    let ox = x + g.col - o.col
+    ox >= 0 && ox < o.across && o.tiles[(oy * o.across + ox).to_u64()] != g.tiles[(y * g.across + x).to_u64()]
+}
+
+/// Notes that something shows what is listed now.
+fn Canvas.remember(c: Canvas, mut seen: Seen) {
+    seen.tiles = c.hashes.clone()
+    seen.slid.clear()
+    for s in c.sliders { if s.works { seen.slid.push(Slid { id: s.id, box: s.box, x: s.x, y: s.y, over: s.over.clone(), grid: Grid { col: s.grid.col, row: s.grid.row, across: s.grid.across, down: s.grid.down, tiles: s.grid.tiles.clone() } }) } }
+}
+
+/// Moves the pixels of a buffer.
+fn shift(base: u64, stride: u64, m: Move) needs { strata.sys.Sys } {
+    let to = m.box.and(m.box.shifted(m.dx, m.dy))
+    if to.empty() { return }
+    let from = to.shifted(-m.dx, -m.dy)
+    let rows = (to.y1 - to.y0).to_u64()
+    let wide = (to.x1 - to.x0).to_u64() * 4
+    let a = base + (to.y0.to_u64() * stride + to.x0.to_u64()) * 4
+    let b = base + (from.y0.to_u64() * stride + from.x0.to_u64()) * 4
+    if wide == stride * 4 { strata.sys.Sys.memmove(a, b, wide * rows); return }
+    for n in 0..rows {
+        // Downwards the last row goes first.
+        let at = (if m.dy > 0 { rows - 1 - n } else { n }) * stride * 4
+        strata.sys.Sys.memmove(a + at, b + at, wide)
+    }
+}
