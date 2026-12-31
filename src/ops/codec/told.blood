@@ -1,0 +1,101 @@
+/// What another process says over a socket: words with their kind and length before them. `BYTES` are
+/// pieces of a file's contents, which `WHOLE` ends or `STOPPED`, with the reason.
+namespace strata.ops.codec
+
+pub const BYTES: u8 = 'B'
+pub const WHOLE: u8 = 'O'
+pub const STOPPED: u8 = 'X'
+/// How often it is waited for, for `TURN` milliseconds each time: half a minute.
+priv const TURNS: u32 = 300
+priv const TURN: i32 = 100
+
+pub struct Told {
+    pub fd: i32,
+    buf: Vec<u8> = Vec.new(),
+    at: u64 = 0,
+    /// Of the piece that is being read.
+    left: u64 = 0,
+    silent: u32 = 0,
+    /// Where in the archive the file is that is being read, how long it is there, and how much of it was
+    /// heard out of how much.
+    pub from: u64 = 0,
+    pub packed: u64 = 0,
+    pub heard: u64 = 0,
+    pub size: u64 = 0,
+}
+pub fn Told.reached(t: Told) -> u64 { t.from + (if t.size > 0 { (t.packed.to_f64() * (std.num.min(t.heard, t.size).to_f64() / t.size.to_f64())).to_u64() } else { 0 }) }
+
+priv fn Told.have(t: Told) -> u64 { t.buf.len() - t.at }
+/// Listens until there are `n` bytes. False when it was silent.
+priv fn Told.fill(mut t: Told, n: u64) -> bool needs { strata.ops.Files } fails { Bad } {
+    while t.have() < n {
+        if t.at > 0 { let at = t.at; t.buf.consume(at); t.at = 0 }
+        let from = t.buf.len()
+        t.buf.resize_u8(from + 4096, 0)
+        let r = try t.hear(from, 4096)
+        t.buf.truncate(from + match r { .Ok(got) => got, .Err(_) => 0 })
+        if r? == 0 { return false }
+    }
+    true
+}
+priv fn Told.hear(mut t: Told, from: u64, n: u64) -> u64 needs { strata.ops.Files } fails { Bad } {
+    let r = strata.ops.Files.hear(t.fd, mut t.buf.slice_mut(from, from + n), TURN) catch { _ => fail Bad.Gone }
+    t.counted(r)?
+}
+/// 0 when nothing was said.
+priv fn Told.counted(mut t: Told, r: Option<u64>) -> u64 fails { Bad } {
+    match r {
+        .Some(0) => fail Bad.Gone
+        .Some(n) => { t.silent = 0; n }
+        .None => { t.silent += 1; if t.silent > TURNS { fail Bad.Late }; 0 }
+    }
+}
+/// The kind and length of the next word.
+priv fn Told.head(mut t: Told) -> Option<(u8, u64)> needs { strata.ops.Files } fails { Bad } {
+    if !t.fill(5)? { return .None }
+    .Some((t.buf[t.at], std.bytes.load_u32_le(t.buf, t.at + 1).to_u64()))
+}
+/// A word that isn't of a file's contents; what is left of those is passed over.
+fn Told.word(mut t: Told) -> Option<(u8, Vec<u8>)> needs { strata.ops.Files } fails { Bad } {
+    while t.left > 0 {
+        if t.have() == 0 && !t.fill(1)? { return .None }
+        let n = std.num.min(t.have(), t.left)
+        t.at += n
+        t.left -= n
+    }
+    let (kind, n) = t.head()? ?? { return .None }
+    if kind == BYTES { t.at += 5; t.left = n; return .None }
+    if n > 65536 { fail Bad.Gone }
+    if !t.fill(5 + n)? { return .None }
+    let d = t.buf[t.at + 5..t.at + 5 + n].to_vec()
+    t.at += 5 + n
+    .Some((kind, d))
+}
+fn Told.run(mut t: Told, mut w: Window, limit: u64) -> Want needs { strata.ops.Files } fails { Bad } {
+    loop {
+        if t.left > 0 {
+            let n = std.num.min(t.left, limit - w.pos)
+            if t.have() > 0 {
+                n = std.num.min(n, t.have())
+                w.buf.copy_from_slice(w.pos, t.buf.view_range(t.at, t.at + n), 0, n)
+                t.at += n
+            } else {
+                let r = strata.ops.Files.hear(t.fd, mut w.buf.slice_mut(w.pos, w.pos + n), TURN) catch { _ => fail Bad.Gone }
+                n = t.counted(r)?
+                if n == 0 { return .Later }
+            }
+            t.left -= n
+            t.heard += n
+            w.pos += n
+            return .Room
+        }
+        let (kind, n) = t.head()? ?? { return .Later }
+        t.at += 5
+        if kind == BYTES { t.left = n; continue }
+        if kind == WHOLE && n == 0 { return .Done }
+        if kind != STOPPED || n != 1 { fail Bad.Gone }
+        if !t.fill(1)? { fail Bad.Gone }
+        t.at += 1
+        fail Bad.Told(t.buf[t.at - 1])
+    }
+}

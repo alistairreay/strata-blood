@@ -1,0 +1,377 @@
+/// Reading RAR archives, with libunrar where it is installed and otherwise with libarchive, which
+/// knows no passwords. Both are other people's C and C++ and read what strangers made, so this is
+/// done in a process of its own that can neither open anyone's files for writing nor reach the
+/// network: the program starts itself again in bubblewrap, as for previews. It says what is in the
+/// archive over a socket, in the words of `codec/told.blood`, and `rar.blood` listens.
+namespace strata.ops
+
+pub const RAR_OPTION: str = "--unpack-rar"
+/// The archive, after the socket (twice), nothing, and the program.
+priv const RAR_FILE: i32 = 4
+
+/// Besides those of a file's contents: a member, and the end of all.
+const RAR_MEMBER: u8 = 'M'
+const RAR_END: u8 = 'E'
+/// Why it stopped.
+const RAR_NEEDS: u8 = 1
+const RAR_WRONG: u8 = 2
+const RAR_DAMAGED: u8 = 3
+const RAR_LARGE: u8 = 4
+const RAR_VOLUME: u8 = 5
+const RAR_NOBODY: u8 = 6
+const RAR_LOCKED: u8 = 7
+const RAR_LONG: u8 = 8
+const RAR_FAILED: u8 = 9
+/// The most of a password in bytes.
+const RAR_PASSWORD: u64 = 4096
+
+/// The life of the helper.
+pub fn serve_rar() -> u8 needs { strata.sys.Sys, Calls, strata.preview.Kernel } {
+    if !strata.preview.guard_files() || !strata.preview.outer_cage(false, 0, 0, true) { return 3 }
+    provide { Files.Live } { read_rar(0, RAR_FILE) }
+    0
+}
+
+/// Says over `sock` what is in the archive `file`. First comes the password, with its length.
+fn read_rar(sock: i32, file: i32) needs { strata.sys.Sys, Calls, Files } {
+    let n = listened(sock, 4) ?? { return }
+    let password = listened(sock, std.num.min(std.bytes.load_u32_le(n, 0).to_u64(), RAR_PASSWORD)) ?? { return }
+    let lib = strata.sys.library(["libunrar.so", "libunrar.so.5", "libunrar.so.7", "libunrar.so.6"])
+    if lib != 0 { Rar { lib, sock }.all(file, password); return }
+    let lib = strata.sys.library(["libarchive.so.13", "libarchive.so"])
+    if lib != 0 { if has_secrets(file) { let _ = tell(sock, strata.ops.codec.STOPPED, [RAR_LOCKED]) } else { Rar { lib, sock }.plainly(file) }; return }
+    let _ = tell(sock, strata.ops.codec.STOPPED, [RAR_NOBODY])
+}
+/// Whether something in a RAR 5 archive is encrypted: libarchive takes what is in there for damaged.
+priv fn has_secrets(file: i32) -> bool needs { Files } { secrets_in(file) catch { _ => false } }
+priv fn secrets_in(file: i32) -> bool needs { Files } fails { strata.ops.codec.Bad } {
+    if read_some(file, 0, 8)? != b"Rar!\x1a\x07\x01\x00".to_vec() { return false }
+    let at: u64 = 8
+    loop {
+        // A checksum, the size of the header and the header: its kind, flags, and the sizes of what is added
+        // to it and of what follows it.
+        let start = read_some(file, at + 4, 3)?
+        let i: u64 = 0
+        let size = some_number(start, mut i) ?? { return false }
+        if size > 2 << 20 { return false }
+        let d = read_some(file, at + 4 + i, size)?
+        let from = at + 4 + i + size
+        i = 0
+        let kind = some_number(d, mut i) ?? { return false }
+        let flags = some_number(d, mut i) ?? { return false }
+        if kind == 4 { return true }
+        if kind == 5 { return false }
+        let more = if flags & 1 != 0 { some_number(d, mut i) ?? 0 } else { 0 }
+        let data = if flags & 2 != 0 { some_number(d, mut i) ?? 0 } else { 0 }
+        if more > size || data > 1 << 60 { return false }
+        i = size - more
+        while kind == 2 && i < size {
+            let n = some_number(d, mut i) ?? { return false }
+            let next = i + n
+            if (some_number(d, mut i) ?? 0) == 1 { return true }
+            if n == 0 || n > size { return false }
+            i = next
+        }
+        at = from + data
+    }
+}
+/// Seven bits in each byte, the lowest first.
+priv fn some_number(d: [u8], mut i: u64) -> Option<u64> {
+    let v: u64 = 0
+    for k in 0..9u64 {
+        if i >= d.len() { return .None }
+        let b = d[i].to_u64()
+        i += 1
+        v |= (b & 127) << (k * 7)
+        if b < 128 { return .Some(v) }
+    }
+    .None
+}
+priv fn listened(sock: i32, n: u64) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    let d = std.Vec.zeroed_u8(n)
+    let at: u64 = 0
+    while at < n {
+        let got = strata.sys.get(sock, mut d.slice_mut(at, n))
+        if got == -strata.sys.EINTR.to_i64() { continue }
+        if got <= 0 { return .None }
+        at += got.to_u64()
+    }
+    .Some(d)
+}
+priv fn tell(sock: i32, kind: u8, d: [u8]) -> bool needs { strata.sys.Sys } {
+    let out: Vec<u8> = Vec.with_capacity(5 + d.len())
+    out.push(kind)
+    out.push_u32_le(d.len().to_u32())
+    out.push_bytes(d)
+    posted(sock, out)
+}
+priv fn posted(sock: i32, d: [u8]) -> bool needs { strata.sys.Sys } {
+    let at: u64 = 0
+    while at < d.len() {
+        let n = strata.sys.post(sock, d[at..])
+        if n == -strata.sys.EINTR.to_i64() { continue }
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// What is told of a member before its contents. The kinds are `f`ile, `d`irectory, `l`ink, `h`ard
+/// link and `c`opy of one before.
+struct RarMember { kind: u8 = 'f', locked: bool = false, mode: Option<u32> = Option.None, clock: u8 = 0, time: u64 = 0, size: u64 = 0, packed: u64 = 0, name: Vec<u8> = Vec.new(), target: Vec<u8> = Vec.new() }
+fn RarMember.told(m: RarMember) -> Vec<u8> {
+    let d: Vec<u8> = []
+    d.push(m.kind)
+    d.push(if m.locked { 1 } else { 0 })
+    d.push_u32_le(m.mode ?? 0xffff_ffff)
+    d.push(m.clock)
+    d.push_u64_le(m.time)
+    d.push_u64_le(m.size)
+    d.push_u64_le(m.packed)
+    d.push_u32_le(m.name.len().to_u32())
+    d.push_bytes(m.name)
+    d.push_bytes(m.target)
+    d
+}
+fn RarMember.heard(d: [u8]) -> Option<RarMember> {
+    if d.len() < 35 { return .None }
+    let n = std.bytes.load_u32_le(d, 31).to_u64()
+    if n > d.len() - 35 { return .None }
+    let mode = std.bytes.load_u32_le(d, 2)
+    .Some(RarMember {
+        kind: d[0], locked: d[1] == 1, mode: if mode == 0xffff_ffff { .None } else { .Some(mode) }, clock: d[6], time: std.bytes.load_u64_le(d, 7),
+        size: std.bytes.load_u64_le(d, 15), packed: std.bytes.load_u64_le(d, 23), name: d[35..35 + n].to_vec(), target: d[35 + n..].to_vec(),
+    })
+}
+
+priv struct Rar { lib: u64, sock: i32 }
+priv fn Rar.call(r: Rar, name: str, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0) -> u64 needs { strata.sys.Sys } {
+    let f = strata.sys.function(r.lib, name)
+    if f == 0 { 0 } else { strata.sys.call(f, a, b, c, d) }
+}
+priv fn Rar.stop(r: Rar, why: u8) needs { strata.sys.Sys } { let _ = tell(r.sock, strata.ops.codec.STOPPED, [why]) }
+/// Whether the other side wants the contents of the member it was told of.
+priv fn Rar.wanted(r: Rar, m: RarMember) -> Option<bool> needs { strata.sys.Sys } {
+    if !tell(r.sock, RAR_MEMBER, m.told()) { return .None }
+    if m.kind != 'f' { return .Some(false) }
+    let a = listened(r.sock, 1) ?? { return .None }
+    .Some(a[0] == 1)
+}
+
+priv fn peek(at: u64, n: u64) -> Vec<u8> needs { strata.sys.Sys } {
+    let d = std.Vec.zeroed_u8(n)
+    let _ = strata.sys.Sys.copy_from(mut d.view_of_mut(), at, n)
+    d
+}
+priv fn poke(at: u64, d: [u8]) needs { strata.sys.Sys } { let _ = strata.sys.Sys.copy_to(at, d, d.len()) }
+priv fn word_bytes(v: u64) -> Vec<u8> { let d: Vec<u8> = []; for i in 0..strata.sys.WORD { d.push(((v >> (i * 8)) & 255).to_u8()) }; d }
+/// Text of `wchar_t`, up to its 0, as UTF-8. Bytes that weren't UTF-8 are told by numbers from U+E080 on,
+/// in a name that has U+FFFE somewhere.
+priv fn wide_text(d: [u8]) -> Vec<u8> {
+    let n: u64 = 0
+    let bytes = false
+    while n + 4 <= d.len() {
+        let c = std.bytes.load_u32_le(d, n)
+        if c == 0 { break }
+        if c == 0xfffe { bytes = true }
+        n += 4
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        let c = std.bytes.load_u32_le(d, i)
+        i += 4
+        if bytes && c == 0xfffe { continue }
+        if bytes && c >= 0xe080 && c < 0xe100 { out.push((c - 0xe000).to_u8()); continue }
+        out.push_bytes(raw(std.text.from_scalar(if c >= 0x110000 || (c >= 0xd800 && c < 0xe000) { 0xfffd } else { c })))
+    }
+    out
+}
+
+// ---- libunrar. Its structures are packed: no gaps before pointers.
+
+/// `RARHeaderDataEx`: where its parts are, after four names of 1024 characters. `w` is the size of a pointer.
+priv const HEADER: u64 = 10240
+priv const HEADER_BYTES: u64 = 16384
+/// Room for long names and for targets, in characters.
+priv const LONGEST_NAME: u64 = 16384
+
+/// What the callback needs, as words: the socket, the password in both spellings with their sizes, and
+/// then why it stopped the work.
+priv const TOLD_WORDS: u64 = 6
+
+priv fn Rar.all(r: Rar, file: i32, password: [u8]) needs { strata.sys.Sys, Calls } {
+    let w = strata.sys.WORD
+    let page = strata.sys.map_pages(65536 + HEADER_BYTES + LONGEST_NAME * 8)
+    if page == 0 { r.stop(RAR_LARGE); return }
+    // The page: words for the callback, the path, the narrow password, the wide one, and what opening takes.
+    let (path, narrow, wide, opening, header) = (page + 256, page + 512, page + 8192, page + 32768, page + 65536)
+    let (names, targets) = (header + HEADER_BYTES, header + HEADER_BYTES + LONGEST_NAME * 4)
+    poke(path, raw("/proc/self/fd/$file"))
+    let wides: Vec<u8> = []
+    for c in shown(password).chars() { let n: u32 = c; wides.push_u32_le(n) }
+    poke(narrow, password)
+    poke(wide, wides)
+    let known = password.len() > 0
+    let words: Vec<u8> = []
+    for v in [r.sock.to_u64(), if known { wide } else { 0 }, wides.len() / 4 + 1, narrow, password.len() + 1, 0] { words.push_bytes(word_bytes(v)) }
+    poke(page, words)
+    let told = std.ffi.CFn.raw(Calls.rar_told())
+    poke(opening, word_bytes(path))
+    poke(opening + w * 2, [1u8, 0, 0, 0])
+    poke(opening + w * 3 + 24, word_bytes(told))
+    poke(opening + w * 4 + 24, word_bytes(page))
+    let h = r.call("RAROpenArchiveEx", opening)
+    let locked = known && std.bytes.load_u32_le(peek(opening + w * 3 + 20, 4), 0) & 0x80 != 0
+    let e = std.bytes.load_u32_le(peek(opening + w * 2 + 4, 4), 0)
+    if h == 0 || e != 0 { r.stop(why_rar(page, if e == 0 { 15 } else { e }, locked)); return }
+    let _ = r.call("RARSetCallback", h, told, page)
+    let b = HEADER + 44 + w
+    loop {
+        // Where long names go, in versions that have a place for that.
+        poke(header + b + 56, word_bytes(targets))
+        poke(header + b + 56 + w, [0u8, 0x40, 0, 0])
+        poke(header + b + 92 + w * 2, word_bytes(names))
+        poke(header + b + 92 + w * 3, [0u8, 0x40, 0, 0])
+        poke(names, [0u8; 4])
+        poke(targets, [0u8; 4])
+        let e = (r.call("RARReadHeaderEx", h, header) & 0xffff_ffff).to_u32()
+        if e == 10 { let _ = tell(r.sock, RAR_END, []); break }
+        if e != 0 { r.stop(why_rar(page, e, locked)); break }
+        let d = peek(header, HEADER_BYTES)
+        // Flags, two halves of the packed size and of the size, the system it was made on, a checksum, the
+        // time as in DOS, the version that is needed, the method, and the attributes.
+        let v: Vec<u64> = []
+        for i in 0..11u64 { v.push(std.bytes.load_u32_le(d, HEADER + i * 4).to_u64()) }
+        let (flags, unpacked_by, attributes) = (v[0], v[8], v[10])
+        let m = RarMember { locked: flags & 4 != 0, size: v[3] | (v[4] << 32), packed: v[1] | (v[2] << 32) }
+        m.name = wide_text(peek(names, LONGEST_NAME * 4))
+        if m.name.len() == 0 { m.name = wide_text(d[6144..HEADER]) }
+        if v[5] == 3 && attributes & 0o170000 != 0 { m.mode = .Some(attributes.to_u32()) }
+        if unpacked_by >= 50 {
+            m.time = std.bytes.load_u64_le(d, b + 64 + w)
+            m.clock = 1
+        } else { m.time = v[7]; m.clock = 2 }
+        let kind = std.bytes.load_u32_le(d, b + 52)
+        if flags & 0x20 != 0 { m.kind = 'd' } else if kind == 1 || kind == 4 || kind == 5 {
+            m.kind = if kind == 1 { 'l' } else if kind == 4 { 'h' } else { 'c' }
+            m.target = wide_text(peek(targets, LONGEST_NAME * 4))
+        }
+        let wants = r.wanted(m) ?? { return }
+        // 1 tests it, which gives its contents to the callback.
+        let e = (r.call("RARProcessFile", h, if wants { 1 } else { 0 }, 0, 0) & 0xffff_ffff).to_u32()
+        if e != 0 { r.stop(why_rar(page, e, known && m.locked)); break }
+        if wants { if !tell(r.sock, strata.ops.codec.WHOLE, []) { return } }
+    }
+    let _ = r.call("RARCloseArchive", h)
+}
+/// Why it stopped, from the callback if that stopped it, or from the error's number.
+priv fn why_rar(page: u64, e: u32, locked: bool) -> u8 needs { strata.sys.Sys } {
+    let own = strata.sys.native_at(peek(page + strata.sys.WORD * 5, 8), 0)
+    if own != 0 { return own.to_u8() }
+    match e { 22 => RAR_NEEDS, 24 => RAR_WRONG, 12 => if locked { RAR_WRONG } else { RAR_DAMAGED }, 13 => RAR_DAMAGED, 14 => RAR_DAMAGED, 11 => RAR_LARGE, 25 => RAR_LARGE, _ => RAR_FAILED }
+}
+
+/// libunrar calls this one: with contents, and when it wants a password or more memory. 1 goes on,
+/// -1 stops.
+@c_fn("strata_rar_told")
+pub fn rar_told(message: u32, page: std.ffi.CLong, a: std.ffi.CLong, n: std.ffi.CLong) -> i32 {
+    let (page, from, bytes) = (address(page), address(a), address(n))
+    provide { std.Unsafe } { provide { strata.sys.Sys } {
+        let w = strata.sys.WORD
+        let d = peek(page, w * TOLD_WORDS)
+        let sock = strata.sys.native_at(d, 0).to_i32()
+        let why: u8 = 0
+        // Contents.
+        if message == 1 {
+            let done: u64 = 0
+            while done < bytes {
+                let few = std.num.min(bytes - done, 65536)
+                let out = std.Vec.zeroed_u8(5 + few)
+                out[0] = strata.ops.codec.BYTES
+                out.put_u32_le(1, few.to_u32())
+                let _ = strata.sys.Sys.copy_from(mut out.slice_mut(5, 5 + few), from + done, few)
+                if !posted(sock, out) { return -1 }
+                done += few
+            }
+            return 1
+        }
+        // A password in one of two spellings.
+        if message == 2 || message == 4 {
+            let k = if message == 4 { w } else { w * 3 }
+            let (at, size) = (strata.sys.native_at(d, k), strata.sys.native_at(d, k + w))
+            if strata.sys.native_at(d, w) == 0 { why = RAR_NEEDS } else if size > bytes { why = RAR_LONG } else {
+                poke(from, peek(at, if message == 4 { size * 4 } else { size }))
+                return 1
+            }
+        }
+        if message == 5 { why = RAR_LARGE }
+        // The next volume; 0 asks for it, and 1 only says that it is there.
+        if (message == 0 || message == 3) && bytes == 0 { why = RAR_VOLUME }
+        if why == 0 { return 1 }
+        poke(page + w * 5, word_bytes(why.to_u64()))
+        -1
+    } }
+}
+@overflow(wrap)
+priv fn address(v: std.ffi.CLong) -> u64 { let v = v.to_i64().cast_unsigned(); if strata.sys.narrow() { v & 0xffff_ffff } else { v } }
+
+// ---- libarchive
+
+priv fn Rar.plainly(r: Rar, file: i32) needs { strata.sys.Sys, Calls } {
+    let room = strata.sys.map_pages(65536 + 64)
+    let a = r.call("archive_read_new")
+    if a == 0 || room == 0 { r.stop(RAR_LARGE); return }
+    // Names are read as UTF-8.
+    poke(room, b"C.UTF-8")
+    let _ = r.call("setlocale", 6, room)
+    let _ = r.call("archive_read_support_format_rar", a)
+    let _ = r.call("archive_read_support_format_rar5", a)
+    if failed(r.call("archive_read_open_fd", a, file.to_u64(), 65536)) { r.stop(RAR_DAMAGED); return }
+    let slot = room + 65536
+    let last: u64 = 0
+    loop {
+        let e = r.call("archive_read_next_header", a, slot) & 0xffff_ffff
+        if e == 1 { let _ = tell(r.sock, RAR_END, []); break }
+        if failed(e) { r.stop(r.why_not(a)); break }
+        let x = strata.sys.native_at(peek(slot, 8), 0)
+        let m = RarMember { size: strata.sys.call_wide(strata.sys.function(r.lib, "archive_entry_size"), x), clock: 3 }
+        m.name = r.text("archive_entry_pathname_utf8", x)
+        if m.name.len() == 0 { m.name = r.text("archive_entry_pathname", x) }
+        m.time = r.call("archive_entry_mtime", x)
+        m.mode = .Some((r.call("archive_entry_mode", x) & 0xffff).to_u32())
+        // How far it is in the file.
+        let now = strata.sys.call_wide(strata.sys.function(r.lib, "archive_read_header_position"), a)
+        m.packed = now - last
+        last = now
+        let kind = (m.mode ?? 0) & 0o170000
+        let hard = r.text("archive_entry_hardlink_utf8", x)
+        if hard.len() > 0 { m.kind = 'h'; m.target = hard } else if kind == 0o040000 { m.kind = 'd' } else if kind == 0o120000 { m.kind = 'l'; m.target = r.text("archive_entry_symlink_utf8", x) }
+        let wants = r.wanted(m) ?? { return }
+        if !wants { continue }
+        // Without a size it is a copy of a file before, which this library leaves empty.
+        if r.call("archive_entry_size_is_set", x) & 0xffff_ffff == 0 { r.stop(RAR_NOBODY); break }
+        if r.call("archive_entry_is_encrypted", x) & 0xffff_ffff != 0 { r.stop(RAR_LOCKED); break }
+        // Some versions fail when they read an empty file in a solid archive.
+        if m.size == 0 { if !tell(r.sock, strata.ops.codec.WHOLE, []) { return }; continue }
+        loop {
+            let n = r.call("archive_read_data", a, room, 65536)
+            if n == 0 { break }
+            if n > 65536 { r.stop(r.why_not(a)); return }
+            if !tell(r.sock, strata.ops.codec.BYTES, peek(room, n)) { return }
+        }
+        if !tell(r.sock, strata.ops.codec.WHOLE, []) { return }
+    }
+    let _ = r.call("archive_read_free", a)
+}
+priv fn Rar.why_not(r: Rar, a: u64) -> u8 needs { strata.sys.Sys } {
+    // Only its message tells that it is about a password.
+    if r.call("archive_read_has_encrypted_entries", a) & 0xffff_ffff == 1 || shown(r.text("archive_error_string", a)).contains("ncrypt") { RAR_LOCKED } else { RAR_DAMAGED }
+}
+/// Below -20 it is more than a warning.
+priv fn failed(e: u64) -> bool { let v = e & 0xffff_ffff; v >= 0x8000_0000 && v < 0xffff_ffec }
+priv fn Rar.text(r: Rar, name: str, x: u64) -> Vec<u8> needs { strata.sys.Sys } {
+    let at = r.call(name, x)
+    if at == 0 { return Vec.new() }
+    peek(at, strata.sys.Sys.strnlen(at, 65536))
+}

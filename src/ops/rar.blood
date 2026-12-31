@@ -1,0 +1,101 @@
+/// Unpacking RAR: what the helper of rar_helper.blood says is made here.
+namespace strata.ops
+
+/// Why it stopped, in the original's words, which it has in English only.
+pub fn rar_stop(why: u8) -> Stop needs { strata.sys.Sys } {
+    match why {
+        RAR_NEEDS => .NoPassword
+        RAR_WRONG => .BadPassword(true)
+        RAR_LARGE => .Text("RAR dictionary exceeds the decoder's memory limit")
+        RAR_VOLUME => .Text("The next RAR volume is missing")
+        RAR_LONG => .Text("RAR password is too long")
+        RAR_NOBODY => .Text(strata.words.sentences(stop_text(.Foreign), "Install libunrar to extract RAR archives."))
+        RAR_LOCKED => .Text(strata.words.sentences(stop_text(.Foreign), "Install libunrar to extract RAR archives that are encrypted."))
+        RAR_FAILED => .Text("The sandboxed RAR extraction helper failed")
+        _ => damaged()
+    }
+}
+
+/// The program itself, as a helper in bubblewrap, and the socket to it.
+priv struct RarHelper { pid: i32, sock: i32 }
+priv fn RarHelper.start(file: i32) -> RarHelper needs { strata.sys.Sys } fails { Stop } {
+    let o = strata.preview.Options.from_env()
+    let bwrap = strata.preview.trusted_program("bwrap", o.trusted)
+    if bwrap == "" { fail Stop.Text("Bubblewrap (bwrap) isn't installed, so RAR archives can't be extracted.") }
+    let program = strata.sys.open_read(strata.sys.AT_FDCWD, o.program, 0)
+    let nowhere = strata.sys.open_read(strata.sys.AT_FDCWD, "/dev/null", strata.sys.O_RDWR)
+    let ends = strata.preview.pair(true)
+    let pid: i32 = -1
+    if ends is .Some(e) {
+        if program >= 0 {
+            let argv = strata.preview.cage_line(o, bwrap)
+            for s in ["--", "/proc/self/fd/3", RAR_OPTION] { argv.push(s.clone()) }
+            pid = strata.preview.launch(argv, [], [e.second, nowhere, nowhere, program, file])
+        }
+        let _ = strata.sys.Sys.close(e.second)
+        if pid < 0 { let _ = strata.sys.Sys.close(e.first) }
+    }
+    for fd in [program, nowhere] { if fd >= 0 { let _ = strata.sys.Sys.close(fd) } }
+    match ends { .Some(e) => if pid >= 0 { return RarHelper { pid, sock: e.first } }, .None => () }
+    fail Stop.Text(strata.words.t1("Unable to start the sandbox: %{error}", "error", strata.words.error(if pid < 0 { -pid } else { EIO })))
+}
+/// Whether it ended well. It is stopped if it hasn't ended by itself.
+priv fn RarHelper.end(h: RarHelper) needs { strata.sys.Sys } {
+    let _ = strata.sys.Sys.close(h.sock)
+    let _ = strata.sys.Sys.kill(h.pid, 9) catch { std.os.Errno { .. } => 0i32 }
+    let _ = strata.preview.ended(h.pid)
+}
+
+priv fn unrar(file: i32, bytes: u64, mut s: Session, password: Option<Vec<u8>>) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    let word = password ?? Vec.new()
+    if word.contains(0) { fail Stop.Text("RAR password contains a NUL character") }
+    if word.len() > RAR_PASSWORD { fail rar_stop(RAR_LONG) }
+    let h = RarHelper.start(file)?
+    let r = try unrar_from(h.sock, bytes, mut s, word)
+    h.end()
+    r?
+}
+/// Makes what is told over `sock`.
+priv fn unrar_from(sock: i32, bytes: u64, mut s: Session, password: [u8]) needs { Files, Job, strata.sys.Sys } fails { Stop } {
+    s.by_input = true
+    Job.expect(0, bytes)
+    let first: Vec<u8> = []
+    first.push_u32_le(password.len().to_u32())
+    first.push_bytes(password)
+    let _ = strata.sys.post(sock, first)
+    let body = strata.ops.codec.Node.told(strata.ops.codec.Told { fd: sock })
+    let before: u64 = 0
+    loop {
+        if Job.cancelled() { fail Stop.Cancelled }
+        let (kind, d) = (body.word() catch { b => fail Stop.of(b, false) }) ?? { continue }
+        if kind == RAR_END { return }
+        if kind == strata.ops.codec.STOPPED && d.len() == 1 { fail rar_stop(d[0]) }
+        let m = (if kind == RAR_MEMBER { RarMember.heard(d) } else { Option<RarMember>.None }) ?? { fail damaged() }
+        s.heard(before)
+        let wants = s.wants(m.name)
+        let time: Option<Time> = match m.clock { 1 => from_windows(m.time), 2 => from_dos(m.time >> 16, m.time & 0xffff), 3 => Option<Time>.Some(Time { sec: m.time.to_i64() }), _ => .None }
+        let about = About { mode: m.mode, mtime: time }
+        if m.kind == 'f' { let _ = strata.sys.post(sock, [if wants { 1u8 } else { 0 }]) }
+        if !wants { Job.finished(1) } else {
+            match m.kind {
+                'd' => s.folder(m.name, about)?
+                'l' => s.link(m.name, m.target, about)?
+                'h' => s.hard(m.name, m.target, about)?
+                'c' => s.twin(m.name, m.target, about)?
+                _ => {
+                    body.about(before, m.packed, m.size)
+                    // Old versions have the target of a link as the contents of a file.
+                    if (m.mode ?? 0) & 0o170000 == 0o120000 {
+                        let target = body.some(TARGET_MAX + 1) catch { b => fail Stop.of(b, m.locked) }
+                        s.link(m.name, target, about)?
+                    } else {
+                        // Of some that were packed from a pipe nobody knows how long they are.
+                        let size: Option<u64> = if m.size >> 62 == 0 { .Some(m.size) } else { .None }
+                        let _ = s.file(m.name, mut body, Filing { size, whole: true, locked: m.locked }, about)?
+                    }
+                }
+            }
+        }
+        before = std.num.min(before + m.packed, bytes)
+    }
+}

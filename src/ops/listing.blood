@@ -1,0 +1,117 @@
+/// What is in an archive, for previews: names and sizes, nothing is unpacked. It only reads the
+/// descriptor it is given, so it can run where nothing else is allowed.
+namespace strata.ops
+
+/// Whether its contents can be read, too.
+@derive(Copy, Eq, Show)
+pub enum Access { Open, NeedsPassword, WrongPassword, Unsupported }
+pub struct Listed { pub name: Vec<u8>, pub folder: bool, pub size: u64 }
+/// If `why` isn't empty there is nothing else in it.
+pub struct Listing { pub access: Access = Access.Open, pub entries: Vec<Listed> = Vec.new(), pub why: str = "" }
+
+/// More than this isn't shown: entries, the length of a name and its depth, all names together and
+/// their depths, and for tar, which has to be read from its beginning to its end, bytes before and after it was
+/// compressed.
+priv const MOST_LISTED: u64 = 20_000
+priv const LONGEST_LISTED: u64 = 16 << 10
+priv const DEEPEST_LISTED: u64 = 4096
+priv const ALL_NAMES: u64 = 8 << 20
+priv const ALL_DEPTHS: u64 = 512 << 10
+priv const MOST_READ: u64 = 1 << 30
+priv const LONGEST_PASSWORD: u64 = 4096
+
+priv struct Budget { names: u64 = 0, depths: u64 = 0 }
+priv fn Budget.takes(mut b: Budget, mut l: Listing, name: [u8], folder: bool, size: u64) needs { strata.sys.Sys } fails { Stop } {
+    let depth: u64 = 0
+    for i in 0..name.len() { if name[i] != '/' && (i == 0 || name[i - 1] == '/') { depth += 1 } }
+    b.names += name.len()
+    b.depths += depth
+    if name.len() > LONGEST_LISTED || depth > DEEPEST_LISTED || b.names > ALL_NAMES || b.depths > ALL_DEPTHS || l.entries.len() >= MOST_LISTED { fail too_much() }
+    l.entries.push(Listed { name: name.to_vec(), folder, size })
+}
+priv fn too_much() -> Stop needs { strata.sys.Sys } { .Text(strata.words.t("Archive too large to preview.")) }
+
+/// Lists the archive in `file`, which has `bytes` bytes and is called `name`. Call it off the main
+/// thread; `stopped` is asked now and then whether anybody still wants to know.
+pub fn list_archive(file: i32, bytes: u64, name: [u8], password: Option<Vec<u8>>, stopped: () -> bool) -> Listing needs { Files, strata.sys.Sys } {
+    let l = Listing { }
+    if password is .Some(p) { if p.len() > LONGEST_PASSWORD { return Listing { access: .WrongPassword } } }
+    let r = try {
+        match Format.of(name) {
+            .Some(.Zip) => list_zip(mut l, file, bytes, password, stopped)?
+            .Some(.SevenZ) => list_seven(mut l, file, bytes, password, stopped)?
+            .Some(.Tar(p)) => list_tar(mut l, file, bytes, p, stopped)?
+            _ => fail Stop.Foreign
+        }
+    }
+    match move r {
+        .Ok(_) => l
+        .Err(.Foreign) => Listing { access: .Unsupported, why: strata.words.t("This archive format is not supported for preview.") }
+        .Err(e) => Listing { why: stop_text(e) }
+    }
+}
+priv fn list_zip(mut l: Listing, file: i32, bytes: u64, password: Option<Vec<u8>>, stopped: () -> bool) needs { Files, strata.sys.Sys } fails { Stop } {
+    let z = Zip.open(file, bytes) catch { b => fail Stop.of(b, false) }
+    // Of several of one name nobody knows which is meant.
+    if z.repeated { fail Stop.Foreign }
+    if z.len() > MOST_LISTED { fail too_much() }
+    let b = Budget { }
+    let locked = Option<u64>.None
+    for i in 0..z.len() {
+        if i % 256 == 0 && stopped() { fail Stop.Cancelled }
+        let m = z.item(i) catch { b => fail Stop.of(b, false) }
+        b.takes(mut l, m.name, m.folder(), m.size)?
+        if m.locked && locked is .None && !m.folder() { locked = .Some(i) }
+    }
+    // One of them tells whether the password is right.
+    let i = locked ?? { return }
+    if password is .None { l.access = .NeedsPassword; return }
+    let m = z.item(i) catch { b => fail Stop.of(b, false) }
+    match try z.data(m, password) {
+        .Ok(_) => ()
+        .Err(.NoPassword) => l.access = .NeedsPassword
+        .Err(.BadPassword(_)) => l.access = .WrongPassword
+        .Err(.Foreign) => l.access = .Unsupported
+        .Err(e) => fail e
+    }
+}
+priv fn list_seven(mut l: Listing, file: i32, bytes: u64, password: Option<Vec<u8>>, stopped: () -> bool) needs { Files, strata.sys.Sys } fails { Stop } {
+    let z = Seven.open(file, bytes, password ?? Vec.new()) catch {
+        strata.ops.codec.Bad.NoPassword => { l.access = .NeedsPassword; return }
+        strata.ops.codec.Bad.WrongPassword => { l.access = .WrongPassword; return }
+        strata.ops.codec.Bad.Unsupported => { l.access = .Unsupported; return }
+        b => fail Stop.of(b, false)
+    }
+    if z.len() > MOST_LISTED { fail too_much() }
+    let b = Budget { }
+    for i in 0..z.len() {
+        if i % 256 == 0 && stopped() { fail Stop.Cancelled }
+        let m = z.item(i)
+        b.takes(mut l, m.name, m.folder, m.size)?
+    }
+}
+priv fn list_tar(mut l: Listing, file: i32, bytes: u64, p: Packing, stopped: () -> bool) needs { Files, strata.sys.Sys } fails { Stop } {
+    if p != .Plain && bytes > MOST_READ { fail too_much() }
+    let t = Tar.new(unpacked(file, bytes, p) catch { b => fail Stop.of(b, false) })
+    let b = Budget { }
+    let read: u64 = 0
+    loop {
+        if stopped() { fail Stop.Cancelled }
+        let m = (t.next() catch { b => fail Stop.of(b, false) }) ?? { return }
+        let folder = m.kind == '5'
+        if !(folder && (m.name.view_of().eq(b".") || m.name.view_of().eq(b"./"))) { b.takes(mut l, m.name, folder, m.size)? }
+        if p == .Plain { continue }
+        // Its contents are passed over piece by piece, as that can take long.
+        read += 512
+        let left = m.stored
+        while left > 0 {
+            if stopped() { fail Stop.Cancelled }
+            let n = std.num.min(left, 1 << 20)
+            t.body.skip(n) catch { b => fail Stop.of(b, false) }
+            left -= n
+            read += n
+            if read > MOST_READ { fail too_much() }
+        }
+        t.took()
+    }
+}
