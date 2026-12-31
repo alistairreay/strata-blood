@@ -1,0 +1,1187 @@
+/// Copying files, links, pipes and whole folders. Every item is made under a hidden name, or without
+/// one, and gets its own only when it is complete; nothing that is there is ever written over.
+namespace strata.ops
+
+/// Which names a new item may take when its own is taken.
+@derive(Copy, Eq)
+pub enum Taken { Fail, Number }
+
+/// How an item that was asked for ends.
+@derive(Copy, Eq)
+pub enum End {
+    /// Under its name.
+    Publish,
+    /// Under its hidden name, for the caller to put in place.
+    Keep,
+    /// In a folder that is there already.
+    Merge,
+}
+
+pub struct Failure { pub fault: Fault, pub name: Vec<u8>, pub left: Option<Fault> = Option.None }
+
+/// An item that was asked for.
+pub struct Top {
+    pub item: u32,
+    pub taken: Taken = Taken.Fail,
+    pub end: End = End.Publish,
+    /// `collision_key`s that a numbered name must not have.
+    pub avoid: Vec<Vec<u8>> = Vec.new(),
+    /// Its hidden name with `Keep`.
+    pub stage: Vec<u8> = Vec.new(),
+    pub done: bool = false,
+}
+
+/// The folder that a new item is made in.
+@derive(Copy)
+priv struct Spot {
+    dir: i32,
+    mount: Mount,
+    device: u64,
+    mode: u32,
+    /// Seen by others already, so that only what is complete may get a name in it.
+    live: bool,
+    /// The folder that the item belongs to, and the one that hard links are looked for from; `NOTHING`
+    /// for an item that was asked for.
+    desk: u32 = NOTHING,
+    root: u32 = NOTHING,
+}
+
+/// A folder that is being copied.
+@derive(Copy)
+priv struct Desk {
+    from: i32,
+    to: i32,
+    item: u32,
+    top: u32,
+    /// Where it is made, and the folder that waits for it.
+    spot: Spot,
+    root: u32,
+    mount: Mount,
+    from_mount: Mount,
+    from_id: u64,
+    device: u64,
+    /// As it was made.
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    /// There before; only its new children are made.
+    merged: bool,
+    /// Under a hidden name until it is complete.
+    staged: bool,
+}
+priv struct Open {
+    desk: Desk,
+    left: u32 = 1,
+    files: Vec<u32> = Vec.new(),
+    next: u64 = 0,
+    children: Vec<u32> = Vec.new(),
+    snapshot: Option<Snapshot> = Option.None,
+    stage: Vec<u8> = Vec.new(),
+}
+
+/// What became of the first name of a file that has several.
+priv struct First { item: u32, written: bool = false, torn: bool = false, waiting: Vec<(u32, u32)> = Vec.new() }
+
+@derive(Copy)
+priv enum Step { Top(u32), Folder(u32, u32), Files(u32) }
+
+/// Something unfinished under a name of its own.
+priv struct Hidden { dir: i32, name: Vec<u8>, mark: Mark }
+
+/// A folder on another mount that got something.
+@derive(Copy)
+pub struct Reached { pub mount: Mount, pub fd: i32 }
+
+pub struct State {
+    pub record: Record,
+    pub tops: Vec<Top>,
+    priv steps: Vec<Step> = Vec.new(),
+    priv left: u64 = 0,
+    priv over: bool = false,
+    priv failure: Option<Failure> = Option.None,
+    priv open: Vec<Open> = Vec.new(),
+    priv free: Vec<u32> = Vec.new(),
+    priv firsts: Vec<First> = Vec.new(),
+    priv first_at: Map<(u32, u64, u64), u64> = Map.new(),
+    /// Folders that may not even be looked into by their owner, with their permissions.
+    priv tight: Vec<(u32, u32)> = Vec.new(),
+    priv stages: Vec<Hidden> = Vec.new(),
+    /// Folders that had to be made under their own names.
+    priv plain: Vec<(i32, u32)> = Vec.new(),
+    pub reached: Vec<Reached> = Vec.new(),
+}
+
+pub linear struct Copying {
+    priv o: Options,
+    priv kernel: u64,
+    priv state: std.sync.Mutex<State>,
+    priv refused: std.sync.Mutex<RefusedNames>,
+    priv ready: std.sync.Semaphore,
+}
+@derive(Copy)
+pub struct Options {
+    /// Whether names that the target refuses are changed.
+    pub fix: bool = true,
+    pub moving: bool = false,
+    /// Whether a source or an original is deleted on the strength of the copy.
+    pub durable: bool = false,
+    pub counted: bool = true,
+    pub workers: u64 = 1,
+}
+
+pub fn Copying.new(o: Options) -> Copying needs { Files } {
+    Copying {
+        o, kernel: kernel(), state: std.sync.Mutex.new(State { record: Record { moving: o.moving }, tops: Vec.new() }),
+        refused: std.sync.Mutex.new(RefusedNames { }), ready: std.sync.Semaphore.new(0),
+    }
+}
+/// What was copied. The folders of its record are still open.
+pub fn Copying.finish(move c: Copying) -> State {
+    let Copying { state, refused, ready, .. } = move c
+    let _ = std.sync.Mutex.into_inner(move refused)
+    let _ = move ready
+    std.sync.Mutex.into_inner(move state)
+}
+
+pub fn Copying.ends(c: Copying, from: [u8], to: [u8]) -> u32 needs { Files } fails { Fault } {
+    let from_fd = open_folder(from)?
+    let to_fd = open_folder(to) catch { f => { let_go(from_fd); fail f } }
+    std.sync.Mutex.with(c.state, { mut s => s.record.add_ends(Ends { from: from.to_vec(), to: to.to_vec(), from_fd, to_fd }) })
+}
+/// Asks for a copy of `name` as `wanted`.
+pub fn Copying.ask(c: Copying, ends: u32, name: [u8], wanted: [u8], taken: Taken, end: End, cause: Cause = Cause.None) -> u32 {
+    std.sync.Mutex.with(c.state, { mut s =>
+        let item = s.record.add_top(ends, name, wanted, .Unknown, cause)
+        s.tops.push(Top { item, taken, end })
+        (s.tops.len() - 1).to_u32()
+    })
+}
+pub fn Copying.avoid(c: Copying, top: u32, keys: Vec<Vec<u8>>) { std.sync.Mutex.with(c.state, { mut s => s.tops[top.to_u64()].avoid = keys.clone() }) }
+
+// The queue. A worker takes the step that came last, so that few folders are open at a time.
+
+priv fn Copying.push(c: Copying, steps: Vec<Step>) {
+    let n = std.sync.Mutex.with(c.state, { mut s =>
+        if s.failure is .Some(_) { return 0u64 }
+        for x in steps { s.steps.push(x) }
+        s.left += steps.len()
+        steps.len()
+    })
+    if n > 0 { c.ready.release(n) }
+}
+priv fn State.next_step(mut s: State) -> Option<Step> { .Some(s.steps.pop() catch { _ => return .None }) }
+priv fn Copying.stopped(c: Copying) -> bool { std.sync.Mutex.with(c.state, { mut s => s.failure is .Some(_) }) }
+/// The first failure ends the copying.
+priv fn Copying.stop(c: Copying, f: Fault, item: u32) {
+    std.sync.Mutex.with(c.state, { mut s => if s.failure is .None { s.failure = .Some(Failure { fault: f, name: s.record.name(item).to_vec() }) } })
+}
+/// Copies what was asked for and is not done yet. After a failure or a cancellation nothing remains
+/// of an item that is not done, except what others may have used already in folders that were merged.
+pub fn Copying.run(c: Copying) needs { Files, Job, std.tasks.Tasks } fails { Failure } {
+    c.start()
+    if c.o.workers > 1 { std.tasks.parallel_for(c.o.workers, { _ => c.work() }) } else { c.work() }
+    c.end()?
+}
+/// The same on this thread alone.
+pub fn Copying.run_here(c: Copying) needs { Files, Job } fails { Failure } {
+    c.start()
+    c.work()
+    c.end()?
+}
+priv fn Copying.start(c: Copying) {
+    let n = std.sync.Mutex.with(c.state, { mut s =>
+        let i = s.tops.len()
+        while i > 0 {
+            i -= 1
+            if !s.tops[i].done { s.steps.push(.Top(i.to_u32())); s.left += 1 }
+        }
+        s.over = s.left == 0
+        s.left
+    })
+    c.ready.release(if n == 0 { c.o.workers } else { n })
+}
+priv fn Copying.work(c: Copying) needs { Files, Job } {
+    let w = Worker { }
+    loop {
+        c.ready.acquire(1)
+        let (step, stopped) = std.sync.Mutex.with(c.state, { mut s => (if s.over { Option<Step>.None } else { s.next_step() }, s.failure is .Some(_)) })
+        let x = match step { .Some(x) => x, .None => return }
+        if !stopped {
+            match x {
+                .Top(i) => c.top(mut w, i)
+                .Folder(desk, item) => c.child_folder(desk, item)
+                .Files(desk) => c.files(mut w, desk)
+            }
+        }
+        let over = std.sync.Mutex.with(c.state, { mut s =>
+            s.left -= 1
+            if s.left == 0 { s.over = true }
+            s.over
+        })
+        if over { c.ready.release(c.o.workers) }
+    }
+}
+priv fn Copying.end(c: Copying) needs { Files, Job } fails { Failure } {
+    let failure = std.sync.Mutex.with(c.state, { mut s => s.failure.take() })
+    let left = if failure is .Some(_) { c.clean() } else { Option<Fault>.None }
+    let fds: Vec<i32> = Vec.new()
+    std.sync.Mutex.with(c.state, { mut s =>
+        let unused: Vec<bool> = []
+        for _ in s.open { unused.push(false) }
+        for f in s.free { unused[f.to_u64()] = true }
+        for i in 0..s.open.len() {
+            if !unused[i] {
+                fds.push(s.open[i].desk.from)
+                fds.push(s.open[i].desk.to)
+            }
+        }
+        s.open.clear()
+        s.free.clear()
+        s.steps.clear()
+        s.stages.clear()
+        s.plain.clear()
+        s.tight.clear()
+        s.firsts.clear()
+        s.first_at = Map.new()
+        s.over = false
+        s.left = 0
+    })
+    for fd in fds { let_go(fd) }
+    while c.ready.try_acquire(1) { }
+    if failure is .Some(f) { fail Failure { fault: f.fault, name: f.name.clone(), left } }
+}
+
+/// Removes what is not finished. Answers why something could not be removed, if so.
+priv fn Copying.clean(c: Copying) -> Option<Fault> needs { Files, Job } {
+    let out = Option<Fault>.None
+    let stages = std.sync.Mutex.with(c.state, { mut s => std.mem.replace(mut s.stages, Vec.new()) })
+    for h in stages { if (try wipe_ours(at(h.dir, h.name), h.mark)) is .Err(f) { if out is .None { out = .Some(f) } } }
+    let plain = std.sync.Mutex.with(c.state, { mut s => s.plain.clone() })
+    for (dir, item) in plain {
+        let made = std.sync.Mutex.with(c.state, { mut s => made_below(s.record, item) })
+        for m in made {
+            let (parent, name) = split_below(m.path)
+            let fd = if parent.len() == 0 { dir } else { open_beneath(dir, parent) catch { _ => continue } }
+            let _ = remove_if(at(fd, name), m.mark, m.mark.kind == .Folder)
+            if fd != dir { let_go(fd) }
+        }
+    }
+    out
+}
+pub struct MadeItem { pub path: Vec<u8>, pub mark: Mark }
+/// What was made of `item` and below it, the deepest first, with the way there from its folder.
+priv fn made_below(r: Record, item: u32) -> Vec<MadeItem> {
+    let out: Vec<MadeItem> = []
+    let i = r.items.len().to_u32()
+    while i > 0 {
+        i -= 1
+        let x = r.item(i)
+        if x.made != .Yes && x.made != .Claimed { continue }
+        let up = i
+        while up != item && !r.item(up).top() { up = r.item(up).parent }
+        if up != item { continue }
+        let path = if i == item { r.saved(item).to_vec() } else { join_path(r.saved(item), r.path(i, item, true)) }
+        out.push(MadeItem { path, mark: r.twin(i) })
+    }
+    out
+}
+
+/// Removes a hidden item of ours with all that is in it, whether cancelled or not.
+pub fn wipe_ours(a: At, m: Mark) needs { Files, Job } fails { Fault } {
+    let now = a.fresh() catch { Fault.Io(NOENT) => return, f => fail f }
+    if !m.is(now) { return }
+    if !now.folder() {
+        let e = Files.unlink(a.dir, a.name)
+        if e != 0 && e != NOENT { fail Fault.Io(e) }
+        return
+    }
+    wipe_folder(a, m)?
+}
+priv fn wipe_folder(a: At, m: Mark) needs { Files, Job } fails { Fault } {
+    let fd = Files.open(a.dir, a.name, RDONLY | folder_flag() | nofollow(), 0, 0) catch {
+        Fault.Io(ACCES) => {
+            // A folder that its owner may not read got its permissions before its place.
+            let p = Files.open(a.dir, a.name, PATHONLY | folder_flag() | nofollow(), 0, 0)?
+            defer let_go(p)
+            must(Files.chmod(p, 0o700))?
+            Files.open(a.dir, a.name, RDONLY | folder_flag() | nofollow(), 0, 0)?
+        }
+        f => fail f
+    }
+    defer let_go(fd)
+    let s = Files.stat_fd(fd)?
+    if !m.is(s) { return }
+    if s.mode & 0o700 != 0o700 { must(Files.chmod(fd, 0o700))? }
+    let names = Files.list(fd)?
+    for i in 0..names.len() {
+        let x = at(fd, names.name(i))
+        if names.kind(i) != .Folder {
+            let e = Files.unlink(fd, x.name)
+            if e == 0 || e == NOENT { continue }
+            if e != ISDIR && e != PERM { fail Fault.Io(e) }
+        }
+        let t = x.stat() catch { Fault.Io(NOENT) => continue, f => fail f }
+        if !t.folder() { fail Fault.Io(PERM) }
+        // Another disk mounted in it is not ours.
+        if t.device != s.device { fail Fault.CrossDevice }
+        wipe_folder(x, t.bare())?
+    }
+    remove_folder(a, m) catch { r => fail Fault.Io(r.code()) }
+}
+
+// Names.
+
+/// The names that are tried for one item.
+priv struct Tries {
+    name: Vec<u8>,
+    wanted: Vec<u8>,
+    folder: bool,
+    taken: Taken,
+    fix: bool,
+    /// Why the name is another, once it is numbered.
+    why: Cause,
+    cause: Cause = Cause.None,
+    rules: Rules,
+    learns: bool = false,
+    /// One, once a number is needed.
+    numbers: Vec<Numbered> = Vec.new(),
+    strict: Option<Vec<Stricter>> = Option.None,
+    next: u64 = 0,
+    taught: u8 = 0,
+    avoid: Vec<Vec<u8>> = Vec.new(),
+}
+priv fn Tries.again(mut t: Tries, f: Fault) fails { Fault } {
+    if f == Fault.Exists {
+        if t.taken == .Fail && t.taught == 0 { fail f }
+        if t.numbers.len() == 0 { t.numbers.push(numbered(t.name, t.folder, t.rules.stricter(t.taught).limit)) }
+        if t.cause == .None { t.cause = t.why }
+        loop {
+            t.name = t.numbers[0].take()?
+            if !has_name(t.avoid, collision_key(t.name)) { return }
+        }
+    }
+    if !t.fix || !f.refuses_name() { fail f }
+    if t.strict is .None { t.strict = .Some(stricter_names(t.wanted, t.rules, t.folder)) }
+    if t.strict is .Some(all) {
+        if t.next >= all.len() { fail f }
+        t.name = all[t.next].name.clone()
+        t.cause = all[t.next].cause
+        t.taught = all[t.next].strict
+        t.numbers.clear()
+        t.next += 1
+    }
+}
+/// The mount took the name that `strict` rules made.
+priv fn Tries.took(t: Tries, m: Mount) needs { Job } {
+    if t.taught != 0 && m.rules.learns {
+        let known = Job.mount(m.key) ?? m
+        Job.learn(Mount { strict: known.strict | t.taught, ..known })
+    }
+}
+priv fn Copying.tries(c: Copying, item: u32, top: u32, p: Spot) -> Tries {
+    std.sync.Mutex.with(c.state, { mut s =>
+        let i = s.record.item(item)
+        let name = s.record.saved(item).to_vec()
+        let t = Tries { wanted: name.clone(), name, folder: i.kind == .Folder, taken: .Number, fix: c.o.fix, why: if p.live { .Taken } else { .Alias }, rules: p.mount.names() }
+        if p.desk == NOTHING {
+            t.taken = s.tops[top.to_u64()].taken
+            t.avoid = s.tops[top.to_u64()].avoid.clone()
+        }
+        t
+    })
+}
+/// What a numbered name in a folder has to stay clear of: the names that are still to come.
+priv fn Copying.siblings(c: Copying, mut t: Tries, p: Spot) {
+    if p.desk == NOTHING || t.avoid.len() > 0 { return }
+    t.avoid = std.sync.Mutex.with(c.state, { mut s =>
+        let out: Vec<Vec<u8>> = []
+        for i in s.open[p.desk.to_u64()].children { out.push(collision_key(s.record.saved(i))) }
+        out
+    })
+}
+priv fn Copying.next_name(c: Copying, mut t: Tries, p: Spot, f: Fault) fails { Fault } {
+    if f == Fault.Exists { c.siblings(mut t, p) }
+    t.again(f)?
+}
+
+/// Whether an item that is there is the one that this program just made, whose answer was lost: empty,
+/// and not one that another item got.
+priv fn Copying.ours(c: Copying, a: At, p: Spot, kind: Kind) -> bool needs { Files } {
+    if p.live || !match p.mount.family { .Nfs | .Nfs4 | .Smb | .Fuse => true, _ => false } { return false }
+    let s = a.fresh() catch { _ => return false }
+    if s.kind != kind || (kind == .File && (s.size > 0 || s.links != 1)) || !a.listed() { return false }
+    if kind == .Folder && (a.names() catch { _ => return false }).len() > 0 { return false }
+    std.sync.Mutex.with(c.state, { mut st =>
+        for i in st.open[p.desk.to_u64()].children { if st.record.item(i).made != .No && st.record.twin(i).is(s) { return false } }
+        true
+    })
+}
+
+/// The kind of failure to make an item: `Exists`, a name that is refused, or something worse.
+priv fn node_fault(a: At, e: i32) -> Fault needs { Files } {
+    // FAT and some servers answer so when the name is taken.
+    if e == PERM && (try a.stat()) is .Ok(_) { return .Exists }
+    file_creation_fault(e)
+}
+
+// The steps.
+
+priv fn Copying.desk(c: Copying, i: u32) -> Desk { std.sync.Mutex.with(c.state, { mut s => s.open[i.to_u64()].desk }) }
+priv fn Copying.name_of(c: Copying, item: u32) -> Vec<u8> { std.sync.Mutex.with(c.state, { mut s => s.record.name(item).to_vec() }) }
+
+priv fn Copying.top(c: Copying, mut w: Worker, i: u32) needs { Files, Job } {
+    let item = std.sync.Mutex.with(c.state, { mut s => s.tops[i.to_u64()].item })
+    if (try c.top_item(mut w, i, item)) is .Err(f) { c.stop(f, item) }
+}
+priv fn Copying.top_item(c: Copying, mut w: Worker, i: u32, item: u32) needs { Files, Job } fails { Fault } {
+    go_on()?
+    let (from, to, end) = std.sync.Mutex.with(c.state, { mut s =>
+        let e = s.record.ends_of(item)
+        (s.record.ends[e].from_fd, s.record.ends[e].to_fd, s.tops[i.to_u64()].end)
+    })
+    let name = c.name_of(item)
+    let s = Files.stat(from, name, false)?
+    std.sync.Mutex.with(c.state, { mut st => st.record.items[item.to_u64()].kind = s.kind })
+    let dir = Files.stat_fd(to)?
+    let p = Spot { dir: to, mount: mount_of(to), device: dir.device, mode: dir.mode, live: true }
+    let fm = mount_of(from)
+    match s.kind {
+        .Folder => c.folder(i, item, from, fm, s.mount, p, end)?
+        .File => c.file(mut w, i, item, at(from, name), fm, p, end)?
+        .Link | .Pipe => {
+            c.node(i, item, at(from, name), s.kind, p, end)?
+            std.sync.Mutex.with(c.state, { mut st => st.tops[i.to_u64()].done = true })
+        }
+        _ => fail Fault.NotCopyable
+    }
+}
+
+priv fn Copying.child_folder(c: Copying, desk: u32, item: u32) needs { Files, Job } {
+    let d = c.desk(desk)
+    let p = Spot { dir: d.to, mount: d.mount, device: d.device, mode: d.mode, live: d.merged, desk, root: d.root }
+    if (try c.folder(d.top, item, d.from, d.from_mount, d.from_id, p, if d.merged { End.Merge } else { End.Publish })) is .Err(f) { c.stop(f, item) }
+}
+
+/// Opens or makes a folder and lists what goes into it. It is finished when all of that is.
+priv fn Copying.folder(c: Copying, top: u32, item: u32, dir: i32, dir_mount: Mount, dir_id: u64, p: Spot, end: End) needs { Files, Job } fails { Fault } {
+    go_on()?
+    let name = c.name_of(item)
+    let from = open_child(dir, name) catch {
+        Fault.Io(e) => fail (if e == NOTDIR || e == LOOP || e == NOENT { Fault.SourceChanged } else { Fault.Io(e) })
+        f => fail f
+    }
+    let i = {
+        errdefer let_go(from)
+        let s = Files.stat_fd(from)?
+        let from_mount = if s.mount == dir_id && dir_id != 0 { dir_mount } else { mount_of(from) }
+        let snapshot = Snapshot.read(from, s)?
+        let there = if end == .Merge { c.present(item, p)? } else { -1 }
+        let (to, stage, staged) = if there >= 0 { (there, Vec<u8>.new(), false) } else { c.new_folder(top, item, p, end)? }
+        let made = Files.stat_fd(to) catch { f => { let_go(to); fail f } }
+        let merged = there >= 0
+        let mount = if merged { mount_of(to) } else { p.mount }
+        std.sync.Mutex.with(c.state, { mut st =>
+            st.record.read(item, s.bare())
+            st.record.made(item, made.bare())
+            st.record.set(item, if merged { .Merged } else { .Claimed })
+            if merged && mount.key != p.mount.key { st.reached.push(Reached { mount, fd: -1 }) }
+            let desk = Desk {
+                from, to, item, top, spot: p, root: p.root, mount, from_mount, from_id: s.mount, device: made.device,
+                mode: made.mode, uid: made.uid, gid: made.gid, merged, staged,
+            }
+            let slot = st.free.pop() ?? st.open.len().to_u32()
+            // A new folder in a live one will move; paths start from it.
+            if p.live && !(merged && p.root != NOTHING) { desk.root = slot }
+            let o = Open { desk, snapshot: .Some(snapshot), stage }
+            if slot.to_u64() == st.open.len() { st.open.push(o) } else { st.open[slot.to_u64()] = o }
+            slot
+        })
+    }
+    c.fill(i, item)?
+    c.done(i)
+}
+/// The folder that is there under the item's name, to merge into.
+priv fn Copying.present(c: Copying, item: u32, p: Spot) -> i32 needs { Files } fails { Fault } {
+    let name = std.sync.Mutex.with(c.state, { mut s => s.record.saved(item).to_vec() })
+    open_child(p.dir, name) catch {
+        Fault.Io(e) => if e == NOENT || e == NOTDIR || e == LOOP { -1 } else { fail Fault.Io(e) }
+        f => fail f
+    }
+}
+/// Makes a folder and opens it: hidden where others would see it half full.
+priv fn Copying.new_folder(c: Copying, top: u32, item: u32, p: Spot, end: End) -> (i32, Vec<u8>, bool) needs { Files, Job } fails { Fault } {
+    if p.live && (end == .Keep || stages_folders(p.dir)) {
+        let (stage, mark) = make_stage(p.dir)?
+        std.sync.Mutex.with(c.state, { mut s => s.stages.push(Hidden { dir: p.dir, name: stage.clone(), mark }) })
+        return (open_made(at(p.dir, stage), mark)?, stage, true)
+    }
+    if std.sync.Mutex.with(c.state, { mut s => s.record.item(item).made == .Claimed }) {
+        let (name, mark) = std.sync.Mutex.with(c.state, { mut s => (s.record.saved(item).to_vec(), s.record.twin(item)) })
+        return (open_made(at(p.dir, name), mark)?, Vec.new(), false)
+    }
+    let mark = c.make_folder(top, item, p)?
+    if p.live { std.sync.Mutex.with(c.state, { mut s => s.plain.push((p.dir, item)) }) }
+    let name = std.sync.Mutex.with(c.state, { mut s => s.record.saved(item).to_vec() })
+    (open_made(at(p.dir, name), mark)?, Vec.new(), false)
+}
+priv fn Copying.make_folder(c: Copying, top: u32, item: u32, p: Spot) -> Mark needs { Files, Job } fails { Fault } {
+    let t = c.tries(item, top, p)
+    loop {
+        let e = Files.mkdir(p.dir, t.name, 0o700)
+        if e == 0 || (e == EXIST && c.ours(at(p.dir, t.name), p, .Folder)) { break }
+        c.next_name(mut t, p, creation_fault(e))?
+    }
+    t.took(p.mount)
+    let m = at(p.dir, t.name).stat()?.bare()
+    std.sync.Mutex.with(c.state, { mut s =>
+        s.record.save_as(item, t.name, t.cause)
+        s.record.made(item, m)
+        s.record.set(item, .Claimed)
+    })
+    m
+}
+/// Opens a folder that was just made. Someone else's in its place is refused.
+priv fn open_made(a: At, m: Mark) -> i32 needs { Files } fails { Fault } {
+    let fd = open_child(a.dir, a.name)?
+    let s = Files.stat_fd(fd) catch { f => { let_go(fd); fail f } }
+    if !m.is(s) { let_go(fd); fail Fault.Changed }
+    fd
+}
+
+/// A hidden empty folder for what is not finished. Nobody else picks its name: if it is there
+/// already, it is this program's, and only the answer was lost.
+pub fn make_stage(dir: i32, prefix: str = HIDDEN_COPY) -> (Vec<u8>, Mark) needs { Files, Job } fails { Fault } {
+    let name = hidden(prefix)
+    let e = Files.mkdir(dir, name, 0o700)
+    let s = if e == 0 || e == EXIST { try at(dir, name).fresh() } else { Result<Stat, Fault>.Err(Fault.Io(e)) }
+    match s {
+        .Ok(s) => if s.folder() { return (name, s.bare()) } else { fail Fault.Exists }
+        .Err(f) => {
+            if e == 0 || lost_reply(e) { let _ = Files.rmdir(dir, name) }
+            fail f
+        }
+    }
+}
+/// The same for a file, which stays open.
+pub fn open_stage(dir: i32, prefix: str = HIDDEN_COPY) -> (Vec<u8>, i32, Mark) needs { Files, Job } fails { Fault } {
+    let name = hidden(prefix)
+    let opened = try Files.open(dir, name, RDWR | CREAT | EXCL | nofollow(), 0o600, 0)
+    if opened is .Err(Fault.Io(EXIST)) { opened = try Files.open(dir, name, RDWR | nofollow(), 0, 0) }
+    let fd = match opened {
+        .Ok(fd) => fd
+        .Err(f) => {
+            if f.lost() { let _ = Files.unlink(dir, name) }
+            fail f
+        }
+    }
+    let s = Files.stat_fd(fd) catch {
+        f => {
+            let_go(fd)
+            let _ = Files.unlink(dir, name)
+            fail f
+        }
+    }
+    if s.kind != .File || s.size > 0 || s.links != 1 { let_go(fd); fail Fault.Exists }
+    (name, fd, s.bare())
+}
+
+/// Lists a folder's children and hands them out.
+priv fn Copying.fill(c: Copying, i: u32, item: u32) needs { Files, Job } fails { Fault } {
+    let d = c.desk(i)
+    let names = Files.list(d.from)?
+    let order: Vec<u32> = Vec.with_capacity(names.len())
+    for n in 0..names.len() { order.push(n.to_u32()) }
+    order.sort_by { a, b => names.name(a.to_u64()).cmp(names.name(b.to_u64())) }
+    let kinds: Vec<Kind> = Vec.with_capacity(names.len())
+    let some: Vec<u32> = Vec.with_capacity(names.len())
+    for n in order {
+        let name = names.name(n.to_u64())
+        let kind = names.kind(n.to_u64())
+        if kind == .Unknown { kind = (Files.stat(d.from, name, false) catch { Fault.Io(NOENT) => continue, f => fail f }).kind }
+        // A deleted file that a program still has open; it goes away by itself.
+        if kind != .Folder && d.from_mount.silly != .None && foreign_leftover(name) == d.from_mount.silly { continue }
+        some.push(n)
+        kinds.push(kind)
+    }
+    let r = d.mount.names()
+    let planned: Vec<Planned> = []
+    let free = r == Rules { limit: r.limit, learns: r.learns } && r.limit.units == 0
+    if !free || r.limit.bytes < 255 {
+        for k in 0..some.len() { planned.push(Planned { name: names.name(some[k].to_u64()).to_vec(), folder: kinds[k] == .Folder, fixing: c.o.fix }) }
+        plan_names(mut planned, r, r.folds)?
+    }
+    let (steps, claims) = std.sync.Mutex.with(c.state, { mut s =>
+        let files: Vec<u32> = []
+        let children: Vec<u32> = Vec.with_capacity(some.len())
+        let steps: Vec<Step> = []
+        for k in 0..some.len() {
+            let name = names.name(some[k].to_u64())
+            let child = if planned.len() > 0 { s.record.add(item, name, planned[k].target, kinds[k], planned[k].cause) } else { s.record.add(item, name, name, kinds[k], .None) }
+            children.push(child)
+            if kinds[k] == .Folder { steps.push(.Folder(i, child)) } else { files.push(child) }
+        }
+        // The first folder comes last, and the files after all, so that they are taken first.
+        steps.reverse()
+        let groups = std.num.min(files.len(), c.o.workers)
+        for _ in 0..groups { steps.push(.Files(i)) }
+        s.open[i.to_u64()].files = files
+        s.open[i.to_u64()].children = children.clone()
+        s.open[i.to_u64()].left += steps.len().to_u32()
+        (steps, children)
+    })
+    if !d.merged && !case_exact(d.mount, d.to) { c.claim(i, d, claims)? }
+    c.push(steps)
+}
+/// File systems that can't take two names for one.
+priv fn case_exact(m: Mount, dir: i32) -> bool needs { Files } {
+    let plain = match m.family { .Ext | .Xfs | .Btrfs | .F2fs | .Tmpfs => true, _ => false }
+    // A folder can be told to ignore case on some of them.
+    plain && (Files.attributes(dir) catch { _ => 0 }) & 0x4000_0000 == 0
+}
+/// `LONGNA~1.TXT`, which FAT may have given to another file.
+priv fn is_short_name(name: [u8]) -> bool {
+    let dot = std.bytes.rfind_byte(name, '.') ?? name.len()
+    let stem = name[..dot]
+    let at = std.bytes.rfind_byte(stem, '~') ?? stem.len()
+    if stem.len() > 8 || at + 1 >= stem.len() || name.len() - dot > 4 { return false }
+    for b in stem[at + 1..] { if b < '0' || b > '9' { return false } }
+    true
+}
+/// Makes those children first whose names may be one here, always in the same order, so that it does
+/// not depend on chance which of them is numbered.
+priv fn Copying.claim(c: Copying, i: u32, d: Desk, children: Vec<u32>) needs { Files, Job } fails { Fault } {
+    let keys: Vec<(Vec<u8>, u32)> = []
+    let first: Set<Vec<u8>> = Set.new()
+    let many: Set<Vec<u8>> = Set.new()
+    std.sync.Mutex.with(c.state, { mut s =>
+        for k in children {
+            let name = s.record.saved(k)
+            let key = collision_key(name)
+            let odd = is_short_name(name) || !std.bytes.is_valid_utf8(name)
+            if odd || !first.insert(key.clone()) { let _ = many.insert(key.clone()) }
+            keys.push((key, k))
+        }
+    })
+    if many.len() == 0 { return }
+    let p = Spot { dir: d.to, mount: d.mount, device: d.device, mode: d.mode, live: false, desk: i, root: d.root }
+    for (key, k) in keys {
+        if !many.contains(key) { continue }
+        go_on()?
+        match std.sync.Mutex.with(c.state, { mut s => s.record.item(k).kind }) {
+            .Folder => { let _ = c.make_folder(d.top, k, p)? }
+            .File => {
+                let t = c.tries(k, d.top, p)
+                let fd = c.create(mut t, p)?
+                let m = Files.stat_fd(fd) catch { f => { let_go(fd); fail f } }
+                must(Files.close(fd))?
+                std.sync.Mutex.with(c.state, { mut s =>
+                    s.record.save_as(k, t.name, t.cause)
+                    s.record.made(k, m.bare())
+                    s.record.set(k, .Claimed)
+                })
+            }
+            _ => ()
+        }
+    }
+}
+/// Makes an empty file under the first name that can be had, open.
+priv fn Copying.create(c: Copying, mut t: Tries, p: Spot) -> i32 needs { Files, Job } fails { Fault } {
+    loop {
+        match try Files.open(p.dir, t.name, RDWR | CREAT | EXCL | nofollow(), 0o600, 0) {
+            .Ok(fd) => {
+                t.took(p.mount)
+                return fd
+            }
+            .Err(Fault.Io(e)) => {
+                let f = node_fault(at(p.dir, t.name), e)
+                if f == Fault.Exists && c.ours(at(p.dir, t.name), p, .File) { return Files.open(p.dir, t.name, RDWR | nofollow(), 0, 0)? }
+                c.next_name(mut t, p, f)?
+            }
+            .Err(f) => fail f
+        }
+    }
+}
+
+priv fn Copying.files(c: Copying, mut w: Worker, i: u32) needs { Files, Job } {
+    let d = c.desk(i)
+    let p = Spot { dir: d.to, mount: d.mount, device: d.device, mode: d.mode, live: d.merged, desk: i, root: d.root }
+    loop {
+        let next = std.sync.Mutex.with(c.state, { mut s =>
+            if s.failure is .Some(_) { return Option<(u32, Kind, Vec<u8>)>.None }
+            let k = s.open[i.to_u64()].next
+            if k == s.open[i.to_u64()].files.len() { return .None }
+            let item = s.open[i.to_u64()].files[k]
+            s.open[i.to_u64()].next += 1
+            .Some((item, s.record.item(item).kind, s.record.name(item).to_vec()))
+        })
+        let (item, kind, name) = match next { .Some(x) => x, .None => break }
+        let r = match kind {
+            .File => try c.file(mut w, d.top, item, at(d.from, name), d.from_mount, p, .Publish)
+            .Link | .Pipe => try c.node(d.top, item, at(d.from, name), kind, p, .Publish)
+            _ => { c.skip(item); Result<(), Fault>.Ok(()) }
+        }
+        if r is .Err(f) { c.stop(f, item); break }
+    }
+    if !c.stopped() { c.done(i) }
+}
+priv fn Copying.skip(c: Copying, item: u32) needs { Job } {
+    std.sync.Mutex.with(c.state, { mut s => s.record.set(item, .Skipped) })
+    Job.finished(1)
+}
+
+/// One part of a folder's work is done; with the last one, so is the folder, and with it one part of
+/// the folder above.
+priv fn Copying.done(c: Copying, start: u32) needs { Files, Job } {
+    let i = start
+    loop {
+        let last = std.sync.Mutex.with(c.state, { mut s =>
+            s.open[i.to_u64()].left -= 1
+            s.open[i.to_u64()].left == 0
+        })
+        if !last || c.stopped() { return }
+        let d = c.desk(i)
+        if (try c.finish_folder(i, d)) is .Err(f) { c.stop(f, d.item); return }
+        let_go(d.from)
+        let_go(d.to)
+        std.sync.Mutex.with(c.state, { mut s => s.free.push(i) })
+        if d.spot.desk == NOTHING { return }
+        i = d.spot.desk
+    }
+}
+priv fn Copying.finish_folder(c: Copying, i: u32, d: Desk) needs { Files, Job } fails { Fault } {
+    let top = d.top.to_u64()
+    if d.merged {
+        if d.spot.desk == NOTHING { std.sync.Mutex.with(c.state, { mut s => s.tops[top].done = true }) }
+        Job.finished(1)
+        return
+    }
+    let (snapshot, stage) = std.sync.Mutex.with(c.state, { mut s => (s.open[i.to_u64()].snapshot.take(), s.open[i.to_u64()].stage.clone()) })
+    let made = Stat { kind: .Folder, mode: d.mode, uid: d.uid, gid: d.gid }
+    if snapshot is .Some(s) { if s.apply_folder(d.to, made, d.spot.mode, d.mount, c.refused)? is .Some(mode) { std.sync.Mutex.with(c.state, { mut st => st.tight.push((d.item, mode)) }) } }
+    if c.o.durable && flushes_each(d.mount, c.kernel) { must(Files.sync(d.to))? }
+    let mark = Files.stat_fd(d.to)?.bare()
+    std.sync.Mutex.with(c.state, { mut s => s.record.made(d.item, mark) })
+    Job.finished(1)
+    if !d.spot.live { return }
+    let end = std.sync.Mutex.with(c.state, { mut s => if d.spot.desk == NOTHING { s.tops[top].end } else { End.Publish } })
+    if d.staged && end != .Keep {
+        go_on()?
+        let t = c.tries(d.item, d.top, d.spot)
+        loop {
+            match try publish(at(d.spot.dir, stage), at(d.spot.dir, t.name), mark) {
+                .Ok(_) => break
+                .Err(f) => {
+                    // Nobody knows where it is, so nothing is removed.
+                    if f == Fault.Unconfirmed { c.forget(stage) }
+                    c.next_name(mut t, d.spot, f)?
+                }
+            }
+        }
+        t.took(d.mount)
+        std.sync.Mutex.with(c.state, { mut s => s.record.save_as(d.item, t.name, t.cause) })
+        c.forget(stage)
+        // A file system without lasting numbers gives another with the new name.
+        if d.mount.traits.numbers == .Renewed {
+            if (try at(d.spot.dir, t.name).stat()) is .Ok(s) { std.sync.Mutex.with(c.state, { mut st => st.record.made(d.item, s.bare()) }) }
+        }
+    }
+    c.tighten(d)
+    if d.spot.desk == NOTHING {
+        std.sync.Mutex.with(c.state, { mut s =>
+            s.tops[top].done = true
+            if end == .Keep { s.tops[top].stage = stage.clone() }
+        })
+        c.forget(stage)
+    }
+}
+priv fn Copying.forget(c: Copying, stage: Vec<u8>) {
+    std.sync.Mutex.with(c.state, { mut s => s.stages.retain({ h => h.name != stage }) })
+}
+/// Gives folders the permissions that would have been in the way until now, the deepest first.
+priv fn Copying.tighten(c: Copying, d: Desk) needs { Files } {
+    let all = std.sync.Mutex.with(c.state, { mut s =>
+        let mine: Vec<(Vec<u8>, u32)> = []
+        let others: Vec<(u32, u32)> = []
+        for (item, mode) in s.tight {
+            let up = item
+            while up != d.item && !s.record.item(up).top() { up = s.record.item(up).parent }
+            if up == d.item { mine.push((if item == d.item { Vec.new() } else { s.record.path(item, d.item, true) }, mode)) } else { others.push((item, mode)) }
+        }
+        s.tight = others
+        mine
+    })
+    for (path, mode) in all {
+        if path.len() == 0 { let _ = Files.chmod(d.to, mode); continue }
+        let fd = Files.open(d.to, path, RDONLY | folder_flag(), 0, BENEATH | NO_SYMLINKS | NO_MAGICLINKS) catch { _ => continue }
+        let _ = Files.chmod(fd, mode)
+        let_go(fd)
+    }
+}
+
+/// A link or a pipe. What the target can't hold is left out in a folder, and fails alone.
+priv fn Copying.node(c: Copying, top: u32, item: u32, from: At, kind: Kind, p: Spot, end: End) needs { Files, Job } fails { Fault } {
+    let s = from.stat() catch { Fault.Io(NOENT) => fail Fault.SourceChanged, f => fail f }
+    if s.kind != kind { fail Fault.SourceChanged }
+    let target = if kind == .Link { Files.readlink(from.dir, from.name) catch { Fault.Io(INVAL) => fail Fault.SourceChanged, f => fail f } } else { Vec.new() }
+    if kind == .Link && !holds_link(Job.mount(p.mount.key) ?? p.mount, target) { return c.no_node(item, p)? }
+    let t = c.tries(item, top, p)
+    if end == .Keep { t.name = hidden(HIDDEN_COPY) }
+    loop {
+        let e = if kind == .Link { Files.symlink(target, p.dir, t.name) } else { Files.make_node(p.dir, t.name, .Pipe, 0o600) }
+        if e == 0 { break }
+        let refused = unsupported(e) || e == PERM || e == INVAL || (kind == .Link && (e == FBIG || e == ILSEQ)) || (kind == .Pipe && e == EIO)
+        let f = node_fault(at(p.dir, t.name), e)
+        if f != Fault.Exists && refused {
+            if kind == .Link && unsupported(e) { Job.learn(Mount { symlinks: .No, ..(Job.mount(p.mount.key) ?? p.mount) }) }
+            return c.no_node(item, p)?
+        }
+        c.next_name(mut t, p, f)?
+    }
+    t.took(p.mount)
+    let a = at(p.dir, t.name)
+    let m = a.stat()?
+    if m.kind != kind || (kind == .Link && Files.readlink(p.dir, t.name)? != target) { fail Fault.Changed }
+    let finished = try finish_node(c, a, s, m, p)
+    if finished is .Err(f) { let _ = remove_if(a, m.bare(), false); fail f }
+    let now = a.stat()?
+    std.sync.Mutex.with(c.state, { mut st =>
+        if end == .Keep { st.tops[top.to_u64()].stage = t.name.clone() } else { st.record.save_as(item, t.name, t.cause) }
+        st.record.made(item, now.full())
+        st.record.read(item, s.full())
+    })
+    Job.moved(s.size)
+    Job.finished(1)
+}
+priv fn finish_node(c: Copying, a: At, s: Stat, m: Stat, p: Spot) needs { Files, Job } fails { Fault } {
+    if s.kind == .Link {
+        // A FUSE file system may follow the link here.
+        if p.mount.family != .Fuse { best_effort(Files.set_times_at(a.dir, a.name, s.atime, s.mtime))? }
+        return
+    }
+    let fd = Files.open(a.dir, a.name, RDONLY | NONBLOCK | nofollow(), 0, 0) catch { Fault.Io(e) => { best_effort(e)?; return }, f => fail f }
+    defer let_go(fd)
+    let now = Files.stat_fd(fd)?
+    if now.kind != .Pipe || !m.bare().is(now) { fail Fault.Changed }
+    Snapshot.of(s).apply(fd, now, p.mode, p.mount, c.refused)?
+}
+priv fn Copying.no_node(c: Copying, item: u32, p: Spot) needs { Job } fails { Fault } {
+    if p.desk == NOTHING { fail Fault.NoLinks }
+    c.skip(item)
+}
+pub fn holds_link(m: Mount, target: [u8]) -> bool { m.symlinks != .No && (m.names().encoding == .Any || std.bytes.is_valid_utf8(target)) }
+
+// Files.
+
+priv fn open_source(a: At, m: Mount) -> i32 needs { Files, Job } fails { Fault } {
+    let pause: i64 = 10
+    loop {
+        let e = match try Files.open(a.dir, a.name, RDONLY | NONBLOCK | nofollow(), 0, 0) { .Ok(fd) => return fd, .Err(Fault.Io(e)) => e, .Err(f) => fail f }
+        if e == NOENT || e == NOTDIR || e == LOOP || e == STALE || e == NXIO || e == NODEV { fail Fault.SourceChanged }
+        // The SMB client still has it open for writing after the program closed it.
+        if e != INVAL || m.family != .Smb || m.deferred_close < 0 { fail Fault.Io(e) }
+        let left = Job.patience(std.num.min(m.deferred_close + 500, 10_000))
+        if left <= 0 { fail Fault.Io(e) }
+        go_on()?
+        Files.rest(std.num.min(pause, left))
+        pause = std.num.min(pause * 2, 50)
+    }
+}
+
+/// What was written of a file.
+priv struct Written { mark: Mark, source: Mark, read: Option<Contents>, made: Option<Contents>, snapshot: Snapshot }
+
+priv fn Copying.file(c: Copying, mut w: Worker, top: u32, item: u32, from: At, fm: Mount, p: Spot, end: End) needs { Files, Job } fails { Fault } {
+    let fd = open_source(from, fm)?
+    defer let_go(fd)
+    let s = Files.stat_fd(fd)?
+    if s.kind != .File { fail Fault.SourceChanged }
+    if s.size > p.mount.max_file { fail Fault.Io(FBIG) }
+    if s.size > 1 << 20 || p.desk == NOTHING { Job.at_file(from.name) }
+    let key = (p.root, s.device, s.inode)
+    let many = s.links > 1 && p.root != NOTHING && end == .Publish && links_hold(p.dir)
+    if many {
+        // The first name to come is copied, the others become links to the copy.
+        let first = std.sync.Mutex.with(c.state, { mut st =>
+            let n = st.first_at.get(key) catch { _ => st.firsts.len() }
+            if n == st.firsts.len() {
+                let _ = st.first_at.insert(key, n)
+                st.firsts.push(First { item })
+                return Option<u32>.None
+            }
+            if !st.firsts[n].written {
+                st.firsts[n].waiting.push((p.desk, item))
+                st.open[p.desk.to_u64()].left += 1
+                return .Some(NOTHING)
+            }
+            .Some(if st.firsts[n].torn { item } else { st.firsts[n].item })
+        })
+        if first is .Some(f) {
+            if f == NOTHING { return }
+            if f != item { if c.link_again(top, item, f, s, p)? { return } }
+        }
+    }
+    let ok = c.write_file(mut w, top, item, fd, s, fm, p, end)?
+    if many {
+        let waiting = std.sync.Mutex.with(c.state, { mut st =>
+            let n = st.first_at.get(key) catch { _ => return Vec<(u32, u32)>.new() }
+            if st.firsts[n].item != item { return Vec.new() }
+            st.firsts[n].written = true
+            st.firsts[n].torn = !ok
+            std.mem.replace(mut st.firsts[n].waiting, Vec.new())
+        })
+        for (desk, other) in waiting {
+            let d = c.desk(desk)
+            let q = Spot { dir: d.to, mount: d.mount, device: d.device, mode: d.mode, live: d.merged, desk, root: d.root }
+            if !ok || !c.link_again(top, other, item, s, q)? {
+                let name = c.name_of(other)
+                let ofd = open_source(at(d.from, name), d.from_mount)?
+                defer let_go(ofd)
+                let os = Files.stat_fd(ofd)?
+                if os.kind != .File { fail Fault.SourceChanged }
+                let _ = c.write_file(mut w, top, other, ofd, os, d.from_mount, q, .Publish)?
+            }
+            c.done(desk)
+        }
+    }
+    if p.desk == NOTHING { std.sync.Mutex.with(c.state, { mut st => st.tops[top.to_u64()].done = true }) }
+}
+/// Gives the copy that `first` got the name of `item` too. Answers false where that can't be done.
+priv fn Copying.link_again(c: Copying, top: u32, item: u32, first: u32, s: Stat, p: Spot) -> bool needs { Files, Job } fails { Fault } {
+    let (root, path, m) = std.sync.Mutex.with(c.state, { mut st =>
+        let d = st.open[p.root.to_u64()].desk
+        (d.to, st.record.path(first, d.item, true), st.record.twin(first))
+    })
+    let (parent, name) = split_below(path)
+    let dir = if parent.len() == 0 { root } else { open_beneath(root, parent) catch { _ => return false } }
+    defer { if dir != root { let_go(dir) } }
+    if !at(dir, name).is(m) { return false }
+    let claimed = std.sync.Mutex.with(c.state, { mut st => st.record.claimed(item) })
+    let t = c.tries(item, top, p)
+    if claimed is .Some(empty) { if !remove_if(at(p.dir, t.name), empty, false) { return false } }
+    loop {
+        let e = Files.link(dir, name, p.dir, t.name)
+        if e == 0 { break }
+        if e == NOSPC || e == DQUOT || fatal(e) { fail Fault.Io(e) }
+        let f = creation_fault(e)
+        if f != Fault.Exists && !f.refuses_name() { return false }
+        c.next_name(mut t, p, f)?
+    }
+    let now = at(p.dir, t.name).stat()?
+    if !m.is(now) { let _ = Files.unlink(p.dir, t.name); return false }
+    t.took(p.mount)
+    std.sync.Mutex.with(c.state, { mut st =>
+        st.record.save_as(item, t.name, t.cause)
+        st.record.made(item, now.mark())
+        st.record.read(item, s.full())
+    })
+    if c.o.counted { Job.moved(s.size) }
+    Job.finished(1)
+    true
+}
+
+/// Copies an open file. Answers false if it changed all the time, so that there is no copy.
+priv fn Copying.write_file(c: Copying, mut w: Worker, top: u32, item: u32, from: i32, s: Stat, fm: Mount, p: Spot, end: End) -> bool needs { Files, Job } fails { Fault } {
+    let t = c.tries(item, top, p)
+    let mount = Job.mount(p.mount.key) ?? p.mount
+    if p.live && end != .Keep && mount.unnamed != .No {
+        match try Files.open_unnamed(p.dir, 0o600) {
+            .Ok(to) => match c.unnamed(mut w, item, from, s, fm, p, to, mut t)? {
+                .Some(done) => return done
+                .None => ()
+            }
+            .Err(Fault.Io(e)) => if unsupported(e) || e == ISDIR || e == NOENT || e == INVAL { Job.learn(Mount { unnamed: .No, ..mount }) }
+            .Err(_) => ()
+        }
+    }
+    if p.live { return c.staged(mut w, top, item, from, s, fm, p, end, mut t)? }
+    // In a folder that nobody has seen, the file can have its name at once.
+    let claimed = std.sync.Mutex.with(c.state, { mut st => st.record.claimed(item) })
+    let to = if claimed is .Some(_) { Files.open(p.dir, t.name, RDWR | NONBLOCK | nofollow(), 0, 0)? } else { c.create(mut t, p)? }
+    let made = Files.stat_fd(to) catch { f => { let_go(to); fail f } }
+    if claimed is .Some(m) { if !m.is(made) || made.size > 0 { let_go(to); fail Fault.Changed } }
+    let a = at(p.dir, t.name)
+    match try c.fill_named(mut w, a, to, from, s, fm, p) {
+        .Ok(.Some((x, m))) => {
+            std.sync.Mutex.with(c.state, { mut st => st.record.save_as(item, t.name, t.cause) })
+            c.wrote(item, x, m)
+            true
+        }
+        .Ok(.None) => {
+            must(Files.unlink(p.dir, t.name))?
+            c.torn(item)
+            false
+        }
+        .Err(f) => {
+            let _ = remove_if(a, made.bare(), false)
+            fail f
+        }
+    }
+}
+priv fn Copying.torn(c: Copying, item: u32) needs { Job } {
+    std.sync.Mutex.with(c.state, { mut s => s.record.set(item, .Changed) })
+    Job.finished(1)
+}
+priv fn Copying.wrote(c: Copying, item: u32, x: Written, m: Mark) needs { Job } {
+    std.sync.Mutex.with(c.state, { mut s =>
+        s.record.made(item, m)
+        s.record.read(item, x.source)
+        if x.read is .Some(r) { s.record.contents.push(Contents { item, ..r }) }
+        if x.made is .Some(r) { s.record.contents.push(Contents { item, ..r }) }
+    })
+    Job.finished(1)
+}
+/// Writes into a file without a name, and gives it one. Answers nothing where that can't be done.
+priv fn Copying.unnamed(c: Copying, mut w: Worker, item: u32, from: i32, s: Stat, fm: Mount, p: Spot, to: i32, mut t: Tries) -> Option<bool> needs { Files, Job } fails { Fault } {
+    defer let_go(to)
+    let x = match c.fill_file(mut w, from, s, fm, p, to)? {
+        .Some(x) => x
+        .None => { c.torn(item); return .Some(false) }
+    }
+    go_on()?
+    let through_proc = (Job.mount(p.mount.key) ?? p.mount).unnamed_through_proc != .No
+    loop {
+        let e = Files.link_fd(to, p.dir, t.name, through_proc)
+        if e == 0 { break }
+        let f = creation_fault(e)
+        if e == NOENT && through_proc {
+            // No `/proc`; only root may do it without.
+            through_proc = false
+            Job.learn(Mount { unnamed_through_proc: .No, ..(Job.mount(p.mount.key) ?? p.mount) })
+            continue
+        }
+        if e == NOSPC || e == DQUOT || fatal(e) { fail Fault.Io(e) }
+        if f != Fault.Exists && !f.refuses_name() {
+            Job.learn(Mount { unnamed: .No, ..(Job.mount(p.mount.key) ?? p.mount) })
+            return .None
+        }
+        c.next_name(mut t, p, f)?
+    }
+    t.took(p.mount)
+    std.sync.Mutex.with(c.state, { mut st => st.record.save_as(item, t.name, t.cause) })
+    let now = Files.stat_fd(to)?
+    c.wrote(item, x, if x.mark.facts == .Full { now.full() } else { now.mark() })
+    .Some(true)
+}
+/// Writes under a hidden name first.
+priv fn Copying.staged(c: Copying, mut w: Worker, top: u32, item: u32, from: i32, s: Stat, fm: Mount, p: Spot, end: End, mut t: Tries) -> bool needs { Files, Job } fails { Fault } {
+    let (stage, to, first) = open_stage(p.dir)?
+    let a = at(p.dir, stage)
+    let r = try c.fill_named(mut w, a, to, from, s, fm, p)
+    let (x, m) = match r {
+        .Ok(.Some(x)) => x
+        .Ok(.None) => { wipe_ours(a, first)?; c.torn(item); return false }
+        .Err(f) => { let _ = try wipe_ours(a, first); fail f }
+    }
+    if end == .Keep {
+        std.sync.Mutex.with(c.state, { mut st => st.tops[top.to_u64()].stage = stage.clone() })
+        c.wrote(item, x, m)
+        return true
+    }
+    let placed = if Job.cancelled() { Result<(), Fault>.Err(Fault.Cancelled) } else { try c.publish_as(a, m, p, mut t) }
+    if placed is .Err(f) {
+        if f != Fault.Unconfirmed { let _ = try wipe_ours(a, first) }
+        fail f
+    }
+    let now = at(p.dir, t.name).stat()?
+    std.sync.Mutex.with(c.state, { mut st => st.record.save_as(item, t.name, t.cause) })
+    c.wrote(item, x, if m.facts == .Full { now.full() } else { now.mark() })
+    true
+}
+/// Fills a file that has a name and closes it.
+priv fn Copying.fill_named(c: Copying, mut w: Worker, a: At, to: i32, from: i32, s: Stat, fm: Mount, p: Spot) -> Option<(Written, Mark)> needs { Files, Job } fails { Fault } {
+    let r = try c.fill_file(mut w, from, s, fm, p, to)
+    let e = Files.close(to)
+    let x = match (move r)? { .Some(x) => x, .None => return .None }
+    if e != 0 && e != INTR { fail Fault.Io(e) }
+    let mark = c.settle_times(a, x, p.mount)?
+    .Some((x, mark))
+}
+priv fn Copying.publish_as(c: Copying, a: At, m: Mark, p: Spot, mut t: Tries) needs { Files, Job } fails { Fault } {
+    loop {
+        match try publish(a, at(p.dir, t.name), m) {
+            .Ok(_) => { t.took(p.mount); return }
+            .Err(Fault.Unsupported) => {
+                // Nothing here can give a file another name without a risk: the data goes over once more.
+                c.copy_out(a, m, p, mut t)?
+                return
+            }
+            .Err(f) => c.next_name(mut t, p, f)?
+        }
+    }
+}
+/// Copies a finished file to a name that it makes itself, and removes the hidden one.
+priv fn Copying.copy_out(c: Copying, a: At, m: Mark, p: Spot, mut t: Tries) needs { Files, Job } fails { Fault } {
+    let from = Files.open(a.dir, a.name, RDONLY | nofollow(), 0, 0)?
+    defer let_go(from)
+    let s = Files.stat_fd(from)?
+    if !m.is(s) { fail Fault.Changed }
+    let snapshot = Snapshot.read(from, s)?
+    let to = c.create(mut t, p)?
+    let made = Files.stat_fd(to) catch { f => { let_go(to); fail f } }
+    let w = Worker { }
+    let r = try {
+        let _ = copy_data(mut w, from, to, s.size, Route { }, p.mount, false, false)?
+        snapshot.apply(to, made, p.mode, p.mount, c.refused)?
+        if c.o.durable && flushes_each(p.mount, c.kernel) { must(Files.sync(to))? }
+    }
+    let e = Files.close(to)
+    let r = if r is .Ok(_) && e != 0 && e != INTR { Result<(), Fault>.Err(Fault.Io(e)) } else { r }
+    if r is .Err(f) { let _ = remove_if(at(p.dir, t.name), made.bare(), false); fail f }
+    wipe_ours(a, m)?
+}
+
+/// NFS 4 sets the time when the data comes back, SMB and FUSE when the file is closed, so there the
+/// times are looked at again once it is.
+priv fn Copying.settle_times(c: Copying, a: At, x: Written, m: Mount) -> Mark needs { Files, Job } fails { Fault } {
+    if m.family != .Nfs4 && m.family != .Fuse && m.family != .Smb { return x.mark }
+    let now = a.fresh()?
+    if !x.mark.is(now) { fail Fault.Changed }
+    if m.family == .Nfs4 || !x.snapshot.times_match(now) {
+        best_effort(Files.set_times_at(a.dir, a.name, x.snapshot.atime, x.snapshot.mtime))?
+        now = a.fresh()?
+    }
+    if x.mark.facts == .Full { now.full() } else { now.mark() }
+}
+
+/// Contents, attributes and times, and what the copy and its source were after that. Answers nothing
+/// if the source kept changing, which only matters if it is deleted afterwards.
+priv fn Copying.fill_file(c: Copying, mut w: Worker, from: i32, s: Stat, fm: Mount, p: Spot, to: i32) -> Option<Written> needs { Files, Job } fails { Fault } {
+    let made = Files.stat_fd(to)?
+    let source = s
+    let snapshot = Snapshot.read(from, s)?
+    let mount = Job.mount(p.mount.key) ?? p.mount
+    let rounds: u64 = 0
+    let pass = Pass { end: .None, digest: .None }
+    let seen = Option<Settling>.None
+    loop {
+        let now = Files.now().ms()
+        seen = if c.o.moving { unsettled(source, fm, now, c.kernel) } else { .None }
+        let copy_unsure = unsettled(Stat { mtime: source.mtime, ..made }, mount, now, c.kernel) is .Some(_)
+        let route = Route.of(source, fm, mount, p.device, c.kernel)
+        pass = copy_data(mut w, from, to, source.size, route, mount, c.o.counted && rounds == 0, seen is .Some(_) || copy_unsure)?
+        if !c.o.moving { break }
+        let after = Files.stat_fd(from)?
+        let whole = (pass.end ?? after.size) == after.size
+        if whole && after.size == source.size && after.mtime == source.mtime && after.ctime == source.ctime { source = after; break }
+        if rounds == 1 { return .None }
+        rounds += 1
+        source = after
+        snapshot = Snapshot.read(from, after)?
+        must(Files.set_size(to, 0))?
+    }
+    snapshot.apply(to, made, p.mode, mount, c.refused)?
+    if c.o.durable && flushes_each(mount, c.kernel) { must(Files.sync(to))? }
+    let done = Files.stat_fd(to)?
+    let end = pass.end ?? source.size
+    if done.size != end && (pass.end is .Some(_) || c.o.moving) { fail Fault.Io(EIO) }
+    let now = Files.now().ms()
+    let copied = Option<Contents>.None
+    if unsettled(done, mount, now, c.kernel) is .Some(u) {
+        let digest = match pass.digest { .Some(d) => d, .None => digest_file(mut w, to, done.size)? }
+        copied = .Some(Contents { item: 0, copy: true, digest, read: u.read, settled: u.settled, ahead: u.ahead })
+    }
+    let read = Option<Contents>.None
+    if seen is .Some(u) { read = .Some(Contents { item: 0, copy: false, digest: pass.digest ?? 0, read: u.read, settled: u.settled, ahead: u.ahead }) }
+    let sure = mount.traits.numbers == .Kept && !mount.traits.made_up_births && s.links == 1 && mount.family != .Nfs4
+    .Some(Written { mark: if sure { done.full() } else { done.mark() }, source: source.full(), read, made: copied, snapshot })
+}

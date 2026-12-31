@@ -1,0 +1,103 @@
+/// What a copy keeps beside the contents: owner, permissions, extended attributes with the ACLs, and
+/// times, as far as the target takes them.
+namespace strata.ops
+
+/// Read from the source once, then given to every copy of it.
+pub struct Snapshot {
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: Time,
+    pub mtime: Time,
+    pub names: Names,
+    pub values: Vec<Vec<u8>>,
+}
+pub fn Snapshot.of(s: Stat) -> Snapshot { Snapshot { mode: s.mode, uid: s.uid, gid: s.gid, atime: s.atime, mtime: s.mtime, names: Names { }, values: Vec.new() } }
+
+/// Measured anew by the kernel, or the kernel's view of what the file system stores elsewhere; the
+/// list is that of `cp` and glib.
+priv fn skipped_xattr(n: [u8]) -> bool {
+    n.eq(b"security.evm") || n.starts_with(b"trusted.SGI_") || n.starts_with(b"xfsroot.") || n.starts_with(b"afs.") || n.starts_with(b"user.Beagle.")
+        || n.eq(b"$LXUID") || n.eq(b"$LXGID") || n.eq(b"$LXMOD") || n.eq(b"$LXDEV")
+}
+priv fn is_acl(n: [u8]) -> bool { n.eq(b"system.nfs4_acl") || n.eq(b"system.nfs4acl") || n.eq(b"system.posix_acl_access") || n.eq(b"system.posix_acl_default") }
+
+pub fn Snapshot.read(fd: i32, s: Stat) -> Snapshot needs { Files } fails { Fault } {
+    let out = Snapshot.of(s)
+    let names = Files.xattrs(fd) catch { Fault.Io(e) => { best_effort(e)?; return out }, e => fail e }
+    // The ACLs last: they may take away the right to set the others.
+    for acl in [false, true] {
+        for i in 0..names.len() {
+            let n = names.name(i)
+            if is_acl(n) != acl || skipped_xattr(n) { continue }
+            let v = Files.xattr(fd, n) catch { Fault.Io(e) => { best_effort(e)?; continue }, e => fail e }
+            out.names.push(n, .Unknown)
+            out.values.push(move v)
+        }
+    }
+    out
+}
+
+/// Names of attributes that a target refused, so that they are not tried on every file.
+pub struct RefusedNames { pub names: Vec<Vec<u8>> = Vec.new() }
+
+/// Gives the open copy the owner and the attributes, and answers the permissions that it may have: none
+/// that give someone else's rights away when the owner could not be kept.
+priv fn Snapshot.own(s: Snapshot, fd: i32, made: Stat, parent_mode: u32, m: Mount, refused: std.sync.Mutex<RefusedNames>) -> u32 needs { Files, Job } fails { Fault } {
+    let shared = parent_mode & 0o2000 != 0
+    let other_group = s.gid != made.gid
+    let kept = !(other_group && shared)
+    let uid = if s.uid != made.uid { s.uid } else { NO_ID }
+    let gid = if other_group && !shared { s.gid } else { NO_ID }
+    if uid != NO_ID || gid != NO_ID {
+        let e = Files.chown(fd, uid, gid)
+        best_effort(e)?
+        if e != 0 { kept = false }
+    }
+    if s.names.len() > 0 {
+        let bits = (Job.mount(m.key) ?? m).refused_xattrs
+        for i in 0..s.names.len() {
+            let n = s.names.name(i)
+            let kind = xattr_kind(n)
+            if bits & kind != 0 || std.sync.Mutex.with(refused, { mut r => has_name(r.names, n) }) { continue }
+            let e = Files.set_xattr(fd, n, s.values[i])
+            best_effort(e)?
+            if not_offered(e) {
+                bits |= kind
+                let known = Job.mount(m.key) ?? m
+                Job.learn(Mount { refused_xattrs: known.refused_xattrs | kind, ..known })
+            } else if e == PERM || e == ACCES || e == INVAL {
+                std.sync.Mutex.with(refused, { mut r => r.names.push(n.to_vec()) })
+            }
+        }
+    }
+    if kept { s.mode } else { s.mode & ~0o6000u32 }
+}
+pub fn has_name(names: Vec<Vec<u8>>, n: [u8]) -> bool {
+    for x in names { if x.view_of().eq(n) { return true } }
+    false
+}
+
+pub fn Snapshot.apply(s: Snapshot, fd: i32, made: Stat, parent_mode: u32, m: Mount, refused: std.sync.Mutex<RefusedNames>) needs { Files, Job } fails { Fault } {
+    let mode = s.own(fd, made, parent_mode, m, refused)?
+    best_effort(Files.chmod(fd, mode))?
+    // An NFS 4 server sets the time again when it is given the data back, so there it is set later.
+    if m.family == .Nfs4 && made.kind == .File { return }
+    best_effort(Files.set_times(fd, s.atime, s.mtime))?
+}
+/// Answers the permissions that the folder should have in the end, where they would keep this program
+/// from filling it or from putting it in its place; until then it has more.
+pub fn Snapshot.apply_folder(s: Snapshot, fd: i32, made: Stat, parent_mode: u32, m: Mount, refused: std.sync.Mutex<RefusedNames>) -> Option<u32> needs { Files, Job } fails { Fault } {
+    let mode = s.own(fd, made, parent_mode, m, refused)? | (parent_mode & 0o2000)
+    let tight = mode & 0o700 != 0o700
+    best_effort(Files.chmod(fd, mode | 0o700))?
+    best_effort(Files.set_times(fd, s.atime, s.mtime))?
+    if tight { .Some(mode) } else { .None }
+}
+
+/// Within two seconds, as FAT stores them.
+priv fn close_time(a: Time, b: Time) -> bool {
+    let d = (a.sec - b.sec) * 1_000_000_000 + a.nsec.to_i64() - b.nsec.to_i64()
+    d < 2_000_000_000 && d > -2_000_000_000
+}
+pub fn Snapshot.times_match(s: Snapshot, now: Stat) -> bool { close_time(s.mtime, now.mtime) && close_time(s.atime, now.atime) }

@@ -1,0 +1,329 @@
+namespace strata.ops
+
+/// Copies items of `from` into `to`, both in the bench, and answers how it went.
+priv fn copied(b: Bench, from: str, to: str, names: Vec<str>, o: Options, end: End = End.Publish, taken: Taken = Taken.Fail) -> (str, State) needs { Files, Job } fails { Fault } {
+    let c = Copying.new(o)
+    let e = c.ends(b.at(from), b.at(to)) catch { f => { let _ = c.finish(); fail f } }
+    for n in names { let _ = c.ask(e, n, n, taken, end) }
+    let r = try c.run_here()
+    let s = c.finish()
+    s.record.close()
+    (match r { .Ok(_) => "ok", .Err(f) => "${fault_word(f.fault)} ${shown(f.name)}${if f.left is .Some(_) { " left" } else { "" }}" }, s)
+}
+priv fn fill(b: Bench) needs { Files } {
+    b.folder("from")
+    b.write("from/a.txt", "alpha")
+    b.write("from/b.txt", "beta")
+    b.folder("from/dir")
+    b.write("from/dir/one", "1")
+    b.folder("from/dir/deep")
+    b.write("from/dir/deep/two", "2")
+    b.write("from/dir/deep/empty", "")
+    b.link("from/dir/link", "../a.txt")
+    b.link("from/dir/broken", "nowhere")
+    b.folder("to")
+}
+const TREE: str = "a.txt=alpha b.txt=beta dir/(broken-> nowhere deep/(empty= two=2) link-> ../a.txt one=1)"
+
+/// What copies can land on, by what it lacks.
+priv fn targets() -> Vec<Trouble> {
+    [
+        Trouble { },
+        Trouble { unnamed: OPNOTSUPP },
+        Trouble { unnamed: OPNOTSUPP, no_replace: INVAL, copies: OPNOTSUPP },
+        Trouble { unnamed: OPNOTSUPP, no_replace: INVAL, links: PERM, copies: OPNOTSUPP, xattrs: OPNOTSUPP, owners: PERM },
+        Trouble { unnamed: OPNOTSUPP, no_replace: INVAL, links: PERM, over_folder: NOTEMPTY, kind: "vboxsf", no_birth: true },
+        Trouble { unnamed: OPNOTSUPP, no_replace: INVAL, links: PERM, kind: "fuse.rclone", no_birth: true },
+        Trouble { unnamed: OPNOTSUPP, no_replace: INVAL, links: PERM, kind: "fuse.x", no_birth: true, renumbers: true },
+    ]
+}
+
+test "files, links and folders are copied to every kind of file system" {
+    for moving in [false, true] {
+        for trouble in move targets() {
+            let w = World.new(move trouble)
+            defer World.drop(move w)
+            provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+                let b = Bench.new()
+                fill(b)
+                let (r, s) = copied(b, "from", "to", ["a.txt", "b.txt", "dir"], Options { moving, durable: moving })?
+                assert r == "ok"
+                assert b.tree("to") == TREE
+                assert b.tree("from") == TREE
+                // The copies are the ones written down.
+                for i in 0..s.record.items.len() {
+                    let i = i.to_u32()
+                    assert s.record.item(i).made == .Yes
+                    assert at(CWD, s.record.to(i)).is(s.record.twin(i))
+                    if moving { assert at(CWD, s.record.from(i)).is(s.record.source(i)) }
+                }
+                b.drop()
+            } }
+        }
+    }
+}
+
+test "whatever call fails while copying, sources stay, and a target is whole or not there" {
+    let kinds = targets().len()
+    let failed: u64 = 0
+    for kind in 0..kinds {
+        for code in [EIO, ACCES, NOSPC] {
+            for acted in [false, true] {
+                if acted && code != EIO { continue }
+                let n: u32 = 0
+                loop {
+                    let all = targets()
+                    let w = World.new(all.swap_remove(kind)?)
+                    defer World.drop(move w)
+                    let hit = provide { Calls, Files.Live } {
+                        let b = Bench.new()
+                        fill(b)
+                        w.fails(Rule { op: "*", code, skip: n, acted })
+                        let (r, s) = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { copied(b, "from", "to", ["a.txt", "b.txt", "dir"], Options { moving: true, durable: true })? }
+                        let there = without_probes(b.tree("to"))
+                        let rest = " $there ".replace(" a.txt=alpha ", " ").replace(" b.txt=beta ", " ").replace(TREE.replace("a.txt=alpha b.txt=beta ", ""), "").trim()
+                        let ok = b.tree("from") == TREE && (r != "ok" || there == TREE) && (rest == "" || r.ends_with(" left") || (acted && (rest.starts_with(".strata-"))) || (r.starts_with("exists") && rest == "dir/()") || (acted && kind >= 5 && rest.starts_with("dir/(")) || r.starts_with("unconfirmed"))
+                        if !ok { let _ = dbg("kind $kind code $code acted $acted call $n: $r: $there [$rest]") }
+                        assert ok
+                        // What it says that it made is there.
+                        for i in 0..s.record.items.len() {
+                            let i = i.to_u32()
+                            if kind != 6 && s.record.item(i).top() && r == "ok" { assert at(CWD, s.record.to(i)).is(s.record.twin(i)) }
+                        }
+                        b.drop()
+                        std.sync.Shared.with_mutex(w.trouble, { mut t => t.rules[0].hits > n })
+                    }
+                    if !hit { break }
+                    failed += 1
+                    n += 1
+                }
+            }
+        }
+    }
+    assert failed > 300
+}
+/// Empty files that the search for what a mount can do could not remove; they are cleared up later.
+priv fn without_probes(tree: str) -> str {
+    let out = ""
+    for w in tree.split(" ") { if !w.starts_with(".strata-probe-") { out.push(if out == "" { "$w" } else { " $w" }) } }
+    out
+}
+
+test "cancelling at any moment leaves whole items and nothing hidden" {
+    let kinds = targets().len()
+    for kind in 0..kinds {
+        let n: i64 = 1
+        loop {
+            let all = targets()
+            let w = World.new(all.swap_remove(kind)?)
+            defer World.drop(move w)
+            let over = provide { Calls, Files.Live } {
+                let b = Bench.new()
+                fill(b)
+                std.sync.Shared.with_mutex(w.board, { mut x => x.stop_at = n })
+                let (r, _) = provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } { copied(b, "from", "to", ["a.txt", "b.txt", "dir"], Options { moving: true, durable: true })? }
+                let rest = " ${b.tree("to")} ".replace(" a.txt=alpha ", " ").replace(" b.txt=beta ", " ").replace(TREE.replace("a.txt=alpha b.txt=beta ", ""), "").trim()
+                if rest != "" || !(r == "ok" || r.starts_with("cancelled")) { let _ = dbg("kind $kind call $n: $r [$rest]") }
+                assert rest == "" && b.tree("from") == TREE && (r == "ok" || r.starts_with("cancelled"))
+                b.drop()
+                r == "ok"
+            }
+            if over { break }
+            n += 1
+        }
+        assert n > 8
+    }
+}
+
+test "a taken name fails or gets the next number, and what is there stays" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        fill(b)
+        b.write("to/a.txt", "mine")
+        b.folder("to/dir")
+        b.write("to/dir/other", "mine")
+        let (r, _) = copied(b, "from", "to", ["a.txt"], Options { })?
+        assert r == "exists a.txt"
+        let (r, _) = copied(b, "from", "to", ["dir"], Options { })?
+        assert r == "exists dir"
+        assert b.tree("to") == "a.txt=mine dir/(other=mine)"
+        let (r, s) = copied(b, "from", "to", ["a.txt", "dir"], Options { }, .Publish, .Number)?
+        assert r == "ok"
+        assert shown(s.record.saved(0)) == "a (1).txt" && s.record.item(0).cause == .Taken
+        assert b.tree("to") == "a (1).txt=alpha a.txt=mine dir/(other=mine) dir (1)/(broken-> nowhere deep/(empty= two=2) link-> ../a.txt one=1)"
+        b.drop()
+    } }
+}
+
+test "names of one file, of a sparse one, attributes, times and permissions are kept" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        b.folder("from")
+        b.folder("to")
+        b.folder("from/dir")
+        b.write("from/dir/first", "shared")
+        b.folder("from/dir/sub")
+        assert Files.link(b.fd, "from/dir/first", b.fd, "from/dir/sub/second") == 0
+        assert Files.link(b.fd, "from/dir/first", b.fd, "from/dir/third") == 0
+        assert Files.make_node(b.fd, "from/dir/pipe", .Pipe, 0o640) == 0
+        // Only the file at its end holds anything.
+        b.write("from/dir/sparse", "")
+        let fd = Files.open(b.fd, "from/dir/sparse", WRONLY, 0, 0)?
+        let _ = Files.write_at(fd, b"end", 40 << 20)?
+        assert Files.set_xattr(fd, b"user.note", b"kept") == 0 || true
+        assert Files.chmod(fd, 0o751) == 0
+        assert Files.chown(fd, 1234, 4321) == 0
+        assert Files.set_times(fd, Time { sec: 1000, nsec: 5 }, Time { sec: 2000, nsec: 7 }) == 0
+        let _ = Files.close(fd)
+        // One that nobody may write to or look into.
+        b.folder("from/dir/locked")
+        b.write("from/dir/locked/in", "x")
+        let fd = open_child(b.fd, "from/dir/locked")?
+        assert Files.chmod(fd, 0o500) == 0
+        assert Files.set_times(fd, Time { sec: 3000 }, Time { sec: 4000 }) == 0
+        let _ = Files.close(fd)
+        let (r, s) = copied(b, "from", "to", ["dir"], Options { moving: true, durable: true })?
+        assert r == "ok"
+        assert b.tree("to/dir/locked") == "in=x"
+        let first = Files.stat(b.fd, "to/dir/first", false)?
+        assert first.links == 3 && b.read("to/dir/sub/second") == "shared" && b.read("to/dir/third") == "shared"
+        assert Files.stat(b.fd, "to/dir/sub/second", false)?.inode == first.inode
+        let x = Files.stat(b.fd, "to/dir/sparse", false)?
+        assert x.size == (40 << 20) + 3 && x.blocks * 512 < 1 << 20 && x.mode & 0o7777 == 0o751 && x.uid == 1234 && x.gid == 4321
+        assert x.mtime == Time { sec: 2000, nsec: 7 } && x.atime == Time { sec: 1000, nsec: 5 }
+        let l = Files.stat(b.fd, "to/dir/locked", false)?
+        assert l.mode & 0o7777 == 0o500 && l.mtime == Time { sec: 4000 }
+        let p = Files.stat(b.fd, "to/dir/pipe", false)?
+        assert p.kind == .Pipe && p.mode & 0o7777 == 0o640
+        let fd = Files.open(b.fd, "to/dir/sparse", RDONLY, 0, 0)?
+        if (try Files.xattr(fd, b"user.note")) is .Ok(v) { assert shown(v) == "kept" }
+        let _ = Files.close(fd)
+        b.drop()
+    } }
+}
+
+test "devices and sockets are left out of a folder and refused alone, and so are links where there are none" {
+    let w = World.new(Trouble { symlinks: PERM })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        b.folder("from")
+        b.folder("to")
+        b.folder("from/dir")
+        b.write("from/dir/a", "1")
+        assert provide { Files.Live } { Files.symlink(b"a", b.fd, "from/dir/link") } == 0
+        assert Files.make_node(b.fd, "from/dir/socket", .Socket, 0o600) == 0
+        assert Files.make_node(b.fd, "from/socket", .Socket, 0o600) == 0
+        assert provide { Files.Live } { Files.symlink(b"a", b.fd, "from/link") } == 0
+        let (r, s) = copied(b, "from", "to", ["dir"], Options { })?
+        assert r == "ok" && b.tree("to") == "dir/(a=1)"
+        let skipped = ""
+        for i in 0..s.record.items.len() { if s.record.items[i].made == .Skipped { skipped.push(" ${shown(s.record.path(i.to_u32(), NOTHING, false))}") } }
+        assert skipped == " dir/link dir/socket"
+        let (r, _) = copied(b, "from", "to", ["socket"], Options { })?
+        assert r == "kind socket"
+        let (r, _) = copied(b, "from", "to", ["link"], Options { })?
+        assert r == "link link"
+        b.drop()
+    } }
+}
+
+test "names that the target can't hold are changed, and those that are one there are numbered in order" {
+    let w = World.new(Trouble { kind: "vfat", folds: true, refused: ":?", links: PERM, symlinks: PERM, unnamed: OPNOTSUPP, no_birth: true })
+    defer World.drop(move w)
+    provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        b.folder("from")
+        b.folder("to")
+        b.folder("from/dir")
+        provide { Files.Live } {
+            b.write("from/dir/a:b", "1")
+            b.write("from/dir/README", "2")
+            b.write("from/dir/readme", "3")
+            b.write("from/dir/what?", "4")
+            b.write("from/dir/plain", "5")
+        }
+        let (r, s) = copied(b, "from", "to", ["dir"], Options { })?
+        assert r == "ok"
+        assert b.tree("to") == "dir/(README=2 a_b=1 plain=5 readme (1)=3 what_=4)"
+        let renamed = ""
+        for i in 0..s.record.items.len() { let i = i.to_u32(); if s.record.item(i).cause != .None { renamed.push(" ${shown(s.record.name(i))}>${shown(s.record.saved(i))}") } }
+        assert renamed == " a:b>a_b readme>readme (1) what?>what_"
+        b.drop()
+    } }
+}
+
+test "a disk that is full takes nothing" {
+    for room in [0i64, 3, 6, 9] {
+        let w = World.new(Trouble { room })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            provide { Files.Live } { fill(b) }
+            let (r, _) = copied(b, "from", "to", ["dir"], Options { })?
+            assert (r.starts_with("error 28") && b.tree("to") == "") || (r == "ok" && room >= 2)
+            assert b.tree("from") == TREE
+            b.drop()
+        } }
+    }
+}
+
+test "a source that changes while it is read is copied once more, and stays if it goes on" {
+    for times in [1u32, 5] {
+        let w = World.new(Trouble { copies: OPNOTSUPP })
+        defer World.drop(move w)
+        provide { Calls, Files.Live } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+            let b = Bench.new()
+            fill(b)
+            w.fails(Rule { op: "write", times, before: "write ${shown(b.at("from/dir/one"))} longer" })
+            let (r, s) = copied(b, "from", "to", ["dir"], Options { moving: true, durable: true })?
+            assert r == "ok"
+            assert b.tree("to/dir") == TREE.replace("a.txt=alpha b.txt=beta dir/(", "").replace(" one=1)", if times == 1 { " one=longer" } else { "" })
+            let kept = ""
+            for i in 0..s.record.items.len() { if s.record.items[i].made == .Changed { kept.push(" ${shown(s.record.path(i.to_u32(), NOTHING, false))}") } }
+            assert kept == if times == 1 { "" } else { " dir/one" }
+            b.drop()
+        } }
+    }
+}
+
+test "several workers copy what one does, and a merge adds to what is there" {
+    let w = World.new(Trouble { })
+    defer World.drop(move w)
+    provide { Calls, Files.Live, std.sys.Threads.Live } { provide { std.tasks.PoolTasks } { provide { Files.Troubled(w.trouble.share()), Job.Live(w.board.share(), w.mounts.share()) } {
+        let b = Bench.new()
+        b.folder("from")
+        b.folder("to")
+        b.folder("from/dir")
+        for i in 0..12 {
+            b.folder("from/dir/d$i")
+            for k in 0..20 { b.write("from/dir/d$i/f$k", "$i-$k") }
+            assert Files.link(b.fd, "from/dir/d$i/f0", b.fd, "from/dir/d$i/again") == 0
+            assert Files.link(b.fd, "from/dir/d$i/f0", b.fd, "from/dir/link$i") == 0
+        }
+        // Some of it is there: a folder in a folder, and a file with the name of one that is new.
+        b.folder("to/dir")
+        b.folder("to/dir/d3")
+        b.write("to/dir/d3/mine", "here")
+        b.write("to/dir/d3/f5", "taken")
+        let c = Copying.new(Options { workers: 4 })
+        let e = c.ends(b.at("from"), b.at("to")) catch { _ => { assert false; 0u32 } }
+        let _ = c.ask(e, b"dir", b"dir", .Fail, .Merge)
+        let _ = c.ask(e, b"dir", b"copy", .Fail, .Publish)
+        let r = try c.run()
+        assert r is .Ok(_)
+        let s = c.finish()
+        s.record.close()
+        assert b.tree("to/copy") == b.tree("from/dir")
+        for i in 0..12 { for k in 0..20 { if i != 3 || k != 5 { assert b.read("to/dir/d$i/f$k") == "$i-$k" } } }
+        assert b.read("to/dir/d3/mine") == "here" && b.read("to/dir/d3/f5") == "taken" && b.read("to/dir/d3/f5 (1)") == "3-5"
+        assert Files.stat(b.fd, "to/copy/d4/f0", false)?.links == 3
+        assert Files.stat(b.fd, "to/dir/d4/f0", false)?.inode == Files.stat(b.fd, "to/dir/d4/again", false)?.inode
+        assert s.record.items.len() == 2 * (1 + 12 + 12 + 12 * 21)
+        b.drop()
+    } } }
+}

@@ -1,0 +1,187 @@
+/// What an operation read and wrote, item by item: enough to prove later that a source may be
+/// deleted, or that a copy is still the one that was made.
+namespace strata.ops
+
+pub const NOTHING: u32 = 0xffff_ffff
+/// The parent of an item that was asked for is this and the number of its `Ends`.
+priv const TOP: u32 = 0x8000_0000
+
+@derive(Copy, Eq)
+pub enum Made {
+    /// Not there (yet).
+    No,
+    Yes,
+    /// An empty file keeps the name free for it.
+    Claimed,
+    /// A folder that was there before and got others.
+    Merged,
+    /// The source changed while it was read: it was not copied, and it stays.
+    Changed,
+    /// Nothing that the target can hold.
+    Skipped,
+}
+
+@derive(Copy)
+pub struct Item {
+    pub parent: u32,
+    priv name_at: u32,
+    priv saved_at: u32,
+    priv name_len: u16,
+    priv saved_len: u16,
+    pub kind: Kind,
+    pub made: Made,
+    /// Why it has another name than it had.
+    pub cause: Cause,
+}
+
+/// The folder that items came from and the one they went to. The descriptors are -1 when closed.
+pub struct Ends { pub from: Vec<u8>, pub to: Vec<u8>, pub from_fd: i32 = -1, pub to_fd: i32 = -1 }
+
+/// What a file held whose time alone may not show a change that came right after.
+@derive(Copy)
+pub struct Contents {
+    pub item: u32,
+    /// Of the copy, not of the source.
+    pub copy: bool,
+    pub digest: u64,
+    /// When it was read, from when on a change shows, and the file's own time if that is ahead of the
+    /// clock, all in milliseconds.
+    pub read: i64,
+    pub settled: i64,
+    pub ahead: i64,
+}
+
+pub struct Record {
+    pub ends: Vec<Ends> = Vec.new(),
+    pub items: Vec<Item> = Vec.new(),
+    pub copies: Vec<Mark> = Vec.new(),
+    /// Only where the sources will be deleted.
+    pub sources: Vec<Mark> = Vec.new(),
+    pub contents: Vec<Contents> = Vec.new(),
+    priv text: Vec<u8> = Vec.new(),
+    pub moving: bool = false,
+}
+
+priv fn Record.put(mut r: Record, name: [u8]) -> (u32, u16) {
+    let at = r.text.len().to_u32()
+    add(mut r.text, name)
+    (at, name.len().to_u16())
+}
+pub fn Record.add(mut r: Record, parent: u32, name: [u8], saved: [u8], kind: Kind, cause: Cause) -> u32 {
+    let (at, len) = r.put(name)
+    let (saved_at, saved_len) = if saved.eq(name) { (at, len) } else { r.put(saved) }
+    r.items.push(Item { parent, name_at: at, name_len: len, saved_at, saved_len, kind, made: .No, cause })
+    r.copies.push(Mark { })
+    if r.moving { r.sources.push(Mark { }) }
+    (r.items.len() - 1).to_u32()
+}
+pub fn Record.add_ends(mut r: Record, move e: Ends) -> u32 {
+    r.ends.push(e)
+    (r.ends.len() - 1).to_u32()
+}
+pub fn Record.add_top(mut r: Record, ends: u32, name: [u8], saved: [u8], kind: Kind, cause: Cause) -> u32 { r.add(TOP | ends, name, saved, kind, cause) }
+
+/// The name at the source, and at the target.
+pub fn Record.name(r: Record, i: u32) -> [u8] {
+    let x = r.items[i.to_u64()]
+    r.text[x.name_at.to_u64()..x.name_at.to_u64() + x.name_len.to_u64()]
+}
+pub fn Record.saved(r: Record, i: u32) -> [u8] {
+    let x = r.items[i.to_u64()]
+    r.text[x.saved_at.to_u64()..x.saved_at.to_u64() + x.saved_len.to_u64()]
+}
+pub fn Record.item(r: Record, i: u32) -> Item { r.items[i.to_u64()] }
+pub fn Record.twin(r: Record, i: u32) -> Mark { r.copies[i.to_u64()] }
+/// The empty file or folder that keeps the name free.
+pub fn Record.claimed(r: Record, i: u32) -> Option<Mark> { if r.items[i.to_u64()].made == .Claimed { .Some(r.copies[i.to_u64()]) } else { .None } }
+pub fn Record.source(r: Record, i: u32) -> Mark { if r.moving { r.sources[i.to_u64()] } else { Mark { } } }
+pub fn Record.save_as(mut r: Record, i: u32, name: [u8], cause: Cause) {
+    if !r.saved(i).eq(name) {
+        let (at, len) = r.put(name)
+        r.items[i.to_u64()].saved_at = at
+        r.items[i.to_u64()].saved_len = len
+    }
+    if cause != .None { r.items[i.to_u64()].cause = cause }
+}
+pub fn Record.set(mut r: Record, i: u32, made: Made) { r.items[i.to_u64()].made = made }
+pub fn Record.made(mut r: Record, i: u32, m: Mark) {
+    r.items[i.to_u64()].made = .Yes
+    r.copies[i.to_u64()] = m
+}
+pub fn Record.read(mut r: Record, i: u32, m: Mark) { if r.moving { r.sources[i.to_u64()] = m } }
+
+pub fn Item.top(i: Item) -> bool { i.parent & TOP != 0 }
+/// The `Ends` of an item or of the one it is below of.
+pub fn Record.ends_of(r: Record, i: u32) -> u64 {
+    let at = i
+    while !r.items[at.to_u64()].top() { at = r.items[at.to_u64()].parent }
+    (r.items[at.to_u64()].parent & ~TOP).to_u64()
+}
+/// The path from the folder `above` it, or from the folder of its `Ends` with `NOTHING`.
+pub fn Record.path(r: Record, i: u32, above: u32, saved: bool) -> Vec<u8> {
+    let chain: Vec<u32> = []
+    let at = i
+    while at != above {
+        chain.push(at)
+        if r.items[at.to_u64()].top() { break }
+        at = r.items[at.to_u64()].parent
+    }
+    let out: Vec<u8> = Vec.new()
+    let n = chain.len()
+    while n > 0 {
+        n -= 1
+        if out.len() > 0 { out.push('/') }
+        add(mut out, if saved { r.saved(chain[n]) } else { r.name(chain[n]) })
+    }
+    out
+}
+/// The whole path of the source, and of the copy.
+pub fn Record.from(r: Record, i: u32) -> Vec<u8> { join_path(r.ends[r.ends_of(i)].from, r.path(i, NOTHING, false)) }
+pub fn Record.to(r: Record, i: u32) -> Vec<u8> { join_path(r.ends[r.ends_of(i)].to, r.path(i, NOTHING, true)) }
+
+/// Before `contents_of` is asked.
+pub fn Record.sort(mut r: Record) { r.contents.sort_by { a, b => a.order().cmp(b.order()) } }
+priv fn Contents.order(c: Contents) -> u64 { c.item.to_u64() * 2 + (if c.copy { 1 } else { 0 }) }
+pub fn Record.contents_of(r: Record, i: u32, copy: bool) -> Option<Contents> {
+    let wanted = i.to_u64() * 2 + (if copy { 1u64 } else { 0 })
+    let from: u64 = 0
+    let to = r.contents.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if r.contents[mid].order() < wanted { from = mid + 1 } else { to = mid }
+    }
+    if from < r.contents.len() && r.contents[from].order() == wanted { .Some(r.contents[from]) } else { .None }
+}
+/// Closes the folders. What remains is good for looking up paths and for undoing.
+pub fn Record.close(mut r: Record) needs { Files } {
+    for i in 0..r.ends.len() {
+        let_go(r.ends[i].from_fd)
+        let_go(r.ends[i].to_fd)
+        r.ends[i].from_fd = -1
+        r.ends[i].to_fd = -1
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Settling { pub read: i64, pub settled: i64, pub ahead: i64 }
+
+/// When a change to a file with this time would show in its time, if that is still to come. Clocks
+/// of file systems are coarse, some by two seconds.
+pub fn unsettled(s: Stat, m: Mount, now: i64, kernel: u64) -> Option<Settling> {
+    if s.mtime.sec < 0 { return .None }
+    let window = m.coarse
+    let here = m.stamped_here
+    if window < 0 {
+        if s.mtime.nsec == 0 { window = 2000; here = false } else {
+            let fine = m.family == .Ext || m.family == .Xfs || m.family == .Btrfs || m.family == .Tmpfs
+            if fine && kernel >= 6_013_000 { return .None }
+            window = 0
+            here = match m.family { .Nfs | .Nfs4 | .Smb | .Fuse | .Other => false, _ => true }
+        }
+    }
+    let modified = s.mtime.ms()
+    let stamped = if here { modified } else { std.num.min(modified, now) }
+    // The kernel's coarse clock is at most 10 ms behind; 100 leave room for a busy machine.
+    let settled = stamped + window + 100
+    if now < settled { .Some(Settling { read: now, settled, ahead: if here && now < modified { modified } else { 0 } }) } else { .None }
+}

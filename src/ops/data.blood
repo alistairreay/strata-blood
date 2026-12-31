@@ -1,0 +1,258 @@
+/// Copying what is in a file: shared blocks where the file system can, holes as holes, the kernel's
+/// own copying, and reading and writing where nothing else works.
+namespace strata.ops
+
+/// Errors that say that the disk or the server is gone, which no other way of copying gets around.
+pub fn fatal(e: i32) -> bool { e == EIO || e == STALE || e == TIMEDOUT || e == 107 || (e >= 100 && e <= 104 && e != 102) || e == 112 || e == 113 }
+pub fn not_offered(e: i32) -> bool { e == OPNOTSUPP || e == NOTSUPP || e == 25 }
+/// For what may fail without harm.
+pub fn best_effort(e: i32) fails { Fault } { if fatal(e) { fail Fault.Io(e) } }
+pub fn must(e: i32) fails { Fault } { if e != 0 { fail Fault.Io(e) } }
+
+/// The kernel's version as one number, 6.1.73 being 6001073.
+pub fn kernel() -> u64 needs { Files } {
+    let parts: [u64; 3] = [0; 3]
+    let i: u64 = 0
+    for c in Files.text(b"/proc/sys/kernel/osrelease") {
+        if c >= '0' && c <= '9' { parts[i] = std.num.min(parts[i] * 10 + (c - '0').to_u64(), 999) } else if c == '.' && i < 2 { i += 1 } else { break }
+    }
+    parts[0] * 1_000_000 + parts[1] * 1000 + parts[2]
+}
+
+/// Which way the data of one file goes.
+@derive(Copy)
+pub struct Route { pub share: bool = false, pub range: u64 = 0, pub holes: bool = false }
+
+priv fn Mount.server(m: Mount) -> Family { if m.family == .Nfs4 { .Nfs } else { m.family } }
+/// Before these versions `copy_file_range` through these file systems could leave a file wrong.
+priv fn range_fixed(f: Family, kernel: u64) -> bool {
+    match f {
+        .Nfs => kernel >= 5_009_000
+        .Fuse => kernel >= 5_008_000
+        .Smb => kernel >= 6_007_000 || (kernel >= 6_006_007 && kernel < 6_007_000) || (kernel >= 6_001_073 && kernel < 6_002_000)
+        _ => true
+    }
+}
+pub fn Route.of(source: Stat, from: Mount, to: Mount, to_device: u64, kernel: u64) -> Route {
+    if source.size == 0 { return Route { } }
+    let net = to.server()
+    let remote = net == .Nfs || net == .Fuse || net == .Smb
+    let ranged = if remote { range_fixed(net, kernel) && from.server() == net } else { source.device == to_device }
+    let sparse = source.size >= 1 << 20 && source.blocks * 512 < source.size
+    let stores = to.family != .Fat && to.family != .Ntfs3 && !(to.family == .Fuse && to.windows_disk)
+    let reports = match from.family { .Ext | .Xfs | .Btrfs | .Tmpfs | .F2fs => true, _ => false }
+    Route {
+        share: to.reflink != .No && (net != .Smb || range_fixed(net, kernel)),
+        range: if ranged && to.copy_range != .No { if net == .Nfs { 2 << 20 } else { 64 << 20 } } else { 0 },
+        holes: sparse && stores && reports,
+    }
+}
+
+/// What a worker keeps from one file to the next.
+pub struct Worker { pub buf: Vec<u8> = Vec.new(), pub range_slow: bool = false }
+
+/// Lets a slow device write while the copying goes on, so that the end does not take minutes and the
+/// progress shows what has arrived.
+priv struct Pace {
+    fd: i32,
+    paced: bool,
+    counted: bool,
+    window: u64 = 1048576,
+    from: u64 = 0,
+    to: u64 = 0,
+    bytes: u64 = 0,
+    flying_from: u64 = 0,
+    flying_to: u64 = 0,
+    flying: u64 = 0,
+}
+priv fn Pace.tell(p: Pace, bytes: u64) needs { Job } { if p.counted && bytes > 0 { Job.moved(bytes) } }
+priv fn flush_range(fd: i32, from: u64, to: u64, wait: bool) -> i32 needs { Files } {
+    while true {
+        let e = Files.write_back(fd, from, to - from, wait)
+        if e != INTR { return e }
+    }
+    0
+}
+priv fn Pace.settle(mut p: Pace, from: u64, to: u64, bytes: u64) needs { Files, Job } fails { Fault } {
+    let since = Files.now().ms()
+    if p.paced { must(flush_range(p.fd, from, to, true))? }
+    let took = Files.now().ms() - since
+    if took < 250 { p.window = std.num.min(p.window * 2, 8 << 20) } else if took > 1000 { p.window = std.num.max(p.window / 2, 1 << 20) }
+    p.tell(bytes)
+}
+priv fn Pace.wrote(mut p: Pace, at: u64, bytes: u64) needs { Files, Job } fails { Fault } {
+    if !p.paced { p.tell(bytes); return }
+    if p.bytes == 0 { p.from = at }
+    p.to = at + bytes
+    p.bytes += bytes
+    if p.bytes < p.window { return }
+    let (from, to, full) = (p.from, p.to, p.bytes)
+    p.bytes = 0
+    let e = flush_range(p.fd, from, to, false)
+    if e == NOSYS { p.paced = false } else { must(e)? }
+    let (old_from, old_to, old) = (p.flying_from, p.flying_to, p.flying)
+    p.flying_from = from
+    p.flying_to = to
+    p.flying = full
+    if old > 0 { p.settle(old_from, old_to, old)? }
+}
+priv fn Pace.finish(mut p: Pace) needs { Files, Job } fails { Fault } {
+    let last = p.bytes
+    p.bytes = 0
+    if p.flying == 0 { p.tell(last); return }
+    let (from, to, bytes) = (p.flying_from, p.flying_to, p.flying)
+    p.flying = 0
+    p.settle(from, to, bytes)?
+    if last > 0 { p.settle(p.from, p.to, last)? }
+}
+
+/// What a pass over a file found: where it ended, unless its blocks are shared, and a digest of the
+/// contents if one was asked for.
+@derive(Copy)
+pub struct Pass { pub end: Option<u64>, pub digest: Option<u64> }
+
+/// Copies the data of `from` into the empty file `to`. With `digest`, it all goes through this
+/// program, which works out what it was.
+pub fn copy_data(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Mount, counted: bool, digest: bool) -> Pass needs { Files, Job } fails { Fault } {
+    let p = Pace { fd: to, paced: m.slow, counted }
+    if digest {
+        let h = std.hash.Xxh64.new(0)
+        let end = read_write(mut w, from, to, 0, size, false, mut p, mut h, true)?
+        p.finish()?
+        return Pass { end: .Some(end), digest: .Some(h.finish()) }
+    }
+    if r.share {
+        let e = Files.reflink(to, from)
+        if e == 0 { p.tell(size); return Pass { end: .None, digest: .None } }
+        if fatal(e) { fail Fault.Io(e) }
+        if not_offered(e) { Job.learn(Mount { reflink: .No, ..(Job.mount(m.key) ?? m) }) }
+    }
+    let end = copy_contents(mut w, from, to, size, r, m, mut p)?
+    p.finish()?
+    Pass { end, digest: .None }
+}
+
+priv fn copy_contents(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Mount, mut p: Pace) -> Option<u64> needs { Files, Job } fails { Fault } {
+    let h = std.hash.Xxh64.new(0)
+    if r.holes {
+        let dense = copy_islands(mut w, from, to, size, r, m, mut p)?
+        if dense is .Some(at) { return .Some(copy_span(mut w, from, to, at, size, false, r, m, mut p)?) }
+        // What was added while it was copied.
+        let _ = read_write(mut w, from, to, size, size, false, mut p, mut h, false)?
+        return .None
+    }
+    .Some(copy_span(mut w, from, to, 0, size, false, r, m, mut p)?)
+}
+
+priv fn next_change(fd: i32, at: u64, size: u64, hole: bool) -> Option<u64> needs { Files } fails { Fault } {
+    let n = Files.seek(fd, at, hole) catch {
+        Fault.Io(NXIO) => return .Some(size)
+        Fault.Io(e) => { if e == INVAL || e == OPNOTSUPP || e == NOTSUPP { return .None }; fail Fault.Io(e) }
+        e => fail e
+    }
+    .Some(std.num.min(std.num.max(n, at), size))
+}
+/// Copies what lies between the holes. Answers where to go on without them if there are none, or if
+/// the file system doesn't say.
+priv fn copy_islands(mut w: Worker, from: i32, to: i32, size: u64, r: Route, m: Mount, mut p: Pace) -> Option<u64> needs { Files, Job } fails { Fault } {
+    let at: u64 = 0
+    while at < size {
+        go_on()?
+        let data = match next_change(from, at, size, false)? { .Some(n) => n, .None => return .Some(at) }
+        let hole = if data < size { match next_change(from, data, size, true)? { .Some(n) => n, .None => return .Some(at) } } else { size }
+        if data == 0 && hole == size { return .Some(0) }
+        p.tell(data - at)
+        if data < hole { let _ = copy_span(mut w, from, to, data, hole, true, r, m, mut p)? }
+        at = hole
+    }
+    must(Files.set_size(to, std.num.min(size, Files.stat_fd(from)?.size)))?
+    .None
+}
+
+/// From `at` to `end`, and beyond it as far as the file goes unless `exact`. Answers where it ended.
+priv fn copy_span(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exact: bool, r: Route, m: Mount, mut p: Pace) -> u64 needs { Files, Job } fails { Fault } {
+    let at = start
+    // For less than this a read and a write are as fast, and tell as much.
+    if r.range > 0 && !w.range_slow && end - at > 128 << 10 {
+        let (n, missing) = copy_ranges(mut w, from, to, at, end, r.range, mut p)?
+        if missing { Job.learn(Mount { copy_range: .No, ..(Job.mount(m.key) ?? m) }) }
+        at = n
+        if exact && at >= end { return at }
+    }
+    let h = std.hash.Xxh64.new(0)
+    read_write(mut w, from, to, at, end, exact, mut p, mut h, false)?
+}
+
+priv fn copy_ranges(mut w: Worker, from: i32, to: i32, start: u64, end: u64, largest: u64, mut p: Pace) -> (u64, bool) needs { Files, Job } fails { Fault } {
+    let at = start
+    let chunk = std.num.min(1 << 20, largest)
+    while at < end {
+        go_on()?
+        if p.paced { chunk = std.num.min(chunk, p.window) }
+        let since = Files.now().ms()
+        let n = Files.copy_range(from, at, to, at, std.num.min(chunk, end - at)) catch {
+            Fault.Io(INTR) => continue
+            Fault.Io(NOSYS) => return (at, true)
+            Fault.Io(e) => {
+                if e == XDEV || e == OPNOTSUPP || e == NOTSUPP || e == INVAL || e == BADF || e == TXTBSY || e == PERM || e == ACCES || e == NOENT { return (at, false) }
+                fail Fault.Io(e)
+            }
+            e => fail e
+        }
+        let took = Files.now().ms() - since
+        if n == 0 { return (at, false) }
+        p.wrote(at, n)?
+        at += n
+        // A server that copies slowly holds this thread, and cancelling, for as long.
+        if took > 1000 && chunk <= 2 << 20 { w.range_slow = true; return (at, false) }
+        if took > 250 { chunk = std.num.max(chunk / 2, 64 << 10) } else if n == chunk && took < 100 { chunk = std.num.min(chunk * 2, largest) }
+    }
+    (at, false)
+}
+
+pub const BLOCK: u64 = 256 << 10
+
+priv fn read_write(mut w: Worker, from: i32, to: i32, start: u64, end: u64, exact: bool, mut p: Pace, mut h: std.hash.Xxh64, digest: bool) -> u64 needs { Files, Job } fails { Fault } {
+    let at = start
+    let wanted = std.num.min(std.num.max(if end > at { end - at } else { 0 }, 16 << 10), BLOCK)
+    if w.buf.len() < wanted { w.buf = Vec.zeroed_u8(wanted) }
+    while true {
+        go_on()?
+        let room = w.buf.len()
+        let limit = if exact { std.num.min(room, end - at) } else { room }
+        if limit == 0 { return at }
+        let n = Files.read_at(from, mut w.buf[..limit], at) catch { Fault.Io(INTR) => continue, e => fail e }
+        if n == 0 { return at }
+        if digest { h.update(w.buf[..n]) }
+        write_all(to, w.buf[..n], at)?
+        p.wrote(at, n)?
+        at += n
+        // The size said that this is all, and a short read that it still is.
+        if !exact && n < limit && at >= end { return at }
+    }
+    at
+}
+pub fn write_all(fd: i32, d: [u8], start: u64) needs { Files } fails { Fault } {
+    let done: u64 = 0
+    while done < d.len() {
+        let n = Files.write_at(fd, d[done..], start + done) catch { Fault.Io(INTR) => continue, e => fail e }
+        if n == 0 { fail Fault.Io(EIO) }
+        done += n
+    }
+}
+
+/// The digest of the first `end` bytes of a file, which is another where the file is shorter. Answers
+/// nothing if it was cancelled.
+pub fn digest_file(mut w: Worker, fd: i32, end: u64) -> u64 needs { Files, Job } fails { Fault } {
+    let h = std.hash.Xxh64.new(0)
+    if w.buf.len() < BLOCK { w.buf = Vec.zeroed_u8(BLOCK) }
+    let at: u64 = 0
+    while at < end {
+        go_on()?
+        let n = Files.read_at(fd, mut w.buf[..std.num.min(BLOCK, end - at)], at) catch { Fault.Io(INTR) => continue, e => fail e }
+        if n == 0 { break }
+        h.update(w.buf[..n])
+        at += n
+    }
+    h.finish()
+}
