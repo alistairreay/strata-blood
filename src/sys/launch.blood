@@ -1,0 +1,135 @@
+/// Starting programs that go on by themselves: terminals, applications, what people run. And
+/// what goes with it: finding a program, and taking a command line apart.
+namespace strata.sys.launch
+
+/// Adds the strings to `text`, each with its NUL. Answers where each starts, and a closing 0.
+priv fn pack(list: Vec<Vec<u8>>, mut text: std.bytes.Bytes) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(list.len() + 1)
+    for s in list { out.push(text.len()); text.push_bytes(s); text.push_byte(0) }
+    out.push(0)
+    out
+}
+
+/// This process's environment, as bytes, without what `with` sets anew ("NAME=value").
+priv fn environment(with: Vec<str>) -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    let data = std.bytes.Bytes.new()
+    if strata.sys.read_path("/proc/self/environ", mut data) {
+        let d = data.view_of()
+        let at: u64 = 0
+        while at < d.len() {
+            let end = std.bytes.find_byte(d, at, d.len(), 0)
+            let v = d[at..end]
+            at = end + 1
+            if v.is_empty() || with.any(|w| strata.sys.parse.starts(v, w[0..(w.find("=") ?? 0) + 1])) { continue }
+            out.push(v.to_vec())
+        }
+    }
+    for w in with { out.push(std.bytes.of_str(w)) }
+    out
+}
+
+/// Starts a program that nobody waits for, in `folder`, with nothing to read and its words going
+/// nowhere. It has a session of its own, so it outlives this program and its terminal. Answers its
+/// number, or an error's as a negative one. Call it off the main thread: the disk has to find it.
+pub fn detached(argv: Vec<Vec<u8>>, folder: [u8] = "", with: Vec<str> = []) -> i32 needs { strata.sys.Sys } {
+    if argv.is_empty() { return -strata.sys.ENOENT }
+    let nowhere = strata.sys.Sys.openat(strata.sys.AT_FDCWD, "/dev/null\0", 2 | strata.sys.O_CLOEXEC, 0) catch { std.os.Errno { code } => return -code }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = strata.sys.Sys.actions_init(mut actions)
+    for fd in [0i32, 1, 2] { let _ = strata.sys.Sys.actions_dup(mut actions, nowhere, fd) }
+    if !folder.is_empty() {
+        let p = std.bytes.Bytes.new()
+        strata.sys.cpath(mut p, folder)
+        let _ = strata.sys.Sys.actions_chdir(mut actions, p.view_of())
+    }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = strata.sys.Sys.attrs_init(mut attrs)
+    let _ = strata.sys.Sys.attrs_flags(mut attrs, std.sys.SPAWN_SETSID)
+    let pid = std.sys.SpawnPid { value: -1 }
+    let program = std.bytes.Bytes.new()
+    strata.sys.cpath(mut program, argv[0])
+    let text = std.bytes.Bytes.new()
+    let args = pack(argv, mut text)
+    let vars = pack(environment(with), mut text)
+    let base = strata.sys.map_pages(text.len())
+    let rc: i32 = 12 // ENOMEM
+    if base != 0 {
+        let _ = strata.sys.Sys.copy_to(base, text.view_of(), text.len())
+        for i in 0..args.len() - 1 { args[i] += base }
+        for i in 0..vars.len() - 1 { vars[i] += base }
+        rc = strata.sys.Sys.spawnp(mut pid, program.view_of(), .Some(actions), .Some(attrs), strata.sys.native(args), strata.sys.native(vars))
+        let _ = strata.sys.Sys.munmap(base, text.len())
+    }
+    let _ = strata.sys.Sys.attrs_destroy(mut attrs)
+    let _ = strata.sys.Sys.actions_destroy(mut actions)
+    let _ = strata.sys.Sys.close(nowhere)
+    if rc != 0 { -rc } else { pid.value }
+}
+
+/// A file that someone may run.
+pub fn is_program(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let s = strata.sys.Stat.empty()
+    strata.sys.stat(strata.sys.AT_FDCWD, path, 0, mut s) == 0 && s.mode & 0o170000 == 0o100000 && s.mode & 0o111 != 0
+}
+
+/// The program's file: the first of that name in the folders of `path` (`$PATH`), or the file itself
+/// if it is given with a folder.
+pub fn find(path: [u8], program: [u8]) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if program.is_empty() { return .None }
+    if std.bytes.find_byte_opt(program, '/').is_some() { return if is_program(program) { .Some(program.to_vec()) } else { .None } }
+    let at: u64 = 0
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), ':')
+        let dir = path[at..end]
+        at = end + 1
+        if dir.is_empty() { continue }
+        let full = strata.fs.join_path(dir, program)
+        if is_program(full) { return .Some(full) }
+    }
+    .None
+}
+
+/// A command line in words, with quotes and backslashes as a shell reads them. `.None` when it
+/// ends within a quote or has no words.
+pub fn words(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let d = std.bytes.of_str(line)
+    let word: Vec<u8> = []
+    let has = false
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        i += 1
+        if c == ' ' || c == '\t' || c == '\n' {
+            if has { out.push(std.text.from_utf8_lossy(word)); word.clear(); has = false }
+        } else if c == '#' && !has {
+            i = std.bytes.find_byte(d, i, d.len(), '\n')
+        } else if c == '\\' {
+            if i >= d.len() { return .None }
+            // A backslash at the end of a line joins it with the next.
+            if d[i] != '\n' { word.push(d[i]); has = true }
+            i += 1
+        } else if c == '\'' {
+            let end = std.bytes.find_byte(d, i, d.len(), '\'')
+            if end >= d.len() { return .None }
+            word.push_bytes(d[i..end])
+            has = true
+            i = end + 1
+        } else if c == '"' {
+            has = true
+            while true {
+                if i >= d.len() { return .None }
+                let q = d[i]
+                i += 1
+                if q == '"' { break }
+                if q == '\\' && i < d.len() && (d[i] == '"' || d[i] == '\\' || d[i] == '$' || d[i] == '`' || d[i] == '\n') {
+                    if d[i] != '\n' { word.push(d[i]) }
+                    i += 1
+                } else { word.push(q) }
+            }
+        } else { word.push(c); has = true }
+    }
+    if has { out.push(std.text.from_utf8_lossy(word)) }
+    if out.is_empty() { .None } else { .Some(out) }
+}

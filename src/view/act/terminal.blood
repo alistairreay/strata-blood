@@ -1,0 +1,210 @@
+/// Which terminal opens, and how it is told where to start and what to run in it.
+namespace strata.view.act
+
+/// How a terminal takes the folder to start in: with its flag in one word or in two, or not at all;
+/// then it starts where it is started. And what it wants before a command.
+priv struct Known {
+    name: str,
+    first: str = "",
+    folder: str = "",
+    /// The flag and the folder are one word.
+    joined: bool = false,
+    command: str = "-e",
+}
+
+/// In the order they are looked for when nothing is set.
+priv const KNOWN: [Known; 14] = [
+    Known { name: "xdg-terminal-exec", folder: "--dir=", joined: true, command: "--" },
+    Known { name: "x-terminal-emulator" },
+    Known { name: "konsole", folder: "--workdir" },
+    Known { name: "gnome-terminal", folder: "--working-directory=", joined: true, command: "--" },
+    Known { name: "xfce4-terminal", folder: "--working-directory", command: "-x" },
+    Known { name: "kitty", folder: "--working-directory", command: "--" },
+    Known { name: "ghostty", folder: "--working-directory=", joined: true },
+    Known { name: "alacritty", folder: "--working-directory" },
+    Known { name: "foot", folder: "--working-directory", command: "" },
+    Known { name: "wezterm", first: "start", folder: "--cwd", command: "--" },
+    Known { name: "tilix", folder: "--working-directory" },
+    Known { name: "terminator", folder: "--working-directory", command: "-x" },
+    Known { name: "xterm" },
+    Known { name: "st" },
+]
+
+/// A terminal that was found, or that people chose. One that was chosen may not be there; then the
+/// error names it, instead of another one opening without a word.
+struct Terminal {
+    program: Vec<u8>,
+    /// What comes after the program every time.
+    first: Vec<Vec<u8>> = [],
+    folder: str = "",
+    joined: bool = false,
+    command: str = "-e",
+    path: Vec<u8> = [],
+}
+
+/// The settings' choice as a command line; empty for "auto".
+pub fn preferred_terminal(s: strata.desktop.Settings) -> str {
+    match s.terminal { "custom" => std.text.trim(s.terminal_custom_command), "auto" | "" => "", t => t.clone() }
+}
+
+/// The user's choice, `$TERMINAL`, then the first that is there.
+fn terminal(path: [u8], variable: str, preferred: str) -> Option<Terminal> needs { strata.sys.Sys } {
+    let wish = std.text.trim(preferred)
+    if !wish.is_empty() { return .Some(terminal_of(path, wish) ?? Terminal { program: bytes(wish), path: path.to_vec() }) }
+    if terminal_of(path, variable) is .Some(t) { return .Some(t) }
+    for k in KNOWN { if strata.sys.launch.find(path, k.name) is .Some(p) { return .Some(k.terminal(p, path)) } }
+    .None
+}
+fn terminal_here(preferred: str) -> Option<Terminal> needs { strata.sys.Sys } {
+    terminal(strata.sys.env_bytes("PATH"), strata.sys.env("TERMINAL"), preferred)
+}
+
+/// The names of those that are installed, for the settings.
+pub fn terminals(path: [u8]) -> Vec<str> needs { strata.sys.Sys } {
+    let out: Vec<str> = []
+    for k in KNOWN { if strata.sys.launch.find(path, k.name).is_some() { out.push(k.name.clone()) } }
+    out
+}
+
+priv fn Known.terminal(k: Known, program: [u8], path: [u8]) -> Terminal {
+    let first: Vec<Vec<u8>> = []
+    if !k.first.is_empty() { first.push(bytes(k.first)) }
+    Terminal { program: program.to_vec(), first: move first, folder: k.folder.clone(), joined: k.joined, command: k.command.clone(), path: path.to_vec() }
+}
+
+priv fn terminal_of(path: [u8], line: str) -> Option<Terminal> needs { strata.sys.Sys } {
+    let .Some(words) = strata.sys.launch.words(line) else { return .None }
+    let name = std.text.from_utf8_lossy(strata.fs.base_name(bytes(words[0])))
+    if name.is_empty() { return .None }
+    let program = strata.sys.launch.find(path, words[0]) ?? bytes(words[0])
+    let t = Terminal { program: move program, path: path.to_vec() }
+    for k in KNOWN { if k.name == name { t = k.terminal(t.program, path) } }
+    for i in 1..words.len() { t.first.push(bytes(words[i])) }
+    .Some(t)
+}
+
+priv fn Terminal.named(t: Terminal, name: str) -> bool { strata.fs.base_name(t.program).eq(name) }
+
+/// Its command to open in a folder.
+fn Terminal.at(t: Terminal, folder: [u8]) -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = [t.program.clone()]
+    if t.named("ghostty") && ghostty_opens_windows(t.program) { out.push(bytes("+new-window")) }
+    for w in t.first { out.push(w.clone()) }
+    if t.folder.is_empty() { return out }
+    if t.joined {
+        let one = bytes(t.folder)
+        one.push_bytes(folder)
+        out.push(one)
+    } else { out.push(bytes(t.folder)); out.push(folder.to_vec()) }
+    out
+}
+/// Its command to run something.
+fn Terminal.runs(t: Terminal, command: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [t.program.clone()]
+    for w in t.first { out.push(w.clone()) }
+    if !t.command.is_empty() { out.push(bytes(t.command)) }
+    for w in command { out.push(w.clone()) }
+    out
+}
+
+/// Ghostty itself when xdg-terminal-exec would start it as it ships: one that runs already takes
+/// that over and forgets the folder.
+fn Terminal.for_folders(move t: Terminal) -> Terminal needs { strata.sys.Sys } {
+    if !t.named("xdg-terminal-exec") || !t.first.is_empty() { return t }
+    // Before 0.13 it takes no notice of options it doesn't know and would open a terminal.
+    let text = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, t.program, mut text) != 0 { return t }
+    if std.bytes.find(text.view_of(), 0, text.len(), "--print-cmd") >= text.len() { return t }
+    let said = strata.sys.child.run([std.text.from_utf8_lossy(t.program), "--print-cmd"])
+    let words = said.lines()
+    if words.is_empty() || !strata.fs.base_name(bytes(words[0])).eq("ghostty") { return t }
+    for i in 1..words.len() { if words[i] != "--gtk-single-instance=true" { return t } }
+    let .Some(program) = strata.sys.launch.find(t.path, words[0]) else { return t }
+    if !ghostty_opens_windows(program) { return t }
+    for k in KNOWN { if k.name == "ghostty" { return k.terminal(program, t.path) } }
+    t
+}
+
+priv fn ghostty_opens_windows(program: [u8]) -> bool needs { strata.sys.Sys } {
+    ghostty_can(strata.sys.child.run([std.text.from_utf8_lossy(program), "--version"]))
+}
+/// `+new-window` is there since 1.3.
+fn ghostty_can(version: str) -> bool {
+    if !version.starts_with("Ghostty ") { return false }
+    let d = std.bytes.of_str(version)
+    let at: u64 = 8
+    let numbers: [u64; 2] = [0, 0]
+    for n in 0..2u64 {
+        let from = at
+        while at < d.len() && std.text.is_ascii_digit(d[at]) { numbers[n] = numbers[n] * 10 + (d[at] - '0').to_u64(); at += 1 }
+        if at == from || at - from > 6 { return false }
+        if n == 0 { if at >= d.len() || d[at] != '.' { return false }; at += 1 }
+    }
+    numbers[0] > 1 || (numbers[0] == 1 && numbers[1] >= 3)
+}
+
+// ---- what can go wrong, in words
+
+fn no_terminal() -> str needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    for i in 2..KNOWN.len() { names.push(KNOWN[i].name.clone()) }
+    strata.words.t2("No terminal emulator was found. Install “%{PREFERRED_LAUNCHER}” with a configured ~/.config/xdg-terminals.list, set $$TERMINAL, or install one of: %{fallbacks}", "PREFERRED_LAUNCHER", KNOWN[0].name, "fallbacks", "\n${std.text.join(names, ", ")}")
+}
+fn Terminal.failed(t: Terminal, code: i32) -> str needs { strata.sys.Sys } {
+    let name = std.text.from_utf8_lossy(t.program)
+    if code == strata.sys.ENOENT { return strata.words.t1("Terminal “%{program}” was not found on your PATH", "program", name) }
+    strata.words.t2("Terminal “%{program}” could not be started: %{error}", "program", name, "error", strata.words.error_detail(code))
+}
+
+/// Where a terminal can be opened.
+pub fn has_terminal(at: strata.fs.Location) -> bool { !at.remote || far(at).is_some() }
+
+/// What a terminal is to be opened for. Made from a place without asking a disk.
+enum Shell { Folder(Vec<u8>), Server(Far) }
+fn shell_at(at: strata.fs.Location) -> Result<Shell, str> needs { strata.sys.Sys } {
+    if at.is_trash() { return .Err(strata.words.t("Terminal cannot be opened in Trash")) }
+    if at.path() is .Some(p) { return .Ok(.Folder(p.to_vec())) }
+    match far(at) { .Some(f) => .Ok(.Server(f)), .None => .Err(strata.words.t("This location is not a local folder")) }
+}
+
+/// Opens it; on a thread. Answers why not, or an empty text.
+fn open_terminal(what: Shell, preferred: str) -> str needs { strata.sys.Sys } {
+    let ssh: Vec<u8> = []
+    // Before the terminal: one that closes at once wouldn't say what is missing.
+    if what is .Server(_) {
+        let .Some(p) = strata.sys.launch.find(strata.sys.env_bytes("PATH"), "ssh") else { return strata.words.t1("SSH client “%{program}” was not found on your PATH", "program", "ssh") }
+        ssh = move p
+    }
+    let .Some(t) = terminal_here(preferred) else { return no_terminal() }
+    let pid = match what {
+        .Folder(p) => { t = t.for_folders(); strata.sys.launch.detached(t.at(p), p) },
+        .Server(f) => strata.sys.launch.detached(t.runs(f.command(ssh))),
+    }
+    if pid < 0 { t.failed(-pid) } else { "" }
+}
+
+// ---- programs that people run themselves
+
+/// A script opens in a terminal that stays until Enter, so that what it says can be read.
+fn run_program(path: [u8], preferred: str) -> str needs { strata.sys.Sys } {
+    let folder = (strata.fs.parent_path(path) ?? ".").to_vec()
+    if !is_script(path) {
+        let pid = strata.sys.launch.detached([path.to_vec()], folder)
+        return if pid < 0 { strata.words.error(-pid) } else { "" }
+    }
+    let .Some(t) = terminal_here(preferred) else { return no_terminal() }
+    let pid = strata.sys.launch.detached(t.runs(script_command(path, folder, status_format())), folder)
+    if pid < 0 { t.failed(-pid) } else { "" }
+}
+priv fn is_script(path: [u8]) -> bool {
+    let name = strata.fs.base_name(path)
+    name.len() > 3 && strata.sys.parse.ends(name, ".sh")
+}
+/// The path is an argument and no part of the command, so its name can't be read as one.
+fn script_command(path: [u8], folder: [u8], format: str) -> Vec<Vec<u8>> {
+    [bytes("/bin/sh"), bytes("-c"), bytes("cd -- \"$$2\" && \"$$1\"; status=$$?; printf '\\n'; printf \"$$3\" \"$$status\"; IFS= read -r answer; exit \"$$status\""), bytes("strata-run"), path.to_vec(), folder.to_vec(), bytes(format)]
+}
+/// For `printf`, with one `%s` for the status.
+fn status_format() -> str needs { strata.sys.Sys } {
+    strata.words.t1("Process exited with status %{status}. Press Enter to close…", "status", "\u{1}").replace("%", "%%").replace("\u{1}", "%s")
+}
