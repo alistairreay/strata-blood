@@ -1,0 +1,679 @@
+/// YAML as people write settings in it, for files of other programs that Strata changes. What this
+/// doesn't understand it refuses, so that nothing gets lost: tags, several documents in a file, and
+/// lists or tables as keys. Comments aren't kept.
+namespace strata.desktop.yaml
+
+pub enum Node {
+    /// A word without quotes: what it means (a number, yes, nothing) is up to who reads it, so it stays as it was.
+    Plain(str),
+    /// One in quotes, always a text.
+    Text(str),
+    List(Vec<Node>),
+    Map(Vec<Pair>),
+}
+pub struct Pair { pub key: Node, pub value: Node }
+
+pub struct Malformed { pub line: u64, pub what: str }
+pub fn Malformed.text(m: Malformed) -> str { "${m.what} at line ${m.line}" }
+
+/// What a word without quotes means.
+@derive(Copy, Eq)
+priv enum Meaning { Nothing, Yes, No, Number, Words }
+priv fn meaning(s: str) -> Meaning {
+    match s {
+        "" | "~" | "null" | "Null" | "NULL" => .Nothing,
+        "true" | "True" | "TRUE" | "yes" | "Yes" | "YES" | "on" | "On" | "ON" => .Yes,
+        "false" | "False" | "FALSE" | "no" | "No" | "NO" | "off" | "Off" | "OFF" => .No,
+        _ => if is_number(s) { .Number } else { .Words },
+    }
+}
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_number(s: str) -> bool {
+    let i: u64 = if at(s, 0) == '-' || at(s, 0) == '+' { 1 } else { 0 }
+    let rest = s[i..s.len()]
+    if rest == ".inf" || rest == ".Inf" || rest == ".INF" || s == ".nan" || s == ".NaN" || s == ".NAN" { return true }
+    if at(s, i) == '0' && (at(s, i + 1) == 'x' || at(s, i + 1) == 'o' || at(s, i + 1) == 'b') { return s.len() > i + 2 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_digit(c) { digits += 1 }
+        else if c == '.' { dots += 1 }
+        else if (c == 'e' || c == 'E') && digits > 0 && i + 1 < s.len() {
+            i += if at(s, i + 1) == '-' || at(s, i + 1) == '+' { 2 } else { 1 }
+            if i >= s.len() { return false }
+            while i < s.len() { if !is_digit(s.byte(i)) { return false }; i += 1 }
+            break
+        }
+        else if c != '_' || digits == 0 { return false }
+        i += 1
+    }
+    digits > 0 && dots < 2
+}
+
+pub fn yes_or_no(b: bool) -> Node { .Plain(if b { "true" } else { "false" }) }
+pub fn texts(list: Vec<str>) -> Node { let out: Vec<Node> = []; for s in list { out.push(.Text(s.clone())) }; .List(out) }
+pub fn Node.as_bool(n: Node) -> Option<bool> {
+    if n is .Plain(s) { return match meaning(s) { .Yes => .Some(true), .No => .Some(false), _ => .None } }
+    .None
+}
+/// The text, if it is one: not a number, for instance.
+pub fn Node.as_text(n: Node) -> Option<str> {
+    match n {
+        .Text(s) => .Some(s.clone()),
+        .Plain(s) => if meaning(s) == Meaning.Words { .Some(s.clone()) } else { .None },
+        _ => .None,
+    }
+}
+pub fn Node.is_nothing(n: Node) -> bool { if n is .Plain(s) { meaning(s) == Meaning.Nothing } else { false } }
+/// Whether both mean the same, however they are written.
+pub fn Node.same(a: Node, b: Node) -> bool {
+    match a {
+        .List(x) => {
+            if b is .List(y) {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() { if !x[i].same(y[i]) { return false } }
+                return true
+            }
+            false
+        },
+        .Map(x) => if b is .Map(y) { same_pairs(x, y) } else { false },
+        .Text(_) | .Plain(_) => {
+            if a.as_text() is .Some(x) { return if b.as_text() is .Some(y) { x == y } else { false } }
+            if a is .Plain(x) { if b is .Plain(y) { return meaning(x) == meaning(y) && (meaning(x) != Meaning.Number || x == y) } }
+            false
+        },
+    }
+}
+/// The order doesn't count.
+pub fn same_pairs(a: Vec<Pair>, b: Vec<Pair>) -> bool {
+    if a.len() != b.len() { return false }
+    for p in a { if !b.any(|q| p.key.same(q.key) && p.value.same(q.value)) { return false } }
+    true
+}
+
+priv fn word(n: Node) -> str { match n { .Plain(s) | .Text(s) => s.clone(), _ => "" } }
+pub fn place(map: Vec<Pair>, key: str) -> Option<u64> {
+    for i in 0..map.len() { if map[i].key.as_text() is .Some(k) { if k == key { return .Some(i) } } }
+    .None
+}
+pub fn set(mut map: Vec<Pair>, key: str, move value: Node) {
+    if place(map, key) is .Some(i) { map[i].value = move value } else { map.push(Pair { key: .Plain(key.clone()), value }) }
+}
+pub fn remove(mut map: Vec<Pair>, key: str) { if place(map, key) is .Some(i) { let _ = map.remove(i) ?? return } }
+
+// ---- reading
+
+priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+priv fn bad(s: str, i: u64, what: str) -> Malformed {
+    let line: u64 = 1
+    for j in 0..std.num.min(i, s.len()) { if s.byte(j) == '\n' { line += 1 } }
+    Malformed { line, what: what.clone() }
+}
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+/// Where a word ends: a blank, the line's end, or the text's.
+priv fn is_gap(s: str, i: u64) -> bool { i >= s.len() || is_blank(s.byte(i)) || s.byte(i) == '\n' }
+priv fn is_bracket(c: u8) -> bool { c == ',' || c == '[' || c == ']' || c == '{' || c == '}' }
+priv fn is_comment(s: str, i: u64) -> bool { at(s, i) == '#' && (i == 0 || is_gap(s, i - 1)) }
+priv fn is_dash(s: str, i: u64) -> bool { at(s, i) == '-' && is_gap(s, i + 1) }
+/// A key that is announced by a `?`, because it is long.
+priv fn is_asked(s: str, i: u64) -> bool { at(s, i) == '?' && is_gap(s, i + 1) }
+priv fn blanks(s: str, mut i: u64) { while is_blank(at(s, i)) { i += 1 } }
+/// Over blanks, line ends and comments, to the next word.
+priv fn space(s: str, mut i: u64) {
+    while i < s.len() {
+        if is_comment(s, i) { while i < s.len() && s.byte(i) != '\n' { i += 1 } }
+        else if is_blank(s.byte(i)) || s.byte(i) == '\n' { i += 1 }
+        else { break }
+    }
+}
+/// After a value nothing else stands on its line.
+priv fn finish(s: str, mut i: u64) fails { Malformed } {
+    blanks(s, mut i)
+    if i < s.len() && s.byte(i) != '\n' && !is_comment(s, i) { fail bad(s, i, "unexpected text after a value") }
+    space(s, mut i)
+}
+priv fn column(s: str, i: u64) -> i64 fails { Malformed } {
+    let from = i
+    while from > 0 && s.byte(from - 1) != '\n' { from -= 1 }
+    let j = from
+    while j < i && is_blank(s.byte(j)) { if s.byte(j) == '\t' { fail bad(s, i, "a tab in the indentation") }; j += 1 }
+    (i - from).to_i64()
+}
+/// `---` or `...`, alone at the start of a line.
+priv fn is_mark(s: str, i: u64) -> bool {
+    let c = at(s, i)
+    (c == '-' || c == '.') && at(s, i + 1) == c && at(s, i + 2) == c && is_gap(s, i + 3) && (i == 0 || s.byte(i - 1) == '\n')
+}
+priv fn is_over(s: str, i: u64) -> bool { i >= s.len() || is_mark(s, i) }
+
+priv const DEEPEST: u32 = 60
+priv const MOST: u64 = 100_000
+/// The names that `&` gave, and how much there is already: names can make much out of little.
+priv struct Reader { names: Vec<str>, nodes: Vec<Node>, count: u64 }
+
+/// The table that the text is. An empty text is an empty one.
+pub fn parse(text: str) -> Vec<Pair> fails { Malformed } {
+    let node = parse_node(text)?
+    match move node {
+        .Map(m) => m,
+        n => if n.is_nothing() { [] } else { fail Malformed { line: 1, what: NOT_A_MAP } },
+    }
+}
+pub const NOT_A_MAP: str = "not a mapping"
+
+pub fn parse_node(text: str) -> Node fails { Malformed } {
+    let s = std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+    if s.starts_with("\u{feff}") { s = s[3..s.len()].clone() }
+    for i in 0..s.len() { let c = s.byte(i); if c == 0x7f || (c < 0x20 && c != '\n' && c != '\t') { fail bad(s, i, "a character that can't be in YAML") } }
+    let i: u64 = 0
+    let r = Reader { names: [], nodes: [], count: 0 }
+    space(s, mut i)
+    if at(s, i) == '%' { fail bad(s, i, "directives aren't supported") }
+    if is_mark(s, i) && at(s, i) == '-' { i += 3; space(s, mut i) }
+    let out = if is_over(s, i) { Node.Plain("") } else { block(s, mut i, -1, mut r, 0)? }
+    if is_mark(s, i) && at(s, i) == '.' { i += 3; space(s, mut i) }
+    if i < s.len() { fail bad(s, i, if is_mark(s, i) { "several documents in a file aren't supported" } else { "wrong indentation" }) }
+    out
+}
+
+/// What starts at `i`, further in than column `outer`. Goes on to the next word after it.
+priv fn block(s: str, mut i: u64, outer: i64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    if depth > DEEPEST { fail bad(s, i, "too deep") }
+    let c = column(s, i)?
+    if is_dash(s, i) { return list(s, mut i, c, mut r, depth)? }
+    if is_key(s, i) || is_asked(s, i) { return map(s, mut i, c, mut r, depth)? }
+    alone(s, mut i, outer, mut r, depth)?
+}
+/// A value that isn't followed by anything on its line.
+priv fn alone(s: str, mut i: u64, outer: i64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    if at(s, i) == '|' || at(s, i) == '>' { let t = lines(s, mut i, outer)?; space(s, mut i); return .Text(t) }
+    let out = value(s, mut i, outer, false, mut r, depth)?
+    finish(s, mut i)?
+    out
+}
+priv fn list(s: str, mut i: u64, c: i64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    let out: Vec<Node> = []
+    while true {
+        i += 1
+        out.push(after(s, mut i, c, .Dash, mut r, depth)?)
+        if is_over(s, i) { break }
+        let n = column(s, i)?
+        if n > c { fail bad(s, i, "wrong indentation") }
+        // The table around it may go on in the same column.
+        if n < c || !is_dash(s, i) { break }
+    }
+    .List(out)
+}
+priv fn map(s: str, mut i: u64, c: i64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    let out: Vec<Pair> = []
+    while true {
+        let from = i
+        let key = Node.Plain("")
+        let has_value = true
+        let of = Holder.Key
+        if is_asked(s, i) {
+            i += 1
+            of = .Mark
+            key = scalar(s, from, after(s, mut i, c, .Mark, mut r, depth)?)?
+            has_value = !is_over(s, i) && column(s, i)? == c && at(s, i) == ':' && is_gap(s, i + 1)
+        } else if is_key(s, i) {
+            key = value(s, mut i, c, false, mut r, depth)?
+            blanks(s, mut i)
+        } else { fail bad(s, i, "expected a key") }
+        if out.any(|p| p.key.same(key)) { fail bad(s, from, "duplicate key `${word(key)}`") }
+        let v = if has_value { i += 1; after(s, mut i, c, of, mut r, depth)? } else { Node.Plain("") }
+        out.push(Pair { key, value: v })
+        if is_over(s, i) { break }
+        let n = column(s, i)?
+        if n > c { fail bad(s, i, "wrong indentation") }
+        if n < c { break }
+    }
+    .Map(out)
+}
+/// What a value belongs to: the dash of a list, a key with its colon, or the `?` or `:` of a long key.
+@derive(Copy, Eq)
+priv enum Holder { Dash, Key, Mark }
+/// The value of what stands in column `c` and ends before `i`.
+priv fn after(s: str, mut i: u64, c: i64, of: Holder, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    blanks(s, mut i)
+    let name = name_at(s, mut i)?
+    let out = Node.Plain("")
+    if i >= s.len() || s.byte(i) == '\n' || is_comment(s, i) {
+        space(s, mut i)
+        if !is_over(s, i) {
+            let n = column(s, i)?
+            if n > c { out = block(s, mut i, c, mut r, depth + 1)? }
+            // Lists may stand right under their key.
+            else if of != Holder.Dash && n == c && is_dash(s, i) { out = list(s, mut i, c, mut r, depth + 1)? }
+        }
+    } else if of == Holder.Key || name != "" { out = alone(s, mut i, c, mut r, depth + 1)? }
+    else { out = block(s, mut i, c, mut r, depth + 1)? }
+    keep(s, i, mut r, name, out)?
+    out
+}
+/// The name after a `&`.
+priv fn name_at(s: str, mut i: u64) -> str fails { Malformed } {
+    if at(s, i) != '&' { return "" }
+    let from = i + 1
+    i = from
+    while !is_gap(s, i) && !is_bracket(s.byte(i)) { i += 1 }
+    if i == from { fail bad(s, i, "expected a name") }
+    let out = s[from..i].clone()
+    blanks(s, mut i)
+    out
+}
+priv fn keep(s: str, i: u64, mut r: Reader, name: str, n: Node) fails { Malformed } {
+    if name == "" { return }
+    grow(s, i, mut r, n)?
+    r.names.push(name.clone())
+    r.nodes.push(n.clone())
+}
+priv fn grow(s: str, i: u64, mut r: Reader, n: Node) fails { Malformed } {
+    r.count += size(n)
+    if r.count > MOST { fail bad(s, i, "too much") }
+}
+priv fn size(n: Node) -> u64 {
+    let out: u64 = 1
+    match n {
+        .List(l) => { for x in l { out += size(x) } },
+        .Map(m) => { for p in m { out += 1 + size(p.value) } },
+        _ => {},
+    }
+    out
+}
+
+/// Whether a key with its colon stands here.
+priv fn is_key(s: str, i: u64) -> bool {
+    let q = at(s, i)
+    let j = i
+    if q == '"' || q == '\'' {
+        j += 1
+        while true {
+            let c = at(s, j)
+            if c == 0 || c == '\n' { return false }
+            if c == '\\' && q == '"' { j += 2; continue }
+            if c == q { if q == '\'' && at(s, j + 1) == q { j += 2; continue }; break }
+            j += 1
+        }
+        j += 1
+        blanks(s, mut j)
+        return at(s, j) == ':' && is_gap(s, j + 1)
+    }
+    if !starts_plain(s, i) { return false }
+    while j < s.len() && s.byte(j) != '\n' && !is_comment(s, j) {
+        if s.byte(j) == ':' && is_gap(s, j + 1) { return true }
+        j += 1
+    }
+    false
+}
+priv fn starts_plain(s: str, i: u64) -> bool {
+    match at(s, i) {
+        0 | ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => false,
+        '-' | '?' | ':' => !is_gap(s, i + 1),
+        _ => true,
+    }
+}
+
+/// A word, a text in quotes, or something in brackets. `inside` brackets the layout doesn't count.
+priv fn value(s: str, mut i: u64, outer: i64, inside: bool, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    if depth > DEEPEST { fail bad(s, i, "too deep") }
+    match at(s, i) {
+        '"' | '\'' => .Text(quoted(s, mut i)?),
+        '[' => in_brackets(s, mut i, mut r, depth + 1)?,
+        '{' => in_braces(s, mut i, mut r, depth + 1)?,
+        '*' => {
+            let from = i + 1
+            i = from
+            while !is_gap(s, i) && !is_bracket(s.byte(i)) { i += 1 }
+            let k = r.names.len()
+            // The last that got the name counts.
+            while k > 0 { k -= 1; if r.names[k] == s[from..i] { grow(s, i, mut r, r.nodes[k].clone())?; return r.nodes[k].clone() } }
+            fail bad(s, from, "unknown alias")
+        },
+        '!' => fail bad(s, i, "tags aren't supported"),
+        _ => {
+            if !starts_plain(s, i) { fail bad(s, i, "unexpected character") }
+            plain(s, mut i, outer, inside)?
+        },
+    }
+}
+priv fn plain(s: str, mut i: u64, outer: i64, inside: bool) -> Node fails { Malformed } {
+    let out = ""
+    let is_long = false
+    while true {
+        let from = i
+        while i < s.len() && s.byte(i) != '\n' && !is_comment(s, i) {
+            let c = s.byte(i)
+            if c == ':' && (is_gap(s, i + 1) || (inside && is_bracket(s.byte(i + 1)))) { break }
+            if inside && is_bracket(c) { break }
+            i += 1
+        }
+        let end = i
+        while end > from && is_blank(s.byte(end - 1)) { end -= 1 }
+        out.push(s[from..end])
+        if at(s, i) != '\n' { break }
+        let j = i
+        let breaks = line_ends(s, mut j)
+        if is_over(s, j) || is_comment(s, j) || (!inside && column(s, j)? <= outer) { break }
+        if inside && (is_bracket(s.byte(j)) || (s.byte(j) == ':' && is_gap(s, j + 1))) { break }
+        out.push(joint(breaks))
+        is_long = is_long || breaks > 1
+        i = j
+    }
+    if is_long { .Text(out) } else { .Plain(out) }
+}
+/// Over blanks and line ends; how many of these.
+priv fn line_ends(s: str, mut i: u64) -> u64 {
+    let n: u64 = 0
+    while i < s.len() && (is_blank(s.byte(i)) || s.byte(i) == '\n') { if s.byte(i) == '\n' { n += 1 }; i += 1 }
+    n
+}
+/// What stands for so many line ends within a text: a blank for one, and one less for more.
+priv fn joint(breaks: u64) -> str { if breaks == 1 { " " } else { "\n".repeat(breaks - 1) } }
+
+priv fn quoted(s: str, mut i: u64) -> str fails { Malformed } {
+    let q = s.byte(i)
+    let start = i
+    i += 1
+    let out = ""
+    let from = i
+    while true {
+        if i >= s.len() { fail bad(s, start, "unclosed string") }
+        let c = s.byte(i)
+        if c == q {
+            if q == '\'' && at(s, i + 1) == q { out.push(s[from..i + 1]); i += 2; from = i; continue }
+            out.push(s[from..i])
+            i += 1
+            return out
+        }
+        if c == '\n' {
+            let end = i
+            while end > from && is_blank(s.byte(end - 1)) { end -= 1 }
+            out.push(s[from..end])
+            out.push(joint(line_ends(s, mut i)))
+            from = i
+            continue
+        }
+        if c == '\\' && q == '"' {
+            out.push(s[from..i])
+            i += 1
+            escape(s, mut i, mut out)?
+            from = i
+            continue
+        }
+        i += 1
+    }
+    out
+}
+priv fn escape(s: str, mut i: u64, mut out: str) fails { Malformed } {
+    let c = at(s, i)
+    i += 1
+    match c {
+        '0' => out.push("\0"), 'a' => out.push("\u{7}"), 'b' => out.push("\u{8}"), 't' | '\t' => out.push("\t"), 'n' => out.push("\n"),
+        'v' => out.push("\u{b}"), 'f' => out.push("\u{c}"), 'r' => out.push("\r"), 'e' => out.push("\u{1b}"),
+        ' ' => out.push(" "), '"' => out.push("\""), '/' => out.push("/"), '\\' => out.push("\\"),
+        'N' => out.push("\u{85}"), '_' => out.push("\u{a0}"), 'L' => out.push("\u{2028}"), 'P' => out.push("\u{2029}"),
+        'x' => push_code(s, i, hex(s, mut i, 2)?, mut out)?,
+        'U' => push_code(s, i, hex(s, mut i, 8)?, mut out)?,
+        'u' => {
+            let n = hex(s, mut i, 4)?
+            // JSON writes what is beyond the first 65,536 characters in two halves.
+            if n >= 0xd800 && n < 0xdc00 && at(s, i) == '\\' && at(s, i + 1) == 'u' {
+                i += 2
+                let low = hex(s, mut i, 4)?
+                if low < 0xdc00 || low > 0xdfff { fail bad(s, i, "invalid escape") }
+                n = 0x10000 + ((n - 0xd800) << 10) + (low - 0xdc00)
+            }
+            push_code(s, i, n, mut out)?
+        },
+        '\n' => { let more = line_ends(s, mut i); out.push("\n".repeat(more)) },
+        _ => fail bad(s, i - 1, "invalid escape"),
+    }
+}
+priv fn push_code(s: str, i: u64, n: u32, mut out: str) fails { Malformed } {
+    if n > 0x10ffff || (n >= 0xd800 && n < 0xe000) { fail bad(s, i, "invalid escape") }
+    std.text.push_char(mut out, std.text.Char(n))
+}
+priv fn hex(s: str, mut i: u64, digits: u64) -> u32 fails { Malformed } {
+    let n: u32 = 0
+    for _ in 0..digits {
+        let c = at(s, i)
+        let d = if is_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { fail bad(s, i, "invalid escape") }
+        n = (n << 4) | d.to_u32()
+        i += 1
+    }
+    n
+}
+
+priv fn in_brackets(s: str, mut i: u64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    let start = i
+    i += 1
+    let out: Vec<Node> = []
+    while true {
+        space(s, mut i)
+        if at(s, i) == ']' { break }
+        let v = item(s, mut i, start, mut r, depth)?
+        if at(s, i) == ':' { v = .Map([Pair { value: held(s, mut i, start, mut r, depth)?, key: scalar(s, i, move v)? }]) }
+        out.push(v)
+        if at(s, i) == ',' { i += 1 } else if at(s, i) != ']' { fail bad(s, start, "unclosed `[`") }
+    }
+    i += 1
+    .List(out)
+}
+priv fn in_braces(s: str, mut i: u64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    let start = i
+    i += 1
+    let out: Vec<Pair> = []
+    while true {
+        space(s, mut i)
+        if at(s, i) == '}' { break }
+        let from = i
+        if is_asked(s, i) { i += 1; space(s, mut i) }
+        let key = scalar(s, from, item(s, mut i, start, mut r, depth)?)?
+        if out.any(|p| p.key.same(key)) { fail bad(s, from, "duplicate key `${word(key)}`") }
+        let v = if at(s, i) == ':' { held(s, mut i, start, mut r, depth)? } else { Node.Plain("") }
+        out.push(Pair { key, value: v })
+        if at(s, i) == ',' { i += 1 } else if at(s, i) != '}' { fail bad(s, start, "unclosed `{`") }
+    }
+    i += 1
+    .Map(out)
+}
+/// One thing within brackets, and on to what follows it.
+priv fn item(s: str, mut i: u64, start: u64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    if i >= s.len() { fail bad(s, start, "unclosed bracket") }
+    let name = name_at(s, mut i)?
+    let out = value(s, mut i, -1, true, mut r, depth)?
+    keep(s, i, mut r, name, out)?
+    space(s, mut i)
+    out
+}
+/// What follows a colon within brackets.
+priv fn held(s: str, mut i: u64, start: u64, mut r: Reader, depth: u32) -> Node fails { Malformed } {
+    i += 1
+    space(s, mut i)
+    let c = at(s, i)
+    if c == ',' || c == ']' || c == '}' { .Plain("") } else { item(s, mut i, start, mut r, depth)? }
+}
+priv fn scalar(s: str, i: u64, move n: Node) -> Node fails { Malformed } {
+    if n is .List(_) | .Map(_) { fail bad(s, i, "lists and tables as keys aren't supported") }
+    n
+}
+
+/// A text over several lines, after `|` or `>`.
+priv fn lines(s: str, mut i: u64, outer: i64) -> str fails { Malformed } {
+    let folds = s.byte(i) == '>'
+    i += 1
+    let ends: u8 = 0
+    let more: i64 = 0
+    for _ in 0..2 {
+        let c = at(s, i)
+        if (c == '+' || c == '-') && ends == 0 { ends = c; i += 1 } else if c >= '1' && c <= '9' && more == 0 { more = (c - '0').to_i64(); i += 1 }
+    }
+    blanks(s, mut i)
+    if is_comment(s, i) { while i < s.len() && s.byte(i) != '\n' { i += 1 } }
+    if i < s.len() && s.byte(i) != '\n' { fail bad(s, i, "unexpected text after `|` or `>`") }
+    i += 1
+    let least = std.num.max(outer + 1, 1)
+    let breaks: u64 = 0
+    let indent = least
+    if more > 0 { indent = least + more - 1; breaks = empty_lines(s, mut i, indent) }
+    else {
+        let widest: i64 = 0
+        while true {
+            let n: i64 = 0
+            while at(s, i) == ' ' { i += 1; n += 1 }
+            widest = std.num.max(widest, n)
+            if at(s, i) != '\n' { i -= n.to_u64(); break }
+            i += 1
+            breaks += 1
+        }
+        indent = std.num.max(least, widest)
+        // The blanks up to the text.
+        let n: i64 = 0
+        while n < indent && at(s, i) == ' ' { i += 1; n += 1 }
+    }
+    let out = ""
+    let last = false
+    while i < s.len() && within(s, i) == indent {
+        out.push("\n".repeat(breaks))
+        let from = i
+        let is_flush = !is_blank(s.byte(i))
+        while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        out.push(s[from..i])
+        last = i < s.len()
+        if !last { breaks = 0; break }
+        i += 1
+        breaks = empty_lines(s, mut i, indent)
+        if i >= s.len() || within(s, i) != indent { break }
+        if !folds || !is_flush || is_blank(s.byte(i)) { out.push("\n") } else if breaks == 0 { out.push(" ") }
+        last = false
+    }
+    if ends != '-' && last { out.push("\n") }
+    if ends == '+' { out.push("\n".repeat(breaks)) }
+    // To the start of the line that isn't part of it.
+    while i > 0 && i < s.len() && s.byte(i - 1) == ' ' { i -= 1 }
+    out
+}
+/// How far in its line `i` is.
+priv fn within(s: str, i: u64) -> i64 {
+    let from = i
+    while from > 0 && s.byte(from - 1) != '\n' { from -= 1 }
+    (i - from).to_i64()
+}
+/// Over empty lines, and into the next one as far as its text may start; how many there were.
+priv fn empty_lines(s: str, mut i: u64, indent: i64) -> u64 {
+    let out: u64 = 0
+    while true {
+        let n: i64 = 0
+        while n < indent && at(s, i) == ' ' { i += 1; n += 1 }
+        if at(s, i) != '\n' { return out }
+        i += 1
+        out += 1
+    }
+    out
+}
+
+// ---- writing
+
+pub fn write(root: Vec<Pair>) -> str {
+    let out = ""
+    if root.is_empty() { out.push("{}\n") } else { put_map(mut out, root, 0, false) }
+    out
+}
+priv fn put_map(mut out: str, map: Vec<Pair>, indent: u64, started: bool) {
+    for i in 0..map.len() {
+        if i > 0 || !started { out.push(" ".repeat(indent)) }
+        out.push(written(map[i].key))
+        out.push(":")
+        match map[i].value {
+            .Map(m) => if m.is_empty() { out.push(" {}\n") } else { out.push("\n"); put_map(mut out, m, indent + 2, false) },
+            .List(l) => if l.is_empty() { out.push(" []\n") } else { out.push("\n"); put_list(mut out, l, indent, false) },
+            n => { out.push(" "); out.push(written(n)); out.push("\n") },
+        }
+    }
+}
+priv fn put_list(mut out: str, list: Vec<Node>, indent: u64, started: bool) {
+    for i in 0..list.len() {
+        if i > 0 || !started { out.push(" ".repeat(indent)) }
+        out.push("- ")
+        match list[i] {
+            .Map(m) => if m.is_empty() { out.push("{}\n") } else { put_map(mut out, m, indent + 2, true) },
+            .List(l) => if l.is_empty() { out.push("[]\n") } else { put_list(mut out, l, indent + 2, true) },
+            n => { out.push(written(n)); out.push("\n") },
+        }
+    }
+}
+priv fn written(n: Node) -> str {
+    let s = word(n)
+    // At the start of a line these would end the document.
+    if n is .Plain(_) { if !s.starts_with("---") && !s.starts_with("...") { return if s.is_empty() { "null" } else { s } } }
+    // Without quotes only what nobody can take for something else.
+    let is_plain = meaning(s) == Meaning.Words && s.len() < 200
+    let needs_escapes = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !is_letter && c != '/' && (i == 0 || (!is_digit(c) && c != '_' && c != '-' && c != '.')) { is_plain = false }
+        // The controls after 0x7f and the line ends that aren't ASCII start with these.
+        if c < 0x20 || c == 0x7f || c == 0xc2 || c == 0xe2 || c == 0xef { needs_escapes = true }
+    }
+    if is_plain { return s }
+    if needs_escapes { return with_escapes(s, true) }
+    "'${std.text.replace(s, "'", "''")}'"
+}
+priv fn with_escapes(s: str, is_yaml: bool) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let n: u32 = c
+        if n == 0x22 { out.push("\\\"") } else if n == 0x5c { out.push("\\\\") } else if n == 10 { out.push("\\n") } else if n == 9 { out.push("\\t") } else if n == 13 { out.push("\\r") }
+        else if n < 0x20 || (is_yaml && (n == 0x7f || (n >= 0x80 && n < 0xa0) || n == 0x2028 || n == 0x2029 || n == 0xfeff || (n >= 0xfff0 && n <= 0xffff))) {
+            let digits = "0123456789abcdef"
+            out.push("\\u")
+            for k in 0..4u32 { let d = ((n >> (12 - 4 * k)) & 15).to_u64(); out.push(digits[d..d + 1]) }
+        } else { std.text.push_char(mut out, c) }
+    }
+    out.push("\"")
+    out
+}
+
+/// The same as JSON.
+pub fn write_json(root: Vec<Pair>) -> str { let out = ""; put_json(mut out, .Map(root.clone()), 0); out.push("\n"); out }
+priv fn put_json(mut out: str, n: Node, indent: u64) {
+    match n {
+        .List(l) => {
+            if l.is_empty() { out.push("[]"); return }
+            out.push("[\n")
+            for i in 0..l.len() { out.push(" ".repeat(indent + 2)); put_json(mut out, l[i], indent + 2); out.push(if i + 1 < l.len() { ",\n" } else { "\n" }) }
+            out.push(" ".repeat(indent))
+            out.push("]")
+        },
+        .Map(m) => {
+            if m.is_empty() { out.push("{}"); return }
+            out.push("{\n")
+            for i in 0..m.len() {
+                out.push(" ".repeat(indent + 2))
+                out.push(with_escapes(word(m[i].key), false))
+                out.push(": ")
+                put_json(mut out, m[i].value, indent + 2)
+                out.push(if i + 1 < m.len() { ",\n" } else { "\n" })
+            }
+            out.push(" ".repeat(indent))
+            out.push("}")
+        },
+        .Text(s) => out.push(with_escapes(s, false)),
+        .Plain(s) => match meaning(s) {
+            .Nothing => out.push("null"),
+            .Yes => out.push("true"),
+            .No => out.push("false"),
+            .Number => out.push(if is_json_number(s) { s.clone() } else { with_escapes(s, false) }),
+            .Words => out.push(with_escapes(s, false)),
+        },
+    }
+}
+priv fn is_json_number(s: str) -> bool {
+    let c = std.json.Cursor.new(s)
+    let kind = c.kind() catch { std.json.Bad { .. } => return false }
+    c.skip_value() catch { std.json.Bad { .. } => return false }
+    kind == std.json.Kind.Number && c.offset() == s.len()
+}

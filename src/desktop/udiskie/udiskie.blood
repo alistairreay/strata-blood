@@ -1,0 +1,461 @@
+/// Strata as the one that asks for the passwords of encrypted volumes instead of udiskie: its settings
+/// are changed for that, and put back as they were. The notes and the copy of the user's own file are
+/// where the original has them, so that each of the programs can undo what the other did.
+namespace strata.desktop.udiskie
+
+const HEADER: str = "# Managed by Strata. Unlock encrypted volumes. Do not edit this header."
+const HOOK: str = "--udiskie-hook"
+
+fn yml_of(dirs: strata.desktop.Dirs) -> Vec<u8> { strata.desktop.join_str(dirs.config_home, "udiskie/config.yml") }
+fn json_of(dirs: strata.desktop.Dirs) -> Vec<u8> { strata.desktop.join_str(dirs.config_home, "udiskie/config.json") }
+fn notes_of(dirs: strata.desktop.Dirs) -> Vec<u8> { strata.desktop.join_str(dirs.data, "udiskie-install") }
+priv fn state_of(dirs: strata.desktop.Dirs) -> Vec<u8> { strata.desktop.join_str(notes_of(dirs), "state.toml") }
+priv fn copy_of(dirs: strata.desktop.Dirs, source: Source) -> Vec<u8> { strata.desktop.join_str(notes_of(dirs), if source == Source.Json { "config.json.bak" } else { "config.yml.bak" }) }
+
+/// What the settings were before.
+@derive(Copy, Eq)
+enum Source { Missing, Yaml, Json }
+struct State {
+    hook: Option<strata.desktop.yaml.Node>,
+    prompt: Option<strata.desktop.yaml.Node>,
+    added_rule: bool = false,
+    source: Source,
+    made_folder: bool,
+}
+
+/// In the words of the original, which has no translations of them.
+priv fn trouble(key: str, path: [u8], why: str) -> strata.desktop.Refused needs { strata.sys.Sys } { strata.desktop.Refused { why: strata.words.t2(key, "path", strata.desktop.shown(path), "error", why) } }
+priv fn refused(key: str) -> strata.desktop.Refused needs { strata.sys.Sys } { strata.desktop.Refused { why: strata.words.t(key) } }
+
+/// A file as it was.
+priv struct Kept { path: Vec<u8>, data: Option<Vec<u8>>, mode: i64 }
+priv fn keep(path: [u8]) -> Kept needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let kind = strata.desktop.kind_at(path)
+    if kind == -strata.sys.ENOENT { return Kept { path: path.to_vec(), data: .None, mode: 0o600 } }
+    if kind < 0 { fail trouble("Could not inspect %{path}: %{error}", path, strata.words.error(-kind)) }
+    if kind != strata.desktop.IS_FILE { fail strata.desktop.Refused { why: strata.words.t1("Refusing to replace non-regular udiskie configuration %{path}", "path", strata.desktop.shown(path)) } }
+    let d = std.bytes.Bytes.new()
+    let error = strata.sys.read_at(strata.sys.AT_FDCWD, path, mut d)
+    if error != 0 { fail trouble("Could not read %{path}: %{error}", path, strata.words.error(error)) }
+    Kept { path: path.to_vec(), data: .Some(d.view_of().to_vec()), mode: (strata.desktop.disk_state(path).mode & 0o777).to_i64() }
+}
+priv fn put(path: [u8], data: [u8], mode: i64) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let _ = strata.desktop.write_file(path, data, .Refuse, .None, mode) catch { strata.desktop.Refused { why } => fail trouble("Could not write %{path}: %{error}", path, why) }
+}
+priv fn drop(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let error = strata.desktop.unlink(path)
+    if error != 0 && error != strata.sys.ENOENT { fail trouble("Could not remove %{path}: %{error}", path, strata.words.error(error)) }
+}
+priv fn is_there(path: [u8]) -> bool needs { strata.sys.Sys } { strata.desktop.disk_state(path).error == 0 }
+priv fn make(path: [u8]) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    strata.desktop.make_folders(path)
+    let error = strata.desktop.disk_state(path).error
+    if error != 0 { fail trouble("Could not create %{path}: %{error}", path, strata.words.error(error)) }
+}
+
+priv fn text_of(k: Kept) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if k.data is .Some(d) {
+        return std.text.from_utf8_slice(d) catch { std.Malformed { .. } => fail strata.desktop.Refused { why: strata.words.t1("udiskie configuration %{path} is not valid UTF-8", "path", strata.desktop.shown(k.path)) } }
+    }
+    ""
+}
+fn parse(text: str) -> Vec<strata.desktop.yaml.Pair> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    strata.desktop.yaml.parse(text) catch { bad => {
+        if bad.what == strata.desktop.yaml.NOT_A_MAP { fail refused("Refusing to change udiskie configuration: the document must be a mapping") }
+        fail strata.desktop.Refused { why: strata.words.t1("Could not parse udiskie configuration: %{error}", "error", bad.text()) }
+    } }
+}
+/// JSON is read as the YAML that it also is, once it is known to be JSON.
+fn parse_json(text: str) -> Vec<strata.desktop.yaml.Pair> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let at: u64 = 0
+    std.json.skip_value(text, mut at) catch { bad => fail strata.desktop.Refused { why: strata.words.t1("Could not parse udiskie JSON configuration: %{error}", "error", bad.format_in(text)) } }
+    parse(text)?
+}
+
+// ---- the settings
+
+fn hook_for(program: [u8]) -> strata.desktop.yaml.Node { strata.desktop.yaml.texts([strata.desktop.shown(program), HOOK, "{event}", "{id_usage}", "{device_file}", "{id_uuid}"]) }
+fn rule() -> strata.desktop.yaml.Node { .Map([strata.desktop.yaml.Pair { key: .Plain("is_luks"), value: strata.desktop.yaml.yes_or_no(true) }, strata.desktop.yaml.Pair { key: .Plain("automount"), value: strata.desktop.yaml.yes_or_no(false) }]) }
+
+priv fn options_of(root: Vec<strata.desktop.yaml.Pair>) -> Option<Vec<strata.desktop.yaml.Pair>> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let at = strata.desktop.yaml.place(root, "program_options") ?? return .None
+    if root[at].value is .Map(m) { return .Some(m.clone()) }
+    fail refused("Refusing to change udiskie configuration: program_options must be a mapping")
+}
+/// What is there now, to be put back later: yes or no, a text, or a list of texts.
+priv fn previous(root: Vec<strata.desktop.yaml.Pair>, key: str) -> Option<strata.desktop.yaml.Node> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let options = options_of(root)? ?? return .None
+    let at = strata.desktop.yaml.place(options, key) ?? return .None
+    let n = options[at].value.clone()
+    if n is .List(l) {
+        if l.any(|x| x.as_text().is_none()) { fail strata.desktop.Refused { why: strata.words.t1("Refusing to change udiskie configuration: %{key} list entries must be strings", "key", key) } }
+    } else if n.as_bool().is_none() && n.as_text().is_none() {
+        fail strata.desktop.Refused { why: strata.words.t1("Refusing to change udiskie configuration: %{key} must be a boolean, string, or list", "key", key) }
+    }
+    .Some(n)
+}
+/// Whether the rule for encrypted volumes wasn't there yet.
+priv fn overlay(mut root: Vec<strata.desktop.yaml.Pair>, program: [u8]) -> bool needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let options = options_of(root)? ?? []
+    strata.desktop.yaml.set(mut options, "event_hook", hook_for(program))
+    strata.desktop.yaml.set(mut options, "password_prompt", strata.desktop.yaml.yes_or_no(false))
+    strata.desktop.yaml.set(mut root, "program_options", .Map(options))
+    let devices: Vec<strata.desktop.yaml.Node> = []
+    if strata.desktop.yaml.place(root, "device_config") is .Some(at) {
+        if root[at].value is .List(l) { devices = l.clone() } else { fail refused("Refusing to change udiskie configuration: device_config must be a sequence") }
+    }
+    if !devices.is_empty() && devices[0].same(rule()) { return false }
+    let all: Vec<strata.desktop.yaml.Node> = [rule()]
+    all.append_move(move devices)
+    strata.desktop.yaml.set(mut root, "device_config", .List(all))
+    true
+}
+priv fn restore(mut root: Vec<strata.desktop.yaml.Pair>, state: State) {
+    let at = strata.desktop.yaml.place(root, "program_options")
+    let options: Option<Vec<strata.desktop.yaml.Pair>> = .None
+    if at is .Some(i) { if root[i].value is .Map(m) { options = .Some(m.clone()) } }
+    else if state.hook.is_some() || state.prompt.is_some() { options = .Some([]) }
+    if options is .Some(o) {
+        let now = o.clone()
+        for was in [("event_hook", state.hook.clone()), ("password_prompt", state.prompt.clone())] {
+            if was.1 is .Some(n) { strata.desktop.yaml.set(mut now, was.0, n.clone()) } else { strata.desktop.yaml.remove(mut now, was.0) }
+        }
+        if now.is_empty() { strata.desktop.yaml.remove(mut root, "program_options") } else { strata.desktop.yaml.set(mut root, "program_options", .Map(now)) }
+    }
+    if !state.added_rule { return }
+    let at = strata.desktop.yaml.place(root, "device_config") ?? return
+    let devices: Vec<strata.desktop.yaml.Node> = []
+    if root[at].value is .List(l) { devices = l.clone() } else { return }
+    for i in 0..devices.len() { if devices[i].same(rule()) { let _ = devices.remove(i) ?? return; break } }
+    if devices.is_empty() { strata.desktop.yaml.remove(mut root, "device_config") } else { root[at].value = .List(devices) }
+}
+priv fn has_hook(root: Vec<strata.desktop.yaml.Pair>, program: [u8]) -> bool { option(root, "event_hook") is .Some(n) && n.same(hook_for(program)) }
+priv fn option(root: Vec<strata.desktop.yaml.Pair>, key: str) -> Option<strata.desktop.yaml.Node> {
+    let at = strata.desktop.yaml.place(root, "program_options") ?? return .None
+    if root[at].value is .Map(m) { return .Some(m[strata.desktop.yaml.place(m, key) ?? return .None].value.clone()) }
+    .None
+}
+priv fn is_set_up(root: Vec<strata.desktop.yaml.Pair>, program: [u8]) -> bool {
+    if !has_hook(root, program) { return false }
+    let prompt = option(root, "password_prompt") ?? return false
+    if (prompt.as_bool() ?? true) { return false }
+    let at = strata.desktop.yaml.place(root, "device_config") ?? return false
+    if root[at].value is .List(l) { return !l.is_empty() && l[0].same(rule()) }
+    false
+}
+/// Nothing but what Strata itself needed.
+priv fn is_ours_alone(root: Vec<strata.desktop.yaml.Pair>) -> bool {
+    for p in root {
+        let k = p.key.as_text() ?? return false
+        let is_empty = match p.value { .Map(m) => k == "program_options" && m.is_empty(), .List(l) => k == "device_config" && l.is_empty(), _ => false }
+        if !is_empty { return false }
+    }
+    true
+}
+
+// ---- the notes
+
+priv fn as_value(n: strata.desktop.yaml.Node) -> strata.desktop.toml.Value {
+    if n.as_bool() is .Some(b) { return .Bool(b) }
+    if n is .List(l) { let out: Vec<strata.desktop.toml.Value> = []; for x in l { out.push(.Str(x.as_text() ?? "")) }; return .List(out) }
+    .Str(n.as_text() ?? "")
+}
+priv fn as_node(v: strata.desktop.toml.Value) -> Option<strata.desktop.yaml.Node> {
+    if v is .Bool(b) { return .Some(strata.desktop.yaml.yes_or_no(b)) }
+    if v.as_str() is .Some(s) { return .Some(.Text(s)) }
+    if v is .List(l) { if (v.as_strs() ?? []).len() == l.len() { return .Some(strata.desktop.yaml.texts(v.as_strs() ?? [])) } }
+    .None
+}
+fn State.text(s: State) -> str {
+    let t = strata.desktop.toml.Table.new()
+    if s.hook is .Some(n) { t.set("previous_event_hook", as_value(n)) }
+    if s.prompt is .Some(n) { t.set("previous_password_prompt", as_value(n)) }
+    t.set_bool("added_luks_automount_rule", s.added_rule)
+    t.set_str("target_name", "config.yml")
+    t.set_str("source_format", match s.source { .Missing => "Missing", .Yaml => "Yaml", .Json => "Json" })
+    t.set_bool("created_config_directory", s.made_folder)
+    t.write(false)
+}
+fn State.of(text: str) -> State fails { strata.desktop.Refused } {
+    let t = strata.desktop.toml.parse(text) catch { bad => fail strata.desktop.Refused { why: bad.text() } }
+    let source = match t.str_of("source_format") ?? "" { "Missing" => Source.Missing, "Yaml" => Source.Yaml, "Json" => Source.Json, _ => fail strata.desktop.Refused { why: "missing field `source_format`" } }
+    let was: Vec<Option<strata.desktop.yaml.Node>> = []
+    for key in ["previous_event_hook", "previous_password_prompt"] {
+        if t.get(key) is .Some(v) { was.push(.Some(as_node(v) ?? fail strata.desktop.Refused { why: "invalid value of `$key`" })) } else { was.push(.None) }
+    }
+    State { hook: was[0].clone(), prompt: was[1].clone(), added_rule: t.bool_of("added_luks_automount_rule") ?? fail strata.desktop.Refused { why: "missing field `added_luks_automount_rule`" }, source, made_folder: t.bool_of("created_config_directory") ?? false }
+}
+priv fn read_state(dirs: strata.desktop.Dirs) -> Option<State> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let at = state_of(dirs)
+    let text = strata.desktop.read_text(at) catch { strata.desktop.Refused { why } => fail trouble("Could not read %{path}: %{error}", at, why) }
+    let t = text ?? return .None
+    .Some(State.of(t) catch { strata.desktop.Refused { why } => fail strata.desktop.Refused { why: strata.words.t1("Could not read udiskie installation state: %{error}", "error", why) } })
+}
+
+// ---- in and out
+
+/// Changes udiskie's settings so that `program` asks for the passwords. Answers which file it was.
+fn install(dirs: strata.desktop.Dirs, program: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let program = secure_program(program)?
+    let yml = yml_of(dirs)
+    let kept: Vec<Kept> = [keep(yml)?, keep(json_of(dirs))?, keep(state_of(dirs))?]
+    let old = read_state(dirs)?
+    // Once it is done, the first notes and copy stay: they have what was the user's.
+    let is_first = old.is_none()
+    let source = if old is .Some(o) { o.source } else if kept[0].data.is_some() { Source.Yaml } else if kept[1].data.is_some() { Source.Json } else { Source.Missing }
+    if !is_first && source == Source.Json && kept[1].data.is_some() { fail refused("Refusing to overwrite a JSON configuration created after installation") }
+    let from_json = is_first && source == Source.Json
+    let root = if from_json { parse_json(text_of(kept[1])?)? } else { parse(text_of(kept[0])?)? }
+    let folder = strata.desktop.parent(yml)
+    let notes = notes_of(dirs)
+    let made_folder = !is_there(folder)
+    let made_notes = !is_there(notes)
+    let state = if old is .Some(o) { o.clone() } else { State { hook: previous(root, "event_hook")?, prompt: previous(root, "password_prompt")?, source, made_folder } }
+    let added = overlay(mut root, program)?
+    if is_first { state.added_rule = added }
+    let mode = if kept[0].data.is_none() && source == Source.Json { kept[1].mode } else { kept[0].mode }
+    if is_first && source != Source.Missing { kept.push(keep(copy_of(dirs, source))?) }
+
+    write_all(dirs, program, state, "$HEADER\n${strata.desktop.yaml.write(root)}", if is_first && source != Source.Missing { kept[if from_json { 1 } else { 0 }].data.clone() } else { .None }, mode) catch { strata.desktop.Refused { why } => {
+        let second = ""
+        for k in kept { put_back(k) catch { strata.desktop.Refused { why: again } => { if second == "" { second = again } } } }
+        if made_folder { let _ = strata.desktop.remove_folder(folder) }
+        if made_notes { let _ = strata.desktop.remove_folder(notes) }
+        fail strata.desktop.Refused { why: if second == "" { why } else { strata.words.t2("%{error}; rollback failed: %{rollback}", "error", why, "rollback", second) } }
+    } }
+    yml
+}
+priv fn put_back(k: Kept) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    if k.data is .Some(d) {
+        // What is still as it was isn't written: the disk may just have refused that.
+        let now = std.bytes.Bytes.new()
+        if strata.sys.read_at(strata.sys.AT_FDCWD, k.path, mut now) == 0 && now.view_of() == d { return }
+        put(k.path, d, k.mode)?
+    } else { drop(k.path)? }
+}
+priv fn write_all(dirs: strata.desktop.Dirs, program: [u8], state: State, text: str, original: Option<Vec<u8>>, mode: i64) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let yml = yml_of(dirs)
+    make(strata.desktop.parent(yml))?
+    make(notes_of(dirs))?
+    if original is .Some(d) { put(copy_of(dirs, state.source), d, mode)? }
+    // First the notes: with them all can be undone, wherever this ends.
+    put(state_of(dirs), std.bytes.of_str(state.text()), 0o600)?
+    put(yml, std.bytes.of_str(text), mode)?
+    if state.source == Source.Json { drop(json_of(dirs))? }
+    let written = text_of(keep(yml)?)?
+    if !written.starts_with(HEADER) { fail refused("The written udiskie configuration is missing the managed header") }
+    if !is_set_up(parse(written)?, program) { fail refused("The written udiskie configuration is missing the managed unlock settings") }
+}
+
+/// Puts udiskie's settings back as they were, with what the user changed in the meantime.
+fn uninstall(dirs: strata.desktop.Dirs) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let state = read_state(dirs)?
+    if state is .Some(s) {
+        let yml = keep(yml_of(dirs))?
+        let json = keep(json_of(dirs))?
+        let copy = if s.source == Source.Missing { Kept { path: [], data: .None, mode: 0o600 } } else { keep(copy_of(dirs, s.source))? }
+        if s.source == Source.Json && json.data.is_some() { fail refused("Refusing to overwrite a JSON configuration created after installation") }
+        if yml.data.is_some() {
+            let root = parse(text_of(yml)?)?
+            restore(mut root, s)
+            // With nothing changed the user gets the very same file again, comments and all.
+            let was: Option<Vec<strata.desktop.yaml.Pair>> = if copy.data.is_none() { .None } else if s.source == Source.Json { .Some(parse_json(text_of(copy)?)?) } else { .Some(parse(text_of(copy)?)?) } catch { strata.desktop.Refused { .. } => .None }
+            let is_same = if was is .Some(w) { strata.desktop.yaml.same_pairs(root, w) } else { false }
+            let text = if is_same { copy.data.clone() ?? [] } else if s.source == Source.Json { std.bytes.of_str(strata.desktop.yaml.write_json(root)) } else if root.is_empty() { [] } else { std.bytes.of_str(strata.desktop.yaml.write(root)) }
+            if s.source == Source.Missing && is_ours_alone(root) { drop(yml.path)? }
+            else if s.source == Source.Json { put(json.path, text, yml.mode)?; drop(yml.path)? }
+            else { put(yml.path, text, yml.mode)? }
+        } else if s.source == Source.Json {
+            if copy.data is .Some(d) { put(json.path, d, copy.mode)? } else { fail trouble("Could not read %{path}: %{error}", copy.path, strata.words.error(strata.sys.ENOENT)) }
+        }
+    }
+    drop(state_of(dirs))?
+    drop(copy_of(dirs, .Yaml))?
+    drop(copy_of(dirs, .Json))?
+    let s = state ?? return
+    let notes = notes_of(dirs)
+    let error = strata.desktop.remove_folder(notes)
+    if error != 0 && error != strata.sys.ENOENT && error != ENOTEMPTY { fail trouble("Could not remove %{path}: %{error}", notes, strata.words.error(error)) }
+    if s.made_folder { let _ = strata.desktop.remove_folder(strata.desktop.parent(yml_of(dirs))) }
+}
+priv const ENOTEMPTY: i32 = 39
+
+fn status(dirs: strata.desktop.Dirs, program: [u8], is_available: bool) -> strata.desktop.UdiskieStatus needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let real = strata.desktop.real_path(program)
+    let me = if real == "" { program.to_vec() } else { std.bytes.of_str(real) }
+    let yml = keep(yml_of(dirs))?
+    let text = text_of(yml)?
+    // What isn't a table has no settings of ours.
+    let root = strata.desktop.yaml.parse(text) catch { bad => { if bad.what == strata.desktop.yaml.NOT_A_MAP { [] } else { parse(text)? } } }
+    strata.desktop.UdiskieStatus {
+        available: is_available,
+        configured: is_set_up(root, me),
+        has_installation: is_there(state_of(dirs)) || text.starts_with(HEADER) || has_hook(root, me),
+    }
+}
+
+// ---- whom it starts
+
+/// The program's file without links. Only one that nobody else could have put there, or change: it is
+/// going to be started, unasked, whenever an encrypted volume is plugged in.
+fn secure_program(path: [u8]) -> Vec<u8> needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let real = strata.desktop.real_path(path)
+    if real == "" { fail trouble("Could not resolve the Strata executable %{path}: %{error}", path, strata.words.error(strata.sys.ENOENT)) }
+    if real.contains("\u{fffd}") { fail refused("Strata must be installed at a UTF-8 path") }
+    let user = strata.sys.Sys.geteuid()
+    let people = std.bytes.Bytes.new()
+    let groups = std.bytes.Bytes.new()
+    let _ = strata.sys.read_path("/etc/passwd", mut people)
+    let _ = strata.sys.read_path("/etc/group", mut groups)
+    let at = std.bytes.of_str(real)
+    let is_first = true
+    while true {
+        let s = strata.sys.Stat.empty()
+        let error = strata.sys.stat(strata.sys.AT_FDCWD, at, 0, mut s)
+        if error != 0 { fail trouble("Could not inspect the Strata executable path %{path}: %{error}", at, strata.words.error(error)) }
+        if complaint(s, is_first, user, is_private(user, s.gid, std.text.from_utf8_lossy(people.view_of()), std.text.from_utf8_lossy(groups.view_of()))) is .Some(why) { fail refused(why) }
+        if at.len() < 2 { break }
+        at = strata.desktop.parent(at)
+        if at.is_empty() { at = b"/".to_vec() }
+        is_first = false
+    }
+    std.bytes.of_str(real)
+}
+/// What is wrong with the program's file, or with a folder that it is in.
+fn complaint(s: strata.sys.Stat, is_program: bool, user: u32, has_private_group: bool) -> Option<str> {
+    let mode = s.mode.to_u32()
+    if is_program { if mode & 0o170000 != 0o100000 || mode & 0o111 == 0 { return .Some("The Strata executable must be a regular executable file") } }
+    else if mode & 0o170000 != 0o040000 { return .Some("The Strata executable path must contain only directories") }
+    if s.uid != 0 && s.uid != user { return .Some("The Strata executable path must be owned by the current user or root") }
+    if mode & 0o002 != 0 || (mode & 0o020 != 0 && !has_private_group) { return .Some("The Strata executable path must not be writable by other users") }
+    .None
+}
+/// Whether nobody but `user` is in the group, by the texts of /etc/passwd and /etc/group.
+fn is_private(user: u32, group: u32, people: str, groups: str) -> bool {
+    let name = ""
+    for line in people.split("\n") {
+        let f = line.split(":")
+        if f.len() < 4 { continue }
+        if f[2] == "$user" { name = f[0].clone() } else if f[3] == "$group" { return false }
+    }
+    if name == "" { return false }
+    let is_listed = false
+    for line in groups.split("\n") {
+        let f = line.split(":")
+        if f.len() != 4 || f[2] != "$group" { continue }
+        is_listed = true
+        for who in f[3].split(",") { if who != "" && who != name { return false } }
+    }
+    is_listed
+}
+
+// ---- udiskie itself
+
+struct Running { pid: i32, argv: Vec<Vec<u8>> }
+/// Those of `user` in `proc`, the first started first.
+fn running(proc: str, user: u32) -> Vec<Running> needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, std.bytes.of_str(proc), mut names)
+    let out: Vec<Running> = []
+    for name in names {
+        let pid = (std.text.parse_u64(name) ?? continue).to_i32()
+        if pid == strata.sys.Sys.getpid() { continue }
+        let d = std.bytes.Bytes.new()
+        if !strata.sys.read_path("$proc/$name/status", mut d) { continue }
+        if user_of(std.text.from_utf8_lossy(d.view_of())) != "$user" { continue }
+        let line = std.bytes.Bytes.new()
+        if !strata.sys.read_path("$proc/$name/cmdline", mut line) { continue }
+        let argv: Vec<Vec<u8>> = []
+        let words = line.view_of()
+        let from: u64 = 0
+        while from < words.len() {
+            let to = std.bytes.find_byte(words, from, words.len(), 0)
+            if to > from { argv.push(words[from..to].to_vec()) }
+            from = to + 1
+        }
+        if is_udiskie(argv) { out.push(Running { pid, argv }) }
+    }
+    out.sort_by(|a, b| a.pid.cmp(b.pid))
+    out
+}
+/// The user whose rights it has.
+priv fn user_of(status: str) -> str {
+    for line in status.split("\n") {
+        if !line.starts_with("Uid:") { continue }
+        let words: Vec<str> = []
+        for w in std.text.replace(line, "\t", " ").split(" ") { if w != "" { words.push(w.clone()) } }
+        return if words.len() > 2 { words[2].clone() } else { "" }
+    }
+    ""
+}
+priv fn is_udiskie(argv: Vec<Vec<u8>>) -> bool {
+    if argv.is_empty() { return false }
+    let first = name_in(argv[0])
+    if first == "udiskie" { return true }
+    if !first.starts_with("python") || argv.len() < 2 { return false }
+    for i in 6..first.len() { let c = first.byte(i); if (c < '0' || c > '9') && c != '.' { return false } }
+    name_in(argv[1]) == "udiskie"
+}
+priv fn name_in(path: [u8]) -> str {
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    strata.desktop.shown(path[from..path.len()])
+}
+
+/// How a program is started that outlives this one and isn't part of it, for the programs in `path`.
+fn apart(argv: Vec<Vec<u8>>, path: [u8]) -> Option<Vec<Vec<u8>>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    if strata.sys.launch.find(path, "systemd-run") is .Some(p) {
+        out = [p, b"--user".to_vec(), b"--collect".to_vec(), b"--quiet".to_vec()]
+        for name in ["WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "HYPRLAND_INSTANCE_SIGNATURE"] {
+            if !strata.sys.env_bytes(name).is_empty() { out.push(b"-E".to_vec()); out.push(std.bytes.of_str(name)) }
+        }
+        out.push(b"--".to_vec())
+    } else {
+        out = [strata.sys.launch.find(path, "setsid") ?? return .None, b"-f".to_vec()]
+        if name_in(argv[0]) != "uwsm-app" { if strata.sys.launch.find(path, "uwsm-app") is .Some(p) { out.push(p); out.push(b"--".to_vec()) } }
+    }
+    out.append_cloned(argv)
+    .Some(out)
+}
+priv fn runs_well(argv: Vec<Vec<u8>>) -> bool needs { strata.sys.Sys } {
+    let pid = strata.sys.launch.spawn(argv, "/", [], -1)
+    if pid < 0 { return false }
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    status.value == 0
+}
+/// Has udiskie read its settings again: a new one is started, then the old ones are ended. Without
+/// `anyway` only when one runs. False if the user has to do it.
+fn restart(proc: str, path: [u8], anyway: bool) -> bool needs { strata.sys.Sys } {
+    let old = running(proc, strata.sys.Sys.geteuid())
+    if old.is_empty() && !anyway { return true }
+    let argv: Vec<Vec<u8>> = if old.is_empty() { [strata.sys.launch.find(path, "udiskie") ?? return false, b"--automount".to_vec(), b"--no-notify".to_vec(), b"--no-tray".to_vec()] } else { old[0].argv.clone() }
+    if !runs_well(apart(argv, path) ?? return false) { return false }
+    for o in old { let _ = strata.sys.Sys.kill(o.pid, 15) catch { std.os.Errno { .. } => 0i32 } }
+    let until = strata.sys.now_ms() + 2000
+    while strata.sys.now_ms() < until && old.any(|o| is_alive(o.pid)) { strata.fs.nap(50) }
+    for o in old { if is_alive(o.pid) { let _ = strata.sys.Sys.kill(o.pid, 9) catch { std.os.Errno { .. } => 0i32 } } }
+    true
+}
+priv fn is_alive(pid: i32) -> bool needs { strata.sys.Sys } { (strata.sys.Sys.kill(pid, 0) catch { std.os.Errno { .. } => -1i32 }) == 0 }
+
+// ---- for the command line
+
+/// `--install-udiskie-unlock` and `--uninstall-udiskie-unlock`: does it, and answers what to print.
+pub fn change(on: bool) -> str needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let is_done = strata.desktop.set_udiskie(on)?
+    let out = if on { strata.words.t1("Installed Strata as the encrypted-volume unlock handler.\nConfiguration: %{path}", "path", strata.desktop.shown(yml_of(strata.desktop.Dirs.here()))) }
+        else { strata.words.t("Removed the Strata encrypted-volume unlock integration.") }
+    if is_done { out.push("\n"); out.push(strata.words.t(RESTART)) }
+    out
+}
+/// What to tell the user when `set_udiskie` answers true.
+pub const RESTART: str = "Saved the udiskie configuration. Restart udiskie or log out for it to take effect."
+
+/// `--udiskie-hook`: from the arguments after it, the device or UUID to unlock, when there is one.
+pub fn hooked(args: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    if args.len() < 4 || args.any(|a| !a.view_of().is_valid_utf8()) || !args[0].eq(b"device_added") || !args[1].eq(b"crypto") { return .None }
+    for i in 2..4u64 { if !args[i].is_empty() { return .Some(args[i].clone()) } }
+    .None
+}

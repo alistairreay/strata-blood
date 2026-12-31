@@ -1,0 +1,291 @@
+namespace strata.desktop.udiskie
+
+// A program that belongs to the system in every folder above it.
+priv const PROGRAM: str = "/bin/sh"
+
+priv fn set_up(name: str) -> (str, strata.desktop.Dirs) needs { strata.sys.Sys } {
+    let at = strata.desktop.test_dir("udiskie-$name")
+    (at.clone(), strata.desktop.Dirs.under(std.bytes.of_str(at)))
+}
+priv fn text(path: [u8]) -> str needs { strata.sys.Sys } { strata.desktop.text_at(strata.desktop.shown(path)) }
+priv fn put_file(path: [u8], text: str) needs { strata.sys.Sys } {
+    strata.desktop.make_folders(strata.desktop.parent(path))
+    strata.desktop.put_text(strata.desktop.shown(path), text)
+}
+priv fn is_here(path: [u8]) -> bool needs { strata.sys.Sys } { strata.desktop.disk_state(path).error == 0 }
+priv fn chmod(path: [u8], mode: u32) needs { strata.sys.Sys } {
+    let fd = strata.sys.open_read(strata.sys.AT_FDCWD, path, 0)
+    let _ = strata.sys.Sys.fchmod(fd, mode) catch { std.os.Errno { .. } => 0i32 }
+    let _ = strata.sys.Sys.close(fd)
+}
+/// Why it failed; empty when it didn't.
+priv fn put_in(dirs: strata.desktop.Dirs, program: str) -> str needs { strata.sys.Sys } {
+    let _ = install(dirs, std.bytes.of_str(program)) catch { strata.desktop.Refused { why } => return why }
+    ""
+}
+priv fn put_out(dirs: strata.desktop.Dirs) -> str needs { strata.sys.Sys } {
+    uninstall(dirs) catch { strata.desktop.Refused { why } => return why }
+    ""
+}
+priv fn configured(dirs: strata.desktop.Dirs) -> bool needs { strata.sys.Sys } { (status(dirs, std.bytes.of_str(PROGRAM), true) catch { strata.desktop.Refused { .. } => return false }).configured }
+
+test "where there was nothing, nothing is left" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = set_up("nothing")
+        let dirs = s.1
+        let real = strata.desktop.real_path(std.bytes.of_str(PROGRAM))
+        assert put_in(dirs, PROGRAM) == ""
+        assert text(yml_of(dirs)) == "# Managed by Strata. Unlock encrypted volumes. Do not edit this header.\nprogram_options:\n  event_hook:\n  - $real\n  - '--udiskie-hook'\n  - '{event}'\n  - '{id_usage}'\n  - '{device_file}'\n  - '{id_uuid}'\n  password_prompt: false\ndevice_config:\n- is_luks: true\n  automount: false\n"
+        assert text(strata.desktop.join_str(notes_of(dirs), "state.toml")) == "added_luks_automount_rule = true\ncreated_config_directory = true\nsource_format = \"Missing\"\ntarget_name = \"config.yml\"\n"
+        assert configured(dirs)
+        assert put_out(dirs) == ""
+        assert !is_here(strata.desktop.join_str(dirs.config_home, "udiskie"))
+        assert !is_here(notes_of(dirs))
+        assert !configured(dirs)
+        // And there is nothing to undo then.
+        assert put_out(dirs) == ""
+        strata.desktop.clear(s.0)
+    }
+}
+
+test "the user's file comes back as it was" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        for c in [
+            ("# tuned\nprogram_options:\n  file_manager: thunar\n  password_prompt: false\ndevice_config:\n  - is_ntfs: true\n    automount: true\necho: stay\n", "added_luks_automount_rule = true"),
+            ("device_config:\n  - is_luks: true\n    automount: false\n  - is_ntfs: true\n", "added_luks_automount_rule = false"),
+            ("program_options: {event_hook: 'echo \"{event}\"', password_prompt: [ask, '{id_uuid}'], automount: no} # mine\n", "previous_event_hook = 'echo \"{event}\"'\nprevious_password_prompt = ["),
+            ("# nothing yet\n", "source_format = \"Yaml\""),
+        ] {
+            let s = set_up("back")
+            let dirs = s.1
+            let yml = yml_of(dirs)
+            put_file(yml, c.0)
+            chmod(yml, 0o640)
+            let before = status(dirs, std.bytes.of_str(PROGRAM), false)?
+            assert !before.available && !before.configured && !before.has_installation
+            assert text(yml) == c.0
+            // Done again, it still knows what was the user's.
+            assert put_in(dirs, PROGRAM) == ""
+            assert put_in(dirs, PROGRAM) == ""
+            assert strata.desktop.disk_state(yml).mode & 0o777 == 0o640
+            assert text(strata.desktop.join_str(notes_of(dirs), "state.toml")).contains(c.1)
+            let after = status(dirs, std.bytes.of_str(PROGRAM), true)?
+            assert after.available && after.configured && after.has_installation
+            assert put_out(dirs) == ""
+            assert text(yml) == c.0
+            assert strata.desktop.disk_state(yml).mode & 0o777 == 0o640
+            assert !is_here(notes_of(dirs))
+            strata.desktop.clear(s.0)
+        }
+    }
+}
+
+test "what the user changes meanwhile stays" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = set_up("meanwhile")
+        let dirs = s.1
+        let yml = yml_of(dirs)
+        put_file(yml, "# mine\nprogram_options:\n  event_hook: echo old\n")
+        assert put_in(dirs, PROGRAM) == ""
+        put_file(yml, "${text(yml)}notifications:\n  timeout: 2.5\n")
+        assert put_out(dirs) == ""
+        assert text(yml) == "program_options:\n  event_hook: 'echo old'\nnotifications:\n  timeout: 2.5\n"
+        // The file that Strata made, with something of the user's in it.
+        strata.desktop.clear(s.0)
+        assert put_in(dirs, PROGRAM) == ""
+        put_file(yml, "${text(yml)}tray: auto\n")
+        assert put_out(dirs) == ""
+        assert text(yml) == "tray: auto\n"
+        strata.desktop.clear(s.0)
+    }
+}
+
+test "settings in JSON" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = set_up("json")
+        let dirs = s.1
+        let json = json_of(dirs)
+        let was = "{\"program_options\": {\"file_manager\": \"thunar\", \"event_hook\": \"echo old\"}, \"keep\": 1}"
+        put_file(json, was)
+        assert put_in(dirs, PROGRAM) == ""
+        assert configured(dirs) && !is_here(json) && text(strata.desktop.join_str(notes_of(dirs), "config.json.bak")) == was
+        assert put_out(dirs) == ""
+        assert text(json) == was && !is_here(yml_of(dirs))
+        // With a change of the user's.
+        assert put_in(dirs, PROGRAM) == ""
+        put_file(yml_of(dirs), std.text.replace(text(yml_of(dirs)), "keep: 1", "keep: 2"))
+        assert put_out(dirs) == ""
+        assert text(json) == "{\n  \"program_options\": {\n    \"file_manager\": \"thunar\",\n    \"event_hook\": \"echo old\"\n  },\n  \"keep\": 2\n}\n"
+        // A new one isn't overwritten.
+        assert put_in(dirs, PROGRAM) == ""
+        put_file(json, "{\"keep\":true}")
+        assert put_out(dirs) == "Refusing to overwrite a JSON configuration created after installation"
+        assert put_in(dirs, PROGRAM) == "Refusing to overwrite a JSON configuration created after installation"
+        assert text(json) == "{\"keep\":true}" && configured(dirs)
+        strata.desktop.clear(s.0)
+    }
+}
+
+test "what can't be changed safely stays" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        for c in [
+            ("device_config:\n  is_luks: true\n", "Refusing to change udiskie configuration: device_config must be a sequence"),
+            ("program_options: true\n", "Refusing to change udiskie configuration: program_options must be a mapping"),
+            ("program_options:\n  event_hook: 3\n", "Refusing to change udiskie configuration: event_hook must be a boolean, string, or list"),
+            ("program_options:\n  password_prompt: [a, 1]\n", "Refusing to change udiskie configuration: password_prompt list entries must be strings"),
+            ("- a\n", "Refusing to change udiskie configuration: the document must be a mapping"),
+            ("a: !!str b\n", "Could not parse udiskie configuration: tags aren't supported at line 1"),
+        ] {
+            let s = set_up("bad")
+            put_file(yml_of(s.1), c.0)
+            assert put_in(s.1, PROGRAM) == c.1
+            assert text(yml_of(s.1)) == c.0 && !is_here(notes_of(s.1))
+            strata.desktop.clear(s.0)
+        }
+        // A link leads to what someone keeps elsewhere.
+        let s = set_up("link")
+        let dirs = s.1
+        strata.desktop.put_text("${s.0}/elsewhere.yml", "program_options: {}\n")
+        strata.sys.make_dirs("${s.0}/.config/udiskie")
+        strata.desktop.link("${s.0}/elsewhere.yml", strata.desktop.shown(yml_of(dirs)))
+        assert put_in(dirs, PROGRAM).starts_with("Refusing to replace non-regular udiskie configuration ")
+        assert text("${s.0}/elsewhere.yml") == "program_options: {}\n"
+        strata.desktop.clear(s.0)
+        // A program that others could replace: it lies in a folder where everybody writes.
+        strata.sys.make_dirs(s.0)
+        strata.desktop.put_program("${s.0}/strata", "#!/bin/sh\n")
+        chmod(std.bytes.of_str(s.0), 0o777)
+        assert put_in(dirs, "${s.0}/strata") == "The Strata executable path must not be writable by other users"
+        assert !is_here(yml_of(dirs))
+        strata.desktop.clear(s.0)
+    }
+}
+
+test "when a file can't be written, all is as before" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let s = set_up("undone")
+        let dirs = s.1
+        let notes = notes_of(dirs)
+        // A folder where the notes would go, which refuses them whoever asks.
+        strata.sys.make_dirs("${strata.desktop.shown(notes)}/state.toml.d")
+        strata.sys.make_dirs("${strata.desktop.shown(notes)}/config.yml.bak/x")
+        put_file(yml_of(dirs), "a: 1\n")
+        assert put_in(dirs, PROGRAM) != ""
+        assert text(yml_of(dirs)) == "a: 1\n" && !is_here(strata.desktop.join_str(notes, "state.toml"))
+        strata.desktop.clear(s.0)
+        // Not for root, who may write anywhere.
+        if strata.sys.Sys.geteuid() != 0 {
+            strata.sys.make_dirs(strata.desktop.shown(notes))
+            chmod(notes, 0o555)
+            assert put_in(dirs, PROGRAM) != ""
+            assert !is_here(strata.desktop.join_str(dirs.config_home, "udiskie"))
+            chmod(notes, 0o755)
+            assert put_in(dirs, PROGRAM) == ""
+            let yml = text(yml_of(dirs))
+            let state = text(strata.desktop.join_str(notes, "state.toml"))
+            chmod(notes, 0o555)
+            let why = put_in(dirs, PROGRAM)
+            chmod(notes, 0o755)
+            assert why != "" && !why.contains("rollback")
+            assert text(yml_of(dirs)) == yml && text(strata.desktop.join_str(notes, "state.toml")) == state
+            strata.desktop.clear(s.0)
+        }
+    }
+}
+
+test "who may own the program" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let at = strata.desktop.test_dir("udiskie-owner")
+        let program = std.bytes.of_str("$at/strata")
+        strata.desktop.put_program("$at/strata", "#!/bin/sh\n")
+        let me = strata.sys.Sys.geteuid()
+        let foreign = me + 1
+        for c in [(0o755u32, me, false, ""), (0o775, me, false, "written"), (0o775, me, true, ""), (0o757, me, true, "written"), (0o644, me, true, "regular"), (0o755, foreign, true, "owned")] {
+            chmod(program, c.0)
+            let s = strata.sys.Stat.empty()
+            let _ = strata.sys.stat(strata.sys.AT_FDCWD, program, 0, mut s)
+            let why = complaint(s, true, c.1, c.2) ?? ""
+            let want = match c.3 { "written" => "must not be writable by other users", "regular" => "must be a regular executable file", "owned" => if me == 0 { "" } else { "must be owned by the current user or root" }, _ => "" }
+            assert (want == "" && why == "") || (want != "" && why.ends_with(want))
+        }
+        strata.desktop.clear(at)
+        let people = "alice:x:1000:1000:A:/a:/sh\nbob:x:1001:1001:B:/b:/sh\ncarol:x:1002:100:C:/c:/sh\n"
+        let groups = "alice:x:1000:\nbob:x:1001:\nstaff:x:50:alice,bob\nusers:x:100:\nhelpers:x:1010:alice\nmine:x:1012:alice\nours:x:1012:bob\n"
+        for c in [(1000u32, 1000u32, true), (1000, 1010, true), (1002, 100, true), (1000, 50, false), (1000, 1012, false), (4242, 1000, false)] { assert is_private(c.0, c.1, people, groups) == c.2 }
+        assert !is_private(1000, 1000, "bad\n", "bad\n")
+    }
+}
+
+/// A folder like /proc with one process in it.
+priv fn note(proc: str, pid: i32, user: u32, argv: [str]) needs { strata.sys.Sys } {
+    put_file(std.bytes.of_str("$proc/$pid/status"), "Name:\tx\nUid:\t7\t$user\t7\t7\n")
+    let line = ""
+    for a in argv { line.push(a); line.push("\0") }
+    put_file(std.bytes.of_str("$proc/$pid/cmdline"), line)
+}
+priv fn sleeper() -> i32 needs { strata.sys.Sys } { strata.sys.launch.spawn([b"/bin/sleep".to_vec(), b"60".to_vec()], "/", [], -1) }
+/// The signal that ended it.
+priv fn ended_by(pid: i32) -> i32 needs { strata.sys.Sys } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    let _ = strata.sys.Sys.waitpid(pid, mut status, 0)
+    status.value & 0x7f
+}
+
+test "udiskie is started again with the arguments it had" {
+    provide { std.Unsafe, strata.sys.Sys } {
+        let at = strata.desktop.test_dir("udiskie-restart")
+        let proc = "$at/proc"
+        let me = strata.sys.Sys.geteuid()
+        note(proc, 21, me, ["/usr/bin/python3.12", "/usr/bin/udiskie", "--automount"])
+        note(proc, 12, me, ["/usr/bin/udiskie"])
+        note(proc, 14, me, ["/usr/bin/udiskie-mount", "/dev/sdb1"])
+        note(proc, 15, me + 1, ["/usr/bin/udiskie"])
+        note(proc, 16, me, ["/usr/bin/pythonista", "/usr/bin/udiskie"])
+        note(proc, strata.sys.Sys.getpid(), me, ["udiskie"])
+        let found = running(proc, me)
+        assert found.len() == 2 && found[0].pid == 12 && found[1].pid == 21 && found[1].argv.len() == 3
+        strata.desktop.clear(proc)
+
+        // Nothing here can start it.
+        let path = std.bytes.of_str("$at/bin")
+        strata.sys.make_dirs("$at/bin")
+        assert restart(proc, path, false)
+        assert !restart(proc, path, true)
+        strata.desktop.put_program("$at/bin/udiskie", "#!/bin/sh\n")
+        assert !restart(proc, path, true)
+        strata.desktop.put_program("$at/bin/setsid", "#!/bin/sh\necho \"$$@\" > $at/said\n")
+        assert restart(proc, path, true)
+        assert strata.desktop.text_at("$at/said") == "-f $at/bin/udiskie --automount --no-notify --no-tray\n"
+        strata.desktop.put_program("$at/bin/uwsm-app", "#!/bin/sh\n")
+        assert restart(proc, path, true)
+        assert strata.desktop.text_at("$at/said").starts_with("-f $at/bin/uwsm-app -- $at/bin/udiskie ")
+
+        // One that can't be started again goes on.
+        let first = sleeper()
+        let second = sleeper()
+        note(proc, first, me, ["/usr/bin/udiskie", "--tray"])
+        note(proc, second, me, ["/usr/bin/udiskie"])
+        strata.desktop.put_program("$at/bin/systemd-run", "#!/bin/sh\nexit 1\n")
+        assert !restart(proc, path, false)
+        assert strata.sys.Sys.kill(first, 0)? == 0
+        let _ = strata.desktop.unlink(std.bytes.of_str("$at/bin/systemd-run"))
+        strata.desktop.put_program("$at/bin/systemd-run", "#!/bin/sh\necho \"$$@\" > $at/said\n")
+        assert restart(proc, path, false)
+        let said = strata.desktop.text_at("$at/said")
+        assert said.starts_with("--user --collect --quiet ") && said.ends_with(if first < second { "-- /usr/bin/udiskie --tray\n" } else { "-- /usr/bin/udiskie\n" })
+        assert ended_by(first) == 15 && ended_by(second) == 15
+        strata.desktop.clear(at)
+    }
+}
+
+test "the events that ask for a password" {
+    for c in [
+        (["device_added", "crypto", "/dev/sdb1", "abcd"], "/dev/sdb1"), (["device_added", "crypto", "", "abcd"], "abcd"), (["device_added", "crypto", "", ""], ""),
+        (["device_added", "filesystem", "/dev/sdb1", "abcd"], ""), (["device_removed", "crypto", "/dev/sdb1", "abcd"], ""),
+    ] {
+        let args: Vec<Vec<u8>> = []
+        for a in c.0 { args.push(std.bytes.of_str(a)) }
+        assert std.text.from_utf8_lossy(hooked(args) ?? []) == c.1
+    }
+    assert hooked([b"device_added".to_vec(), b"crypto".to_vec()]).is_none()
+}

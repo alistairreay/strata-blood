@@ -93,7 +93,7 @@ What a tab knows and does, without drawing (`src/fs/browser`):
 - [-] Open With through the portal: only for Flatpak
 - [~] Custom actions: the files, which belong to what is selected, the editor's reading and writing, import and export, ten examples, running with progress, output and stopping, two at once, the list of jobs. Tested, but no menu or page uses them yet
 - [~] Document templates: listed, added and removed. Settings don't show them yet
-- [ ] udiskie setup
+- [~] udiskie setup: changing its settings, undoing that, starting it again (`strata.desktop.udiskie`). The user's own file comes back byte for byte when nothing else changed. Differences: YAML with tags is refused; `yes`, `off` and the like count as yes and no, as udiskie itself reads them. Not in the settings or on the command line yet, and never tried with a real udiskie
 - [~] Updates: looking for them at the start and daily, three channels, release notes, the list of releases, what a package says of itself, the AUR, and installing in place with signatures, a try before and after, the old program kept, cancelling and restarting. Tested against a server and releases made here; there is no release on GitHub yet, and settings don't show it yet. **No key signs releases so far**: until `src/desktop/updates/keys.blood` has one (`tools/sign-release`), new releases are only told
 - [-] Updates through Omarchy's or pacman's repositories: this port isn't in them
 - [ ] File providers and integrations
