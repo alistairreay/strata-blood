@@ -20,6 +20,16 @@ written of them is on the branch named:
 
 ## Settings, keys and desktop integration (src/desktop)
 
+- [ ] Settings: the file, its values and rules, live reload, session, folder views
+- [~] Keys: every command with its keys in both maps, matching a press, sequences, problems of a key, labels and the list of shortcuts; the changes in the settings file are still to be read and written
+- [ ] Themes: the catalog, own theme files, following Omarchy
+- [ ] Applications: desktop entries, defaults, Open With, launching
+- [ ] Custom actions and document templates
+- [ ] udiskie setup, single instance, command line options
+- [ ] Updates
+- [ ] File providers and integrations
+- [>] The settings of plugins and `--install-portal`; what the settings file has about plugins is kept as it is
+
 ## Languages (src/words)
 
 - [x] 20 languages with every text of the original, checked against `data/locales` by a test; English as fallback

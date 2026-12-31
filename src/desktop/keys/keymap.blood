@@ -1,0 +1,153 @@
+/// A key with its modifiers, how the settings file writes it, and which keys run what.
+namespace strata.desktop.keys
+
+/// The modifiers shortcuts look at. Locks, AltGr, Hyper and Meta never count.
+pub const HELD: u32 = SHIFT | CTRL | ALT | SUPER
+
+@derive(Copy, Eq)
+pub struct Binding {
+    pub key: u32,
+    pub mods: u32 = 0,
+    /// Modifiers that may be held or not.
+    pub ignored: u32 = 0,
+}
+
+/// From the notation of [`COMMANDS`].
+pub fn binding(packed: u32) -> Binding {
+    Binding { key: packed & 0xffffff, mods: packed & HELD, ignored: if packed & ANY_SHIFT != 0 { SHIFT } else { 0 } }
+}
+
+/// A digit without modifiers also counts with Shift, which some keyboards need to type it.
+pub fn Binding.normalized(b: Binding) -> Binding {
+    if b.mods == 0 && digit_of(b.key) >= 0 { Binding { key: b.key, mods: 0, ignored: b.ignored | SHIFT } } else { b }
+}
+/// The same with modifiers that may be held.
+pub fn Binding.ignoring(b: Binding, mods: u32) -> Binding { Binding { key: b.key, mods: b.mods, ignored: b.ignored | mods } }
+
+priv fn types(key: u32) -> bool {
+    let c = char_of(key)
+    foreign(key) || (c >= 0x20 && !(c >= 0x7f && c < 0xa0))
+}
+/// A plain printable key, which types rather than commands.
+pub fn Binding.is_typed(b: Binding) -> bool { b.mods & (CTRL | ALT | SUPER) == 0 && types(b.key) }
+
+/// What a key and its modifiers are as a shortcut; none for a modifier alone or a key that isn't one.
+pub fn shortcut(key: u32, mods: u32) -> Option<Binding> {
+    if mods & HELD != mods || key == 0 || key == NO_KEY || is_modifier(key) { return .None }
+    if key == 0xfe20 { return .Some(Binding { key: TAB, mods: mods | SHIFT }) }
+    if key >= 0xffb0 && key <= 0xffb9 { return .Some(Binding { key: key - 0xffb0 + '0', mods }.normalized()) }
+    .Some(Binding { key: main_key(lower_key(key)), mods }.normalized())
+}
+
+priv const META: u32 = 16 << 24
+priv const HYPER: u32 = 32 << 24
+priv const READ: [(str, u32); 10] = [
+    ("shift", SHIFT), ("shft", SHIFT), ("control", CTRL), ("ctrl", CTRL), ("ctl", CTRL), ("primary", CTRL), ("alt", ALT),
+    ("meta", META), ("super", SUPER), ("hyper", HYPER),
+]
+
+/// Reads `<Control><Shift>n`, as GTK writes shortcuts.
+pub fn parse(text: str) -> Option<Binding> needs { strata.sys.Sys } {
+    let at: u64 = 0
+    let mods: u32 = 0
+    while at < text.len() && text.byte(at) == '<' {
+        let end = at
+        while end < text.len() && text.byte(end) != '>' { end += 1 }
+        if end == text.len() { return .None }
+        let word = std.text.ascii_lower_str(text[at + 1..end].clone())
+        let bit: u32 = 0
+        for r in READ { if r.0 == word { bit = r.1 } }
+        if bit == 0 { return .None }
+        mods |= bit
+        at = end + 1
+    }
+    let name: str = text[at..text.len()].clone()
+    let key = key_named(name)
+    if key == 0 { .None } else { shortcut(key, mods) }
+}
+
+pub fn Binding.write(b: Binding) -> str needs { strata.sys.Sys } {
+    let out: str = ""
+    if b.mods & SHIFT != 0 { out.push("<Shift>") }
+    if b.mods & CTRL != 0 { out.push("<Control>") }
+    if b.mods & ALT != 0 { out.push("<Alt>") }
+    if b.mods & SUPER != 0 { out.push("<Super>") }
+    out.push(key_name(lower_key(b.key)))
+    out
+}
+
+pub fn Command.id(c: Command) -> str { COMMANDS[place(c)].id.clone() }
+pub fn Command.kind(c: Command) -> Kind { COMMANDS[place(c)].kind }
+pub fn command_named(id: str) -> Option<Command> {
+    for s in COMMANDS { if s.id == id { return .Some(s.command) } }
+    .None
+}
+
+priv fn shipped_at(i: u64, map: Map, n: u64) -> u32 {
+    match map {
+        .Default => if n < 2 { COMMANDS[i].keys[n] } else { 0 },
+        .Tenxer => if n < 4 { COMMANDS[i].tenxer[n] } else { 0 },
+    }
+}
+priv fn shipped_count(i: u64, map: Map) -> u64 {
+    let n: u64 = 0
+    while shipped_at(i, map, n) != 0 { n += 1 }
+    n
+}
+/// The keys a command ships with.
+pub fn Command.defaults(c: Command, map: Map) -> Vec<Binding> {
+    let i = place(c)
+    let out: Vec<Binding> = []
+    for n in 0..shipped_count(i, map) { out.push(binding(shipped_at(i, map, n))) }
+    out
+}
+pub fn Command.ships(c: Command, map: Map, b: Binding) -> bool {
+    let i = place(c)
+    for n in 0..shipped_count(i, map) { if binding(shipped_at(i, map, n)) == b { return true } }
+    false
+}
+
+priv struct Change { map: Map, command: Command, keys: Vec<Binding> }
+
+/// The shipped keys and what the user changed about them.
+pub struct Keymap { priv changes: Vec<Change> }
+
+pub fn Keymap.new() -> Keymap { Keymap { changes: [] } }
+
+priv fn Keymap.change(k: Keymap, map: Map, c: Command) -> Option<u64> {
+    for i in 0..k.changes.len() { if k.changes[i].map == map && k.changes[i].command == c { return .Some(i) } }
+    .None
+}
+pub fn Keymap.count(k: Keymap, map: Map, c: Command) -> u64 {
+    match k.change(map, c) {
+        .Some(i) => k.changes[i].keys.len(),
+        .None => shipped_count(place(c), map),
+    }
+}
+pub fn Keymap.at(k: Keymap, map: Map, c: Command, n: u64) -> Binding {
+    match k.change(map, c) {
+        .Some(i) => k.changes[i].keys[n],
+        .None => binding(shipped_at(place(c), map, n)),
+    }
+}
+pub fn Keymap.bindings(k: Keymap, map: Map, c: Command) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    for n in 0..k.count(map, c) { out.push(k.at(map, c, n)) }
+    out
+}
+pub fn Keymap.has(k: Keymap, map: Map, c: Command, b: Binding) -> bool {
+    for n in 0..k.count(map, c) { if k.at(map, c, n) == b { return true } }
+    false
+}
+pub fn Keymap.is_changed(k: Keymap, map: Map, c: Command) -> bool { k.change(map, c) is .Some(_) }
+
+/// Gives the command these keys, each once. The shipped ones are the same as no change.
+pub fn Keymap.set(mut k: Keymap, map: Map, c: Command, keys: [Binding]) {
+    let unique: Vec<Binding> = []
+    for b in keys { if !unique.contains(b.normalized()) { unique.push(b.normalized()) } }
+    k.reset(map, c)
+    if unique != c.defaults(map) { k.changes.push(Change { map, command: c, keys: unique }) }
+}
+pub fn Keymap.reset(mut k: Keymap, map: Map, c: Command) {
+    if k.change(map, c) is .Some(i) { let _ = k.changes.remove(i) catch { std.NotFound { .. } => return } }
+}

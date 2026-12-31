@@ -1,0 +1,299 @@
+/// A key press, read once for everything that looks at it, and whether it is a command's key.
+namespace strata.desktop.keys
+
+/// Which presses of another key an arrow, Return, Escape or Tab also stands for.
+@derive(Copy, Eq)
+pub enum Aliasing { Off, Untyped, All }
+
+@derive(Copy, Eq)
+pub struct Press {
+    /// The key in lower case, that of the main block if it is on the number pad, and on a keyboard
+    /// for another script the Latin letter of the place.
+    pub key: u32,
+    /// What is held with it and isn't part of typing it.
+    pub mods: u32 = 0,
+    /// Everything held.
+    pub held: u32 = 0,
+    /// The key as the keyboard says it.
+    pub sym: u32 = 0xffffff,
+    /// The character it types, or 0.
+    pub typed: u32 = 0,
+    /// Composed text of several characters.
+    pub composed: bool = false,
+    /// The digit of its place, or -1.
+    pub digit: i32 = -1,
+    /// `key` is of the place because the character isn't Latin.
+    pub fallback: bool = false,
+    pub modifier: bool = false,
+    pub aliasing: Aliasing = .Off,
+    /// It was read as an arrow or the like, and was this key before.
+    pub aliased: bool = false,
+    pub was: u32 = 0,
+    pub was_mods: u32 = 0,
+    pub alias_typed: bool = false,
+}
+
+/// The US keyboard's characters by place, without and with Shift.
+priv const ROWS: [(u32, str); 5] = [
+    (10, "1!2@3#4$$5%6^7&8*9(0)-_=+"),
+    (24, "qQwWeErRtTyYuUiIoOpP[{]}"),
+    (38, "aAsSdDfFgGhHjJkKlL;:'\"`~"),
+    (51, "\\|"),
+    (52, "zZxXcCvVbBnNmM,<.>/?"),
+]
+priv fn us_key(code: u32, shifted: bool) -> u32 {
+    for r in ROWS {
+        if code >= r.0 && code < r.0 + r.1.len().to_u32() / 2 {
+            let at = (code - r.0) * 2 + (if shifted { 1 } else { 0 })
+            return r.1.byte(at.to_u64()).to_u32()
+        }
+    }
+    0
+}
+/// The place of a character on it, or 0.
+priv fn us_place(c: u32) -> u32 {
+    for r in ROWS { for i in 0..r.1.len() { if r.1.byte(i).to_u32() == c { return r.0 + i.to_u32() / 2 } } }
+    0
+}
+
+/// What the keyboard reports.
+@derive(Copy)
+pub struct Report {
+    /// The XKB keysym with what is held.
+    pub sym: u32,
+    pub held: u32 = 0,
+    /// The XKB code of the place, or 0.
+    pub code: u32 = 0,
+    /// The character it types, or 0.
+    pub text: u32 = 0,
+    /// The character without anything held, or 0 if that isn't known.
+    pub base: u32 = 0,
+}
+
+pub fn press(r: Report) -> Press {
+    let Report { sym, code, text, base, .. } = r
+    let now = r.held & HELD
+    if is_modifier(sym) { return Press { key: sym, mods: now, held: now, sym, modifier: true } }
+    if sym >= 0xffb0 && sym <= 0xffb9 { return Press { key: sym, mods: now, held: now, sym, typed: char_of(sym), digit: (sym - 0xffb0).to_i32() } }
+    if sym == 0xfe20 { return Press { key: TAB, mods: now | SHIFT, held: now, sym } }
+    if sym == 0 || sym == NO_KEY || (sym >= 0xfd00 && sym <= 0xffff) || sym >= 0x02000000 {
+        let known = if sym == 0 { NO_KEY } else { sym }
+        return Press { key: main_key(known), mods: now, held: now, sym: known, typed: char_of(known) }
+    }
+    let typed = if text >= 0x20 && text != 0x7f { text } else { char_of(sym) }
+    let key = lower_key(sym)
+    let us = us_place(sym)
+    // Shift counts when it made a capital letter; with a symbol it is what types it.
+    let mods = now
+    if us != 0 && key == sym && !(sym >= 'a' && sym <= 'z') { mods = mods & ~SHIFT }
+    // A character of AltGr is not the key of its place.
+    let above = now & SHIFT == 0 && base != 0 && typed != 0 && typed != base && !same_letter(typed, base)
+    let at = if above { 8 } else if code == 0 { us } else { code }
+    let latin = if foreign(sym) || char_of(sym) > 0x7e { us_key(at, now & SHIFT != 0) } else { 0 }
+    if latin != 0 {
+        key = lower_key(latin)
+        mods = if key != latin { mods | SHIFT } else { mods & ~SHIFT }
+    }
+    let digit = if at >= 10 && at <= 19 { ((at - 9) % 10).to_i32() } else { digit_of(sym) }
+    Press { key: main_key(key), mods, held: now, sym, typed, digit, fallback: latin != 0 }
+}
+priv fn same_letter(a: u32, b: u32) -> bool {
+    whole(a) && whole(b) && std.text.lower_char(std.text.Char(a)) == std.text.lower_char(std.text.Char(b))
+}
+
+/// The press of a binding's keys on a US keyboard.
+pub fn press_of(b: Binding) -> Press {
+    let typed = char_of(b.key)
+    let up: u32 = if b.mods & SHIFT != 0 && b.key >= 'a' && b.key <= 'z' { 32 } else { 0 }
+    Press { key: b.key, mods: b.mods, held: b.mods, sym: b.key - up, typed: typed - up, digit: digit_of(b.key) }
+}
+
+/// Text that came from an input method or a composed sequence.
+pub fn press_of_text(text: str) -> Press {
+    if text.is_empty() { return Press { key: NO_KEY } }
+    let first = std.text.decode_char(text, 0)
+    if first.len == text.len() { Press { key: NO_KEY, typed: first.c } } else { Press { key: NO_KEY, composed: true } }
+}
+
+/// The character it types, unless what is held makes it a shortcut; 0 for none.
+pub fn Press.text(p: Press) -> u32 { if p.held & (CTRL | ALT | SUPER) != 0 || (p.typed >= 0x7f && p.typed < 0xa0) { 0 } else { p.typed } }
+/// What is held; of an alias, what the key it stands for has.
+pub fn Press.modifiers(p: Press) -> u32 { if p.aliased { p.mods } else { p.held } }
+/// The modifier it is itself.
+pub fn Press.own_modifier(p: Press) -> u32 {
+    match p.sym {
+        0xffe3 | 0xffe4 => CTRL,
+        0xffe1 | 0xffe2 => SHIFT,
+        0xffe9 | 0xffea | 0xffe7 | 0xffe8 => ALT,
+        0xffeb | 0xffec => SUPER,
+        _ => 0,
+    }
+}
+/// Neither a key nor text.
+pub fn Press.is_void(p: Press) -> bool { p.physical().0 == NO_KEY && p.typed == 0 && !p.composed }
+priv fn Press.physical(p: Press) -> (u32, u32) { if p.aliased { (p.was, p.was_mods) } else { (p.key, p.mods) } }
+
+/// The letter a to z it is, with nothing held; 0 for none.
+pub fn Press.letter(p: Press) -> u32 {
+    let k = p.physical()
+    if k.0 >= 'a' && k.0 <= 'z' && k.1 == 0 { k.0 } else { 0 }
+}
+/// The binding that records this press.
+pub fn Press.binding(p: Press) -> Option<Binding> {
+    if p.digit >= 0 && p.held & (CTRL | ALT | SUPER) != 0 && p.held & SHIFT != 0 { return shortcut('0' + p.digit.to_u32(), p.held) }
+    let k = p.physical()
+    shortcut(k.0, k.1)
+}
+/// Undoes that a letter was read as an arrow.
+pub fn Press.untyped(p: Press) -> Press {
+    let q = p
+    if p.aliased && p.alias_typed {
+        q.key = p.was
+        q.mods = p.was_mods
+        q.aliased = false
+    }
+    q
+}
+
+priv fn Binding.fits(b: Binding, p: Press, key: u32, mods: u32) -> bool {
+    let compared = HELD & ~b.ignored
+    let digit = digit_of(b.key)
+    if digit >= 0 { return p.digit == digit && p.held & compared == b.mods & compared }
+    b.key == key && mods & compared == b.mods & compared
+}
+priv fn Binding.is_pressed(b: Binding, p: Press) -> bool { let k = p.physical(); b.fits(p, k.0, k.1) }
+priv fn Binding.is_read(b: Binding, p: Press) -> bool { b.fits(p, p.key, p.mods) }
+
+/// Whether it is this key, such as `binding(CTRL | 'a')`, whatever the user's keys are.
+pub fn Press.is(p: Press, b: Binding) -> bool { b.is_pressed(p) || (p.aliased && b.key == p.key && b.is_read(p)) }
+
+/// How the other keys of an arrow, Return, Escape or Tab count: not at all, because the press is
+/// read as the arrow already; only they; or they as well.
+@derive(Copy, Eq)
+pub enum Others { No, Only, Also }
+
+/// How loosely a command's keys are compared.
+@derive(Copy)
+pub struct Loose {
+    /// Modifiers that may be held with any of its keys.
+    pub with: u32 = 0,
+    /// The same, but only with the keys it ships with.
+    pub with_shipped: u32 = 0,
+    /// Look in this map whatever the mode is.
+    pub map: Option<Map> = .None,
+    pub others: Others = .No,
+}
+
+/// What the keys mean at the moment.
+pub struct Keys {
+    pub map: Map = .Default,
+    /// The setting; it counts only in the usual keys.
+    pub type_to_search: bool = false,
+    pub keymap: Keymap,
+}
+
+pub fn Keys.new() -> Keys { Keys { keymap: Keymap.new() } }
+/// Whether plain letters go to the search.
+pub fn Keys.typing(k: Keys) -> bool { k.type_to_search && k.map == Map.Default }
+
+/// Reads the press as an arrow, Return, Escape or Tab if it is another key of that command, such
+/// as `j` for ↓. Where something takes text, letters stay letters.
+pub fn Keys.read(k: Keys, p: Press, in_text: bool) -> Press {
+    let q = p
+    q.aliasing = if in_text { .Untyped } else { .All }
+    if q.modifier || q.aliased { return q }
+    for s in COMMANDS { if s.kind == Kind.Structural && s.keys[0] & 0xffffff == q.key { return q } }
+    for s in COMMANDS {
+        if s.kind != Kind.Structural { continue }
+        let own = binding(s.keys[0])
+        for n in 0..k.keymap.count(k.map, s.command) {
+            let b = k.keymap.at(k.map, s.command, n)
+            if b == own || (in_text && b.is_typed()) || !b.is_pressed(q) { continue }
+            q.was = q.key
+            q.was_mods = q.mods
+            q.key = own.key
+            q.mods = own.mods
+            q.aliased = true
+            q.alias_typed = b.is_typed()
+            return q
+        }
+    }
+    q
+}
+
+/// Whether the press is the command.
+pub fn Keys.is(k: Keys, p: Press, c: Command, loose: Loose = Loose {}) -> bool {
+    let map = loose.map ?? k.map
+    let i = place(c)
+    if COMMANDS[i].kind == Kind.Structural { return k.is_structural(p, c, binding(COMMANDS[i].keys[0]), map, loose) }
+    for n in 0..k.keymap.count(map, c) {
+        let b = k.keymap.at(map, c, n)
+        let shipped = c.ships(map, b)
+        let with = if shipped { loose.with | loose.with_shipped } else { loose.with }
+        // A plain letter the user added leaves typing to whatever takes text.
+        if p.aliasing == Aliasing.Untyped && b.is_typed() && !shipped { continue }
+        // Its own modifiers are needed, whatever else may be held.
+        if p.is(b.ignoring(with & ~b.mods)) { return true }
+    }
+    false
+}
+
+priv fn Keys.is_structural(k: Keys, p: Press, c: Command, own: Binding, map: Map, loose: Loose) -> bool {
+    let count = k.keymap.count(map, c)
+    if loose.others != Others.No {
+        for n in 0..count { let b = k.keymap.at(map, c, n); if b != own && b.is_pressed(p) { return true } }
+    }
+    if loose.others == Others.Only { return false }
+    let read = own.ignoring(if c.ships(map, own) { loose.with | loose.with_shipped } else { loose.with })
+    if p.aliased { return read.is_read(p) }
+    // Escape always is Escape, also when the user took it out.
+    if (c == Command.Escape || k.keymap.has(map, c, own)) && read.is_read(p) { return true }
+    if loose.with | loose.with_shipped == 0 || p.aliasing == Aliasing.Off { return false }
+    for n in 0..count {
+        let b = k.keymap.at(map, c, n)
+        if b == own || b.is_typed() { continue }
+        let with = if c.ships(map, b) { loose.with | loose.with_shipped } else { loose.with }
+        if with != 0 && p.is(b.ignoring(with & ~b.mods)) { return true }
+    }
+    false
+}
+
+/// The first of these commands the press is.
+pub fn Keys.find(k: Keys, p: Press, among: [Command]) -> Option<Command> {
+    for c in among { if k.is(p, c) { return .Some(c) } }
+    .None
+}
+/// The step the press is of a sequence that was started.
+pub fn Keys.step(k: Keys, p: Press, group: Group, loose: Loose = Loose {}) -> Option<Command> {
+    for s in COMMANDS { if s.kind == Kind.Step(group) && k.is(p, s.command, loose) { return .Some(s.command) } }
+    .None
+}
+/// The sequence the press starts.
+pub fn Keys.trigger(k: Keys, p: Press) -> Option<Group> {
+    for s in COMMANDS { if s.kind is .Trigger(g) { if k.is(p, s.command) { return .Some(g) } } }
+    .None
+}
+
+/// Keys with a digit, such as Ctrl+Shift+1 to 9 and 0 for tabs, and the digits after a sequence's
+/// first key.
+@derive(Copy, Eq)
+pub struct Digits { pub after: Option<Command>, pub then: Option<Command>, pub mods: u32, pub ignored: u32, pub zero: bool }
+pub const TAB_NUMBERS: Digits = Digits { after: .None, then: .None, mods: CTRL | SHIFT, ignored: 0, zero: true }
+pub const PIN_NUMBERS: Digits = Digits { after: .Some(.Go), then: .None, mods: 0, ignored: SHIFT, zero: false }
+pub const ACTIONS_NUMBERS: Digits = Digits { after: .Some(.Actions), then: .None, mods: 0, ignored: SHIFT, zero: true }
+pub const ACTIONS_FOLDER_NUMBERS: Digits = Digits { after: .Some(.Actions), then: .Some(.ActionsFolder), mods: 0, ignored: SHIFT, zero: true }
+pub const TAB_CHORD_NUMBERS: Digits = Digits { after: .Some(.TabChord), then: .None, mods: 0, ignored: SHIFT, zero: true }
+
+pub fn Digits.has(d: Digits, digit: i32) -> bool { (digit >= 1 && digit <= 9) || (digit == 0 && d.zero) }
+/// The digit the press is of these, or -1.
+pub fn Press.digit_in(p: Press, d: Digits) -> i32 {
+    let compared = HELD & ~d.ignored
+    if d.has(p.digit) && p.held & compared == d.mods & compared { p.digit } else { -1 }
+}
+
+/// The slot 1 to 10 of a command that runs one of the user's own actions, or 0.
+pub fn Command.action_slot(c: Command) -> u32 {
+    let first = place(.CustomAction1)
+    let at = place(c)
+    if at >= first && at < first + 10 { (at - first + 1).to_u32() } else { 0 }
+}
