@@ -1,0 +1,353 @@
+/// The programs that are installed, and which of them open what: desktop entries and
+/// mimeapps.list, looked up in the order that GLib has, so that everyone on a desktop agrees.
+///
+/// `Apps.open` lists files; ask it on a thread, and drop it when the question is answered.
+namespace strata.desktop.apps
+
+const ENTRY: str = "Desktop Entry"
+const DEFAULTS: str = "Default Applications"
+const ADDED: str = "Added Associations"
+const REMOVED: str = "Removed Associations"
+const CACHED: str = "MIME Cache"
+
+pub struct App {
+    /// The name of its file, with `-` for the folders below `applications`.
+    pub id: str,
+    pub file: Vec<u8>,
+    pub name: str,
+    /// Its full name, or the plain one.
+    pub title: str,
+    pub comment: str,
+    /// A name to look up in the icon themes, or a path.
+    pub icon: str,
+    /// Offered in menus.
+    pub shown: bool,
+    /// As good as deleted.
+    priv hidden: bool,
+    exec: str,
+    /// Where a file has a path, it gets that and not a URI.
+    files_only: bool,
+    /// Where it wants to be started.
+    folder: str,
+    pub terminal: bool,
+    /// It is started by a call over the bus, under this name.
+    bus_name: str,
+}
+/// Whether it opens what isn't a file on this computer.
+pub fn App.takes_uris(a: App) -> bool { a.exec.contains("%u") || a.exec.contains("%U") }
+/// The program that it runs.
+pub fn App.program(a: App) -> str {
+    let e = a.exec.trim()
+    let end = e.find(" ") ?? e.len()
+    e[0..end].clone()
+}
+/// What a search looks at.
+pub fn App.searched(a: App) -> str { "${a.title} ${a.name} ${a.comment} ${a.program()} ${a.id}" }
+
+/// What the lists of one folder say about types.
+priv struct Shelf {
+    dir: Vec<u8>,
+    /// Desktop entries: id and path.
+    files: Vec<(str, Vec<u8>)>,
+    lists: Vec<Vec<Line>>,
+    /// The group of each list that adds programs, or "".
+    adds: Vec<str>,
+}
+pub struct Apps { priv shelves: Vec<Shelf>, priv desktops: Vec<str>, priv languages: Vec<str>, priv programs: Vec<Vec<u8>> }
+
+/// `t` tells which names are the same type.
+pub fn Apps.open(d: strata.desktop.Dirs, t: strata.fs.Types) -> Apps needs { strata.sys.Sys } {
+    let desktops: Vec<str> = []
+    for s in strata.sys.env("XDG_CURRENT_DESKTOP").split(":") { if !s.is_empty() { desktops.push(s.clone()) } }
+    let programs: Vec<Vec<u8>> = []
+    for p in strata.sys.env("PATH").split(":") { if p.starts_with("/") { programs.push(std.bytes.of_str(p)) } }
+    let out = Apps { shelves: [], desktops, languages: languages(), programs }
+    out.shelve(d.config_home, t, false)
+    for c in d.config_dirs { out.shelve(c, t, false) }
+    out.shelve(strata.desktop.join_str(d.data_home, "applications"), t, true)
+    for c in d.data_dirs { out.shelve(strata.desktop.join_str(c, "applications"), t, true) }
+    out
+}
+
+priv fn Apps.shelve(mut a: Apps, dir: [u8], t: strata.fs.Types, has_apps: bool) needs { strata.sys.Sys } {
+    let s = Shelf { dir: dir.to_vec(), files: [], lists: [], adds: [] }
+    if has_apps { find_entries(dir, "", 8, mut s.files) }
+    for d in a.desktops { s.read("${std.text.ascii_lower_str(d)}-mimeapps.list", "", t) }
+    s.read("mimeapps.list", ADDED, t)
+    if has_apps {
+        s.read("defaults.list", "", t)
+        s.read("mimeinfo.cache", CACHED, t)
+    }
+    if !s.files.is_empty() || !s.lists.is_empty() { a.shelves.push(s) }
+}
+priv fn Shelf.read(mut s: Shelf, name: str, adds: str, t: strata.fs.Types) needs { strata.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, strata.desktop.join_str(s.dir, name), mut data) != 0 { return }
+    let l = read_lines(data.view_of()) ?? return
+    // What is there twice counts as it is there last.
+    let known: std.Set<str> = std.Set.new()
+    let i = l.len()
+    while i > 0 {
+        i -= 1
+        if !known.insert("${l[i].group}\n${l[i].key}") { l[i].key = "" } else { l[i].key = t.unalias(l[i].key) }
+    }
+    s.lists.push(l)
+    s.adds.push(adds.clone())
+}
+priv fn find_entries(dir: [u8], prefix: str, depth: u32, mut out: Vec<(str, Vec<u8>)>) needs { strata.sys.Sys } {
+    let names: Vec<str> = []
+    let _ = strata.sys.list_dir(strata.sys.AT_FDCWD, dir, mut names)
+    for n in names {
+        let path = strata.desktop.join_str(dir, n)
+        if n.ends_with(".desktop") { if !has(out, "$prefix$n") { out.push(("$prefix$n", path)) } }
+        else if depth > 0 && !n.contains(".") && strata.desktop.disk_state(path).mode & 0o170000 == 0o040000 { find_entries(path, "$prefix$n-", depth - 1, mut out) }
+    }
+}
+priv fn has(files: Vec<(str, Vec<u8>)>, id: str) -> bool { files.any(|f| f.0 == id) }
+
+/// A program that is there; also one that isn't offered in menus.
+pub fn Apps.find(a: Apps, id: str) -> Option<App> needs { strata.sys.Sys } {
+    let app = a.first(id, false) ?? return .None
+    if app.hidden { .None } else { .Some(app) }
+}
+priv fn Apps.first(a: Apps, id: str, uris: bool) -> Option<App> needs { strata.sys.Sys } {
+    for s in a.shelves {
+        for f in s.files {
+            if f.0 != id { continue }
+            if a.load(id, f.1) is .Some(app) { if !uris || app.takes_uris() { return .Some(app) } }
+            break
+        }
+    }
+    .None
+}
+/// All of them, each once, by name.
+pub fn Apps.all(a: Apps) -> Vec<App> needs { strata.sys.Sys } {
+    let out: Vec<App> = []
+    let seen: std.Set<str> = std.Set.new()
+    for s in a.shelves {
+        for f in s.files {
+            if !seen.insert(f.0.clone()) { continue }
+            if a.load(f.0, f.1) is .Some(app) { if !app.hidden { out.push(app) } }
+        }
+    }
+    by_title(mut out)
+    out
+}
+priv fn by_title(mut apps: Vec<App>) {
+    let keyed: Vec<(str, App)> = []
+    for a in move std.mem.take(mut apps) { keyed.push((a.title.lower(), a)) }
+    keyed.sort_by(|a, b| a.0.cmp(b.0))
+    for k in move keyed { let (_, a) = move k; apps.push(move a) }
+}
+
+priv fn Apps.load(a: Apps, id: str, file: [u8]) -> Option<App> needs { strata.sys.Sys } {
+    let data = std.bytes.Bytes.new()
+    if strata.sys.read_at(strata.sys.AT_FDCWD, file, mut data) != 0 { return .None }
+    let l = read_lines(data.view_of()) ?? return .None
+    if l.is_empty() || l[0].group != ENTRY || (text_of(l, ENTRY, "Type") ?? "") != "Application" { return .None }
+    let try_it = text_of(l, ENTRY, "TryExec") ?? ""
+    if !try_it.is_empty() && !a.is_program(try_it) { return .None }
+    let exec = text_of(l, ENTRY, "Exec") ?? ""
+    if !exec.is_empty() {
+        let words = shell_words(exec) ?? return .None
+        if words.is_empty() || !a.is_program(words[0]) { return .None }
+    }
+    let name = local_text(l, ENTRY, "Name", a.languages) ?? strata.words.t("Unnamed")
+    let title = local_text(l, ENTRY, "X-GNOME-FullName", a.languages) ?? name
+    let stem = file_stem(file)
+    .Some(App {
+        id: id.clone(), file: file.to_vec(), title, name,
+        comment: local_text(l, ENTRY, "Comment", a.languages) ?? "", icon: icon_name(local_text(l, ENTRY, "Icon", a.languages) ?? ""),
+        hidden: is_on(l, ENTRY, "Hidden"), files_only: !is_on(l, ENTRY, "X-GIO-NoFuse"), shown: !is_on(l, ENTRY, "NoDisplay") && a.shows(l), exec, folder: text_of(l, ENTRY, "Path") ?? "", terminal: is_on(l, ENTRY, "Terminal"),
+        bus_name: if is_on(l, ENTRY, "DBusActivatable") && is_bus_name(stem) { stem } else { "" },
+    })
+}
+priv fn icon_name(s: str) -> str {
+    if !s.starts_with("/") { for e in [".png", ".xpm", ".svg"] { if s.ends_with(e) { return s[0..s.len() - 4].clone() } } }
+    s.clone()
+}
+/// Whether an entry is for this desktop.
+priv fn Apps.shows(a: Apps, l: [Line]) -> bool {
+    let only = list_of(l, ENTRY, "OnlyShowIn")
+    let not = list_of(l, ENTRY, "NotShowIn")
+    for d in a.desktops {
+        if only.contains(d) { return true }
+        if not.contains(d) { return false }
+    }
+    raw(l, ENTRY, "OnlyShowIn") is .None
+}
+priv fn file_stem(file: [u8]) -> str {
+    let name = strata.fs.base_name(file)
+    if !strata.sys.parse.ends(name, ".desktop") { return "" }
+    std.text.from_utf8_lossy(name[0..name.len() - 8])
+}
+priv fn is_bus_name(s: str) -> bool {
+    if s.len() > 255 || !s.contains(".") { return false }
+    for part in s.split(".") {
+        if part.is_empty() || (part.byte(0) >= '0' && part.byte(0) <= '9') { return false }
+        for c in std.bytes.of_str(part) { if !(std.text.is_ascii_alnum(c) || c == '_' || c == '-') { return false } }
+    }
+    true
+}
+
+fn Apps.is_program(a: Apps, name: str) -> bool needs { strata.sys.Sys } { find_program(a.programs, name) is .Some(_) }
+/// Where a program is, by its name or path.
+pub fn find_program(folders: Vec<Vec<u8>>, name: str) -> Option<Vec<u8>> needs { strata.sys.Sys } {
+    if name.is_empty() { return .None }
+    if name.contains("/") { let p = std.bytes.of_str(name); return if runs(p) { .Some(p) } else { .None } }
+    for f in folders { let p = strata.desktop.join_str(f, name); if runs(p) { return .Some(p) } }
+    .None
+}
+priv fn runs(path: [u8]) -> bool needs { strata.sys.Sys } {
+    let s = strata.desktop.disk_state(path)
+    s.error == 0 && s.mode & 0o170000 == 0o100000 && s.mode & 0o111 != 0
+}
+/// The folders where programs are.
+pub fn program_folders() -> Vec<Vec<u8>> needs { strata.sys.Sys } {
+    let out: Vec<Vec<u8>> = []
+    for p in strata.sys.env("PATH").split(":") { if p.starts_with("/") { out.push(std.bytes.of_str(p)) } }
+    out
+}
+
+// ---- types
+
+/// The type and what it is a special kind of, the closest first.
+priv fn lineage(t: strata.fs.Types, kind: str) -> Vec<str> {
+    let out: Vec<str> = [t.unalias(kind)]
+    let i: u64 = 0
+    while i < out.len() {
+        for p in move t.parents(out[i]) { if !out.contains(p) { out.push(p) } }
+        i += 1
+    }
+    out
+}
+
+/// Additions, removals and defaults of one folder for a type.
+priv fn Shelf.about(s: Shelf, kind: str) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    let defaults: Vec<str> = []
+    for i in 0..s.lists.len() {
+        if !s.adds[i].is_empty() {
+            collect(mut added, s.lists[i], s.adds[i], kind, removed)
+            if s.adds[i] == ADDED { collect(mut removed, s.lists[i], REMOVED, kind, added) }
+        }
+        collect(mut defaults, s.lists[i], DEFAULTS, kind, [])
+    }
+    (added, removed, defaults)
+}
+/// A type may be there by several of its names.
+priv fn collect(mut into: Vec<str>, list: Vec<Line>, group: str, kind: str, without: Vec<str>) {
+    for l in list { if l.key == kind && l.group == group { merge(mut into, split_list(l.value), without) } }
+}
+priv fn merge(mut into: Vec<str>, more: Vec<str>, without: Vec<str>) {
+    // The first list counts as it is.
+    let first = into.is_empty()
+    for m in more { if first || (!without.contains(m) && !into.contains(m)) { into.push(m.clone()) } }
+}
+
+/// The ids of programs for a type, the best first; with `defaults`, those that somebody chose
+/// before all others.
+priv fn Apps.ids_for(a: Apps, t: strata.fs.Types, kind: str, defaults: bool) -> Vec<str> {
+    let hits: Vec<str> = []
+    let no: Vec<str> = []
+    let kinds = lineage(t, kind)
+    for k in kinds {
+        let all: Vec<(Vec<str>, Vec<str>, Vec<str>)> = []
+        for s in a.shelves { all.push(s.about(k)) }
+        if defaults { for about in all { for d in about.2 { if !hits.contains(d) { hits.push(d.clone()) } } } }
+        for n in 0..all.len() {
+            let about = all[n]
+            for x in about.0 { if !a.is_masked(n, x) && !no.contains(x) && !hits.contains(x) { hits.push(x.clone()) } }
+            for x in about.1 { if !a.is_masked(n, x) && !no.contains(x) && !hits.contains(x) { no.push(x.clone()) } }
+        }
+    }
+    hits
+}
+/// Whether a folder before this one has an entry of the same name.
+priv fn Apps.is_masked(a: Apps, shelf: u64, id: str) -> bool {
+    for n in 0..shelf { if has(a.shelves[n].files, id) { return true } }
+    false
+}
+
+/// What opens this type when nobody says with what. With `uris`, it must take more than files.
+pub fn Apps.default_for(a: Apps, t: strata.fs.Types, kind: str, uris: bool = false) -> Option<App> needs { strata.sys.Sys } {
+    // GLib takes one that is hidden here, too.
+    for id in a.ids_for(t, kind, true) { if a.first(id, uris) is .Some(app) { return .Some(app) } }
+    .None
+}
+/// All that say they open this type.
+pub fn Apps.all_for(a: Apps, t: strata.fs.Types, kind: str) -> Vec<App> needs { strata.sys.Sys } {
+    let out: Vec<App> = []
+    for id in a.ids_for(t, kind, false) { if a.find(id) is .Some(app) { out.push(app) } }
+    out
+}
+
+/// What "Open With" offers. No program is in two of the lists.
+pub struct Choices {
+    /// Those used last for the types.
+    pub recent: Vec<App> = [],
+    /// Those for the types; the default one is first.
+    pub recommended: Vec<App> = [],
+    pub other: Vec<App> = [],
+    /// The one that opens all of the types by default.
+    pub default: Option<App> = .None,
+}
+pub fn Choices.is_empty(c: Choices) -> bool { c.recent.is_empty() && c.recommended.is_empty() && c.other.is_empty() }
+
+/// The programs for files of these types, which `uris` says aren't all on this computer.
+pub fn Apps.choices(a: Apps, t: strata.fs.Types, kinds: Vec<str>, uris: bool, history: History) -> Choices needs { strata.sys.Sys } {
+    if kinds.is_empty() { return Choices {} }
+    let out = Choices { recommended: a.recommended(t, kinds[0], uris), default: a.default_for(t, kinds[0], uris) }
+    for i in 1..kinds.len() {
+        let next = a.recommended(t, kinds[i], uris)
+        out.recommended.retain { x => next.any(|n| n.id == x.id) }
+        if out.default is .Some(d) {
+            let same = if a.default_for(t, kinds[i], uris) is .Some(n) { n.id == d.id } else { false }
+            if !same { out.default = .None }
+        }
+    }
+    for x in move a.all() { if x.shown && (!uris || x.takes_uris()) && !out.recommended.any(|r| r.id == x.id) { out.other.push(x) } }
+    // For several types, only what opens all of them.
+    for id in history.last_for(kinds) {
+        if out.recent.len() == MOST_RECENT { break }
+        for x in out.recommended { if x.id == id { out.recent.push(x.clone()) } }
+        if kinds.len() == 1 { for x in out.other { if x.id == id { out.recent.push(x.clone()) } } }
+    }
+    let recent = out.recent.clone()
+    out.recommended.retain { x => !recent.any(|r| r.id == x.id) }
+    out.other.retain { x => !recent.any(|r| r.id == x.id) }
+    out
+}
+priv fn Apps.recommended(a: Apps, t: strata.fs.Types, kind: str, uris: bool) -> Vec<App> needs { strata.sys.Sys } {
+    let all: Vec<App> = []
+    for x in move a.all_for(t, kind) { if x.shown && (!uris || x.takes_uris()) { all.push(x) } }
+    by_title(mut all)
+    let out: Vec<App> = []
+    if a.default_for(t, kind, uris) is .Some(d) { out.push(d) }
+    for x in move all { if !out.any(|o| o.id == x.id) { out.push(x) } }
+    out
+}
+
+/// Makes a program the one that opens these types, in the user's own mimeapps.list.
+pub fn set_default(d: strata.desktop.Dirs, id: str, kinds: Vec<str>) needs { strata.sys.Sys } fails { strata.desktop.Refused } {
+    let path = strata.desktop.join_str(d.config_home, "mimeapps.list")
+    let text = strata.desktop.read_text(path)? ?? ""
+    let new = text.clone()
+    for kind in kinds {
+        let lines = read_lines(new) ?? []
+        if (text_of(lines, DEFAULTS, kind) ?? "") != id { new = with_value(new, DEFAULTS, kind, .Some(id.clone())) }
+        let added = list_of(lines, ADDED, kind)
+        if !added.contains(id) {
+            added.push(id.clone())
+            new = with_value(new, ADDED, kind, .Some(joined(added)))
+        }
+        let removed = list_of(lines, REMOVED, kind)
+        if removed.contains(id) {
+            removed.retain { x => x != id }
+            new = with_value(new, REMOVED, kind, if removed.is_empty() { .None } else { .Some(joined(removed)) })
+        }
+    }
+    if new != text { strata.desktop.make_folders(d.config_home); let _ = strata.desktop.write_file(path, new, .Follow)? }
+}
+priv fn joined(ids: Vec<str>) -> str { let out = ""; for i in ids { out.push(i); out.push(";") }; out }
