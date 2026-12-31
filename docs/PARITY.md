@@ -14,6 +14,24 @@ written of them is on the branch named:
 
 ## Files and folders (src/fs)
 
+What a tab knows and does, without drawing (`src/fs/browser`):
+
+- [x] The path of folders: opening beside, in place, above and as the first; typed places and files; showing files in their folder; back and forward with the cursor where it was; the limit to one folder
+- [x] The cursor and what is selected: plain, Ctrl, Shift, Space, `v` and `V`, all, inverted, a rubber band in lists, groups and grids that scrolls at the edge, with 100,000 entries
+- [x] Clicks, double clicks, a click on a selected name to rename it, and what a press may drag; columns that follow the cursor after a moment
+- [x] A glance into a folder without opening it, committed or closed
+- [x] Order and groups: per folder or for all, folders first, headings by type; by size, times and dimensions once they are known; Recent and cameras in orders of their own
+- [~] Order by duration: waits for the lengths of sound and films, which nobody reads in this build
+- [x] Hidden files, and showing them when one is looked for
+- [x] Reading again and changes from outside: the selection, the cursor and the first row in sight stay; renamed and removed folders on the path; bursts; changes that wait for an operation; answers that come too late
+- [~] Folders that nothing tells about (shares, no inotify watch left): looked at every 3 seconds at most, read when their time moved. Tested, but the program doesn't say yet which window and tab is looked at (`attend`), so it is every 15 seconds
+- [x] Servers and devices that go away and come back, folders that don't answer, folders that only an administrator may read
+- [x] What an interrupted operation left behind: told once per folder, empty probes removed
+- [x] The rules for new names and which part of a name is selected for renaming; typed paths with completion
+- [x] Results of a filter in place of a folder's entries
+- [~] Tabs of the last time: places that are gone, servers that are asked for a password, what is saved. Tested, but not connected to the start of the program yet
+- [-] Reading each folder again when going back: a folder that is still open is kept as it is, since it is watched
+
 ## File operations (src/ops)
 
 ## Remote places and devices (src/remote)
