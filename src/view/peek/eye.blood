@@ -1,0 +1,275 @@
+/// A picture in the preview: as large as fits, or zoomed in and dragged about.
+///
+/// The helper makes the picture in the very size it is shown in, so it is drawn as it is. Under any
+/// other zoom only the part in sight is made, from what there is, until a sharper one has come: a zoomed
+/// picture takes no more memory than the window has pixels.
+namespace strata.view.peek
+
+const NO_PICTURE: u32 = 0xffff_ffff
+/// Small pictures grow by themselves to this many pixels of the screen for one of theirs.
+priv const GROWS: f64 = 2.0
+/// The levels of the keys + and -, in pixels of the screen for one of the picture.
+priv const STEPS: [f64; 16] = [0.1, 0.25, 0.3333333, 0.5, 0.6666667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0]
+/// How long a size rests before a picture is made for it.
+priv const REST: i64 = 150
+/// The longest side of a picture that is made for zooming in.
+priv const SHARP_MOST: f64 = 2560.0
+/// Points that an arrow key moves it.
+priv const ARROW: f64 = 32.0
+
+struct Eye {
+    /// The number of the picture as it came, and of the piece made from it.
+    whole: u32 = NO_PICTURE,
+    piece: u32 = NO_PICTURE,
+    /// What the piece shows.
+    piece_of: Piece = Piece {},
+    /// The size of `whole`, not turned.
+    w: i32 = 0,
+    h: i32 = 0,
+    /// The size of the original, not turned.
+    full_w: f64 = 0.0,
+    full_h: f64 = 0.0,
+    solid: bool = true,
+    /// Quarter turns to the right.
+    turns: u32 = 0,
+    /// Pixels of the screen for one of the original; none while it fits the place.
+    free: Option<f64> = .None,
+    /// How far its middle is from the middle of the place, in points.
+    pan_x: f64 = 0.0,
+    pan_y: f64 = 0.0,
+    /// The place in the last pass, and the pixels in a point of it.
+    frame_w: f64 = 0.0,
+    frame_h: f64 = 0.0,
+    scale: f64 = 1.0,
+    /// The longer side of a better picture that was asked for, or will be at `ask_at`.
+    asked: u32 = 0,
+    ask_at: i64 = std.i64.MAX,
+}
+
+@derive(Copy, Eq)
+struct Piece { turn: u32 = 0, turns: u32 = 0, x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, all_w: i32 = 0, all_h: i32 = 0, light: u32 = 0, dark: u32 = 0 }
+
+/// Takes a picture over. `fresh` when it is another file's, not a sharper one of the same.
+fn Eye.put(mut e: Eye, mut all: strata.ui.canvas.Pictures, move p: strata.preview.Picture, fresh: bool = true) {
+    let solid = true
+    for v in p.words { if v >> 24 != 255 { solid = false; break } }
+    e.solid = solid
+    e.w = p.w.to_i32()
+    e.h = p.h.to_i32()
+    if fresh || e.full_w == 0.0 {
+        e.full_w = if p.full_w > 0 { p.full_w } else { p.w }.to_f64()
+        e.full_h = if p.full_h > 0 { p.full_h } else { p.h }.to_f64()
+    }
+    let strata.preview.Picture { words, .. } = move p
+    if e.whole == NO_PICTURE { e.whole = all.add(e.w, e.h, words) } else { all.replace(e.whole, e.w, e.h, words) }
+    e.piece_of = Piece {}
+}
+
+/// Gives its pixels back.
+fn Eye.close(mut e: Eye, mut all: strata.ui.canvas.Pictures) {
+    if e.whole != NO_PICTURE { all.drop(e.whole) }
+    if e.piece != NO_PICTURE { all.drop(e.piece) }
+    e.whole = NO_PICTURE
+    e.piece = NO_PICTURE
+    e.piece_of = Piece {}
+}
+
+/// The original's sides as it is turned.
+fn Eye.sides(e: Eye) -> (f64, f64) { if e.turns % 2 == 0 { (e.full_w, e.full_h) } else { (e.full_h, e.full_w) } }
+
+/// The level at which all of it is seen.
+fn Eye.whole_level(e: Eye) -> f64 {
+    let (w, h) = e.sides()
+    if w <= 0.0 || h <= 0.0 || e.frame_w <= 0.0 || e.frame_h <= 0.0 { return 1.0 }
+    std.num.min(e.frame_w / w, e.frame_h / h) * e.scale
+}
+fn Eye.level(e: Eye) -> f64 { e.free ?? std.num.min(e.whole_level(), GROWS) }
+
+/// How large it is drawn, in pixels of the screen.
+fn Eye.drawn(e: Eye) -> (f64, f64) {
+    let (w, h) = e.sides()
+    let k = e.level()
+    let (dw, dh) = (std.num.max((w * k).round(), 1.0), std.num.max((h * k).round(), 1.0))
+    // Made for this place, to the pixel: rounding may differ by one.
+    let (hw, hh) = if e.turns % 2 == 0 { (e.w.to_f64(), e.h.to_f64()) } else { (e.h.to_f64(), e.w.to_f64()) }
+    if (hw - dw).abs() <= 1.0 && (hh - dh).abs() <= 1.0 { (hw, hh) } else { (dw, dh) }
+}
+/// Whether it is wider and higher than its place.
+fn Eye.over(e: Eye) -> (bool, bool) {
+    let (w, h) = e.drawn()
+    (w > e.frame_w * e.scale + 0.5, h > e.frame_h * e.scale + 0.5)
+}
+
+fn Eye.hold_pan(mut e: Eye) {
+    let (w, h) = e.drawn()
+    let x = std.num.max((w / e.scale - e.frame_w) / 2.0, 0.0)
+    let y = std.num.max((h / e.scale - e.frame_h) / 2.0, 0.0)
+    e.pan_x = std.num.clamp(e.pan_x, 0.0 - x, x)
+    e.pan_y = std.num.clamp(e.pan_y, 0.0 - y, y)
+}
+
+/// Zooms to a level so that what is at `x`, `y` stays there; points from the middle of the place.
+fn Eye.zoom_to(mut e: Eye, level: f64, x: f64 = 0.0, y: f64 = 0.0) -> bool {
+    let now = e.level()
+    let whole = e.whole_level()
+    let next = std.num.clamp(level, std.num.min(STEPS[0], whole), std.num.max(STEPS[15], whole))
+    if (next - now).abs() <= now * 0.0001 { return false }
+    let k = next / now
+    e.free = .Some(next)
+    e.pan_x = x - (x - e.pan_x) * k
+    e.pan_y = y - (y - e.pan_y) * k
+    e.hold_pan()
+    true
+}
+/// To the next level up or down.
+fn Eye.step(mut e: Eye, up: bool) -> bool {
+    let now = e.level()
+    let next = now
+    if up { for s in STEPS { if s > now * 1.001 { next = s; break } } }
+    else { for s in STEPS { if s < now * 0.999 { next = s } } }
+    e.zoom_to(next)
+}
+/// As large as fits again. False when it is.
+fn Eye.reset(mut e: Eye) -> bool {
+    if e.free is .None { return false }
+    e.free = .None
+    e.pan_x = 0.0
+    e.pan_y = 0.0
+    true
+}
+fn Eye.turn(mut e: Eye) {
+    e.turns = (e.turns + 1) % 4
+    let _ = e.reset()
+}
+
+/// The longer side of the picture that its place needs now, 0 when what it has will do.
+fn Eye.needs(e: Eye) -> u32 {
+    if e.whole == NO_PICTURE { return 0 }
+    let (w, h) = e.drawn()
+    let full = std.num.max(e.full_w, e.full_h)
+    let need = std.num.min(std.num.max(w, h), std.num.min(full, SHARP_MOST))
+    let have = std.num.max(std.num.max(e.w, e.h), e.asked.to_i32()).to_f64()
+    // A tenth more detail is not worth another picture.
+    if need > have * 1.1 { need.ceil().to_u32() } else { 0 }
+}
+
+/// Declares it in `b` and does what the user does with it. `animated` when it changes by itself: no sharper picture
+/// is made of it.
+fn Eye.show(mut e: Eye, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box, animated: bool) {
+    e.frame_w = b.w
+    e.frame_h = b.h
+    e.scale = ui.c.scale
+    if e.whole == NO_PICTURE || b.w < 1.0 || b.h < 1.0 { return }
+    let t = ui.area(id, b, strata.ui.SCROLLS)
+    let _ = ui.focusable(id)
+    let (px, py) = ui.pointer()
+    let (x, y) = (px - b.x - b.w / 2.0, py - b.y - b.h / 2.0)
+    let (dx, dy) = ui.wheel(id)
+    if ui.mods() & strata.ui.CTRL != 0 { if dy != 0.0 { let _ = e.zoom_to(e.level() * (0.0 - dy * 0.25).exp(), x, y) } }
+    else if ui.mods() & strata.ui.SHIFT != 0 && dx == 0.0 { e.pan_x -= dy * 60.0 }
+    else { e.pan_x -= dx * 60.0; e.pan_y -= dy * 60.0 }
+    if ui.pinch() != 1.0 && ui.over(b) { let _ = e.zoom_to(e.level() * ui.pinch(), x, y) }
+    let (over_x, over_y) = e.over()
+    if over_x || over_y {
+        if t.hovered { ui.cursor(if t.down { .Grabbing } else { .Grab }) }
+        if t.dragging { e.pan_x += t.dx; e.pan_y += t.dy }
+        if ui.own_key(id, "Left") { e.pan_x += ARROW }
+        if ui.own_key(id, "Right") { e.pan_x -= ARROW }
+        if ui.own_key(id, "Up") { e.pan_y += ARROW }
+        if ui.own_key(id, "Down") { e.pan_y -= ARROW }
+    }
+    if ui.own_key(id, "plus|equal|KP_Add") { let _ = e.step(true) }
+    if ui.own_key(id, "minus|KP_Subtract") { let _ = e.step(false) }
+    if ui.own_key(id, "0|Ctrl+0") { let _ = e.reset() }
+    e.hold_pan()
+    e.draw(mut ui, b)
+
+    if animated { return }
+    if e.needs() == 0 { e.ask_at = std.i64.MAX }
+    else if e.ask_at == std.i64.MAX || dy != 0.0 { e.ask_at = ui.now + REST }
+}
+
+fn Eye.draw(mut e: Eye, mut ui: strata.ui.Ui, b: strata.ui.Box) {
+    let k = e.scale
+    let (w, h) = e.drawn()
+    // In whole pixels of the screen.
+    let left = (b.x * k + (b.w * k - w) / 2.0 + e.pan_x * k).round()
+    let top = (b.y * k + (b.h * k - h) / 2.0 + e.pan_y * k).round()
+    let was = ui.clip(b)
+    if e.solid && e.turns == 0 && w == e.w.to_f64() && h == e.h.to_f64() { ui.picture(strata.ui.box(left / k, top / k, w / k, h / k), e.whole) }
+    else {
+        let x0 = std.num.max((b.x * k).floor(), left)
+        let y0 = std.num.max((b.y * k).floor(), top)
+        let x1 = std.num.min((b.right() * k).ceil(), left + w)
+        let y1 = std.num.min((b.bottom() * k).ceil(), top + h)
+        if x1 > x0 && y1 > y0 {
+            let l = ui.look
+            let p = Piece {
+                turn: 1, turns: e.turns, x: (x0 - left).to_i32(), y: (y0 - top).to_i32(), w: (x1 - x0).to_i32(), h: (y1 - y0).to_i32(), all_w: w.to_i32(), all_h: h.to_i32(),
+                light: if e.solid { 0 } else { strata.ui.color.opaque(l.surface_raised) }, dark: if e.solid { 0 } else { strata.ui.color.opaque(l.surface_base) },
+            }
+            if p != e.piece_of {
+                let words = cut_out(ui.c.pictures.pixels(e.whole), e.w, e.h, p, std.num.max((l.md * k).round(), 1.0).to_i32())
+                if e.piece == NO_PICTURE { e.piece = ui.c.pictures.add(p.w, p.h, words) } else { ui.c.pictures.replace(e.piece, p.w, p.h, words) }
+                e.piece_of = p
+            }
+            ui.picture(strata.ui.box(x0 / k, y0 / k, (x1 - x0) / k, (y1 - y0) / k), e.piece)
+        }
+    }
+    ui.unclip(was)
+}
+
+/// The part of a picture of `w` by `h` that `p` says, from the picture turned and `all_w` by `all_h` large. It is
+/// between the nearest four pixels. What shows through is laid on squares of `side`.
+fn cut_out(src: [u32], w: i32, h: i32, p: Piece, side: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((p.w * p.h).to_u64())
+    if w <= 0 || h <= 0 || src.len() < (w * h).to_u64() { for _ in 0..p.w * p.h { out.push(0) }; return out }
+    let (tw, th) = if p.turns % 2 == 0 { (w, h) } else { (h, w) }
+    // In 1/65536 of the source's pixels, from the middle of one.
+    let step_x = tw.to_i64() * 65536 / p.all_w.to_i64()
+    let step_y = th.to_i64() * 65536 / p.all_h.to_i64()
+    let most_x = (tw - 1).to_i64() * 65536
+    let most_y = (th - 1).to_i64() * 65536
+    // How the source's place changes along a row and down a column of the turned picture.
+    let (across, down, first): (i64, i64, i64) = match p.turns {
+        0 => (1, w.to_i64(), 0),
+        1 => (0 - w.to_i64(), 1, (h - 1).to_i64() * w.to_i64()),
+        2 => (-1, 0 - w.to_i64(), (w.to_i64() * h.to_i64()) - 1),
+        _ => (w.to_i64(), -1, w.to_i64() - 1),
+    }
+    for y in 0..p.h {
+        let at = std.num.clamp((p.y + y).to_i64() * step_y + step_y / 2 - 32768, 0, most_y)
+        let row = first + (at >> 16) * down
+        let fy = ((at >> 8) & 255).to_u32()
+        let below: i64 = if at < most_y { down } else { 0 }
+        let sx = p.x.to_i64() * step_x + step_x / 2 - 32768
+        for x in 0..p.w {
+            let ax = std.num.clamp(sx, 0, most_x)
+            let i = row + (ax >> 16) * across
+            let fx = ((ax >> 8) & 255).to_u32()
+            let right: i64 = if ax < most_x { across } else { 0 }
+            let v = if fx | fy == 0 { src[i.to_u64()] } else { between(between(src[i.to_u64()], src[(i + right).to_u64()], fx), between(src[(i + below).to_u64()], src[(i + below + right).to_u64()], fx), fy) }
+            if p.dark != 0 && v >> 24 != 255 {
+                let ground = if ((p.x + x) / side + (p.y + y) / side) % 2 == 0 { p.light } else { p.dark }
+                v = v.wrapping_add(times(ground, 255 - (v >> 24)))
+            }
+            out.push(v)
+            sx += step_x
+        }
+    }
+    out
+}
+/// From one colour to another, `t` of 256.
+@inline
+priv fn between(a: u32, b: u32, t: u32) -> u32 {
+    let low = ((a & 0xff00ff) * (256 - t) + (b & 0xff00ff) * t) >> 8 & 0xff00ff
+    let high = ((a >> 8 & 0xff00ff).wrapping_mul(256 - t)).wrapping_add((b >> 8 & 0xff00ff).wrapping_mul(t)) & 0xff00ff00
+    low | high
+}
+/// A colour times `a` of 255.
+@inline
+priv fn times(c: u32, a: u32) -> u32 {
+    let low = (c & 0xff00ff) * a + 0x800080
+    let high = (c >> 8 & 0xff00ff) * a + 0x800080
+    ((low + (low >> 8 & 0xff00ff)) >> 8 & 0xff00ff) | ((high + (high >> 8 & 0xff00ff)) & 0xff00ff00)
+}

@@ -1,0 +1,535 @@
+/// A text in the preview: colours, numbers of lines, long lines broken or not, selecting, searching.
+///
+/// Every character stands in a grid of cells, as in a terminal, so where one is is counted and not
+/// measured. Only the rows in sight are looked at in a pass, however long the text is.
+namespace strata.view.peek
+
+priv const TAB: u64 = 4
+/// The longest text to search for, in characters.
+const FIND_MOST: u64 = 256
+
+struct Sheet {
+    doc: strata.preview.doc.Doc,
+    /// Lines that are longer than the panel go on in the next row.
+    wrap: bool,
+    /// For broken lines: the number of the first row of each line, and that of all rows at the end.
+    firsts: Vec<u32> = [],
+    /// How many cells `firsts` was made for; 0 before the first pass.
+    cells: u64 = 0,
+    /// The cells of the longest line.
+    widest: u64 = 0,
+    /// Where the rows of a very long line begin, which would take long to find each time.
+    long_line: u64 = std.u64.MAX,
+    long: Vec<u32> = [],
+    /// What is selected is between them, as bytes of the text.
+    anchor: u64 = 0,
+    head: u64 = 0,
+    /// Lines, not characters, are being selected: by their numbers.
+    by_lines: bool = false,
+    /// The words searched for as they are compared, and where they were found.
+    letters: Vec<u32> = [],
+    found: Vec<(u32, u32)> = [],
+    at_match: Option<u64> = .None,
+    /// What to bring into sight in the next pass, and whether to go to the end.
+    reveal: Option<u64> = .None,
+    to_end: bool = false,
+    /// The lower end was in sight in the last pass.
+    at_end: bool = true,
+    /// From the last pass.
+    cell_w: f64 = 8.0,
+    row_h: f64 = 18.0,
+}
+
+fn Sheet.new(move doc: strata.preview.doc.Doc, wrap: bool) -> Sheet {
+    let s = Sheet { doc, wrap }
+    s.measure()
+    s
+}
+
+fn Sheet.set_wrap(mut s: Sheet, on: bool) {
+    if s.wrap == on { return }
+    // The line at the top stays there.
+    s.wrap = on
+    s.cells = 0
+}
+
+/// The text has changed: everything counted from it is out of date.
+fn Sheet.renew(mut s: Sheet, dropped_bytes: u64 = 0) {
+    s.anchor = s.anchor.saturating_sub(dropped_bytes)
+    s.head = s.head.saturating_sub(dropped_bytes)
+    s.cells = 0
+    s.long_line = std.u64.MAX
+    s.measure()
+    if !s.letters.is_empty() { s.search(false) }
+}
+
+/// Finds the longest line.
+fn Sheet.measure(mut s: Sheet) {
+    s.widest = 0
+    for i in 0..s.doc.lines.len() {
+        let c = s.doc.line(i)
+        // No character takes more cells than two or four bytes give.
+        if c.len.to_u64() * TAB > s.widest { s.widest = std.num.max(s.widest, cells_of(s.doc.cut(c))) }
+    }
+}
+
+// ---- cells
+
+/// How many cells a character takes, `at` cells from the left.
+priv fn cells_for(c: u32, at: u64) -> u64 {
+    if c == '\t' { return TAB - at % TAB }
+    if c < 0x300 { return 1 }
+    if c < 0x370 || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c < 0x2100) || (c >= 0xfe00 && c < 0xfe10) || c == 0xfeff || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x1dc0 && c < 0x1e00) || (c >= 0x1f3fb && c <= 0x1f3ff) || (c >= 0xe0000 && c < 0xe1000) { return 0 }
+    if (c >= 0x1100 && c < 0x1160) || (c >= 0x2e80 && c < 0xa4d0 && c != 0x303f) || (c >= 0xa960 && c < 0xa980) || (c >= 0xac00 && c < 0xd7a4) || (c >= 0xf900 && c < 0xfb00)
+        || (c >= 0xfe30 && c < 0xfe70) || (c >= 0xff00 && c < 0xff61) || (c >= 0xffe0 && c < 0xffe7) || (c >= 0x1f300 && c < 0x1f650) || (c >= 0x1f680 && c < 0x1f700) || (c >= 0x1f900 && c < 0x1fb00) || (c >= 0x20000 && c < 0x40000) { return 2 }
+    1
+}
+/// The character at `at`, which moves past it.
+@inline
+priv fn next_of(d: [u8], mut at: u64) -> u32 {
+    let b = d[at].to_u32()
+    at += 1
+    if b < 0x80 { return b }
+    let more: u64 = if b >= 0xf0 { 3 } else if b >= 0xe0 { 2 } else { 1 }
+    let v = if more == 3 { b & 7 } else if more == 2 { b & 15 } else { b & 31 }
+    for _ in 0..more { if at < d.len() { v = v << 6 | (d[at] & 63).to_u32(); at += 1 } }
+    v
+}
+fn cells_of(d: [u8]) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() { let c = next_of(d, mut at); n += cells_for(c, n) }
+    n
+}
+/// The byte that stands `cells` from the left; `nearest` to the edge between two characters that is nearer.
+priv fn byte_at(d: [u8], cells: f64, nearest: bool) -> u64 {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < d.len() {
+        let was = at
+        let w = cells_for(next_of(d, mut at), n)
+        if cells < n.to_f64() + (if nearest { w.to_f64() / 2.0 } else { w.to_f64() }) && w > 0 { return was }
+        n += w
+    }
+    at
+}
+
+/// Where the rows of a line begin, in bytes of it, when each has `cells`: between words where there are any.
+fn breaks(d: [u8], cells: u64, mut out: Vec<u32>) {
+    out.clear()
+    out.push(0)
+    // Fewer bytes than cells, and no tabs: one row.
+    if d.len() <= cells && std.bytes.find_byte(d, 0, d.len(), '\t') == d.len() { return }
+    let at: u64 = 0
+    let n: u64 = 0
+    let start: u64 = 0
+    // Behind the last space of this row, and how many cells were before it.
+    let space: u64 = 0
+    while at < d.len() {
+        let was = at
+        let c = next_of(d, mut at)
+        let w = cells_for(c, n)
+        if n + w > cells && was > start && c != ' ' {
+            let to = if space > start { space } else { was }
+            out.push(to.to_u32())
+            start = to
+            at = to
+            n = 0
+            continue
+        }
+        n += w
+        if c == ' ' || c == '\t' { space = at }
+    }
+}
+
+// ---- rows
+
+fn Sheet.rows(s: Sheet) -> u64 { if s.wrap && !s.firsts.is_empty() { s.firsts[s.firsts.len() - 1].to_u64() } else { s.doc.lines.len() } }
+
+/// Breaks the lines for a panel of that many cells.
+fn Sheet.break_lines(mut s: Sheet, cells: u64) {
+    if s.cells == cells { return }
+    s.cells = cells
+    s.long_line = std.u64.MAX
+    s.firsts.clear()
+    if !s.wrap { return }
+    s.firsts.reserve(s.doc.lines.len() + 1)
+    let row: u32 = 0
+    let some: Vec<u32> = []
+    for i in 0..s.doc.lines.len() {
+        s.firsts.push(row)
+        let c = s.doc.line(i)
+        if c.len.to_u64() * TAB <= cells { row += 1; continue }
+        breaks(s.doc.cut(c), cells, mut some)
+        row += some.len().to_u32()
+    }
+    s.firsts.push(row)
+}
+
+/// The line of a row, and which of its rows that is.
+fn Sheet.line_of(s: Sheet, row: u64) -> (u64, u64) {
+    if !s.wrap || s.firsts.len() < 2 { return (std.num.min(row, s.doc.lines.len() - 1), 0) }
+    let lo: u64 = 0
+    let hi = s.firsts.len() - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.firsts[mid].to_u64() <= row { lo = mid } else { hi = mid }
+    }
+    (lo, std.num.min(row, s.firsts[lo + 1].to_u64() - 1) - s.firsts[lo].to_u64())
+}
+
+/// Where a row begins and ends, in bytes of the text.
+fn Sheet.span_of(mut s: Sheet, line: u64, part: u64) -> (u64, u64) {
+    let c = s.doc.line(line)
+    let (at, end) = (c.at.to_u64(), c.at.to_u64() + c.len.to_u64())
+    if !s.wrap || s.cells == 0 || c.len.to_u64() * TAB <= s.cells { return (at, end) }
+    if s.long_line != line {
+        let some = std.mem.take(mut s.long)
+        breaks(s.doc.cut(c), s.cells, mut some)
+        s.long = move some
+        s.long_line = line
+    }
+    if part >= s.long.len() { return (end, end) }
+    (at + s.long[part].to_u64(), if part + 1 < s.long.len() { at + s.long[part + 1].to_u64() } else { end })
+}
+
+/// The row that a byte of the text is in.
+fn Sheet.row_of(mut s: Sheet, at: u64) -> u64 {
+    let line = s.line_at(at)
+    if !s.wrap || s.firsts.is_empty() { return line }
+    let first = s.firsts[line].to_u64()
+    let n = s.firsts[line + 1].to_u64() - first
+    for k in 0..n { let (_, end) = s.span_of(line, k); if at < end || k + 1 == n { return first + k } }
+    first
+}
+fn Sheet.line_at(s: Sheet, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.doc.lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if s.doc.lines[mid].to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+// ---- selecting
+
+fn Sheet.selection(s: Sheet) -> (u64, u64) { (std.num.min(s.anchor, s.head), std.num.max(s.anchor, s.head)) }
+fn Sheet.select_all(mut s: Sheet) { s.anchor = 0; s.head = s.doc.text.len() }
+/// What is selected, "" for nothing.
+fn Sheet.selected(s: Sheet) -> str {
+    let (a, b) = s.selection()
+    std.text.from_utf8_lossy(s.doc.text[a..std.num.min(b, s.doc.text.len())])
+}
+
+priv fn part_of_word(c: u8) -> bool { c >= 0x80 || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+fn Sheet.word_at(s: Sheet, at: u64) -> (u64, u64) {
+    let t = s.doc.text.view_of()
+    if at >= t.len() || t[at] == '\n' { return (at, at) }
+    let (a, b) = (at, at + 1)
+    if !part_of_word(t[at]) { return (a, b) }
+    while a > 0 && part_of_word(t[a - 1]) { a -= 1 }
+    while b < t.len() && part_of_word(t[b]) { b += 1 }
+    (a, b)
+}
+/// The character before or after a place.
+fn Sheet.beside(s: Sheet, at: u64, after: bool) -> u64 {
+    let t = s.doc.text.view_of()
+    if after {
+        let i = std.num.min(at + 1, t.len())
+        while i < t.len() && t[i] & 0xc0 == 0x80 { i += 1 }
+        return i
+    }
+    let i = at.saturating_sub(1)
+    while i > 0 && t[i] & 0xc0 == 0x80 { i -= 1 }
+    i
+}
+/// The end of the word after a place, or the beginning of the one before it.
+fn Sheet.word_beside(s: Sheet, at: u64, after: bool) -> u64 {
+    let t = s.doc.text.view_of()
+    let i = at
+    if after {
+        while i < t.len() && !part_of_word(t[i]) { i += 1 }
+        while i < t.len() && part_of_word(t[i]) { i += 1 }
+    } else {
+        while i > 0 && !part_of_word(t[i - 1]) { i -= 1 }
+        while i > 0 && part_of_word(t[i - 1]) { i -= 1 }
+    }
+    i
+}
+/// The same place in the line above or below.
+fn Sheet.line_beside(s: Sheet, at: u64, below: bool) -> u64 {
+    let line = s.line_at(at)
+    if below && line + 1 >= s.doc.lines.len() { return s.doc.text.len() }
+    if !below && line == 0 { return 0 }
+    let cells = cells_of(s.doc.text[s.doc.lines[line].to_u64()..at])
+    let to = s.doc.line(if below { line + 1 } else { line - 1 })
+    to.at.to_u64() + byte_at(s.doc.cut(to), cells.to_f64(), false)
+}
+
+// ---- searching
+
+/// Searches from the beginning for other words. `from_view` is where the first one that is shown is looked for.
+fn Sheet.find(mut s: Sheet, words: str, from: u64) {
+    s.letters = strata.fs.browser.search_letters(words)
+    s.at_match = .None
+    s.search(true)
+    for i in 0..s.found.len() { if s.found[i].0.to_u64() >= from { s.at_match = .Some(i); break } }
+    if s.at_match is .None && !s.found.is_empty() { s.at_match = .Some(0) }
+    s.show_match()
+}
+fn Sheet.find_end(mut s: Sheet) {
+    // The match that was shown stays selected.
+    if s.at_match is .Some(i) { if i < s.found.len() { s.anchor = s.found[i].0.to_u64(); s.head = s.found[i].1.to_u64() } }
+    s.letters.clear()
+    s.found.clear()
+    s.at_match = .None
+}
+fn Sheet.find_step(mut s: Sheet, forward: bool) {
+    if s.found.is_empty() { return }
+    let n = s.found.len()
+    let i = s.at_match ?? 0
+    s.at_match = .Some(if forward { (i + 1) % n } else { (i + n - 1) % n })
+    s.show_match()
+}
+fn Sheet.show_match(mut s: Sheet) { if s.at_match is .Some(i) { s.reveal = .Some(s.found[i].0.to_u64()) } }
+
+fn Sheet.search(mut s: Sheet, fresh: bool) {
+    s.found.clear()
+    if s.letters.is_empty() { return }
+    let d = s.doc.text.view_of()
+    let first = s.letters[0]
+    let quick = first < 0x80
+    let low = (first & 0xff).to_u8()
+    let high = if low >= 'a' && low <= 'z' { low - 32 } else { low }
+    let at: u64 = 0
+    while at < d.len() {
+        let b = d[at]
+        // Most places are ruled out by their first byte. Letters outside of ASCII may fold into it.
+        if quick && b < 0x80 && b != low && b != high { at += 1; continue }
+        let i = at
+        let k: u64 = 0
+        while k < s.letters.len() && i < d.len() { if strata.fs.browser.search_letter(next_of(d, mut i)) != s.letters[k] { break }; k += 1 }
+        if k == s.letters.len() { s.found.push((at.to_u32(), i.to_u32())); at = i }
+        else { at += 1; while at < d.len() && d[at] & 0xc0 == 0x80 { at += 1 } }
+    }
+    if !fresh { if s.at_match is .Some(i) { if s.found.is_empty() { s.at_match = .None } else if i >= s.found.len() { s.at_match = .Some(s.found.len() - 1) } } }
+}
+/// The first of the matches that ends after `at`.
+fn Sheet.match_after(s: Sheet, at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.found.len()
+    while lo < hi { let mid = (lo + hi) / 2; if s.found[mid].1.to_u64() > at { hi = mid } else { lo = mid + 1 } }
+    lo
+}
+/// The first byte that is in sight, to search on from.
+fn Sheet.top(mut s: Sheet, ui: strata.ui.Ui, id: strata.ui.Id) -> u64 {
+    let row = (ui.scroll_offset(id).1 / s.row_h).to_u64()
+    let (line, part) = s.line_of(row)
+    s.span_of(line, part).0
+}
+
+// ---- in the panel
+
+/// What the panel has to do after `show`.
+@derive(Copy, Eq)
+enum Did { Nothing, Leave, Menu { x: f64, y: f64 } }
+
+priv fn tone_color(c: strata.ui.Code, t: strata.preview.doc.Tone) -> u32 {
+    match t {
+        .Keyword => c.keyword, .String | .Regex => c.string, .Number => c.constant, .Comment => c.comment, .Type => c.kind, .Preprocessor => c.preprocessor,
+        .Heading | .Link => c.heading, .Inserted => c.inserted, .Deleted => c.deleted, _ => c.text,
+    }
+}
+
+/// Declares the text in `b`. `id` has the focus while it is read with the keys.
+fn Sheet.show(mut s: Sheet, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box) -> Did needs { strata.ui.Kit } {
+    let l = ui.look
+    let st = l.mono
+    st.size = l.body.size
+    st.color = l.code.text
+    let cell = ui.text_width("0000000000", st) / 10.0
+    let high = std.num.max((st.line * (if l.mono.size > 0.0 { st.size / l.mono.size } else { 1.0 })).round(), (st.size * 1.4).round())
+    let pad = l.md
+    let digits: u64 = 1
+    let most = s.doc.lines.len()
+    while most >= 10 { digits += 1; most /= 10 }
+    // The numbers, then a line, then the text.
+    let gutter = (std.num.max(digits, 2).to_f64() * cell + pad * 2.0).ceil()
+    let left = gutter + pad
+    let had = s.cells
+    let top_line: u64 = 0
+    if had != 0 || s.cell_w != cell { let (line, _) = s.line_of((ui.scroll_offset(id).1 / s.row_h).to_u64()); top_line = line }
+    s.cell_w = cell
+    let cells = std.num.max(((b.w - left - pad) / cell).floor(), 4.0).to_u64()
+    let was_end = s.at_end
+    s.break_lines(cells)
+    let rows = s.rows()
+    let height = rows.to_f64() * high
+    let width = if s.wrap { b.w } else { std.num.max(left + s.widest.to_f64() * cell + pad, b.w) }
+    // Another width breaks lines elsewhere: what was at the top stays there.
+    if had != s.cells && had != 0 { if was_end && s.to_end { } else if s.wrap && top_line < s.firsts.len() { ui.scroll_to(id, 0.0, s.firsts[top_line].to_f64() * high) } }
+    s.row_h = high
+
+    let _ = ui.focusable(id)
+    let did: Did = .Nothing
+    if ui.has_focus(id) { did = s.keys(mut ui, id, b) }
+    let t = ui.area(id.with("text"), b, strata.ui.TRACKS)
+    if t.pressed { ui.focus(id) }
+    if t.right { ui.focus(id); did = .Menu { x: t.x, y: t.y } }
+
+    let v = ui.scroll(id, b, width, height)
+    if s.to_end { ui.scroll_to(id, 0.0, height); s.to_end = false }
+    if std.mem.replace(mut s.reveal, .None) is .Some(at) {
+        let row = s.row_of(at)
+        let (line, part) = s.line_of(row)
+        let (from, _) = s.span_of(line, part)
+        let x = left + cells_of(s.doc.text[from..std.num.max(at, from)]).to_f64() * cell
+        ui.reveal(id, strata.ui.box(x - 20.0 * cell, row.to_f64() * high, 40.0 * cell, high), std.num.min(b.h / 3.0, 90.0))
+    }
+    s.at_end = v.y + b.h >= height - 2.0
+    let first = std.num.max(v.y / high, 0.0).to_u64()
+    let last = std.num.min(((v.y + b.h) / high).ceil().to_u64(), rows)
+
+    // The pointer: characters, or whole lines by their numbers.
+    if t.pressed || t.down {
+        let (_, y) = v.of(t.x, t.y)
+        let row = std.num.min(std.num.max(y / high, 0.0).to_u64(), rows.saturating_sub(1))
+        let (line, part) = s.line_of(row)
+        let (from, end) = s.span_of(line, part)
+        let x = t.x - b.x + (if s.wrap { 0.0 } else { v.x }) - left
+        let at = from + byte_at(s.doc.text[from..end], std.num.max(x / cell, 0.0), true)
+        let whole = s.doc.line(line)
+        if t.pressed {
+            s.by_lines = t.x < b.x + gutter
+            if !(ui.mods() & strata.ui.SHIFT != 0) { s.anchor = if s.by_lines { whole.at.to_u64() } else { at } }
+            s.head = if s.by_lines { s.after_line(line) } else { at }
+            if t.count == 2 && !s.by_lines { let (a, z) = s.word_at(from + byte_at(s.doc.text[from..end], std.num.max(x / cell, 0.0), false)); s.anchor = a; s.head = z }
+            else if t.count >= 3 && !s.by_lines { s.anchor = whole.at.to_u64(); s.head = s.after_line(line) }
+        } else if t.dragging {
+            if s.by_lines {
+                let start = s.line_at(s.anchor)
+                if line >= start { s.anchor = s.doc.lines[start].to_u64(); s.head = s.after_line(line) } else { s.head = whole.at.to_u64() }
+            } else if t.count < 2 { s.head = at }
+        }
+        // Past the edge the text comes along.
+        if t.dragging && (t.y < b.y || t.y > b.bottom()) {
+            let past = if t.y < b.y { t.y - b.y } else { t.y - b.bottom() }
+            ui.scroll_to(id, v.x, v.y + std.num.clamp(past * 0.4, -40.0, 40.0))
+            ui.again_in(16.0)
+        }
+    }
+    if t.hovered { ui.cursor(if t.x < b.x + gutter { .Hand } else { .Text }) }
+
+    let (from, to) = s.selection()
+    for row in first..last {
+        let (line, part) = s.line_of(row)
+        let (a, z) = s.span_of(line, part)
+        let y = v.box.y + row.to_f64() * high - v.y
+        let x = b.x + left - (if s.wrap { 0.0 } else { v.x })
+        s.marks(mut ui, x, y, a, z, from, to, st)
+        s.row(mut ui, x, y, a, z, st, b)
+    }
+    // The numbers stay while the text moves sideways under them.
+    if !s.wrap && v.x > 0.0 { ui.fill(strata.ui.box(b.x, b.y, left, b.h), l.bg_base) }
+    ui.fill(strata.ui.box(b.x + gutter, b.y, 1.0, b.h), l.border_base)
+    let ink = st.in_color(l.text_faint)
+    for row in first..last {
+        let (line, part) = s.line_of(row)
+        let y = v.box.y + row.to_f64() * high - v.y
+        let n = strata.ui.box(b.x, y, gutter - pad, high)
+        if part == 0 { let _ = ui.label(n, "${line + 1}", ink, .Right) }
+        else { let side = std.num.min(l.icon_sm, high); ui.icon(strata.ui.box(n.right() - side, y, side, high), "corner-down-right", l.text_faint, side) }
+    }
+    ui.scroll_end(v)
+    if ui.ring(id) { ui.frame(b, l.border_focus, 0.0, 2.0) }
+    did
+}
+
+/// The first byte after a line and its end.
+fn Sheet.after_line(s: Sheet, line: u64) -> u64 { if line + 1 < s.doc.lines.len() { s.doc.lines[line + 1].to_u64() } else { s.doc.text.len() } }
+
+/// What lies under the letters of a row: what was found, and what is selected.
+fn Sheet.marks(s: Sheet, mut ui: strata.ui.Ui, x: f64, y: f64, a: u64, z: u64, from: u64, to: u64, st: strata.ui.Style) {
+    let d = s.doc.text.view_of()
+    let cell = s.cell_w
+    let i = s.match_after(a)
+    while i < s.found.len() && s.found[i].0.to_u64() < z {
+        let (m, e) = (std.num.max(s.found[i].0.to_u64(), a), std.num.min(s.found[i].1.to_u64(), z))
+        let at = cells_of(d[a..m]).to_f64() * cell
+        let mark = strata.ui.box(x + at, y, cells_of(d[m..e]).to_f64() * cell, s.row_h)
+        ui.fill(mark, ui.look.fill_highlight, 2.0)
+        if s.at_match == .Some(i) { ui.frame(mark, ui.look.border_focus, 2.0, 1.0) }
+        i += 1
+    }
+    if to > a && from <= z && to > from {
+        let (m, e) = (std.num.max(from, a), std.num.min(to, z))
+        if m <= e {
+            let at = cells_of(d[a..m]).to_f64() * cell
+            // The end of a line that is selected too shows as half a letter.
+            let more = if to > z { cell / 2.0 } else { 0.0 }
+            ui.fill(strata.ui.box(x + at, y, cells_of(d[m..e]).to_f64() * cell + more, s.row_h), strata.ui.color.fade(ui.look.code.selection, 0.3))
+        }
+    }
+}
+
+/// The letters of a row, in their colours.
+fn Sheet.row(s: Sheet, mut ui: strata.ui.Ui, x: f64, y: f64, a: u64, z: u64, st: strata.ui.Style, b: strata.ui.Box) needs { strata.ui.Kit } {
+    let d = s.doc.text.view_of()
+    let cell = s.cell_w
+    let i = s.doc.run_after(a.to_u32())
+    let at = a
+    let n: u64 = 0
+    while at < z {
+        // A stretch in one colour, and without tabs.
+        let ink = st.color
+        let end = z
+        if i < s.doc.runs.len() {
+            let r = s.doc.runs[i]
+            let (from, to) = (r.at.to_u64(), r.at.to_u64() + r.len.to_u64())
+            if from <= at { ink = tone_color(ui.look.code, r.tone); end = std.num.min(to, z); i += 1 } else { end = std.num.min(from, z) }
+        }
+        while at < end {
+            if d[at] == '\t' { n += TAB - n % TAB; at += 1; continue }
+            let stop = std.bytes.find_byte(d, at, end, '\t')
+            // Nothing is drawn far beyond the edges: a line can be a million letters long.
+            let px = x + n.to_f64() * cell
+            if px > b.right() { return }
+            let to = at
+            let w: u64 = 0
+            while to < stop && w < 512 { w += cells_for(next_of(d, mut to), n + w) }
+            if px + w.to_f64() * cell > b.x { let _ = ui.text(px, y + (s.row_h - st.line) / 2.0, std.text.from_utf8_lossy(d[at..to]), st.in_color(ink)) }
+            n += w
+            at = to
+        }
+    }
+}
+
+fn Sheet.keys(mut s: Sheet, mut ui: strata.ui.Ui, id: strata.ui.Id, b: strata.ui.Box) -> Did needs { strata.ui.Kit } {
+    if ui.own_key(id, "Ctrl+A") { s.select_all(); return .Nothing }
+    let (a, z) = s.selection()
+    if z > a && ui.own_key(id, "Ctrl+C") { ui.copy_text(s.selected()); return .Nothing }
+    if ui.own_key(id, "Left") { return .Leave }
+    let (x, y) = ui.scroll_offset(id)
+    let page = std.num.max(b.h - s.row_h * 2.0, s.row_h)
+    if ui.own_key(id, "Up") { ui.scroll_to(id, x, y - 40.0, true) }
+    if ui.own_key(id, "Down") { ui.scroll_to(id, x, y + 40.0, true) }
+    if ui.own_key(id, "Page_Up") { ui.scroll_to(id, x, y - page, true) }
+    if ui.own_key(id, "Page_Down") { ui.scroll_to(id, x, y + page, true) }
+    if ui.own_key(id, "Home|Ctrl+Home") { ui.scroll_to(id, 0.0, 0.0, true) }
+    if ui.own_key(id, "End|Ctrl+End") { ui.scroll_to(id, x, s.rows().to_f64() * s.row_h, true) }
+    let was = s.head
+    let to = was
+    if ui.own_key(id, "Shift+Left") { to = s.beside(was, false) }
+    if ui.own_key(id, "Shift+Right") { to = s.beside(was, true) }
+    if ui.own_key(id, "Ctrl+Shift+Left") { to = s.word_beside(was, false) }
+    if ui.own_key(id, "Ctrl+Shift+Right") { to = s.word_beside(was, true) }
+    if ui.own_key(id, "Shift+Up") { to = s.line_beside(was, false) }
+    if ui.own_key(id, "Shift+Down") { to = s.line_beside(was, true) }
+    if ui.own_key(id, "Shift+Home") { to = s.doc.lines[s.line_at(was)].to_u64() }
+    if ui.own_key(id, "Shift+End") { let c = s.doc.line(s.line_at(was)); to = (c.at + c.len).to_u64() }
+    if ui.own_key(id, "Ctrl+Shift+Home") { to = 0 }
+    if ui.own_key(id, "Ctrl+Shift+End") { to = s.doc.text.len() }
+    if to != was { s.head = to; s.reveal = .Some(to) }
+    .Nothing
+}
