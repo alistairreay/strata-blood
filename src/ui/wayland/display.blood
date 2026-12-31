@@ -31,6 +31,9 @@ struct Ids {
     /// Blur behind windows: the common protocol, and KDE's.
     effects: u32 = 0,
     kde_blur: u32 = 0,
+    /// Windows of other programs, and dialogs.
+    importer: u32 = 0,
+    dialogs: u32 = 0,
 }
 
 struct Win {
@@ -42,6 +45,12 @@ struct Win {
     fraction: u32 = 0,
     decoration: u32 = 0,
     effect: u32 = 0,
+    /// The window of another program that it belongs to, once the compositor knows of that.
+    import: u32 = 0,
+    owned: bool = false,
+    dialog: u32 = 0,
+    /// It can't change its size until it is on the screen; then no less than this.
+    stiff: Option<(i32, i32)> = .None,
     /// The callback of the last picture.
     frame: u32 = 0,
     /// The screens it is on.
@@ -62,7 +71,7 @@ struct Win {
 }
 
 /// How a window is to be opened.
-pub struct Wanted { pub number: u32, pub title: str, pub app_id: str, pub token: str, pub w: i32, pub h: i32, pub least_w: i32, pub least_h: i32 }
+pub struct Wanted { pub number: u32, pub title: str, pub app_id: str, pub token: str, pub w: i32, pub h: i32, pub least_w: i32, pub least_h: i32, pub parent: str = "", pub modal: bool = false, pub floats: bool = false }
 
 pub struct Display {
     pub fd: i32,
@@ -146,7 +155,10 @@ fn Display.call(mut d: Display, object: u32, opcode: u32, args: [u32]) {
 /// One whose only argument is a text.
 fn Display.tell(mut d: Display, object: u32, opcode: u32, text: str) {
     let at = d.begin(object, opcode)
-    d.string(text)
+    // A message has at most 4096 bytes, or the compositor hangs up. Titles come from other programs too.
+    let end = std.num.min(text.len(), 3000)
+    while end > 0 && end < text.len() && text.byte(end) & 0xc0 == 0x80 { end -= 1 }
+    d.string(text[0..end])
     d.end(at)
 }
 fn signed(v: i32) -> u32 { (v.to_i64() & 0xffff_ffff).to_u32() }
@@ -336,6 +348,8 @@ priv fn Display.global(mut d: Display, name: u32, interface: str, version: u32) 
         "zxdg_decoration_manager_v1" => d.ids.decorations = d.bind(name, interface, 1),
         "zwp_text_input_manager_v3" => d.ids.inputs = d.bind(name, interface, 1),
         "ext_background_effect_manager_v1" => d.ids.effects = d.bind(name, interface, 1),
+        "zxdg_importer_v2" => d.ids.importer = d.bind(name, interface, 1),
+        "xdg_wm_dialog_v1" => d.ids.dialogs = d.bind(name, interface, 1),
         "org_kde_kwin_blur_manager" => { d.ids.kde_blur = d.bind(name, interface, 1); d.can_blur = true },
         _ => {},
     }
@@ -360,7 +374,11 @@ pub fn Display.open(mut d: Display, with: Wanted) needs { strata.sys.Sys } {
     d.call(w.xdg, 1, [w.toplevel])
     d.tell(w.toplevel, 2, with.title)
     d.tell(w.toplevel, 3, with.app_id)
-    d.call(w.toplevel, 8, [signed(with.least_w), signed(with.least_h)])
+    if with.floats && with.w > 0 {
+        // Compositors that tile let windows float that have a parent or can't change their size.
+        for op in 7u32..9 { d.call(w.toplevel, op, [signed(with.w), signed(with.h)]) }
+        w.stiff = .Some((with.least_w, with.least_h))
+    } else { d.call(w.toplevel, 8, [signed(with.least_w), signed(with.least_h)]) }
     // Opens maximized: on a tablet or phone there is nothing to gain from a small window.
     if with.w == 0 { d.call(w.toplevel, 9, []) }
     if d.ids.decorations != 0 {
@@ -369,9 +387,30 @@ pub fn Display.open(mut d: Display, with: Wanted) needs { strata.sys.Sys } {
         d.call(w.decoration, 1, [1]) // the program draws its own bar
     }
     if !with.token.is_empty() { d.activate_surface(w.surface, with.token) }
-    d.call(w.surface, 6, [])
+    let i = d.wins.len()
     d.wins.push(move w)
+    d.belong(i, with.parent, with.modal)
+    d.call(d.wins[i].surface, 6, [])
     d.flush()
+}
+
+/// Makes a window the dialog of another program's, unless that one isn't there.
+priv fn Display.belong(mut d: Display, i: u64, parent: str, modal: bool) needs { strata.sys.Sys } {
+    if d.ids.importer == 0 || !parent.starts_with("wayland:") || parent.len() < 9 || parent.len() > 1032 { return }
+    d.wins[i].import = d.new_id()
+    let at = d.begin(d.ids.importer, 1)
+    d.word(d.wins[i].import)
+    d.string(parent[8..])
+    d.end(at)
+    // The compositor says at once when it knows no such window.
+    d.settle()
+    if d.wins[i].import == 0 || d.broken { return }
+    d.call(d.wins[i].import, 1, [d.wins[i].surface])
+    d.wins[i].owned = true
+    if !modal || d.ids.dialogs == 0 { return }
+    d.wins[i].dialog = d.new_id()
+    d.call(d.ids.dialogs, 1, [d.wins[i].dialog, d.wins[i].toplevel])
+    d.call(d.wins[i].dialog, 1, [])
 }
 
 priv fn Display.activate_surface(mut d: Display, surface: u32, token: str) {
@@ -401,6 +440,8 @@ pub fn Display.close(mut d: Display, number: u32) needs { strata.sys.Sys, strata
     let .Some(w) = d.wins.try_remove(i) else { return }
     for b in w.buffers { d.drop_buffer(b) }
     if w.effect != 0 { d.call(w.effect, if d.ids.effects != 0 { 0 } else { 2 }, []) }
+    if w.dialog != 0 { d.call(w.dialog, 0, []) }
+    if w.import != 0 { d.call(w.import, 0, []) }
     if w.decoration != 0 { d.call(w.decoration, 0, []) }
     if w.fraction != 0 { d.call(w.fraction, 0, []) }
     if w.viewport != 0 { d.call(w.viewport, 0, []) }
@@ -490,6 +531,12 @@ priv fn Display.window_news(mut d: Display, object: u32, op: u32, m: [u8]) -> bo
         let number = d.wins[n].number
         if object == d.wins[n].frame {
             d.wins[n].frame = 0
+            if d.wins[n].stiff is .Some(least) {
+                // It has its place now. Counts from the next picture on.
+                d.wins[n].stiff = .None
+                d.call(d.wins[n].toplevel, 7, [0, 0])
+                d.call(d.wins[n].toplevel, 8, [signed(least.0), signed(least.1)])
+            }
             d.news.push((number, .Shown { time: get(m, 0) }))
             return true
         }
@@ -512,6 +559,12 @@ priv fn Display.window_news(mut d: Display, object: u32, op: u32, m: [u8]) -> bo
         if object == d.wins[n].xdg {
             d.call(object, 4, [get(m, 0)])
             d.news.push((number, .Configure { w: d.wins[n].want_w.to_f64(), h: d.wins[n].want_h.to_f64() }))
+            return true
+        }
+        if object == d.wins[n].import {
+            d.call(object, 0, [])
+            d.wins[n].import = 0
+            if d.wins[n].owned { d.news.push((number, .Orphan)) }
             return true
         }
         if object == d.wins[n].decoration { d.wins[n].state.server = get(m, 0) == 2; return true }
