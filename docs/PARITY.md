@@ -241,21 +241,21 @@ Compared with the program 1.5.1 step by step (`tools/pair`) unless a line says o
 - [x] Rows of file providers under their names or below "Send to…", with their pictures, and what comes of them. Compared with two made-up providers; none that exists was tried
 - [~] Opening files: with the program for their type, with another, several at once, folders in tabs and windows, programs and scripts after a question. The dialog of all programs was hardly tried
 - [x] New folders and files, naming, "New Folder with Selection", duplicating, links
-- [x] Copying and moving: by the clipboard, menus, "Move to…" and "Copy to…", dragging with each key held; taken names with each answer, for one or for all; what is replaced goes to the trash first. Compared side by side, with the files that both leave
+- [x] Copying and moving: by the clipboard, menus, "Move to…" and "Copy to…", dragging with each key held; taken names with each answer, for one or for all; what is replaced goes to the trash first; 30,000 files at once and undone. Compared side by side, with the files that both leave
 - [x] The clipboard: files of this program and of others, cut files are dimmed until they are pasted or something else is copied, paths and names as text
-- [ ] A picture on the clipboard isn't pasted as a file
+- [x] A picture on the clipboard is pasted as a file, and pictures, text and web addresses that other programs drop become files. Compared side by side on Wayland with a made-up source, with the files that both leave; on X11 seen by itself. No real browser was there to try. Pictures keep their format where the original makes PNG files of them, and Undo takes such files back, which the original doesn't
 - [~] The trash: into it, back from it, emptied, deleted for good after a question; what has no trash is asked about. Emptying the trash of other disks was never tried
 - [x] Undo and redo, in the order things were done, also of a part that was left
 - [x] The dock: cards with how far it is, how fast and how long, cancelled, ended, with a countdown that stands still under the pointer; notes. With files of 1.4 GB
-- [x] A tab or window with something running isn't closed; a question before anything has begun goes with its tab
+- [x] A tab or window with something running isn't closed, another window is; a question before anything has begun goes with its tab
 - [~] The same on servers, and between them and this machine. In the window only with a real SSH server: new folder, naming, duplicating, grouping, undo, copying and moving both ways, a taken name, cancelling, deleting without a trash
-- [~] The shelf: files are put on it, dragged from it, copied or moved to where one is. Its looks weren't compared
-- [~] The user's own actions: rows, questions, how they run, what they answer. Tried with tests, not in the window
+- [x] The shelf: files are put on it, dragged onto it and from it, copied or moved to where one is, with taken names. Compared side by side
+- [x] The user's own actions: rows in the menu and in "Actions", the question before, how they run, the list of jobs with progress, details, failures, clearing. Compared side by side. The text of a job can't be marked and copied
 - [x] A terminal in a folder, also on an SSH server
 - [~] Archives: compressing (name, format, password, a taken name), "Extract here" of one or several, to a folder, with the archives thrown away once all came out; passwords, one report for several, undo, what is selected then. ZIP, TAR.GZ and TAR, a damaged archive among good ones, right and wrong passwords compared side by side with the files that both leave; a folder of one's choice and throwing away only by themselves, as 1.5.1 has neither menu row
 - [ ] Single files out of an archive: they are picked in its preview, which doesn't list archives yet
 - [x] Items that an interrupted operation left behind: a card that tells of them, the sign in the header, the dialog with what each holds; put back, shown, thrown away; originals under a hidden name get another at once. Nothing is said of them while an operation is at work there. Compared side by side, with the files that both leave; on servers only as far as the tests go
-- [ ] What the 10xer mode says for a moment when there is nothing to cut, paste or open
+- [x] What the 10xer mode says for a moment when there is nothing to cut, yank, paste, delete, restore, rename or open. Compared side by side
 
 ## Packages
 
