@@ -4,6 +4,11 @@ A port of [Strata](https://github.com/lgse/strata), the keyboard-first file
 manager for Omarchy and other Linux desktops, from Rust to
 [Blood](https://github.com/anomalyco/blood).
 
+<p>
+  <img width="440" alt="Strata in Blood column view running on an iPad 3" src="screenshots/strata-columns.png" />
+  <img width="440" alt="Strata in Blood built-in preview pane" src="screenshots/strata-preview.png" />
+</p>
+
 It uses no toolkit. It speaks the Wayland and X11 protocols itself, draws in
 software or, where that would be too slow, with OpenGL ES 2, and paints only
 what changed. The only library it links is glibc. Others are loaded when
@@ -14,7 +19,7 @@ It reads and writes the same settings, folder views, tabs, pins, themes and
 custom actions as the original, so either can take over from the other.
 
 It previews images, text, Markdown, PDF, sound and video, is the file chooser of
-other programs if you like, and has a form for [fingers](#with-fingers), which
+other programs if you like, and has a [touch mode](#touch-mode), which
 the original doesn't. What it leaves out is [below](#what-is-missing).
 
 ## Compared with the original
@@ -50,7 +55,7 @@ On Omarchy, or any Arch Linux, x86-64:
     sudo pacman -U strata-blood-x86_64.pkg.tar.zst
 
 On aarch64 the same with `strata-blood-aarch64.pkg.tar.zst`, and on 32-bit ARM,
-ARMv7 with NEON, such as the third iPad, with `strata-blood-armv7h.pkg.tar.zst`.
+ARMv7 with NEON, such as the iPad 3, with `strata-blood-armv7h.pkg.tar.zst`.
 The checksums are in `SHA256SUMS` beside them. To compile it yourself:
 
     git clone https://github.com/alistairreay/strata-blood
@@ -120,7 +125,7 @@ The package for ARMv7 is built on an x86-64 machine, with the
 `pkgbuild/armv7` lists what that needs. It leaves
 `dist/strata-blood-armv7h.pkg.tar.zst`. The program is built for speed and for
 the Cortex-A9 with NEON, which makes it larger: 17 MB. Version 1.5.1 scrolls at
-60 pictures a second on a third iPad; what came after it was only tried under
+60 frames a second on an iPad 3; what came after it was only tried under
 emulation so far.
 
 Previews and small pictures of files are made in a sandbox, on every
@@ -128,7 +133,7 @@ architecture: that needs a kernel with user namespaces, seccomp and Landlock
 (`CONFIG_SECURITY_LANDLOCK`, Linux 6.2). Without them the preview says so, and
 everything else works.
 
-## With fingers
+## Touch mode
 
 Rows, buttons and text get larger, a long press opens a menu or picks a file up,
 "Select" puts ticks on rows and a bar with what to do with them at the bottom,
@@ -191,7 +196,7 @@ system doesn't let them run: overlay file systems and small disks need root.
     tools/test-armv7 src/ops       # for ARMv7, under qemu
     tools/test-cage-armv7          # previews in their sandbox, with a Linux of its own for ARMv7
     tools/pair SCRIPT              # the same steps here and in the original, pictures side by side
-    tools/fingers SCRIPT           # used with fingers, on a made-up tablet
+    tools/fingers SCRIPT           # touch mode tests on a virtual tablet
     tools/portal SCRIPT            # other programs ask it for files, through xdg-desktop-portal
     tools/monkey out/strata 1 120  # random keys and clicks in a cage
     tools/compare out/strata       # what it costs

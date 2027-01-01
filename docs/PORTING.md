@@ -5,7 +5,7 @@ This is a port of [Strata](https://github.com/lgse/strata) (Rust, Rune) at commi
 is smaller, uses less memory, less CPU and less GPU, and is faster. The same files on disk (settings, bookmarks,
 themes, plugins, actions, sessions) work with either program.
 
-The original is in `/home/user/strata`. Its `docs/*.md` say what a feature does, its `tests` and
+Compare against an upstream Strata checkout. Its `docs/*.md` say what a feature does, its `tests` and
 `tests/qa` scenarios say what exactly. Port behaviour, not structure: 480,000 lines of Rust should become
 a fraction of that here.
 
@@ -15,7 +15,7 @@ The first release (1.5.1) is the whole file manager, with previews of images, te
 
 - previews of Markdown and HTML as pages, of PDF, and of sound and video with a player
 - the file chooser for other programs (XDG portal), which also asks for folders within the program ("Move to…", "Browse")
-- a form of the interface for fingers: `docs/TOUCH.md`, which everything new follows from the start
+- a touch mode (`docs/TOUCH.md`), which everything new follows from the start
 
 Left for later: Luau plugins, office documents, sheets, 3D models, routes, camera RAW (see the top of `docs/PARITY.md`). Settings that
 belong to them are read and written back unchanged. Whatever comes from a stranger's file is read in the sandbox. Two machines set
@@ -54,9 +54,9 @@ the goal and has been reached.
 
 ## Blood
 
-Read `/home/user/alistairreay/blood/skills/blood/SKILL.md`, then
+Read `skills/blood/SKILL.md` in the Blood repository, then
 `skills/blood/references/{language,traps}.md` there before writing any. `blood guide TOPIC` and
-`blood map --sig 'std.text.*'` answer most questions. `/home/user/alistairreay/omactivity-blood` (MIT) is a
+`blood map --sig 'std.text.*'` answer most questions. `alistairreay/omactivity-blood` (MIT) is a
 complete program in the same style, and the base of `src/ui`; read it for how services, threads
 (`collector.blood`), child programs and C libraries are used. `omacalc-blood` (MIT) has X11 and AT-SPI. Take
 nothing from `omacam-blood`: it is GPL, this program is MIT.
@@ -143,7 +143,7 @@ carries out after the pass.
 
 ## Working together
 
-Each agent has a git worktree in `/home/user/wt/<name>` on a branch of that name. Commit there, small and
+Each contributor can work in a linked git worktree on a dedicated branch. Commit there, small and
 often. When something others can use works, run `tools/land` in the worktree: it rebases on `main`, checks the
 package and moves `main`. Land early (types and signatures first), and at least each time a piece is
 complete. Never leave `main` broken. If a rebase conflicts in `package.blood` or `package.lock`, keep both sides
